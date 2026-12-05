@@ -1,1 +1,71 @@
-# kingfisher
+# Kingfisher
+
+Kingfisher is a starter monorepo for a customer experience platform. It contains a Remix web app, a NestJS API, a FastAPI AI service, and shared packages for the database, workflow engine, integrations, types, and UI.
+
+## Requirements
+
+- Node.js 22 or newer
+- pnpm 10.12.1
+- Docker and Docker Compose
+- Python 3.12, only if running the AI service outside Docker
+
+## Getting started
+
+```sh
+cp .env.example .env
+pnpm install
+docker compose up -d --wait
+pnpm db:generate
+pnpm db:migrate
+pnpm dev
+```
+
+Compose starts PostgreSQL, Redis, and the AI service. `pnpm dev` starts the web app and API.
+
+| Service | Local address |
+| --- | --- |
+| Web app | http://localhost:5173 |
+| API health | http://localhost:3001/health |
+| AI service health | http://localhost:8000/health |
+| PostgreSQL | `localhost:5432` by default |
+| Redis | `localhost:6379` |
+
+PostgreSQL and Redis are bound to localhost. If port 5432 is in use, set `POSTGRES_PORT` in `.env` and change the port in `DATABASE_URL` to match before starting Compose. For example, use `POSTGRES_PORT=5433` and `localhost:5433` in the database URL. The example `.env` contains development credentials only.
+
+The root `.env` is loaded by the database scripts. The API development task currently uses port 3001; the `PORT` value in `.env` is not loaded by `pnpm dev`.
+
+To stop the containers without deleting the PostgreSQL volume, run `docker compose down`.
+
+## Database
+
+The Prisma schema and migrations live in `packages/db/prisma`. Run `pnpm db:migrate` after changing the schema to create and apply a development migration. Run `pnpm db:generate` to regenerate the client.
+
+The initial schema stores workflow definitions, executions, and execution trace events. Each execution includes a snapshot of its workflow definition so later edits do not change the recorded definition. Deleting an execution deletes its traces; workflows with executions cannot be deleted until those executions are removed.
+
+## Development commands
+
+- `pnpm build` builds the TypeScript packages and apps.
+- `pnpm typecheck` checks TypeScript across the workspace.
+- `pnpm test` runs package test scripts when they exist. No test suites are configured yet.
+- `docker compose ps` shows the local containers and their health.
+
+To run the AI service outside Docker, stop its container with `docker compose stop ai-service`, then run:
+
+```sh
+python3 -m venv apps/ai-service/.venv
+apps/ai-service/.venv/bin/pip install -r apps/ai-service/requirements.txt
+apps/ai-service/.venv/bin/uvicorn app.main:app --app-dir apps/ai-service --reload
+```
+
+## Repository layout
+
+- `apps/web`: Remix dashboard starter
+- `apps/api`: NestJS API starter
+- `apps/ai-service`: FastAPI service starter
+- `packages/db`: Prisma schema, migrations, and client
+- `packages/shared-types`: shared Zod schemas and types
+- `packages/workflow-engine`: deterministic workflow logic
+- `packages/integrations`: external adapters and webhook verification
+- `packages/ui`: shared React components
+
+The service endpoints and package exports are starting points. Workflow execution, integrations, queues, authentication, and AI features have not yet been implemented.

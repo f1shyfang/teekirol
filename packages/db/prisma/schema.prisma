@@ -1,0 +1,56 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ExecutionStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+model Workflow {
+  id          String      @id @default(uuid()) @db.Uuid
+  name        String
+  description String?
+  definition  Json
+  createdAt   DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @db.Timestamptz(3)
+  executions  Execution[]
+}
+
+model Execution {
+  id                 String          @id @default(uuid()) @db.Uuid
+  workflowId         String          @db.Uuid
+  workflow           Workflow        @relation(fields: [workflowId], references: [id], onDelete: Restrict)
+  status             ExecutionStatus @default(PENDING)
+  definitionSnapshot Json
+  input              Json?
+  output             Json?
+  error              Json?
+  createdAt          DateTime        @default(now()) @db.Timestamptz(3)
+  startedAt          DateTime?       @db.Timestamptz(3)
+  finishedAt         DateTime?       @db.Timestamptz(3)
+  traces             Trace[]
+
+  @@index([workflowId, createdAt])
+  @@index([status, createdAt])
+}
+
+model Trace {
+  id          String    @id @default(uuid()) @db.Uuid
+  executionId String    @db.Uuid
+  execution   Execution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  event       String
+  nodeId      String?
+  data        Json?
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([executionId, createdAt, id])
+}
