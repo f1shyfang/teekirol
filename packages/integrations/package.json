@@ -1,1 +1,26 @@
-{"name":"@teekirol/integrations","version":"0.0.0","private":true,"main":"./dist/index.js","types":"./dist/index.d.ts","scripts":{"build":"tsc -p tsconfig.json","typecheck":"tsc -p tsconfig.json --noEmit"}}
+{
+  "name": "@teekirol/integrations",
+  "version": "0.0.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./booking": {
+      "types": "./dist/booking/index.d.ts",
+      "default": "./dist/booking/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p src/booking/tsconfig.test.json && node --test src/booking/dist-test/test"
+  },
+  "dependencies": {
+    "@teekirol/shared-types": "workspace:*",
+    "zod": "^3.24.0"
+  }
+}

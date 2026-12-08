@@ -42,9 +42,10 @@ if it is given an unknown flag. It never marks a gate verified. Regenerating
 `RESULTS.md` rewrites the `Generated ...` line with the current timestamp and
 Node version; pin it with `--generated-at` when diffing.
 
-The suite is not wired into the root `pnpm test` script on purpose: that would
-mean editing root package files, which this assignment does not own. Wiring it
-in belongs with J when the root test task is next changed.
+The suite is wired into the root verification workflow: `pnpm test` runs the package test
+tasks and then `pnpm test:acceptance`, which is `node tests/acceptance/run.mjs --quiet`.
+`pnpm verify` runs build, typecheck, and test. Wiring it in still needs no install step,
+database, credentials, or network.
 
 ## Layout
 

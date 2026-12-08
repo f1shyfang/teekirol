@@ -46,8 +46,20 @@ The initial schema stores workflow definitions, executions, and execution trace 
 
 - `pnpm build` builds the TypeScript packages and apps.
 - `pnpm typecheck` checks TypeScript across the workspace.
-- `pnpm test` runs package test scripts when they exist. No test suites are configured yet.
+- `pnpm test` runs every package test task, then the acceptance suite in `tests/acceptance`.
+- `pnpm test:acceptance` runs only the acceptance suite, with no database, credentials, or network.
+- `pnpm verify` runs build, typecheck, and test in that order.
 - `docker compose ps` shows the local containers and their health.
+
+Package tests are per package and need no database: `@teekirol/shared-types` checks the
+contracts and fixtures, `@teekirol/integrations` runs the booking connector suite against
+the fixture provider, and `@teekirol/api` checks the local booking fixture ledger. Nothing
+in the default workflow contacts a booking, messaging, or payment backend.
+
+The API's concierge booking composition writes its fixture ledger to a local JSON file,
+`.concierge/booking-fixture.json` by default, relative to the working directory. Set
+`CONCIERGE_BOOKING_FIXTURE_FILE` to move it. It is a development and test aid; production
+configuration is not defined yet.
 
 To run the AI service outside Docker, stop its container with `docker compose stop ai-service`, then run:
 
