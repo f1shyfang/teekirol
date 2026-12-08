@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/inbound-message.schema.json",
+  "title": "Inbound message",
+  "description": "One inbound customer message normalised from a channel adapter. delivery.deliveryId is the deduplication key: a repeat of the same (channel address, deliveryId) is a duplicate delivery and must not create a second case event.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "messageId",
+    "companyId",
+    "delivery",
+    "from",
+    "contentType",
+    "text"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "messageId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "deliveryId", "receivedAt", "authenticated", "attempts"],
+      "properties": {
+        "channel": { "$ref": "common.schema.json#/$defs/channel" },
+        "deliveryId": { "$ref": "common.schema.json#/$defs/deliveryId" },
+        "receivedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+        "provider": { "$ref": "common.schema.json#/$defs/shortText" },
+        "authenticated": {
+          "type": "boolean",
+          "description": "True only when the provider callback signature or session was verified."
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Delivery attempts observed by the adapter."
+        }
+      }
+    },
+    "from": { "$ref": "common.schema.json#/$defs/channelAddress" },
+    "caseId": {
+      "$ref": "common.schema.json#/$defs/uuid",
+      "description": "Set only after identity is established for this case. Never set from contact details alone."
+    },
+    "senderActorId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "contentType": { "type": "string", "enum": ["text", "audio_transcript", "attachment", "system"] },
+    "text": { "$ref": "common.schema.json#/$defs/bodyText" },
+    "consent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["granted", "withheld", "not_requested"] },
+        "capturedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+        "consentId": { "$ref": "common.schema.json#/$defs/uuid" }
+      },
+      "description": "Consent to reply on another channel or send a confirmation elsewhere."
+    }
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/common.schema.json",
+  "title": "Common primitives",
+  "description": "Shared primitives for the teekirol concierge contracts v1. Every document is closed (additionalProperties: false), so adding a field is a contract change.",
+  "type": "object",
+  "$defs": {
+    "contractVersion": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$",
+      "description": "Contract major version 1 with any minor version. Readers reject other majors."
+    },
+    "uuid": { "type": "string", "format": "uuid" },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 timestamp with an explicit Z or numeric offset."
+    },
+    "money": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["amountMinor", "currency"],
+      "properties": {
+        "amountMinor": { "type": "integer", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      }
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["web_chat", "email", "voice", "sms", "whatsapp"]
+    },
+    "channelAddress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "address"],
+      "properties": {
+        "channel": { "$ref": "#/$defs/channel" },
+        "address": { "type": "string", "minLength": 3, "maxLength": 320 }
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$",
+      "description": "sha256 over the canonical JSON encoding of the bound object."
+    },
+    "operationKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{8,128}$",
+      "description": "Idempotency key for one logical write. Shared across channels and retries."
+    },
+    "policyVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "deliveryId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{6,200}$",
+      "description": "Provider delivery identifier, unique per channel address."
+    },
+    "workflow": {
+      "type": "string",
+      "enum": ["update_booking", "issue_refund", "replace_card", "verify_identity"]
+    },
+    "actionKind": {
+      "type": "string",
+      "enum": ["booking.update", "refund.issue", "card.replace", "identity.verify"]
+    },
+    "resourceType": {
+      "type": "string",
+      "enum": ["company", "account", "booking", "payment", "card", "case"]
+    },
+    "permission": { "type": "string", "enum": ["read", "write", "approve"] },
+    "shortText": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "bodyText": { "type": "string", "minLength": 1, "maxLength": 8000 },
+    "explanation": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "parameters": {
+      "type": "object",
+      "description": "Canonical-JSON action parameters. Keys are ASCII, numbers are integers, so parameter digests are portable across runtimes."
+    }
+  }
+}

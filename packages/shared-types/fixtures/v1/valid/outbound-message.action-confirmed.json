@@ -1,0 +1,22 @@
+{
+  "contractVersion": "1.0",
+  "messageId": "44444444-0000-4000-8000-000000000001",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "inReplyToMessageId": "22222222-0000-4000-8000-000000000002",
+  "to": {
+    "channel": "sms",
+    "address": "+61412345678"
+  },
+  "createdAt": "2026-03-04T02:20:00.000Z",
+  "status": "sent",
+  "content": {
+    "kind": "readback",
+    "text": "Your booking is moved to Friday 6 March at 10:00. Reference BK-88213."
+  },
+  "resolutionClaim": {
+    "kind": "action_confirmed",
+    "operationId": "ffffffff-0000-4000-8000-000000000001",
+    "externalReference": "BK-88213"
+  }
+}

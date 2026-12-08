@@ -1,0 +1,27 @@
+{
+  "contractVersion": "1.0",
+  "operationId": "ffffffff-0000-4000-8000-000000000001",
+  "operationKey": "booking.change-6b6a5f4e-20260306-1",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "proposalId": "cccccccc-0000-4000-8000-000000000001",
+  "action": "booking.update",
+  "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+  "requestedAt": "2026-03-04T02:19:00.000Z",
+  "status": "unknown",
+  "statusDetail": "timeout_after_write",
+  "attempts": [
+    {
+      "attemptNumber": 1,
+      "operationKey": "booking.change-6b6a5f4e-20260306-1",
+      "startedAt": "2026-03-04T02:19:00.000Z",
+      "outcome": "unknown"
+    }
+  ],
+  "requiresReconciliation": false,
+  "connector": {
+    "connectorId": "booking-sandbox",
+    "idempotentWrite": true,
+    "lookupSupported": true
+  }
+}

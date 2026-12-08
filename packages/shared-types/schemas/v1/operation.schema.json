@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/operation.schema.json",
+  "title": "Operation",
+  "description": "One logical backend write and its attempt history. The same operationKey is reused across channels and retries. Status rejected means the backend definitively refused and nothing was written; status unknown means the write may have been applied and the outcome must be reconciled through a lookup before any retry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "operationId",
+    "operationKey",
+    "companyId",
+    "caseId",
+    "proposalId",
+    "action",
+    "parametersDigest",
+    "requestedAt",
+    "status",
+    "statusDetail",
+    "attempts",
+    "requiresReconciliation",
+    "connector"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "operationId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "operationKey": { "$ref": "common.schema.json#/$defs/operationKey" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "proposalId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "action": { "$ref": "common.schema.json#/$defs/actionKind" },
+    "parametersDigest": { "$ref": "common.schema.json#/$defs/digest" },
+    "requestedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "in_flight", "confirmed", "rejected", "failed", "unknown"]
+    },
+    "statusDetail": {
+      "type": "string",
+      "enum": [
+        "awaiting_approval",
+        "awaiting_dispatch",
+        "dispatched",
+        "retrying",
+        "timeout_after_write",
+        "provider_error",
+        "policy_denied",
+        "validation_failed",
+        "reconciled"
+      ]
+    },
+    "attempts": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 20,
+      "description": "Attempt history. Empty while the write is still waiting for approval or dispatch.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attemptNumber", "operationKey", "startedAt", "outcome"],
+        "properties": {
+          "attemptNumber": { "type": "integer", "minimum": 1 },
+          "operationKey": { "$ref": "common.schema.json#/$defs/operationKey" },
+          "startedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+          "finishedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+          "outcome": { "type": "string", "enum": ["succeeded", "rejected", "failed", "unknown"] }
+        }
+      }
+    },
+    "externalReference": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Reference reported by the backend for a confirmed write."
+    },
+    "requiresReconciliation": { "type": "boolean" },
+    "connector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connectorId", "idempotentWrite", "lookupSupported"],
+      "properties": {
+        "connectorId": { "$ref": "common.schema.json#/$defs/shortText" },
+        "idempotentWrite": {
+          "type": "boolean",
+          "description": "True when the provider deduplicates a repeat of the same operationKey."
+        },
+        "lookupSupported": {
+          "type": "boolean",
+          "description": "True when the provider can report the outcome of an operationKey after a timeout."
+        }
+      }
+    },
+    "lastReconciledAt": { "$ref": "common.schema.json#/$defs/timestamp" }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "contractVersion": "1.0",
+  "confirmationId": "cccccccc-0000-4000-8000-000000000002",
+  "proposalId": "cccccccc-0000-4000-8000-000000000001",
+  "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+  "confirmedBy": {
+    "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+    "kind": "customer"
+  },
+  "confirmedAt": "2026-03-04T02:17:00.000Z",
+  "channel": "voice",
+  "materialEffects": [
+    "A change fee of AUD 15.00 applies.",
+    "The existing slot on Thursday 5 March at 09:00 is released."
+  ]
+}
