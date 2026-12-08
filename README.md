@@ -1,6 +1,6 @@
-# Kingfisher
+# teekirol
 
-Kingfisher is a starter monorepo for a customer experience platform. It contains a Remix web app, a NestJS API, a FastAPI AI service, and shared packages for the database, workflow engine, integrations, types, and UI.
+teekirol is a starter monorepo for a customer experience platform. It contains a Remix web app, a NestJS API, a FastAPI AI service, and shared packages for the database, workflow engine, integrations, types, and UI.
 
 ## Requirements
 
@@ -56,6 +56,10 @@ python3 -m venv apps/ai-service/.venv
 apps/ai-service/.venv/bin/pip install -r apps/ai-service/requirements.txt
 apps/ai-service/.venv/bin/uvicorn app.main:app --app-dir apps/ai-service --reload
 ```
+
+## Design and brand kit
+
+Read [DESIGN.md](DESIGN.md) before implementing web UI. Open the [visual kit](docs/brand/index.html) directly in a browser to see the palette, type scale, and sample workflow components. The [CSS tokens](apps/web/app/styles/tokens.css) are ready to import when applying the kit to the web app.
 
 ## Repository layout
 

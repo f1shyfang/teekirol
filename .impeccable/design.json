@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-07T11:09:51Z",
+  "title": "teekirol design and brand kit",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Magenta"
+      },
+      "violet": {
+        "role": "primary",
+        "displayName": "Violet"
+      },
+      "yellow": {
+        "role": "tertiary",
+        "displayName": "Yellow"
+      },
+      "focus": {
+        "role": "secondary",
+        "displayName": "Indigo"
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink"
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "White"
+      }
+    },
+    "breakpoints": [
+      {
+        "name": "stack-preview-sections",
+        "value": "48rem"
+      },
+      {
+        "name": "stack-type-specimen-labels",
+        "value": "30rem"
+      }
+    ],
+    "typographyMeta": {
+      "display": {
+        "displayName": "Editorial display",
+        "purpose": "Roomy brand covers."
+      },
+      "display-compact": {
+        "displayName": "Compact display",
+        "purpose": "Small brand covers."
+      },
+      "headline": {
+        "displayName": "Editorial headline",
+        "purpose": "Major editorial headings."
+      },
+      "title": {
+        "displayName": "Product title",
+        "purpose": "Compact product titles and panels."
+      }
+    },
+    "shadows": [
+      {
+        "name": "hairline",
+        "value": "0 1px 0 rgb(0 0 0 / 5%)",
+        "purpose": "Subtle separation below navigation."
+      },
+      {
+        "name": "raised",
+        "value": "0 2px 4px rgb(0 0 0 / 10%)",
+        "purpose": "Lift for temporary surfaces."
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary action",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Use for the highest-priority action in a group.",
+      "html": "<button class=\"ds-button\" type=\"button\">Create workflow</button>",
+      "css": ".ds-button {\n  display: inline-flex;\n  align-items: center;\n  min-height: var(--teekirol-button-height, 2.5rem);\n  padding: var(--teekirol-space-2, 0.5rem) var(--teekirol-space-6, 1.5rem);\n  border: 1px solid transparent;\n  border-radius: var(--teekirol-radius-pill, 9999px);\n  font-size: var(--teekirol-type-label, 0.875rem);\n  font-weight: var(--teekirol-weight-emphasis, 500);\n  line-height: var(--teekirol-line-label, 1.25rem);\n  text-decoration: none;\n}\n.ds-button { background: var(--teekirol-color-ink, #0d0d0d); color: var(--teekirol-color-surface, #ffffff); }\n.ds-button:hover { background: var(--teekirol-color-inverse-surface, #1a1a1a); color: var(--teekirol-color-surface, #ffffff); }\n.ds-button:focus-visible { outline: 2px solid var(--teekirol-color-focus, #4348dc); outline-offset: 3px; } .ds-button { font-family: var(--teekirol-font-sans, \"ABC Ginto\", \"ABC Ginto Regular\", Inter, system-ui, \"Segoe UI\", sans-serif); }"
+    },
+    {
+      "name": "Secondary action",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Use a quiet outlined pill for a supporting action.",
+      "html": "<button class=\"ds-button\" type=\"button\">View execution</button>",
+      "css": ".ds-button {\n  display: inline-flex;\n  align-items: center;\n  min-height: var(--teekirol-button-height, 2.5rem);\n  padding: var(--teekirol-space-2, 0.5rem) var(--teekirol-space-6, 1.5rem);\n  border: 1px solid transparent;\n  border-radius: var(--teekirol-radius-pill, 9999px);\n  font-size: var(--teekirol-type-label, 0.875rem);\n  font-weight: var(--teekirol-weight-emphasis, 500);\n  line-height: var(--teekirol-line-label, 1.25rem);\n  text-decoration: none;\n}\n.ds-button {\n  background: var(--teekirol-color-surface, #ffffff);\n  border-color: var(--teekirol-color-divider, #e5e5e5);\n  color: var(--teekirol-color-ink, #0d0d0d);\n}\n.ds-button:hover { background: var(--teekirol-color-subtle, #f7f7f7); }\n.ds-button:focus-visible { outline: 2px solid var(--teekirol-color-focus, #4348dc); outline-offset: 3px; } .ds-button { font-family: var(--teekirol-font-sans, \"ABC Ginto\", \"ABC Ginto Regular\", Inter, system-ui, \"Segoe UI\", sans-serif); }"
+    },
+    {
+      "name": "Gradient-outline action",
+      "kind": "button",
+      "refersTo": "button-gradient-outline",
+      "description": "Use the accent on an occasional brand-facing action.",
+      "html": "<button class=\"ds-button\" type=\"button\">Read the design guide</button>",
+      "css": ".ds-button {\n  display: inline-flex;\n  align-items: center;\n  min-height: var(--teekirol-button-height, 2.5rem);\n  padding: var(--teekirol-space-2, 0.5rem) var(--teekirol-space-6, 1.5rem);\n  border: 1px solid transparent;\n  border-radius: var(--teekirol-radius-pill, 9999px);\n  font-size: var(--teekirol-type-label, 0.875rem);\n  font-weight: var(--teekirol-weight-emphasis, 500);\n  line-height: var(--teekirol-line-label, 1.25rem);\n  text-decoration: none;\n}\n.ds-button {\n  background: linear-gradient(var(--teekirol-color-surface, #ffffff), var(--teekirol-color-surface, #ffffff)) padding-box,\n    var(--teekirol-accent-gradient, linear-gradient(110deg, #ff29e5, #df26fe 36%, #facb12)) border-box;\n  color: var(--teekirol-color-ink, #0d0d0d);\n}\n.ds-button:hover {\n  background: linear-gradient(var(--teekirol-color-selected, #e9e9f8), var(--teekirol-color-selected, #e9e9f8)) padding-box,\n    var(--teekirol-accent-gradient, linear-gradient(110deg, #ff29e5, #df26fe 36%, #facb12)) border-box;\n}\n.ds-button:focus-visible { outline: 2px solid var(--teekirol-color-focus, #4348dc); outline-offset: 3px; } .ds-button { font-family: var(--teekirol-font-sans, \"ABC Ginto\", \"ABC Ginto Regular\", Inter, system-ui, \"Segoe UI\", sans-serif); }"
+    },
+    {
+      "name": "Field error",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "Identify the field and give it a specific recovery message.",
+      "html": "<div class=\"ds-field\"><label for=\"ds-workflow-name\">Workflow name</label><input id=\"ds-workflow-name\" aria-invalid=\"true\" aria-describedby=\"ds-workflow-error\"><span id=\"ds-workflow-error\" class=\"ds-error\">Enter a workflow name.</span></div>",
+      "css": ".ds-field { display: grid; gap: var(--teekirol-space-1, 0.25rem); max-width: 25rem; margin-top: var(--teekirol-space-2, 0.5rem); }\n.ds-field label { font-size: var(--teekirol-type-label, 0.875rem); font-weight: var(--teekirol-weight-emphasis, 500); }\n.ds-field input {\n  min-width: 0;\n  min-height: var(--teekirol-control-height, 2.75rem);\n  padding: var(--teekirol-space-2, 0.5rem) var(--teekirol-space-3, 0.75rem);\n  border: 1px solid var(--teekirol-color-control-border, #888888);\n  border-radius: var(--teekirol-radius-control, 0.625rem);\n  background: var(--teekirol-color-field, #fbfbfb);\n  color: var(--teekirol-color-ink, #0d0d0d);\n  font: inherit;\n  caret-color: var(--teekirol-color-focus, #4348dc);\n}\n.ds-field input[aria-invalid=\"true\"] { border-color: var(--teekirol-color-error, #ea3721); }\n.ds-error { color: var(--teekirol-color-danger, #a4251a); font-size: var(--teekirol-type-label, 0.875rem); }\n.ds-field input:focus-visible { outline: 2px solid var(--teekirol-color-focus, #4348dc); outline-offset: 3px; } .ds-field { font-family: var(--teekirol-font-sans, \"ABC Ginto\", \"ABC Ginto Regular\", Inter, system-ui, \"Segoe UI\", sans-serif); }"
+    },
+    {
+      "name": "Execution statuses",
+      "kind": "chip",
+      "refersTo": "status",
+      "description": "Pair semantic color with the status label used in the product.",
+      "html": "<div class=\"ds-statuses\"><span class=\"ds-status\">Pending</span> <span class=\"ds-status ds-running\">Running</span> <span class=\"ds-status ds-succeeded\">Succeeded</span> <span class=\"ds-status ds-failed\">Failed</span> <span class=\"ds-status\">Cancelled</span></div>",
+      "css": ".ds-status {\n  display: inline-block;\n  padding: var(--teekirol-space-1, 0.25rem) var(--teekirol-space-2, 0.5rem);\n  background: var(--teekirol-color-subtle, #f7f7f7);\n  color: var(--teekirol-color-muted, #666666);\n  border-radius: var(--teekirol-radius-pill, 9999px);\n  font-size: var(--teekirol-type-label, 0.875rem);\n  font-weight: var(--teekirol-weight-emphasis, 500);\n  line-height: var(--teekirol-line-label, 1.25rem);\n}\n.ds-running { background: var(--teekirol-color-info-bg, #e9e9f8); color: var(--teekirol-color-info, #4348dc); }\n.ds-succeeded { background: var(--teekirol-color-success-bg, #e5f1e8); color: var(--teekirol-color-success, #26603f); }\n.ds-failed { background: var(--teekirol-color-danger-bg, #fff0ed); color: var(--teekirol-color-danger, #a4251a); } .ds-statuses { display: flex; flex-wrap: wrap; gap: var(--teekirol-space-2, 0.5rem); } .ds-statuses { font-family: var(--teekirol-font-sans, \"ABC Ginto\", \"ABC Ginto Regular\", Inter, system-ui, \"Segoe UI\", sans-serif); }"
+    },
+    {
+      "name": "Panel",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "Use a quiet white surface with a single divider treatment.",
+      "html": "<section class=\"ds-panel\"><h3>Execution details</h3><p>Started 7 Dec, 03:27 UTC</p></section>",
+      "css": ".ds-panel {\n  min-width: 0;\n  background: var(--teekirol-color-surface, #ffffff);\n  border: 1px solid var(--teekirol-color-divider, #e5e5e5);\n  border-radius: var(--teekirol-radius-panel, 1.5rem);\n}\n.ds-panel { padding: var(--teekirol-space-6, 1.5rem); }\n.ds-panel h3 {\n  font-size: var(--teekirol-type-title, 1.25rem);\n  font-weight: var(--teekirol-weight-emphasis, 500);\n  line-height: var(--teekirol-line-title, 1.4);\n} .ds-panel { font-family: var(--teekirol-font-sans, \"ABC Ginto\", \"ABC Ginto Regular\", Inter, system-ui, \"Segoe UI\", sans-serif); } .ds-panel h3, .ds-panel p { margin: 0; } .ds-panel p { margin-top: var(--teekirol-space-2, 0.5rem); }"
+    }
+  ],
+  "narrative": {
+    "overview": "The visual direction pairs large, regular-weight editorial serif headlines with a quiet sans-serif interface.",
+    "dos": [
+      "Keep the accent gradient on outlines and decorative elements. Apply semantic colors to visible state labels.",
+      "Use sample data in previews and make the sample label visible. Ground product claims and state transitions in the corresponding implementation."
+    ]
+  }
+}

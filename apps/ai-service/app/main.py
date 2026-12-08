@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 
-app = FastAPI(title="Kingfisher AI service")
+app = FastAPI(title="teekirol AI service")
 
 
 @app.get("/health")

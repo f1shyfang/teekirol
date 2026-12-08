@@ -1,0 +1,75 @@
+/* teekirol light theme. Role names and usage are documented in DESIGN.md. */
+:root {
+  color-scheme: light;
+
+  --teekirol-color-primary: #ff29e5;
+  --teekirol-color-inverse-surface: #1a1a1a;
+  --teekirol-color-on-primary: #111111;
+  --teekirol-color-selected: #e9e9f8;
+  --teekirol-color-focus: #4348dc;
+  --teekirol-color-canvas: #ffffff;
+  --teekirol-color-surface: #ffffff;
+  --teekirol-color-subtle: #f7f7f7;
+  --teekirol-color-ink: #0d0d0d;
+  --teekirol-color-muted: #666666;
+  --teekirol-color-divider: #e5e5e5;
+  --teekirol-color-control-border: #888888;
+  --teekirol-color-info: #4348dc;
+  --teekirol-color-info-bg: #e9e9f8;
+  --teekirol-color-success: #26603f;
+  --teekirol-color-success-bg: #e5f1e8;
+  --teekirol-color-warning: #794218;
+  --teekirol-color-warning-bg: #f8ebd9;
+  --teekirol-color-danger: #a4251a;
+  --teekirol-color-danger-bg: #fff0ed;
+
+  --teekirol-color-violet: #df26fe;
+  --teekirol-color-yellow: #facb12;
+  --teekirol-color-field: #fbfbfb;
+  --teekirol-color-error: #ea3721;
+  --teekirol-accent-gradient: linear-gradient(110deg, var(--teekirol-color-primary), var(--teekirol-color-violet) 36%, var(--teekirol-color-yellow));
+  --teekirol-shadow-hairline: 0 1px 0 rgb(0 0 0 / 5%);
+  --teekirol-shadow-raised: 0 2px 4px rgb(0 0 0 / 10%);
+
+  --teekirol-font-serif: "PP Cirka", "PP Cirka Regular", Georgia, serif;
+  --teekirol-font-sans: "ABC Ginto", "ABC Ginto Regular", Inter, system-ui, "Segoe UI", sans-serif;
+  --teekirol-font-mono: "Fragment Mono", ui-monospace, "SFMono-Regular", Consolas, monospace;
+  --teekirol-type-display: 4.8125rem;
+  --teekirol-type-display-compact: 2.5rem;
+  --teekirol-type-headline: 3.625rem;
+  --teekirol-type-body-large: 1.125rem;
+  --teekirol-type-data: 0.75rem;
+  --teekirol-type-title: 1.25rem;
+  --teekirol-type-heading: 2.5rem;
+  --teekirol-type-body: 1rem;
+  --teekirol-type-label: 0.875rem;
+  --teekirol-weight-normal: 400;
+  --teekirol-weight-emphasis: 500;
+  --teekirol-line-display: 1;
+  --teekirol-line-title: 1.4;
+  --teekirol-line-heading: 1;
+  --teekirol-line-body: 1.5;
+  --teekirol-line-body-large: 1.625rem;
+  --teekirol-line-label: 1.25rem;
+  --teekirol-line-data: 1rem;
+  --teekirol-tracking-data: 0.02em;
+  --teekirol-tracking-title: -0.04em;
+
+  --teekirol-space-1: 0.25rem;
+  --teekirol-space-2: 0.5rem;
+  --teekirol-space-3: 0.75rem;
+  --teekirol-space-4: 1rem;
+  --teekirol-space-5: 1.25rem;
+  --teekirol-space-6: 1.5rem;
+  --teekirol-space-8: 2rem;
+  --teekirol-space-10: 2.5rem;
+  --teekirol-space-12: 3rem;
+  --teekirol-space-16: 4rem;
+  --teekirol-radius-control: 0.625rem;
+  --teekirol-radius-panel: 1.5rem;
+  --teekirol-radius-pill: 9999px;
+  --teekirol-radius-media: 1.625rem;
+  --teekirol-container-max: 80rem;
+  --teekirol-button-height: 2.5rem;
+  --teekirol-control-height: 2.75rem;
+}

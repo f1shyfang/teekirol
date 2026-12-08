@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="teekirol's visual reference for building customer experience administration tools.">
+  <title>teekirol Brand Kit</title>
+  <link rel="stylesheet" href="../../apps/web/app/styles/tokens.css">
+  <link rel="stylesheet" href="preview.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="frame masthead-inner">
+      <a class="wordmark" href="#main">teekirol</a>
+      <nav aria-label="Brand kit sections">
+        <a href="#patterns">Patterns</a>
+        <a href="#palette">Palette</a>
+        <a href="#type">Type</a>
+      </nav>
+    </div>
+  </header>
+  <main id="main" class="frame">
+    <header class="intro">
+      <div class="intro-description">
+        <h1>Brand kit</h1>
+        <p>A visual and implementation reference for teekirol’s customer experience admin.</p>
+      </div>
+      <a class="button-accent" href="../../DESIGN.md">Read the design guide</a>
+    </header>
+
+    <section id="patterns" class="chapter" aria-labelledby="patterns-heading">
+      <div class="section-intro">
+        <h2 id="patterns-heading">Patterns</h2>
+        <p>Sample execution data illustrates hierarchy, status labels, and error recovery.</p>
+      </div>
+      <div class="pattern-specimens">
+        <section class="example" aria-labelledby="executions-heading">
+          <div class="table-heading">
+            <h3 id="executions-heading">Recent executions</h3>
+            <a href="#status-heading" class="button-primary">See status labels</a>
+          </div>
+          <div class="table-scroll" role="region" aria-label="Recent execution sample" tabindex="0">
+            <table aria-labelledby="executions-heading">
+              <thead><tr><th scope="col">Workflow</th><th scope="col">Status</th><th scope="col">Started (UTC)</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Route inbound requests</th><td><span class="status status-running">Running</span></td><td><time datetime="2026-12-07T03:27:00Z">7 Dec, 03:27</time></td></tr>
+                <tr><th scope="row">Send follow-up</th><td><span class="status status-succeeded">Succeeded</span></td><td><time datetime="2026-12-07T03:21:00Z">7 Dec, 03:21</time></td></tr>
+                <tr><th scope="row">Sync customer details</th><td><span class="status status-failed">Failed</span></td><td><time datetime="2026-12-07T03:15:00Z">7 Dec, 03:15</time></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+        <section class="example specimen" aria-labelledby="status-heading">
+          <h3 id="status-heading">Execution statuses</h3>
+          <ul class="status-list">
+            <li><span class="status status-pending">Pending</span></li>
+            <li><span class="status status-running">Running</span></li>
+            <li><span class="status status-succeeded">Succeeded</span></li>
+            <li><span class="status status-failed">Failed</span></li>
+            <li><span class="status status-cancelled">Cancelled</span></li>
+          </ul>
+        </section>
+        <section class="example specimen" aria-labelledby="field-heading">
+          <h3 id="field-heading">Field error</h3>
+          <div class="field">
+            <label for="workflow-name">Workflow name</label>
+            <input id="workflow-name" aria-invalid="true" aria-describedby="workflow-name-error">
+            <p id="workflow-name-error" class="field-error">Enter a workflow name.</p>
+          </div>
+          <a class="button-secondary" href="#executions-heading">Back to executions</a>
+        </section>
+      </div>
+    </section>
+
+    <section id="palette" class="chapter" aria-labelledby="palette-heading">
+      <div class="section-intro">
+        <h2 id="palette-heading">Palette</h2>
+        <p>Near-black anchors actions on white. The magenta, violet, and yellow accent belongs on outlines and decorative details.</p>
+      </div>
+      <div class="swatch-grid" aria-label="Core palette">
+        <div class="swatch swatch-gradient"><strong>Accent gradient</strong><code>accent-gradient</code></div>
+        <div class="swatch swatch-primary"><strong>Magenta</strong><code>primary</code></div>
+        <div class="swatch swatch-violet"><strong>Violet</strong><code>violet</code></div>
+        <div class="swatch swatch-yellow"><strong>Yellow</strong><code>yellow</code></div>
+        <div class="swatch swatch-ink"><strong>Ink</strong><code>ink</code></div>
+        <div class="swatch swatch-subtle"><strong>Quiet surface</strong><code>subtle</code></div>
+        <div class="swatch swatch-surface"><strong>White</strong><code>surface</code></div>
+      </div>
+    </section>
+
+    <section id="type" class="chapter" aria-labelledby="type-heading">
+      <div class="section-intro">
+        <h2 id="type-heading">Type</h2>
+        <p>Use the editorial serif for large headings, sans-serif for the interface, and monospace for technical details.</p>
+      </div>
+      <dl class="type-specimens">
+        <div><dt>Headline</dt><dd class="sample-headline">Workflow executions</dd></div>
+        <div><dt>Panel title</dt><dd class="sample-title">Execution details</dd></div>
+        <div><dt>Body</dt><dd>This execution used the workflow definition saved at the time of the run.</dd></div>
+        <div><dt>Data</dt><dd><code>2026-12-07T03:27:00Z</code></dd></div>
+      </dl>
+    </section>
+  </main>
+  <footer class="frame footer">
+    <a href="../../DESIGN.md">Design guide</a>
+    <a href="../../apps/web/app/styles/tokens.css">CSS tokens</a>
+  </footer>
+</body>
+</html>

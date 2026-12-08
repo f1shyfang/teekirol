@@ -1,5 +1,5 @@
 {
-  "name": "kingfisher",
+  "name": "teekirol",
   "private": true,
   "packageManager": "pnpm@10.12.1",
   "engines": {
@@ -10,9 +10,9 @@
     "build": "turbo build",
     "typecheck": "turbo typecheck",
     "test": "turbo test",
-    "db:generate": "pnpm --filter @kingfisher/db db:generate",
-    "db:migrate": "dotenv -e .env -- pnpm --filter @kingfisher/db db:migrate",
-    "db:seed": "dotenv -e .env -- pnpm --filter @kingfisher/db db:seed"
+    "db:generate": "pnpm --filter @teekirol/db db:generate",
+    "db:migrate": "dotenv -e .env -- pnpm --filter @teekirol/db db:migrate",
+    "db:seed": "dotenv -e .env -- pnpm --filter @teekirol/db db:seed"
   },
   "devDependencies": {
     "turbo": "^2.5.0",

@@ -1,0 +1,89 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--teekirol-color-canvas);
+  color: var(--teekirol-color-ink);
+  font: var(--teekirol-weight-normal) var(--teekirol-type-body) /
+    var(--teekirol-line-body) var(--teekirol-font-sans);
+}
+
+::selection {
+  background: var(--teekirol-color-selected);
+  color: var(--teekirol-color-ink);
+}
+
+:focus-visible {
+  outline: 2px solid var(--teekirol-color-focus);
+  outline-offset: 3px;
+}
+
+.app-frame {
+  width: min(calc(100% - var(--teekirol-space-12)), var(--teekirol-container-max));
+  margin-inline: auto;
+}
+
+.app-header {
+  background: var(--teekirol-color-surface);
+  box-shadow: var(--teekirol-shadow-hairline);
+  padding-block: var(--teekirol-space-2);
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--teekirol-control-height);
+  color: inherit;
+  font-size: var(--teekirol-type-title);
+  font-weight: var(--teekirol-weight-emphasis);
+  text-decoration: none;
+  text-underline-offset: 0.2em;
+}
+
+.wordmark:hover {
+  text-decoration: underline;
+}
+
+.home-cover {
+  margin-block: var(--teekirol-space-8);
+  padding: calc(2 * var(--teekirol-space-12)) var(--teekirol-space-6);
+  border: 1px solid var(--teekirol-color-divider);
+  border-radius: var(--teekirol-radius-panel);
+  background: var(--teekirol-color-field);
+  text-align: center;
+}
+
+.home-cover::after {
+  display: block;
+  width: var(--teekirol-space-16);
+  height: var(--teekirol-space-1);
+  margin: var(--teekirol-space-6) auto 0;
+  border-radius: var(--teekirol-radius-pill);
+  background: var(--teekirol-accent-gradient);
+  content: '';
+}
+
+.home-cover h1 {
+  max-inline-size: 17ch;
+  margin: 0 auto;
+  font-family: var(--teekirol-font-serif);
+  font-size: clamp(var(--teekirol-type-display-compact), 7vw, var(--teekirol-type-display));
+  font-weight: var(--teekirol-weight-normal);
+  letter-spacing: var(--teekirol-tracking-title);
+  line-height: var(--teekirol-line-display);
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+@media (max-width: 48rem) {
+  .app-frame {
+    width: calc(100% - var(--teekirol-space-8));
+  }
+
+  .home-cover {
+    margin-block: var(--teekirol-space-6);
+    padding: var(--teekirol-space-16) var(--teekirol-space-4);
+  }
+}
