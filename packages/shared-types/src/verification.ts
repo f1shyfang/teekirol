@@ -62,8 +62,12 @@ export const verificationSchema = z
 export type Verification = z.infer<typeof verificationSchema>;
 
 /**
- * True when this verification authorises `action` on the resource at `at`.
- * An expired, failed or exhausted verification authorises nothing.
+ * True when this verification authorises `action` on its scope at `at`.
+ *
+ * An expired, failed, abandoned, locked or exhausted verification authorises nothing.
+ * Contact evidence alone is never enough, whatever the record says it succeeded at, and
+ * a verification used before it completed is not evidence yet. Expiry is exclusive: a
+ * write dispatched at exactly `expiresAt` is late, not just in time.
  */
 export function verificationAuthorizes(
   verification: Verification,
@@ -71,7 +75,17 @@ export function verificationAuthorizes(
   action: z.infer<typeof actionKindSchema>,
 ): boolean {
   if (verification.status !== 'succeeded') return false;
+  if (verification.level === 'contact_evidence') return false;
   if (verification.attempts.used > verification.attempts.limit) return false;
-  if (Date.parse(at) > Date.parse(verification.expiresAt)) return false;
-  return verification.scope.actions.includes(action);
+  if (verification.completedAt === undefined) return false;
+  if (!verification.scope.actions.includes(action)) return false;
+
+  const instant = Date.parse(at);
+  const startedAt = Date.parse(verification.startedAt);
+  const completedAt = Date.parse(verification.completedAt);
+  const expiresAt = Date.parse(verification.expiresAt);
+  if (![instant, startedAt, completedAt, expiresAt].every((value) => Number.isFinite(value))) return false;
+
+  if (instant < startedAt || instant < completedAt) return false;
+  return instant < expiresAt;
 }

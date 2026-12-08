@@ -40,18 +40,48 @@ class ContractError(ValueError):
     """Raised when a value cannot be encoded or a contract rule is broken."""
 
 
+# The JavaScript runtime encodes numbers with IEEE doubles, so a larger integer could
+# not survive the trip through a JSON document unchanged.
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def has_unpaired_surrogate(value: str) -> bool:
+    """True for a string with a UTF-16 surrogate that is not part of a pair.
+
+    Such a string has no UTF-8 encoding, so the digest could not agree with the
+    TypeScript runtime.
+    """
+    index = 0
+    length = len(value)
+    while index < length:
+        unit = ord(value[index])
+        if 0xDC00 <= unit <= 0xDFFF:
+            return True
+        if 0xD800 <= unit <= 0xDBFF:
+            if index + 1 >= length or not 0xDC00 <= ord(value[index + 1]) <= 0xDFFF:
+                return True
+            index += 2
+            continue
+        index += 1
+    return False
+
+
 def canonical_json(value: Any, path: str = "$") -> str:
     """Canonical JSON encoding used for every parameter digest.
 
-    Keys are printable ASCII and sorted, numbers must be integers, `null` is not
-    allowed and there is no insignificant whitespace. `src/digest.ts` produces the same
-    bytes.
+    Keys are printable ASCII and sorted, numbers must be safe integers, strings must be
+    well-formed UTF-16, `null` is not allowed and there is no insignificant whitespace.
+    `src/digest.ts` produces the same bytes.
     """
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
+        if has_unpaired_surrogate(value):
+            raise ContractError(f"{path}: string contains an unpaired surrogate")
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, int):
+        if not -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER:
+            raise ContractError(f"{path}: {value} is outside the exact integer range shared with the TypeScript runtime")
         return str(value)
     if isinstance(value, float):
         raise ContractError(f"{path}: parameters may not contain the non-integer number {value!r}")

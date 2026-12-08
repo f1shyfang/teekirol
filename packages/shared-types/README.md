@@ -62,9 +62,17 @@ a contract change, not an accident.
 
 ### Canonical JSON
 
-Keys are printable ASCII and sorted, numbers are integers only, `null` is not allowed and
-there is no insignificant whitespace. `src/digest.ts` and `tools/contracts.py` implement
-the same encoding; the fixtures pin the result, so a divergence fails verification.
+Keys are printable ASCII and sorted by code unit, numbers are safe integers (`±(2^53-1)`,
+the range both runtimes hold exactly), strings are well-formed UTF-16 so they have a
+single UTF-8 encoding, arrays are dense, only plain objects may be encoded and `null` is
+not allowed. There is no insignificant whitespace and no Unicode normalisation, so the
+NFC and NFD spellings of one visible word are different parameters. `src/digest.ts` and
+`tools/contracts.py` implement the same encoding and reject the same values; the fixtures
+pin the result, so a divergence fails verification.
+
+SHA-256 comes from `@noble/hashes`, an audited implementation that is synchronous and
+runs in the browser, so `sha256Hex` and `parametersDigest` keep their signatures and the
+web app can import the schemas without a Node built-in.
 
 ## Connector interfaces
 
@@ -96,10 +104,17 @@ a write:
 `evaluateDispatchGuard` is the pre-dispatch checklist and is evaluated inside that
 transaction: company coherence, ownership and handoff, identity assurance, scoped
 verification validity, authority over the resource, confirmation binding, policy outcome
-and approval, operation digest, terminal status and unknown outcome. Booking pilot order:
-accept delivery → establish identity → read live facts → propose and confirm → evaluate
-policy → claim the operation → dispatch → record the result and reference → reply, with
-handoff taking the case at any point.
+and approval, operation digest, terminal status and unknown outcome. It also binds each
+record to this write: the verification to this company, case, workflow and subject actor;
+the confirmation to the authenticated customer who is a participant on the case; the
+decision and approval to this case, proposal, action and exact parameter digest, with the
+decision the case records as its current one. An approval only counts when it is the
+approval for that decision, from the required approver role, and before `validUntil`. A
+proposal whose parameters name a resource id the verification does not cover is refused
+here; a proposal that names no resource is left to the connector mapping, which validates
+the concrete id. Booking pilot order: accept delivery → establish identity → read live
+facts → propose and confirm → evaluate policy → claim the operation → dispatch → record
+the result and reference → reply, with handoff taking the case at any point.
 
 ## Verification
 
