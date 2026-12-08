@@ -18,7 +18,7 @@ import {
   type CompanyPolicyDocument,
   type EscalationDestination,
   type PolicyRepository,
-} from '@teekirol/workflow-engine/dist/policy/index.js';
+} from '@teekirol/workflow-engine';
 
 import type { OperatorSession, OperatorSessionResolver } from './ports.js';
 import { OPERATOR_SESSION_RESOLVER, POLICY_CONFIGURATOR, POLICY_REPOSITORY } from './tokens.js';

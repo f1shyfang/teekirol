@@ -26,6 +26,15 @@ export interface CaseMessageRepository {
   recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
   /** Append a customer-facing reply. Replaying the same message id is a no-op. */
   recordOutbound(message: OutboundMessage): Promise<OutboundMessage>;
+  /**
+   * Attach a message that was recorded before its case existed.
+   *
+   * The first message of a conversation has to be deduplicated before a case can be opened,
+   * so it is stored without a case. Opening the case then claims it. Only a message that is
+   * still unassigned can be claimed, so a message never moves between cases and a repeated
+   * claim is a no-op.
+   */
+  attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
   listForCase(companyId: string, caseId: string, limit?: number): Promise<(InboundMessage | OutboundMessage)[]>;
   findById(companyId: string, messageId: string): Promise<InboundMessage | OutboundMessage | null>;
 }
@@ -222,6 +231,15 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
         });
       }
       return toOutboundMessage(stored);
+    },
+
+    async attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean> {
+      assertCompany(context, companyId);
+      const result = await context.tx.caseMessage.updateMany({
+        where: { companyId, messageId, caseId: null },
+        data: { caseId },
+      });
+      return result.count === 1;
     },
 
     async listForCase(companyId: string, caseId: string, limit = 200): Promise<(InboundMessage | OutboundMessage)[]> {

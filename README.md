@@ -48,6 +48,7 @@ The initial schema stores workflow definitions, executions, and execution trace 
 - `pnpm typecheck` checks TypeScript across the workspace.
 - `pnpm test` runs every package test task, then the acceptance suite in `tests/acceptance`.
 - `pnpm test:acceptance` runs only the acceptance suite, with no database, credentials, or network.
+- `pnpm test:pilot` runs the [local concierge booking rehearsal](tests/acceptance/pilot/README.md) through web chat, the API, FastAPI, PostgreSQL, and the booking fixture.
 - `pnpm verify` runs build, typecheck, and test in that order.
 - `docker compose ps` shows the local containers and their health.
 

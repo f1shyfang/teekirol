@@ -556,7 +556,9 @@ test('the shared dispatch guard blocks the write until the threshold approval ex
   assert.deepEqual(evaluateDispatchGuard(baseContext), {
     kind: 'blocked',
     reason: 'awaiting_approval',
-    detail: 'approval is pending for these parameters',
+    // The merged shared guard (contract commit 5dd2a0e) says the approval is pending
+    // rather than approved; the refusal is the same and no write is released.
+    detail: 'the approval is pending, not an approval of these parameters',
   });
 
   const approved = decideApproval({

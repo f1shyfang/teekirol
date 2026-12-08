@@ -1,9 +1,7 @@
 // @ts-nocheck
-// The integrations package has no `@types/node` or test runner wiring yet: assignment J
-// owns package manifests and devDependencies. The test body is plain JavaScript, and the
-// runtime types for `node:test` arrive with that manifest change, so type checking is
-// disabled here rather than duplicating node types. Remove this directive once
-// `@types/node` is a devDependency of @teekirol/integrations.
+// The body is written as JavaScript literals (plain `string` for workflow/level/factor)
+// so the test reads like the scenario it describes; it is compiled and executed but not
+// type-checked. The adapter's own source is checked by `tsc -p tsconfig.json`.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 

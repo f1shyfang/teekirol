@@ -1,0 +1,699 @@
+#!/usr/bin/env node
+/**
+ * Local pilot rehearsal for issue #1.
+ *
+ * This is the executable form of assignment J's milestone: the customer web chat runs through
+ * the real Remix HTTP action, the real Nest API, the real FastAPI AI service, PostgreSQL and
+ * the durable local booking fixture. Nothing here is a unit test double, and nothing here
+ * contacts a provider.
+ *
+ * What it proves, in order:
+ *
+ * | Step | Evidence |
+ * | --- | --- |
+ * | 1 | `GET /health` on a plain API start with no concierge configuration |
+ * | 2 | a configured pilot refuses to start without its credentials, and refuses an unsupported mode |
+ * | 3 | the AI service keeps `/health` open and refuses `/v1/*` without the service token |
+ * | 4 | a confirmed booking change, with the reference the backend wrote |
+ * | 5 | the API killed after confirmation, restarted, the case resumed, still exactly one write |
+ * | 6 | a repeated confirmation after the restart adds no second fee and no second operation |
+ * | 7 | a lost slot is refused with fresh alternatives and nothing charged |
+ * | 8 | an operator sees, claims and holds the case; the concierge stops writing while it does |
+ *
+ * It does not verify a launch gate. Gates need provider-backed evidence: five live channels, a
+ * provisioned Australian number, and a booking, refund or card sandbox. This run produces the
+ * local evidence an assessor starts from, and `RESULTS.md` keeps reporting `0 of 6`.
+ *
+ * Usage (see README.md for the whole setup):
+ *
+ *   pnpm build
+ *   DATABASE_URL=postgresql://... pnpm test:pilot
+ *
+ * Exit code 0 means every local assertion passed. Any other exit code is a failure, and the
+ * failing assertion is printed with the value it saw.
+ */
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
+const API_DIR = join(ROOT, 'apps/api');
+const WEB_DIR = join(ROOT, 'apps/web');
+const AI_DIR = join(ROOT, 'apps/ai-service');
+
+const API_PORT = Number(process.env.PILOT_API_PORT ?? 13101);
+const WEB_PORT = Number(process.env.PILOT_WEB_PORT ?? 13111);
+const AI_PORT = Number(process.env.PILOT_AI_PORT ?? 18000);
+const API_URL = `http://127.0.0.1:${API_PORT}`;
+const WEB_URL = `http://127.0.0.1:${WEB_PORT}`;
+const AI_URL = process.env.CONCIERGE_AI_URL ?? `http://127.0.0.1:${AI_PORT}`;
+
+const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
+const BOOKING_ID = '1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051';
+const VERIFICATION_CODE = '246813';
+const OPERATOR_TOKEN = `pilot-operator-${randomUUID()}`;
+const AI_TOKEN = `pilot-ai-${randomUUID()}`;
+/** The token the API presents to the AI service. */
+let serviceToken = AI_TOKEN;
+
+const results = [];
+let failures = 0;
+
+function check(name, ok, detail = '') {
+  results.push({ name, ok, detail });
+  if (!ok) failures += 1;
+  const mark = ok ? 'PASS' : 'FAIL';
+  console.log(`${mark}  ${name}${ok || detail === '' ? '' : `\n      ${detail}`}`);
+}
+
+function assertEqual(name, actual, expected) {
+  check(name, JSON.stringify(actual) === JSON.stringify(expected), `expected ${JSON.stringify(expected)}, saw ${JSON.stringify(actual)}`);
+}
+
+function assertIncludes(name, haystack, needle) {
+  check(name, typeof haystack === 'string' && haystack.includes(needle), `expected to find ${JSON.stringify(needle)}`);
+}
+
+function assertNotIncludes(name, haystack, needle) {
+  check(name, typeof haystack === 'string' && !haystack.includes(needle), `expected not to find ${JSON.stringify(needle)}`);
+}
+
+function note(line) {
+  console.log(`      ${line}`);
+}
+
+// --------------------------------------------------------------------------- processes
+
+const children = new Set();
+
+function start(label, command, args, options) {
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: { ...process.env, ...options.env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const log = [];
+  child.stdout.on('data', (chunk) => log.push(chunk.toString()));
+  child.stderr.on('data', (chunk) => log.push(chunk.toString()));
+  const handle = {
+    label,
+    child,
+    log,
+    exited: new Promise((done) => child.on('exit', (code, signal) => done({ code, signal }))),
+  };
+  child.on('exit', () => children.delete(handle));
+  children.add(handle);
+  return handle;
+}
+
+async function stop(handle, signal = 'SIGTERM') {
+  if (handle.child.exitCode !== null || handle.child.signalCode !== null) return;
+  handle.child.kill(signal);
+  await handle.exited;
+}
+
+async function waitFor(label, url, timeoutMs = 30_000, accept = (response) => response.ok) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = 'no attempt';
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(url, { redirect: 'manual' });
+      if (accept(response)) return response;
+      lastError = `status ${response.status}`;
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+    await sleep(150);
+  }
+  throw new Error(`${label} did not answer at ${url}: ${lastError}`);
+}
+
+function sleep(ms) {
+  return new Promise((done) => setTimeout(done, ms));
+}
+
+async function portFree(url) {
+  try {
+    await fetch(url, { signal: AbortSignal.timeout(1_000) });
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// ------------------------------------------------------------------------------- http
+
+function cookieFrom(response) {
+  const header = response.headers.getSetCookie?.() ?? [];
+  for (const value of header.length > 0 ? header : [response.headers.get('set-cookie') ?? '']) {
+    const match = /(?:^|;\s*)teekirol_chat=([^;]+)/.exec(value) ?? /^teekirol_chat=([^;]+)/.exec(value);
+    if (match) return decodeURIComponent(match[1]);
+  }
+  return null;
+}
+
+async function openChat(session) {
+  const response = await fetch(`${WEB_URL}/concierge/chat`, {
+    redirect: 'manual',
+    headers: session ? { cookie: `teekirol_chat=${session}` } : {},
+  });
+  const body = await response.text();
+  const cookie = cookieFrom(response);
+  return { status: response.status, body, session: cookie ?? session };
+}
+
+async function submit(session, fields) {
+  const form = new URLSearchParams(fields);
+  const response = await fetch(`${WEB_URL}/concierge/chat`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      cookie: `teekirol_chat=${session}`,
+    },
+    body: form.toString(),
+  });
+  const body = await response.text();
+  return { status: response.status, body, location: response.headers.get('location') };
+}
+
+function textOf(html) {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/g, ' ')
+    .replace(/<style[\s\S]*?<\/style>/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ');
+}
+
+function field(html, name) {
+  const pattern = new RegExp(`name="${name}"[^>]*value="([^"]*)"`);
+  const match = pattern.exec(html);
+  return match ? match[1] : null;
+}
+
+// ------------------------------------------------------------------------- api helpers
+
+function operatorHeaders() {
+  return { authorization: `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' };
+}
+
+async function operatorCase(caseId) {
+  const response = await fetch(`${API_URL}/operator/cases/${caseId}`, { headers: operatorHeaders() });
+  if (!response.ok) throw new Error(`operator case detail failed with ${response.status}`);
+  return (await response.json()).data;
+}
+
+async function operatorQueue(status) {
+  const response = await fetch(`${API_URL}/operator/cases?status=${status}&limit=200`, { headers: operatorHeaders() });
+  if (!response.ok) throw new Error(`operator queue failed with ${response.status}`);
+  return (await response.json()).data;
+}
+
+function readLedger(fixtureDir) {
+  const file = join(fixtureDir, 'booking-fixture.json');
+  if (!existsSync(file)) return null;
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+function chargesFor(ledger, operationKey) {
+  if (ledger === null) return [];
+  const charges = [];
+  for (const booking of ledger.bookings ?? []) {
+    for (const charge of booking.charges ?? []) {
+      if (operationKey === undefined || charge.operationKey === operationKey) charges.push(charge);
+    }
+  }
+  return charges;
+}
+
+function operationRecord(ledger, operationKey) {
+  if (ledger === null) return null;
+  for (const entry of ledger.operations ?? []) {
+    if (entry.record?.operationKey === operationKey) return entry.record;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------- environment
+
+function requireEnvironment() {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  if (!databaseUrl) {
+    console.error('DATABASE_URL is required: the pilot writes its cases to PostgreSQL.');
+    console.error('See tests/acceptance/pilot/README.md for the local database commands.');
+    process.exit(2);
+  }
+  if (!existsSync(join(API_DIR, 'dist/main.js'))) {
+    console.error('apps/api/dist/main.js is missing. Run `pnpm build` first.');
+    process.exit(2);
+  }
+  if (!existsSync(join(WEB_DIR, 'build/server/index.js'))) {
+    console.error('apps/web/build/server/index.js is missing. Run `pnpm build` first.');
+    process.exit(2);
+  }
+}
+
+function apiEnvironment(fixtureDir, overrides = {}) {
+  return {
+    CONCIERGE_MODE: 'fixture',
+    DATABASE_URL: process.env.DATABASE_URL,
+    CONCIERGE_VERIFICATION_CODE: VERIFICATION_CODE,
+    CONCIERGE_VERIFICATION_CONTACT: '+61412345678',
+    CONCIERGE_OPERATOR_TOKEN: OPERATOR_TOKEN,
+    CONCIERGE_OPERATOR_ID: 'eeeeeeee-0000-4000-8000-000000000001',
+    CONCIERGE_OPERATOR_NAME: 'Pilot operator',
+    CONCIERGE_AI_URL: AI_URL,
+    CONCIERGE_AI_SERVICE_TOKEN: serviceToken,
+    CONCIERGE_FIXTURE_DIR: fixtureDir,
+    PORT: String(API_PORT),
+    ...overrides,
+  };
+}
+
+// ------------------------------------------------------------------------------ scenarios
+
+async function baselineGates(fixtureDir) {
+  note('gate 1: the unconfigured API still starts and answers /health');
+
+  const baseline = start('api-baseline', process.execPath, ['dist/main.js'], {
+    cwd: API_DIR,
+    env: {
+      ...process.env,
+      PORT: String(API_PORT),
+      CONCIERGE_MODE: '',
+      DATABASE_URL: '',
+      CONCIERGE_VERIFICATION_CODE: '',
+      CONCIERGE_OPERATOR_TOKEN: '',
+    },
+  });
+  try {
+    await waitFor('the baseline API', `${API_URL}/health`);
+    const health = await fetch(`${API_URL}/health`);
+    assertEqual('baseline /health body is unchanged', await health.json(), { status: 'ok' });
+    const chat = await fetch(`${API_URL}/channels/web-chat/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assertEqual('baseline app registers no pilot routes', chat.status, 404);
+  } finally {
+    await stop(baseline);
+  }
+
+  note('gate 2: a configured pilot refuses to start without its credentials');
+  const incomplete = start('api-incomplete', process.execPath, ['dist/main.js'], {
+    cwd: API_DIR,
+    env: { ...process.env, PORT: String(API_PORT), CONCIERGE_MODE: 'fixture', DATABASE_URL: '', CONCIERGE_VERIFICATION_CODE: '', CONCIERGE_OPERATOR_TOKEN: '' },
+  });
+  const incompleteExit = await incomplete.exited;
+  const incompleteLog = incomplete.log.join('');
+  check('fixture mode without credentials exits non-zero', incompleteExit.code !== 0, `exit ${JSON.stringify(incompleteExit)}`);
+  assertIncludes('the refusal names the database', incompleteLog, 'DATABASE_URL is required');
+  assertIncludes('the refusal names the verification answer', incompleteLog, 'CONCIERGE_VERIFICATION_CODE is required');
+  assertIncludes('the refusal names the operator token', incompleteLog, 'CONCIERGE_OPERATOR_TOKEN is required');
+
+  note('gate 3: an unsupported mode fails closed');
+  const unsupported = start('api-unsupported', process.execPath, ['dist/main.js'], {
+    cwd: API_DIR,
+    env: apiEnvironment(fixtureDir, { CONCIERGE_MODE: 'production' }),
+  });
+  const unsupportedExit = await unsupported.exited;
+  check('an unsupported CONCIERGE_MODE exits non-zero', unsupportedExit.code !== 0, `exit ${JSON.stringify(unsupportedExit)}`);
+  assertIncludes('the refusal explains no provider is selected', unsupported.log.join(''), 'only fixture is available');
+}
+
+async function aiGates() {
+  note('gate 4: the AI service keeps health open and restricts its internal endpoints');
+  const health = await fetch(`${AI_URL}/health`);
+  assertEqual('AI /health stays open', await health.json(), { status: 'ok' });
+
+  const anonymous = await fetch(`${AI_URL}/v1/turns`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  assertEqual('AI /v1/turns refuses a caller without the service token', anonymous.status, 401);
+
+  const authorised = await fetch(`${AI_URL}/v1/turns`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${AI_TOKEN}` },
+    body: '{}',
+  });
+  check(
+    'AI /v1/turns accepts the pilot service token',
+    authorised.status !== 401,
+    `status ${authorised.status}`,
+  );
+}
+
+async function confirmedChangeScenario(fixtureDir) {
+  note('gate 5: a confirmed booking change through the customer web chat');
+  let session = (await openChat(null)).session;
+  check('the chat page issues a session cookie', typeof session === 'string' && session.length > 10);
+
+  await submit(session, { intent: 'send', clientMessageId: randomUUID(), text: 'I need to move my booking to Friday afternoon.' });
+  let page = await openChat(session);
+  check('the first message opens a case and asks for verification', /name="caseId"/.test(page.body));
+  const caseId = field(page.body, 'caseId');
+  check('the page carries the case id', caseId !== null);
+  const action = field(page.body, 'action') ?? 'booking.update';
+
+  const verified = await submit(session, { intent: 'verify', caseId, action, code: VERIFICATION_CODE });
+  assertEqual('a correct code is accepted', verified.status, 302);
+  page = await openChat(session);
+
+  const afterVerification = textOf(page.body);
+  assertIncludes('the reply quotes both Friday openings', afterVerification, 'Friday 6 March at 10:00');
+  assertIncludes('the reply quotes the second opening', afterVerification, 'Friday 6 March at 14:00');
+  assertIncludes('the reply quotes the change fee', afterVerification, 'AUD 15.00');
+
+  await submit(session, {
+    intent: 'send',
+    clientMessageId: randomUUID(),
+    text: 'Friday 6 March at 14:00 suits me, please change it.',
+  });
+  page = await openChat(session);
+  const proposed = textOf(page.body);
+  assertIncludes('the proposal shows the chosen slot', proposed, 'Friday 6 March at 14:00');
+  assertIncludes('the proposal shows the fee before confirmation', proposed, 'A change fee of AUD 15.00 applies');
+
+  const proposalId = field(page.body, 'proposalId');
+  const parametersDigest = field(page.body, 'parametersDigest');
+  check('the confirmation form is bound to a proposal and its digest', proposalId !== null && parametersDigest !== null);
+
+  const confirmed = await submit(session, {
+    intent: 'confirm',
+    caseId,
+    proposalId,
+    parametersDigest,
+    acknowledge: 'on',
+  });
+  assertEqual('the confirmation is accepted', confirmed.status, 302);
+
+  const operationKey = `teekirol.booking.update.${proposalId}`;
+  const ledger = readLedger(fixtureDir);
+  assertEqual('the booking backend applied the change once', chargesFor(ledger, operationKey).length, 1);
+  const record = operationRecord(ledger, operationKey);
+  assertEqual('the backend record is confirmed', record?.status, 'confirmed');
+  const reference = record?.externalReference ?? null;
+  check('the backend wrote a reference', typeof reference === 'string' && reference.length > 0);
+
+  const detail = await operatorCase(caseId);
+  assertEqual('exactly one logical operation exists for the case', detail.operations.length, 1);
+  assertEqual('the operation is confirmed', detail.operations[0]?.status, 'confirmed');
+  assertEqual('the operation cites the backend reference', detail.operations[0]?.externalReference, reference);
+  check('the case is resolved', detail.status === 'resolved', `status ${detail.status}`);
+
+  // The customer has not seen the result yet: the caller kills the API here, which is the
+  // "it dropped after the change was submitted" case.
+  return { session, caseId, proposalId, parametersDigest, reference, operationKey };
+}
+
+async function restartScenario(fixtureDir, state) {
+  note('gate 6: the API was killed after confirmation, then restarted');
+
+  // The customer reopens the page with the same cookie after the process was replaced: the
+  // session lives in the durable session file, and the case lives in PostgreSQL.
+  const page = await openChat(state.session);
+  assertEqual('the resumed conversation still loads', page.status, 200);
+  const resumed = textOf(page.body);
+  assertIncludes('the resumed page shows the reference the backend wrote', resumed, state.reference);
+  assertIncludes('the resumed page shows the confirmed slot', resumed, 'Friday 6 March at 14:00');
+
+  const detail = await operatorCase(state.caseId);
+  assertEqual('the restart added no second operation', detail.operations.length, 1);
+  assertEqual('the operation is still confirmed', detail.operations[0]?.status, 'confirmed');
+
+  // A repeat confirmation for a write the record already holds must not charge twice.
+  const repeat = await submit(state.session, {
+    intent: 'confirm',
+    caseId: state.caseId,
+    proposalId: state.proposalId,
+    parametersDigest: state.parametersDigest,
+    acknowledge: 'on',
+  });
+  check('a repeat confirmation does not fail the customer page', repeat.status === 302 || repeat.status === 409, `status ${repeat.status}`);
+
+  const after = await openChat(state.session);
+  assertIncludes('the repeat confirmation shows the same reference', textOf(after.body), state.reference);
+
+  const ledger = readLedger(fixtureDir);
+  assertEqual('the repeat confirmation added no second fee', chargesFor(ledger, state.operationKey).length, 1);
+  const again = await operatorCase(state.caseId);
+  assertEqual('the repeat confirmation added no second operation', again.operations.length, 1);
+  check('the case stays resolved after the repeat', again.status === 'resolved', `status ${again.status}`);
+}
+
+async function lostSlotScenario(fixtureDir, restartApi) {
+  note('gate 7: a slot lost before confirmation is refused with fresh alternatives');
+  let session = (await openChat(null)).session;
+
+  await submit(session, { intent: 'send', clientMessageId: randomUUID(), text: 'I need to move my booking to Friday morning.' });
+  let page = await openChat(session);
+  const caseId = field(page.body, 'caseId');
+  const action = field(page.body, 'action') ?? 'booking.update';
+  await submit(session, { intent: 'verify', caseId, action, code: VERIFICATION_CODE });
+  page = await openChat(session);
+  await submit(session, {
+    intent: 'send',
+    clientMessageId: randomUUID(),
+    text: 'Friday 6 March at 10:00 suits me, please change it.',
+  });
+  page = await openChat(session);
+  const proposalId = field(page.body, 'proposalId');
+  const parametersDigest = field(page.body, 'parametersDigest');
+  check('a proposal for the morning slot is on screen', proposalId !== null && parametersDigest !== null);
+
+  // The other customer takes the slot: the fixture ledger is the backend, so the change is
+  // made there and the API is restarted, exactly as a backend change between two processes
+  // would look.
+  const file = join(fixtureDir, 'booking-fixture.json');
+  const snapshot = JSON.parse(readFileSync(file, 'utf8'));
+  const slot = (snapshot.slots ?? []).find((row) => row.slot.date === '2026-03-06' && row.slot.startTime === '10:00');
+  check('the fixture still holds the quoted slot', slot !== undefined);
+  slot.taken = slot.capacity;
+  writeFileSync(file, `${JSON.stringify(snapshot, null, 2)}\n`);
+  await restartApi();
+
+  const rejected = await submit(session, {
+    intent: 'confirm',
+    caseId,
+    proposalId,
+    parametersDigest,
+    acknowledge: 'on',
+  });
+  const rejectedText = textOf(rejected.body);
+  assertEqual('the lost slot is refused', rejected.status, 409);
+  assertIncludes('the refusal says nothing was charged', rejectedText, 'nothing was charged');
+  assertIncludes('the refusal offers the remaining time', rejectedText, '2026-03-07 at 09:00');
+
+  const operationKey = `teekirol.booking.update.${proposalId}`;
+  let ledger = readLedger(fixtureDir);
+  assertEqual('the refused change charged nothing', chargesFor(ledger, operationKey).length, 0);
+  const refusedRecord = operationRecord(ledger, operationKey);
+  assertEqual('the backend recorded a rejection, not a change', refusedRecord?.status, 'rejected');
+
+  const afterRefusal = await operatorCase(caseId);
+  const refused = afterRefusal.operations.filter((operation) => operation.proposalId === proposalId);
+  assertEqual('the refused change produced no confirmed operation', refused.filter((operation) => operation.status === 'confirmed').length, 0);
+
+  // The fresh alternative, chosen from the new read, still has to be confirmed explicitly.
+  await submit(session, {
+    intent: 'send',
+    clientMessageId: randomUUID(),
+    text: 'Saturday 7 March at 09:00 works for me, please change it.',
+  });
+  page = await openChat(session);
+  const alternativeProposal = field(page.body, 'proposalId');
+  const alternativeDigest = field(page.body, 'parametersDigest');
+  check(
+    'the fresh alternative offers a confirmation form instead of a stale failure',
+    alternativeProposal !== null && alternativeProposal !== proposalId && alternativeDigest !== null,
+    `proposal ${alternativeProposal}, expected a new one`,
+  );
+  assertIncludes('the fresh proposal shows the new slot', textOf(page.body), 'Saturday 7 March at 09:00');
+
+  const confirmed = await submit(session, {
+    intent: 'confirm',
+    caseId,
+    proposalId: alternativeProposal,
+    parametersDigest: alternativeDigest,
+    acknowledge: 'on',
+  });
+  assertEqual('the alternative is confirmed', confirmed.status, 302);
+  page = await openChat(session);
+  const alternativeReference = /Reference (BK-\d+)/.exec(textOf(page.body))?.[1] ?? null;
+  check('the customer is shown the new reference', alternativeReference !== null);
+
+  const alternativeKey = `teekirol.booking.update.${alternativeProposal}`;
+  ledger = readLedger(fixtureDir);
+  assertEqual('the alternative was applied once', chargesFor(ledger, alternativeKey).length, 1);
+  assertEqual(
+    'the alternative backend record cites the same reference',
+    operationRecord(ledger, alternativeKey)?.externalReference,
+    alternativeReference,
+  );
+  const finalDetail = await operatorCase(caseId);
+  assertEqual(
+    'the case holds one confirmed operation for the successful change',
+    finalDetail.operations.filter((operation) => operation.status === 'confirmed').length,
+    1,
+  );
+}
+
+async function handoffScenario(fixtureDir) {
+  note('gate 8: an operator takes over the case and the concierge stops writing');
+  const session = (await openChat(null)).session;
+
+  await submit(session, { intent: 'send', clientMessageId: randomUUID(), text: 'I want to speak to a human, please.' });
+  let page = await openChat(session);
+  const caseId = field(page.body, 'caseId');
+  const action = field(page.body, 'action') ?? 'booking.update';
+  await submit(session, { intent: 'verify', caseId, action, code: VERIFICATION_CODE });
+  page = await openChat(session);
+  assertIncludes('the customer is told a person is taking over', textOf(page.body), 'passing this to a team member');
+
+  const queue = await operatorQueue('awaiting_operator');
+  const entry = queue.entries.find((row) => row.caseId === caseId);
+  check('the case appears in the operator queue', entry !== undefined);
+  assertEqual('the queue explains the transfer', entry?.waitReason, 'customer_requested_transfer');
+
+  const detail = await operatorCase(caseId);
+  assertEqual('the console shows the requested handoff', detail.handoff?.status, 'requested');
+  assertEqual('the console shows who asked for it', detail.handoff?.reason, 'customer_request');
+
+  const claim = await fetch(`${API_URL}/operator/cases/${caseId}/claim`, {
+    method: 'POST',
+    headers: operatorHeaders(),
+    body: JSON.stringify({ expectedClaimVersion: detail.ownership.claimVersion }),
+  });
+  assertEqual('the operator can claim the case', claim.status, 200);
+  const claimed = (await claim.json()).data;
+  assertEqual('the operator owns the case', claimed.owner.kind, 'operator');
+
+  const owned = await operatorCase(caseId);
+  assertEqual('the handoff is accepted by the claim', owned.handoff?.status, 'accepted');
+  check('automation is paused while the operator owns the case', owned.ownership.automationPaused === true);
+
+  const before = readLedger(fixtureDir);
+  const chargesBefore = chargesFor(before, undefined).length;
+  await submit(session, { intent: 'send', clientMessageId: randomUUID(), text: 'Please move my booking to Friday.' });
+  page = await openChat(session);
+  assertIncludes(
+    'the concierge holds the conversation while an operator owns it',
+    textOf(page.body),
+    'An adviser is looking after this request',
+  );
+
+  const after = readLedger(fixtureDir);
+  assertEqual('no write reached the booking backend while the operator owned the case', chargesFor(after, undefined).length, chargesBefore);
+  const stillOwned = await operatorCase(caseId);
+  assertEqual('the case status still points at the operator', stillOwned.status, 'awaiting_operator');
+
+  const release = await fetch(`${API_URL}/operator/cases/${caseId}/release`, {
+    method: 'POST',
+    headers: operatorHeaders(),
+    body: JSON.stringify({ expectedClaimVersion: stillOwned.ownership.claimVersion, note: 'Pilot rehearsal: handing back.' }),
+  });
+  assertEqual('the operator can hand the case back', release.status, 200);
+  const released = (await release.json()).data;
+  assertEqual('ownership returns to automation', released.owner.kind, 'automation');
+}
+
+// --------------------------------------------------------------------------------- main
+
+async function main() {
+  requireEnvironment();
+  console.log('pilot rehearsal: local web chat -> Nest API -> FastAPI AI -> PostgreSQL -> fixture\n');
+
+  const fixtureDir = process.env.CONCIERGE_FIXTURE_DIR ?? mkdtempSync(join(tmpdir(), 'teekirol-pilot-'));
+  const createdFixtureDir = process.env.CONCIERGE_FIXTURE_DIR === undefined;
+  const aiOwned = await portFree(`${AI_URL}/health`);
+  let ai = null;
+  let api = null;
+  let web = null;
+  const restartApi = async () => {
+    if (api !== null) await stop(api);
+    api = start('api', process.execPath, ['dist/main.js'], { cwd: API_DIR, env: apiEnvironment(fixtureDir) });
+    await waitFor('the pilot API', `${API_URL}/health`);
+    await sleep(300);
+  };
+
+  try {
+    if (await portFree(`${API_URL}/health`) === false) throw new Error(`port ${API_PORT} is already serving; stop it or set PILOT_API_PORT`);
+    if (await portFree(`${WEB_URL}/concierge/chat`) === false) throw new Error(`port ${WEB_PORT} is already serving; stop it or set PILOT_WEB_PORT`);
+    if (aiOwned) {
+      const python = process.env.PILOT_PYTHON ?? join(AI_DIR, '.venv/bin/python');
+      if (!existsSync(python)) {
+        throw new Error(`no AI service is running at ${AI_URL} and no Python environment exists at ${python}. See tests/acceptance/pilot/README.md.`);
+      }
+      ai = start('ai', python, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(AI_PORT)], {
+        cwd: AI_DIR,
+        env: { TEEKIROL_AI_SERVICE_TOKEN: AI_TOKEN, TEEKIROL_AI_PROVIDER: 'deterministic' },
+      });
+      await waitFor('the AI service', `${AI_URL}/health`);
+    } else {
+      const existing = process.env.CONCIERGE_AI_SERVICE_TOKEN?.trim();
+      if (!existing) {
+        throw new Error(
+          `an AI service is already running at ${AI_URL}; set CONCIERGE_AI_SERVICE_TOKEN to the token it requires, or stop it so the rehearsal can start its own`,
+        );
+      }
+      serviceToken = existing;
+      note(`using the AI service already running at ${AI_URL}`);
+    }
+
+    await baselineGates(fixtureDir);
+    await aiGates();
+
+    console.log('\npilot: starting the API and the web app');
+    api = start('api', process.execPath, ['dist/main.js'], { cwd: API_DIR, env: apiEnvironment(fixtureDir) });
+    await waitFor('the pilot API', `${API_URL}/health`);
+    web = start('web', join(WEB_DIR, 'node_modules/.bin/remix-serve'), ['build/server/index.js'], {
+      cwd: WEB_DIR,
+      env: { PORT: String(WEB_PORT), NODE_ENV: 'production', CONCIERGE_API_URL: API_URL },
+    });
+    await waitFor('the web app', `${WEB_URL}/concierge/chat`, 60_000, (response) => response.status !== 500);
+
+    const state = await confirmedChangeScenario(fixtureDir);
+    // Kill the process the way a crash would: the write is already in the backend and the
+    // customer has not seen the result yet.
+    note('pilot: killing the API after the confirmed write, then restarting it');
+    await stop(api, 'SIGKILL');
+    await restartApi();
+    await restartScenario(fixtureDir, state);
+    await lostSlotScenario(fixtureDir, restartApi);
+    await handoffScenario(fixtureDir);
+  } finally {
+    for (const handle of [...children]) await stop(handle);
+    if (createdFixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+  }
+
+  console.log('');
+  const passed = results.filter((row) => row.ok).length;
+  console.log(`${passed} of ${results.length} pilot checks passed.`);
+  if (failures > 0) {
+    console.log('\nStill unverified in this run: the five live channels, the Australian number, and any provider sandbox. See tests/acceptance/RESULTS.md.');
+    process.exitCode = 1;
+    return;
+  }
+  console.log('Booking, continuity, duplicate confirmation, lost availability and operator handoff all held locally.');
+  console.log('This is not launch-gate evidence: no provider, telephony number or sandbox was contacted.');
+}
+
+main().catch((error) => {
+  console.error(`pilot rehearsal failed: ${error instanceof Error ? error.message : String(error)}`);
+  for (const handle of children) {
+    const log = handle.log.join('').trim();
+    if (log !== '') console.error(`\n--- ${handle.label} ---\n${log.slice(-2_000)}`);
+  }
+  process.exitCode = 1;
+});

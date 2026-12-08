@@ -77,15 +77,15 @@ test('a live verification on the exact booking allows a read and a write', async
   );
 });
 
-test('the expiry instant itself is refused, and the shared helper that accepts it is pinned', async () => {
+test('the expiry instant itself is refused by the runtime and by the shared helper', async () => {
   const harness = createHarness();
   const command = await authorizedCommand(harness);
   const record = await harness.verifications.find(COMPANY, command.verificationId);
   assert.ok(record);
 
-  // The published helper accepts the instant `expiresAt`; this runtime refuses it. The
-  // assertion records the deliberate difference so a contract change is visible.
-  assert.equal(verificationAuthorizes(record.verification, EXPIRES, 'booking.update'), true);
+  // The merged contract (5dd2a0e) makes expiry exclusive in `verificationAuthorizes`, so
+  // the shared helper and this runtime now agree; the assertion keeps them pinned.
+  assert.equal(verificationAuthorizes(record.verification, EXPIRES, 'booking.update'), false);
 
   const atExpiry = await harness.service.authorizeResourceAccess({ ...command, at: EXPIRES });
   assert.equal(atExpiry.decision.allowed, false);

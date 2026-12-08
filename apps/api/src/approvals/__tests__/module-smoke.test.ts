@@ -4,7 +4,7 @@ import test from 'node:test';
 
 import type { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { InMemoryPolicyRepository } from '@teekirol/workflow-engine/dist/policy/index.js';
+import { InMemoryPolicyRepository } from '@teekirol/workflow-engine';
 
 import { ApprovalService } from '../approval.service.js';
 import { ApprovalsModule } from '../approvals.module.js';

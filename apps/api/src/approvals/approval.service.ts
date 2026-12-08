@@ -16,7 +16,7 @@ import {
   type ApprovalRefusal,
   type EscalationResolution,
   type PolicyRepository,
-} from '@teekirol/workflow-engine/dist/policy/index.js';
+} from '@teekirol/workflow-engine';
 
 import type {
   ApprovalAuditPort,

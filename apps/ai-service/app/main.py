@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from .config import Settings, load_settings
 from .contracts import (
@@ -61,6 +61,28 @@ def create_app(
             app.state.runtime = loaded
             app.state.service = _service_for(loaded, resolved_settings)
     app.state.contracts_detail = contract_detail
+
+    @app.middleware("http")
+    async def require_service_token(request: Request, call_next):
+        """Reject a caller without the configured service token.
+
+        The turn endpoint accepts authorised case context, so it is not a public API. When
+        `TEEKIROL_AI_SERVICE_TOKEN` is configured, only a matching bearer token reaches
+        `/v1/*`; `/health` stays open for liveness. The composition root (J) sends it. The
+        pilot also binds this process to loopback.
+        """
+        token = resolved_settings.service_token
+        path = request.url.path
+        if token and path.startswith("/v1/"):
+            header = request.headers.get("authorization", "")
+            if not header.startswith("Bearer ") or header[7:] != token:
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": {"code": "unauthenticated", "detail": "a service token is required"}},
+                )
+        return await call_next(request)
 
     @app.get("/health")
     def health() -> dict[str, str]:

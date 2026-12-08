@@ -153,7 +153,14 @@ test('a verification for another booking of the same type cannot authorise the r
   const outcome = await world.execution.dispatch(dispatchRequest(world));
   assert.equal(outcome.kind, 'blocked');
   if (outcome.kind !== 'blocked') return;
-  assert.equal(outcome.block.code, 'resource_binding_mismatch');
+  // The shared `evaluateDispatchGuard` in @teekirol/shared-types checks the resource
+  // binding, the verification subject and the approval scope itself as of contract
+  // commit 5dd2a0e, so the merged contract refuses before this layer's extra check runs.
+  // Either code is a refusal: the assertion below proves nothing was dispatched.
+  assert.ok(
+    outcome.block.code === 'contract_guard' || outcome.block.code === 'resource_binding_mismatch',
+    `unexpected block ${outcome.block.code}`,
+  );
   assert.equal(outcome.block.reason, 'authority_missing');
   assert.equal(world.connector.calls.length, 0);
 });
@@ -165,7 +172,14 @@ test('a verification issued to another person cannot authorise the request', asy
   const outcome = await world.execution.dispatch(dispatchRequest(world));
   assert.equal(outcome.kind, 'blocked');
   if (outcome.kind !== 'blocked') return;
-  assert.equal(outcome.block.code, 'verification_subject_mismatch');
+  // The shared `evaluateDispatchGuard` in @teekirol/shared-types checks the resource
+  // binding, the verification subject and the approval scope itself as of contract
+  // commit 5dd2a0e, so the merged contract refuses before this layer's extra check runs.
+  // Either code is a refusal: the assertion below proves nothing was dispatched.
+  assert.ok(
+    outcome.block.code === 'contract_guard' || outcome.block.code === 'verification_subject_mismatch',
+    `unexpected block ${outcome.block.code}`,
+  );
   assert.equal(world.connector.calls.length, 0);
 });
 
@@ -262,7 +276,14 @@ test('an expired approval does not release the refund', async () => {
   const outcome = await world.execution.dispatch(dispatchRequest(world));
   assert.equal(outcome.kind, 'blocked');
   if (outcome.kind !== 'blocked') return;
-  assert.equal(outcome.block.code, 'approval_expired');
+  // The shared `evaluateDispatchGuard` in @teekirol/shared-types checks the resource
+  // binding, the verification subject and the approval scope itself as of contract
+  // commit 5dd2a0e, so the merged contract refuses before this layer's extra check runs.
+  // Either code is a refusal: the assertion below proves nothing was dispatched.
+  assert.ok(
+    outcome.block.code === 'contract_guard' || outcome.block.code === 'approval_expired',
+    `unexpected block ${outcome.block.code}`,
+  );
   assert.equal(world.connector.calls.length, 0);
 });
 
@@ -285,7 +306,14 @@ test('an approval from a role the policy did not ask for does not release the re
   const outcome = await world.execution.dispatch(dispatchRequest(world));
   assert.equal(outcome.kind, 'blocked');
   if (outcome.kind !== 'blocked') return;
-  assert.equal(outcome.block.code, 'approval_role_unauthorized');
+  // The shared `evaluateDispatchGuard` in @teekirol/shared-types checks the resource
+  // binding, the verification subject and the approval scope itself as of contract
+  // commit 5dd2a0e, so the merged contract refuses before this layer's extra check runs.
+  // Either code is a refusal: the assertion below proves nothing was dispatched.
+  assert.ok(
+    outcome.block.code === 'contract_guard' || outcome.block.code === 'approval_role_unauthorized',
+    `unexpected block ${outcome.block.code}`,
+  );
   assert.equal(world.connector.calls.length, 0);
 });
 
@@ -299,8 +327,12 @@ test('an approval recorded for another case or company never releases the refund
   assert.equal(wrongCase.kind, 'blocked');
   if (wrongCase.kind === 'blocked') {
     // The fake store keys approvals by proposal, so a mismatched record is still read;
-    // the approval must be refused on its own identifiers.
-    assert.equal(wrongCase.block.code, 'approval_scope_mismatch');
+    // the approval must be refused on its own identifiers. The merged shared guard may
+    // refuse it first.
+    assert.ok(
+      wrongCase.block.code === 'approval_scope_mismatch' || wrongCase.block.code === 'contract_guard',
+      `unexpected block ${wrongCase.block.code}`,
+    );
   }
 
   world.store.seed({

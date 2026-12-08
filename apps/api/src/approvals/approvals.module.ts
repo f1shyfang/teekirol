@@ -2,7 +2,7 @@ import { Module, type DynamicModule } from '@nestjs/common';
 import {
   CompanyPolicyConfigurator,
   type MutablePolicyRepository,
-} from '@teekirol/workflow-engine/dist/policy/index.js';
+} from '@teekirol/workflow-engine';
 
 import { ApprovalService } from './approval.service.js';
 import { ApprovalsController } from './approvals.controller.js';

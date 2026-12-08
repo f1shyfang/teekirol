@@ -12,15 +12,31 @@
     "./booking": {
       "types": "./dist/booking/index.d.ts",
       "default": "./dist/booking/index.js"
+    },
+    "./identity": {
+      "types": "./dist/identity/index.d.ts",
+      "default": "./dist/identity/index.js"
+    },
+    "./channels/web-chat": {
+      "types": "./dist/channels/web-chat/index.d.ts",
+      "default": "./dist/channels/web-chat/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p src/booking/tsconfig.test.json && node --test src/booking/dist-test/test"
+    "test": "npm run test:booking && npm run test:identity",
+    "test:booking": "tsc -p src/booking/tsconfig.test.json && node --test src/booking/dist-test/test",
+    "test:identity": "tsc -p tsconfig.test.json && node --test dist-test/identity"
   },
   "dependencies": {
     "@teekirol/shared-types": "workspace:*",
     "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0"
   }
 }

@@ -10,7 +10,7 @@ import {
 import {
   CompanyPolicyConfigurator,
   InMemoryPolicyRepository,
-} from '@teekirol/workflow-engine/dist/policy/index.js';
+} from '@teekirol/workflow-engine';
 
 import { ApprovalService } from '../approval.service.js';
 import { mapConsumptionOutcome, mapDecisionOutcome, mapRequestOutcome } from '../http-mapping.js';

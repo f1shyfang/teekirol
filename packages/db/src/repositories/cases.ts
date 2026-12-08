@@ -13,6 +13,8 @@
  * - a channel is only linked through a succeeded, unexpired verification of that
  *   same case.
  */
+import { randomUUID } from 'node:crypto';
+
 import { Prisma } from '@prisma/client';
 
 import {
@@ -192,6 +194,43 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       if (caseRow === null) {
         throw notFound('the case does not exist in this company', { caseId });
       }
+
+      // The case contract says a linked channel is only reachable through a verified
+      // participant, and the case is read as one document by the operator console and the AI
+      // service. Record the verification on the participant for this address in the same
+      // transaction as the link, and add the participant when the case has none there yet (a
+      // second channel joining an existing case).
+      const verified = await tx.$executeRaw`
+        UPDATE "CaseParticipant"
+        SET "actorId" = v."subjectActorId",
+            "verificationId" = v."verificationId",
+            "verifiedAt" = COALESCE(v."completedAt", ${linkedAt}::timestamptz)
+        FROM "VerificationRecord" v
+        WHERE "CaseParticipant"."companyId" = ${companyId}::uuid
+          AND "CaseParticipant"."caseId" = ${caseId}::uuid
+          AND "CaseParticipant"."channel" = ${channelAddress.channel}::"Channel"
+          AND "CaseParticipant"."address" = ${channelAddress.address}
+          AND v."companyId" = ${companyId}::uuid
+          AND v."verificationId" = ${verificationId}::uuid
+          AND v."status" = 'succeeded'
+      `;
+      if (verified === 0 && inserted.length === 1) {
+        await tx.$executeRaw`
+          INSERT INTO "CaseParticipant" (
+            "participantId", "companyId", "caseId", "actorId", "role", "channel", "address",
+            "verifiedAt", "verificationId"
+          )
+          SELECT ${randomUUID()}::uuid, ${companyId}::uuid, ${caseId}::uuid,
+                 v."subjectActorId", 'customer', ${channelAddress.channel}::"Channel",
+                 ${channelAddress.address}, COALESCE(v."completedAt", ${linkedAt}::timestamptz),
+                 v."verificationId"
+          FROM "VerificationRecord" v
+          WHERE v."companyId" = ${companyId}::uuid
+            AND v."verificationId" = ${verificationId}::uuid
+            AND v."status" = 'succeeded'
+        `;
+      }
+
       if (inserted.length === 0) {
         const existing = await tx.caseLinkedChannel.findUnique({
           where: { caseId_channel_address: { caseId, channel: channelAddress.channel, address: channelAddress.address } },

@@ -14,6 +14,7 @@ SHARED_TYPES_ENV_VAR = "TEEKIROL_SHARED_TYPES_DIR"
 PROVIDER_ENV_VAR = "TEEKIROL_AI_PROVIDER"
 MAX_READ_AGE_ENV_VAR = "TEEKIROL_AI_MAX_READ_AGE_SECONDS"
 COMPANY_ENV_VAR = "TEEKIROL_AI_COMPANY_ID"
+SERVICE_TOKEN_ENV_VAR = "TEEKIROL_AI_SERVICE_TOKEN"
 DEFAULT_MAX_READ_AGE_SECONDS = 600
 
 
@@ -23,6 +24,8 @@ class Settings:
     provider: str = "deterministic"
     max_read_age_seconds: int = DEFAULT_MAX_READ_AGE_SECONDS
     company_id: str | None = None
+    # When set, every /v1/* call must present it as a bearer token. /health stays open.
+    service_token: str | None = None
 
 
 def load_settings() -> Settings:
@@ -36,4 +39,5 @@ def load_settings() -> Settings:
         provider=os.environ.get(PROVIDER_ENV_VAR, "deterministic").strip() or "deterministic",
         max_read_age_seconds=max_read_age if max_read_age > 0 else DEFAULT_MAX_READ_AGE_SECONDS,
         company_id=os.environ.get(COMPANY_ENV_VAR) or None,
+        service_token=os.environ.get(SERVICE_TOKEN_ENV_VAR) or None,
     )

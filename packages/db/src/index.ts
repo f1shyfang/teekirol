@@ -4,6 +4,7 @@ export * from './errors.js';
 export * from './contract.js';
 export * from './filters.js';
 export * from './store.js';
+export * from './serialize.js';
 export type { CreateConciergeStoreOptions, RepositoryContext, TransactionClient } from './context.js';
 export { DEFAULT_CLAIM_LEASE_MS, assertCompany } from './context.js';
 export type { CaseMessageRepository } from './repositories/inbound.js';

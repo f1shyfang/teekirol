@@ -360,14 +360,25 @@ function resolveActionState(snapshot: CaseSnapshot): ChatActionState {
   const operation = latestOperation(snapshot.operations);
 
   if (handoff && (handoff.status === 'accepted' || handoff.status === 'in_progress')) return 'handed_off';
-  if (serviceCase.status === 'handed_off') return 'handed_off';
+  // `awaiting_operator` is a case the concierge has passed to a person: from the customer's
+  // side it is the same state as an accepted handoff, and no action is offered.
+  if (serviceCase.status === 'handed_off' || serviceCase.status === 'awaiting_operator') return 'handed_off';
   if (serviceCase.owner.kind === 'operator' || serviceCase.owner.automationPaused) return 'handed_off';
 
-  if (operation) {
-    if (operation.status === 'confirmed') return 'confirmed';
-    if (operation.status === 'unknown' || operation.requiresReconciliation) return 'needs_review';
-    if (operation.status === 'rejected' || operation.status === 'failed') return 'failed';
-    if (operation.statusDetail === 'awaiting_approval') return 'awaiting_approval';
+  // An operation only describes the proposal it was dispatched for. When a later proposal
+  // supersedes it — a rejected slot replaced by fresh options, or a second change on the same
+  // case — the new proposal is what the customer is being asked about, so its state decides.
+  const currentOperation =
+    operation !== undefined && (proposal === undefined || operation.proposalId === proposal.proposalId)
+      ? operation
+      : undefined;
+  if (currentOperation) {
+    if (currentOperation.status === 'confirmed') return 'confirmed';
+    if (currentOperation.status === 'unknown' || currentOperation.requiresReconciliation) {
+      return 'needs_review';
+    }
+    if (currentOperation.status === 'rejected' || currentOperation.status === 'failed') return 'failed';
+    if (currentOperation.statusDetail === 'awaiting_approval') return 'awaiting_approval';
     return 'pending';
   }
   if (approval && approval.status === 'pending') return 'awaiting_approval';

@@ -1,0 +1,561 @@
+import type { ConciergeStore, ConciergeTransactionScope } from '@teekirol/db';
+import { toOperation, toPolicyDecision, toVerification } from '@teekirol/db';
+import type {
+  ActionProposal,
+  Approval,
+  AuditEvent,
+  AuditRepository,
+  AuthenticatedActor,
+  ChannelAddress,
+  CaseRepository,
+  CaseSnapshot,
+  CaseStatus,
+  Confirmation,
+  DeliveryOutcome,
+  Handoff,
+  InboundMessage,
+  Operation,
+  OutboundMessage,
+  PolicyDecision,
+  ResourceType,
+  ServiceCase,
+  Verification,
+} from '@teekirol/shared-types';
+import { authenticatedActorSchema, caseSnapshotSchema } from '@teekirol/shared-types';
+
+import { mintVerifiedActor } from '../cases/authorization.js';
+import type {
+  CaseRepository as IdentityCaseRepository,
+  ResourceDirectoryPort,
+  ResourceLookup,
+  VerificationRecord,
+  VerificationRepository,
+} from '../cases/ports.js';
+import type { ConciergeConfig } from './config.js';
+import type { VerificationMetadataStore } from './verification.js';
+
+/**
+ * The company-scoped repositories the concierge needs, adapted from the merged persistence
+ * package onto the ports the identity, execution and operator modules publish.
+ *
+ * Nothing here reimplements a rule: reads and writes go through `@teekirol/db`, which owns
+ * the schema, the conditional statements and the company boundary. This module exists to
+ * (1) give the framework-free services a repository that opens its own transaction per
+ * call, (2) map the two shapes B did not need (a scoped verification record with its
+ * runtime metadata, and an execution store with dispatch leases), and (3) assemble the
+ * `case-snapshot` aggregate the operator console and the chat view render.
+ *
+ * Two deliberate gaps are recorded in `docs/concierge-pilot.md`: PostgreSQL has no columns
+ * for the verification's channel binding (kept in a local side file), and there is no
+ * repository method to set a case's verification summary (this adapter keeps it in step
+ * after a verification is recorded or settled).
+ */
+export interface ConciergeRepositories {
+  readonly store: ConciergeStore;
+  readonly cases: IdentityCaseRepository;
+  readonly verifications: VerificationRepository;
+  readonly resources: ResourceDirectoryPort;
+  readonly audits: AuditRepository;
+  readonly operations: {
+    findById(companyId: string, operationId: string): Promise<Operation | null>;
+    findByOperationKey(companyId: string, operationKey: string): Promise<Operation | null>;
+    listForCase(companyId: string, caseId: string): Promise<Operation[]>;
+    findRecoverable(input: {
+      companyId: string;
+      staleBefore: string;
+      limit?: number;
+    }): Promise<Operation[]>;
+  };
+  readonly proposals: {
+    findById(companyId: string, proposalId: string): Promise<ActionProposal | null>;
+    findForCase(companyId: string, caseId: string): Promise<ActionProposal[]>;
+  };
+  readonly approvals: {
+    findForProposal(companyId: string, proposalId: string): Promise<Approval | null>;
+  };
+  readonly handoffs: {
+    findActive(companyId: string, caseId: string): Promise<Handoff | null>;
+    listForCase(companyId: string, caseId: string): Promise<Handoff[]>;
+  };
+  readonly messages: {
+    recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
+    recordOutbound(message: OutboundMessage): Promise<OutboundMessage>;
+    /** Claim the first message of a conversation once its case exists. */
+    attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
+    listForCase(companyId: string, caseId: string, limit?: number): Promise<(InboundMessage | OutboundMessage)[]>;
+  };
+  readCase(companyId: string, caseId: string): Promise<ServiceCase | null>;
+  /** The case a conversation address is a participant of, for crash recovery before linking. */
+  findCaseIdByAddress(
+    companyId: string,
+    channel: ChannelAddress['channel'],
+    address: string,
+  ): Promise<string | null>;
+  readCaseSnapshot(companyId: string, caseId: string, snapshotAt: string): Promise<CaseSnapshot | null>;
+  listCases(
+    companyId: string,
+    filter: { status?: CaseStatus; workflow?: ServiceCase['workflow']; limit?: number },
+  ): Promise<ServiceCase[]>;
+  latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null>;
+  findVerification(companyId: string, verificationId: string): Promise<VerificationRecord | null>;
+  latestDecision(companyId: string, proposalId: string): Promise<PolicyDecision | null>;
+}
+
+export interface ConciergeRepositoryOptions {
+  readonly store: ConciergeStore;
+  readonly config: ConciergeConfig;
+  readonly verificationMetadata: VerificationMetadataStore;
+}
+
+function asCaseRepository(store: ConciergeStore): IdentityCaseRepository {
+  const open = <T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>) =>
+    store.transaction(companyId, work);
+
+  const repository: CaseRepository = {
+    findById: (companyId, caseId) => open(companyId, (scope) => scope.cases.findById(companyId, caseId)),
+    insert: (serviceCase) => open(serviceCase.companyId, (scope) => scope.cases.insert(serviceCase)),
+    updateStatus: (companyId, caseId, status, updatedAt) =>
+      open(companyId, (scope) => scope.cases.updateStatus(companyId, caseId, status, updatedAt)),
+    linkChannel: (input) => open(input.companyId, (scope) => scope.cases.linkChannel(input)),
+    recordProposal: (proposal) =>
+      open(proposal.companyId, (scope) => scope.cases.recordProposal(proposal)),
+    async recordConfirmation(confirmation: Confirmation) {
+      // A confirmation carries no company field of its own. Resolve the case's company
+      // from the proposal, then record inside that company's transaction so the store's
+      // digest check and its company boundary both apply.
+      const proposal = await store.prisma.actionProposalRecord.findFirst({
+        where: { proposalId: confirmation.proposalId },
+        select: { companyId: true },
+      });
+      if (proposal === null) {
+        throw new Error(`confirmation ${confirmation.confirmationId} names a proposal that does not exist`);
+      }
+      return open(proposal.companyId, (scope) => scope.cases.recordConfirmation(confirmation));
+    },
+    recordDecision: (decision) =>
+      open(decision.companyId, (scope) => scope.cases.recordDecision(decision)),
+    recordApproval: (approval) =>
+      open(approval.companyId, (scope) => scope.cases.recordApproval(approval)),
+    recordHandoff: (handoff) => open(handoff.companyId, (scope) => scope.cases.recordHandoff(handoff)),
+    recordConfirmedStep: (input) =>
+      open(input.companyId, (scope) => scope.cases.recordConfirmedStep(input)),
+  };
+
+  return repository;
+}
+
+export function createConciergeRepositories(
+  options: ConciergeRepositoryOptions,
+): ConciergeRepositories {
+  const { store, config, verificationMetadata } = options;
+  const prisma = store.prisma;
+
+  const open = <T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>) =>
+    store.transaction(companyId, work);
+
+  const cases = asCaseRepository(store);
+
+  async function withMetadata(verification: Verification): Promise<VerificationRecord> {
+    const metadata = await verificationMetadata.find(verification.companyId, verification.verificationId);
+    if (metadata === null) {
+      throw new Error(
+        `verification ${verification.verificationId} has no conversation binding; the record cannot be used across a restart`,
+      );
+    }
+    return {
+      verification,
+      channelAddress: metadata.channelAddress,
+      challengeHandle: metadata.challengeHandle,
+      connectorId: metadata.connectorId,
+    };
+  }
+
+  async function syncCaseSummary(verification: Verification): Promise<void> {
+    if (verification.caseId === undefined) return;
+    await prisma.serviceCase.updateMany({
+      where: { companyId: verification.companyId, caseId: verification.caseId },
+      data: {
+        verificationId: verification.verificationId,
+        verificationStatus: verification.status,
+        verificationExpiresAt: new Date(verification.expiresAt),
+        updatedAt: new Date(),
+      },
+    });
+  }
+
+  const verifications: VerificationRepository = {
+    async insert(record) {
+      const stored = await open(record.verification.companyId, (scope) =>
+        scope.verifications.record(record.verification),
+      );
+      await verificationMetadata.put({
+        verificationId: record.verification.verificationId,
+        companyId: record.verification.companyId,
+        caseId: record.verification.caseId ?? null,
+        channelAddress: record.channelAddress,
+        challengeHandle: record.challengeHandle,
+        connectorId: record.connectorId,
+      });
+      await syncCaseSummary(stored);
+      return { ...record, verification: stored };
+    },
+
+    async find(companyId, verificationId) {
+      const verification = await open(companyId, (scope) =>
+        scope.verifications.findById(companyId, verificationId),
+      );
+      return verification === null ? null : withMetadata(verification);
+    },
+
+    async recordAttempt(input) {
+      const current = await verifications.find(input.companyId, input.verificationId);
+      if (current === null) return { kind: 'not_found' };
+      if (current.verification.attempts.used !== input.expectedAttemptsUsed) {
+        return { kind: 'attempt_conflict', record: current };
+      }
+
+      const result = await prisma.verificationRecord.updateMany({
+        where: {
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          attemptsUsed: input.expectedAttemptsUsed,
+          status: current.verification.status,
+        },
+        data: {
+          status: input.nextStatus,
+          attemptsUsed: input.expectedAttemptsUsed + 1,
+          completedAt: input.completedAt === undefined ? null : new Date(input.completedAt),
+          failureReason: input.failureReason ?? null,
+        },
+      });
+      const refreshed = await verifications.find(input.companyId, input.verificationId);
+      if (refreshed === null) return { kind: 'not_found' };
+      if (result.count === 0) return { kind: 'attempt_conflict', record: refreshed };
+      await syncCaseSummary(refreshed.verification);
+      return { kind: 'recorded', record: refreshed };
+    },
+
+    async transition(input) {
+      const result = await prisma.verificationRecord.updateMany({
+        where: {
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          status: input.expectedStatus,
+        },
+        data: {
+          status: input.status,
+          failureReason: input.failureReason ?? null,
+          ...(input.status === 'succeeded' || input.status === 'failed' || input.status === 'locked'
+            ? { completedAt: new Date(input.at) }
+            : {}),
+        },
+      });
+      const refreshed = await verifications.find(input.companyId, input.verificationId);
+      if (refreshed === null) return { kind: 'not_found' };
+      if (result.count === 0) return { kind: 'status_conflict', record: refreshed };
+      await syncCaseSummary(refreshed.verification);
+      return { kind: 'transitioned', record: refreshed };
+    },
+
+    async listDueForExpiry(companyId, at, limit = 50) {
+      const rows = await prisma.verificationRecord.findMany({
+        where: { companyId, status: 'pending', expiresAt: { lte: new Date(at) } },
+        orderBy: [{ expiresAt: 'asc' }, { verificationId: 'asc' }],
+        take: Math.min(limit, 200),
+      });
+      const records: VerificationRecord[] = [];
+      for (const row of rows) {
+        const metadata = await verificationMetadata.find(companyId, row.verificationId);
+        if (metadata === null) continue;
+        records.push({ ...metadata, verification: toVerification(row) });
+      }
+      return records;
+    },
+  };
+
+  const resources: ResourceDirectoryPort = {
+    async describe(input): Promise<ResourceLookup> {
+      if (input.companyId !== config.companyId) return { kind: 'not_found' };
+      if (input.resourceType !== 'booking' || input.resourceId !== config.booking.bookingId) {
+        return { kind: 'not_found' };
+      }
+      return {
+        kind: 'found',
+        ownership: {
+          companyId: config.companyId,
+          resourceType: input.resourceType,
+          resourceId: input.resourceId,
+          ownerActorIds: [config.booking.customerActorId],
+          registeredContacts: [config.verification.deliveryAddress],
+        },
+      };
+    },
+
+    async subjectsForContact(input): Promise<readonly string[]> {
+      if (input.companyId !== config.companyId) return [];
+      const matches =
+        input.channelAddress.channel === config.verification.deliveryAddress.channel &&
+        input.channelAddress.address === config.verification.deliveryAddress.address;
+      return matches ? [config.booking.customerActorId] : [];
+    },
+  };
+
+  const audits: AuditRepository = {
+    append: (event: AuditEvent) => open(event.companyId, (scope) => scope.audit.append(event)),
+    listForCase: (companyId, caseId) => open(companyId, (scope) => scope.audit.listForCase(companyId, caseId)),
+  };
+
+  async function readOperations(companyId: string, where: { caseId: string } | { operationId: string } | { operationKey: string }) {
+    const rows = await prisma.operation.findMany({
+      where: { companyId, ...where },
+      include: { attempts: true },
+      orderBy: [{ requestedAt: 'asc' }],
+    });
+    return rows.map((row) => toOperation(row, row.attempts));
+  }
+
+  const operations: ConciergeRepositories['operations'] = {
+    async findById(companyId, operationId) {
+      const rows = await readOperations(companyId, { operationId });
+      return rows[0] ?? null;
+    },
+    async findByOperationKey(companyId, operationKey) {
+      const rows = await readOperations(companyId, { operationKey });
+      return rows[0] ?? null;
+    },
+    listForCase: (companyId, caseId) => readOperations(companyId, { caseId }),
+    async findRecoverable(input) {
+      const staleBefore = new Date(input.staleBefore);
+      const rows = await prisma.operation.findMany({
+        where: {
+          companyId: input.companyId,
+          OR: [
+            { status: 'unknown' },
+            { requiresReconciliation: true },
+            {
+              status: { in: ['pending', 'in_flight'] },
+              OR: [
+                { claimExpiresAt: { lte: staleBefore } },
+                { status: 'pending', claimExpiresAt: null },
+              ],
+            },
+          ],
+        },
+        include: { attempts: true },
+        orderBy: [{ requestedAt: 'asc' }],
+        take: Math.min(input.limit ?? 50, 200),
+      });
+      return rows.map((row) => toOperation(row, row.attempts));
+    },
+  };
+
+  const proposals: ConciergeRepositories['proposals'] = {
+    findById: (companyId, proposalId) =>
+      open(companyId, (scope) => scope.proposals.findById(companyId, proposalId)),
+    findForCase: (companyId, caseId) =>
+      open(companyId, (scope) => scope.proposals.findForCase(companyId, caseId)),
+  };
+
+  const approvals: ConciergeRepositories['approvals'] = {
+    findForProposal: (companyId, proposalId) =>
+      open(companyId, (scope) => scope.approvals.findForProposal(companyId, proposalId)),
+  };
+
+  const handoffs: ConciergeRepositories['handoffs'] = {
+    findActive: (companyId, caseId) =>
+      open(companyId, (scope) => scope.handoffs.findActive(companyId, caseId)),
+    listForCase: (companyId, caseId) =>
+      open(companyId, (scope) => scope.handoffs.listForCase(companyId, caseId)),
+  };
+
+  const messages: ConciergeRepositories['messages'] = {
+    recordInbound: (message) =>
+      open(message.companyId, (scope) => scope.messages.recordInbound(message)),
+    recordOutbound: (message) =>
+      open(message.companyId, (scope) => scope.messages.recordOutbound(message)),
+    attachToCase: (companyId, caseId, messageId) =>
+      open(companyId, (scope) => scope.messages.attachToCase(companyId, caseId, messageId)),
+    listForCase: (companyId, caseId, limit = 200) =>
+      open(companyId, (scope) => scope.messages.listForCase(companyId, caseId, limit)),
+  };
+
+  async function latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null> {
+    const rows = await open(companyId, (scope) => scope.verifications.findForCase(companyId, caseId));
+    const ordered = rows
+      .slice()
+      .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+    const latest = ordered[0];
+    return latest === undefined ? null : withMetadata(latest);
+  }
+
+  async function latestDecision(companyId: string, proposalId: string): Promise<PolicyDecision | null> {
+    const row = await prisma.policyDecisionRecord.findFirst({
+      where: { companyId, proposalId },
+      orderBy: [{ evaluatedAt: 'desc' }, { decisionId: 'asc' }],
+    });
+    if (row === null) return null;
+    return toPolicyDecision(row);
+  }
+
+  function actorsFor(
+    serviceCase: ServiceCase,
+    verification: Verification | null,
+  ): AuthenticatedActor[] {
+    const actors: AuthenticatedActor[] = [];
+    for (const participant of serviceCase.participants) {
+      if (participant.actorId === undefined) continue;
+      if (actors.some((actor) => actor.actorId === participant.actorId)) continue;
+      if (
+        participant.verifiedAt !== undefined &&
+        participant.verificationId !== undefined &&
+        verification !== null &&
+        verification.verificationId === participant.verificationId
+      ) {
+        actors.push(
+          mintVerifiedActor({
+            verification,
+            authenticatedAt: participant.verifiedAt,
+          }),
+        );
+        continue;
+      }
+      actors.push(
+        authenticatedActorSchema.parse({
+          contractVersion: serviceCase.contractVersion,
+          actorId: participant.actorId,
+          companyId: serviceCase.companyId,
+          kind: participant.role === 'operator' ? 'operator' : 'customer',
+          authenticatedAt: serviceCase.createdAt,
+          identityAssurance: participant.role === 'operator' ? 'operator_sso' : 'contact_evidence',
+          authorities: [{ resourceType: 'case', resourceId: serviceCase.caseId, permissions: ['read'] }],
+        }),
+      );
+    }
+    if (serviceCase.owner.kind === 'operator' && serviceCase.owner.ownerId !== undefined) {
+      const ownerId = serviceCase.owner.ownerId;
+      if (!actors.some((actor) => actor.actorId === ownerId)) {
+        actors.push(
+          authenticatedActorSchema.parse({
+            contractVersion: serviceCase.contractVersion,
+            actorId: ownerId,
+            companyId: serviceCase.companyId,
+            kind: 'operator',
+            authenticatedAt: serviceCase.owner.claimedAt ?? serviceCase.updatedAt,
+            identityAssurance: 'operator_sso',
+            authorities: [
+              { resourceType: 'company', resourceId: serviceCase.companyId, permissions: ['read', 'write'] },
+            ],
+          }),
+        );
+      }
+    }
+    if (actors.length === 0) {
+      // The contract requires at least one actor in a snapshot; a case always has a
+      // customer participant, so this is a defence against a malformed row.
+      actors.push(
+        authenticatedActorSchema.parse({
+          contractVersion: serviceCase.contractVersion,
+          actorId: config.booking.customerActorId,
+          companyId: serviceCase.companyId,
+          kind: 'customer',
+          authenticatedAt: serviceCase.createdAt,
+          identityAssurance: 'contact_evidence',
+          authorities: [{ resourceType: 'case', resourceId: serviceCase.caseId, permissions: ['read'] }],
+        }),
+      );
+    }
+    return actors;
+  }
+
+  /**
+   * The handoff the case is waiting on: active first, then the most recent open request.
+   *
+   * `findActive` is the pause signal used by dispatch. This read is for display and for the
+   * operator console, where a `requested` handoff is exactly what has to be picked up.
+   */
+  async function openHandoff(companyId: string, caseId: string): Promise<Handoff | null> {
+    const active = await handoffs.findActive(companyId, caseId);
+    if (active !== null) return active;
+    const rows = await handoffs.listForCase(companyId, caseId);
+    const open = rows
+      .filter((row) => row.status === 'requested')
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))[0];
+    return open ?? null;
+  }
+
+  async function readCaseSnapshot(companyId: string, caseId: string, snapshotAt: string): Promise<CaseSnapshot | null> {
+    const serviceCase = await cases.findById(companyId, caseId);
+    if (serviceCase === null) return null;
+
+    const [verificationRecord, proposalRows, operationRows, messageRows] = await Promise.all([
+      latestVerification(companyId, caseId),
+      proposals.findForCase(companyId, caseId),
+      operations.listForCase(companyId, caseId),
+      messages.listForCase(companyId, caseId, 200),
+    ]);
+
+    const proposal = proposalRows
+      .slice()
+      .sort((left, right) => Date.parse(right.proposedAt) - Date.parse(left.proposedAt))[0];
+    const decision = proposal === undefined ? null : await latestDecision(companyId, proposal.proposalId);
+    const approval = proposal === undefined ? null : await approvals.findForProposal(companyId, proposal.proposalId);
+    // The console and the customer both read the case as one document, so a handoff that has
+    // only been requested is part of it: an operator has to be able to see and take the case
+    // before they accept it. Automated writes are still governed by `findActive`, which stays
+    // limited to an accepted or in-progress handoff.
+    const handoff = await openHandoff(companyId, caseId);
+    const verification = verificationRecord?.verification ?? null;
+
+    return caseSnapshotSchema.parse({
+      contractVersion: serviceCase.contractVersion,
+      snapshotAt,
+      actors: actorsFor(serviceCase, verification),
+      case: serviceCase,
+      ...(verification === null ? {} : { verification }),
+      ...(proposal === undefined ? {} : { proposal }),
+      ...(decision === null ? {} : { decision }),
+      ...(approval === null ? {} : { approval }),
+      operations: operationRows.slice(-20),
+      ...(handoff === null ? {} : { handoff }),
+      messages: messageRows,
+    });
+  }
+
+  return {
+    store,
+    cases,
+    verifications,
+    resources,
+    audits,
+    operations,
+    proposals,
+    approvals,
+    handoffs,
+    messages,
+    readCase: (companyId, caseId) => cases.findById(companyId, caseId),
+    async findCaseIdByAddress(companyId, channel, address) {
+      const row = await prisma.caseParticipant.findFirst({
+        where: { companyId, channel, address },
+        orderBy: { participantId: 'asc' },
+        select: { caseId: true },
+      });
+      return row?.caseId ?? null;
+    },
+    readCaseSnapshot,
+    async listCases(companyId, filter) {
+      return store.listCases(companyId, {
+        ...(filter.status === undefined ? {} : { status: filter.status }),
+        ...(filter.workflow === undefined ? {} : { workflow: filter.workflow }),
+        limit: filter.limit ?? 25,
+      });
+    },
+    latestVerification,
+    findVerification: (companyId, verificationId) => verifications.find(companyId, verificationId),
+    latestDecision,
+  };
+}
+
+/** The channel address a message arrived from, for a reply on the same conversation. */
+export function channelAddressOf(message: InboundMessage): ChannelAddress {
+  return message.from;
+}
