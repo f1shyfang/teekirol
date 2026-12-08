@@ -612,4 +612,3 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     });
   }
 }
-
