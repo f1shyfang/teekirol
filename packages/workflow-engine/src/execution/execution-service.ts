@@ -1,0 +1,803 @@
+import {
+  CONTRACT_VERSION,
+  isTerminalOperationStatus,
+  isUnknownOutcome,
+  operationKeySchema,
+  operationSchema,
+  planOperationRetry,
+} from '@teekirol/shared-types';
+import type {
+  ActionProposal,
+  ConnectorError,
+  ConnectorExecutionResult,
+  ConnectorLookupResult,
+  DispatchContext,
+  Operation,
+  OperationStatus,
+  OperationStatusDetail,
+  RecordAttemptResultInput,
+} from '@teekirol/shared-types';
+
+import { addMillis, appendAudit, describeError } from './audit.js';
+import { bindWorkflowResource } from './binding.js';
+import { ExecutionConflictError, ExecutionStateError } from './errors.js';
+import { evaluateExecutionGuard } from './guard.js';
+import type {
+  ExecutionCall,
+  ExecutionClock,
+  ExecutionConnectorPort,
+  ExecutionConnectorResolver,
+  ExecutionScope,
+  ExecutionStorePort,
+  IdSource,
+  PolicyRegistryPort,
+} from './ports.js';
+import {
+  DEFAULT_CASE_STATUS_PROJECTION,
+  type CaseStatusProjection,
+  type DispatchOutcome,
+  type DispatchRequest,
+  type PrepareOperationRequest,
+  type ReconcileOutcome,
+  type ReconcileRequest,
+  type RedispatchRequest,
+  type ResourceBinding,
+} from './types.js';
+export interface ExecutionServiceDependencies {
+  readonly store: ExecutionStorePort;
+  readonly connectors: ExecutionConnectorResolver;
+  readonly policy: PolicyRegistryPort;
+  readonly clock: ExecutionClock;
+  readonly ids: IdSource;
+  /** How long a dispatch claim stays exclusive before recovery may reclaim it. */
+  readonly leaseTtlMs?: number;
+  /** Case status projected after each outcome. The composition root may override it. */
+  readonly caseStatusProjection?: CaseStatusProjection;
+}
+
+const DEFAULT_LEASE_TTL_MS = 30_000;
+
+interface ClaimedDispatch {
+  readonly kind: 'claimed';
+  readonly claimToken: string;
+  readonly claimedAt: string;
+  readonly operation: Operation;
+  readonly context: DispatchContext;
+  readonly connector: ExecutionConnectorPort;
+  readonly guaranteedIdempotent: boolean;
+  readonly lookupSupported: boolean;
+}
+
+/**
+ * Orchestrates one backend write and its recovery.
+ *
+ * The method names and their meaning, for the composition root:
+ *
+ * - `prepare` records one logical write with a stable operation id and idempotency key.
+ *   Calling it again for the same proposal returns the same operation, so a retry or a
+ *   second channel never creates a second write.
+ * - `dispatch` revalidates identity, authority, ownership, policy, approval, the exact
+ *   confirmation and the exact resource, claims the operation atomically, calls the
+ *   connector outside the transaction, then records the durable outcome.
+ * - `redispatchAfterLease` is the only path that repeats a write. It requires the exact
+ *   expired lease token, so two recovery workers cannot both dispatch.
+ * - `reconcile` asks the provider what happened to an operation key and never writes
+ *   unless the provider reports no record at all.
+ * - `find` reads one operation inside the company boundary.
+ *
+ * At-most-once holds under the provider's guarantee: a repeat reuses the operation key,
+ * and where the provider neither deduplicates the key nor reports its status, an unknown
+ * outcome is left in `pending_review` for a human instead of being retried.
+ */
+export class ExecutionService {
+  private readonly store: ExecutionStorePort;
+  private readonly connectors: ExecutionConnectorResolver;
+  private readonly policy: PolicyRegistryPort;
+  private readonly clock: ExecutionClock;
+  private readonly ids: IdSource;
+  private readonly leaseTtlMs: number;
+  private readonly caseStatusProjection: CaseStatusProjection;
+
+  constructor(dependencies: ExecutionServiceDependencies) {
+    this.store = dependencies.store;
+    this.connectors = dependencies.connectors;
+    this.policy = dependencies.policy;
+    this.clock = dependencies.clock;
+    this.ids = dependencies.ids;
+    this.leaseTtlMs = dependencies.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    this.caseStatusProjection = dependencies.caseStatusProjection ?? DEFAULT_CASE_STATUS_PROJECTION;
+  }
+
+  /** The default idempotency key for a confirmed action: stable for its proposal. */
+  static operationKeyFor(action: string, proposalId: string): string {
+    return `teekirol.${action}.${proposalId}`;
+  }
+
+  /**
+   * Record the operation for one confirmed proposal. Idempotent on the operation key.
+   * Throws `ExecutionConflictError` when the key already belongs to another write and
+   * `ExecutionStateError` when the proposal is not recorded on the case.
+   */
+  async prepare(request: PrepareOperationRequest): Promise<Operation> {
+    const requestedAt = this.clock.now();
+    const operationKey = operationKeySchema.parse(
+      request.operationKey ?? ExecutionService.operationKeyFor(request.action, request.proposalId),
+    );
+
+    return this.store.transaction(request.companyId, async (scope) => {
+      const existing = await scope.operations.findByOperationKey(request.companyId, operationKey);
+      if (existing !== null) {
+        return this.assertSameWrite(existing, request);
+      }
+
+      const proposal = await scope.cases.findProposal(request.companyId, request.caseId, request.proposalId);
+      if (proposal === null) {
+        throw new ExecutionStateError(
+          `proposal ${request.proposalId} is not recorded on case ${request.caseId}`,
+        );
+      }
+      if (proposal.parametersDigest !== request.parametersDigest || proposal.action !== request.action) {
+        throw new ExecutionStateError(
+          `the proposal was confirmed for ${proposal.action} ${proposal.parametersDigest}, not the requested parameters`,
+        );
+      }
+
+      const operation = operationSchema.parse({
+        contractVersion: CONTRACT_VERSION,
+        operationId: this.ids.uuid(),
+        operationKey,
+        companyId: request.companyId,
+        caseId: request.caseId,
+        proposalId: request.proposalId,
+        action: request.action,
+        parametersDigest: request.parametersDigest,
+        requestedAt,
+        status: 'pending',
+        statusDetail: 'awaiting_dispatch',
+        attempts: [],
+        requiresReconciliation: false,
+        connector: {
+          connectorId: request.connectorId,
+          idempotentWrite: request.guarantees.idempotentWrite,
+          lookupSupported: request.guarantees.lookupSupported,
+        },
+      });
+
+      return scope.operations.createOperation(operation);
+    });
+  }
+
+  /** Revalidate, claim and dispatch one operation. */
+  async dispatch(request: DispatchRequest): Promise<DispatchOutcome> {
+    return this.run(request, { kind: 'claim' });
+  }
+
+  /** Repeat a write whose previous lease expired, conditional on that exact lease. */
+  async redispatchAfterLease(request: RedispatchRequest): Promise<DispatchOutcome> {
+    return this.run(request, { kind: 'reclaim', expiredClaimToken: request.expiredClaimToken });
+  }
+
+  /** Read one operation inside its company boundary. */
+  async find(companyId: string, operationId: string): Promise<Operation | null> {
+    return this.store.transaction(companyId, (scope) => scope.operations.findById(companyId, operationId));
+  }
+
+  /**
+   * Resolve an ambiguous outcome through the connector's lookup.
+   *
+   * A confirmed or rejected operation is returned unchanged and the provider is not
+   * called again. When the provider cannot report the outcome, the operation stays
+   * unknown and is handed to a human: no retry happens on a guess.
+   */
+  async reconcile(request: ReconcileRequest): Promise<ReconcileOutcome> {
+    const current = await this.find(request.companyId, request.operationId);
+    if (current === null) return { kind: 'not_found', operationId: request.operationId };
+    const interrupted = request.includeInterrupted === true && current.status === 'in_flight';
+    if (isTerminalOperationStatus(current.status) || (!this.mustReconcile(current) && !interrupted)) {
+      return { kind: 'not_required', operation: current };
+    }
+
+    const connector = this.connectors.forAction(current.action);
+    if (!connector.guarantees.lookupSupported) {
+      await this.recordUnresolved(request.companyId, current, 'lookup_unsupported');
+      return { kind: 'pending_review', operation: current, reason: 'lookup_unsupported' };
+    }
+
+    const observedAt = this.clock.now();
+    let lookup: ConnectorLookupResult;
+    try {
+      lookup = await connector.lookupByOperationKey(current.operationKey, {
+        companyId: current.companyId,
+        caseId: current.caseId,
+        correlationId: `reconcile:${current.operationId}`,
+        operationId: current.operationId,
+        operationKey: current.operationKey,
+      });
+    } catch (error) {
+      const unavailable: ConnectorError = {
+        code: 'lookup_threw',
+        detail: describeError(error),
+        retryable: true,
+      };
+      await this.recordUnresolved(request.companyId, current, 'lookup_unavailable', unavailable);
+      return { kind: 'pending_review', operation: current, reason: 'lookup_unavailable', error: unavailable };
+    }
+
+    if (lookup.status === 'unavailable') {
+      await this.recordUnresolved(request.companyId, current, 'lookup_unavailable', lookup.error);
+      return { kind: 'pending_review', operation: current, reason: 'lookup_unavailable', error: lookup.error };
+    }
+
+    const reconciled = await this.store.transaction(request.companyId, async (scope) => {
+      const recordInput =
+        lookup.status === 'found'
+          ? {
+              companyId: request.companyId,
+              operationId: current.operationId,
+              observedAt: lookup.observedAt,
+              found: true,
+              status: lookup.lookup.status,
+              ...(lookup.lookup.externalReference === undefined
+                ? {}
+                : { externalReference: lookup.lookup.externalReference }),
+            }
+          : {
+              companyId: request.companyId,
+              operationId: current.operationId,
+              observedAt: lookup.observedAt,
+              found: false,
+              status: 'failed' as OperationStatus,
+            };
+
+      const operation = await scope.operations.recordLookup(recordInput);
+      await this.projectOutcome(scope, operation, lookup.observedAt);
+      await appendAudit(scope.audit, this.ids, this.clock, {
+        companyId: request.companyId,
+        caseId: operation.caseId,
+        kind: 'operation_reconciled',
+        occurredAt: observedAt,
+        operationId: operation.operationId,
+        details: {
+          connectorId: connector.connectorId,
+          operationKey: operation.operationKey,
+          found: lookup.status === 'found',
+          status: operation.status,
+          statusDetail: operation.statusDetail,
+          ...(operation.externalReference === undefined ? {} : { externalReference: operation.externalReference }),
+        },
+      });
+      return operation;
+    });
+
+    return { kind: 'reconciled', operation: reconciled, lookup };
+  }
+
+  /** True when an operation may not be dispatched again until its outcome is known. */
+  private mustReconcile(operation: Operation): boolean {
+    return isUnknownOutcome(operation) || operation.requiresReconciliation;
+  }
+
+  private async run(
+    request: DispatchRequest,
+    claimMode: { kind: 'claim' } | { kind: 'reclaim'; expiredClaimToken: string },
+  ): Promise<DispatchOutcome> {
+    const now = this.clock.now();
+    const leaseExpiresAt = addMillis(now, this.leaseTtlMs);
+
+    const claimed = await this.store.transaction<DispatchOutcome | ClaimedDispatch>(request.companyId, async (scope) => {
+      const loaded = await scope.loadDispatchContext({
+        companyId: request.companyId,
+        operationId: request.operationId,
+        actorId: request.actorId,
+        now,
+      });
+      if (loaded.kind !== 'found') {
+        return this.missingContext(request.operationId, loaded.kind);
+      }
+      const context = loaded.context;
+
+      // The connector's live guarantee decides what a repeat can do. A provider that now
+      // offers less than the operation was prepared with is a registry change: re-evaluate.
+      const connector = this.connectors.forAction(context.operation.action);
+      if (
+        (context.operation.connector.idempotentWrite && !connector.guarantees.idempotentWrite) ||
+        (context.operation.connector.lookupSupported && !connector.guarantees.lookupSupported)
+      ) {
+        await appendAudit(scope.audit, this.ids, this.clock, {
+          companyId: request.companyId,
+          caseId: context.serviceCase.caseId,
+          kind: 'operation_result_recorded',
+          occurredAt: now,
+          actorId: request.actorId,
+          operationId: context.operation.operationId,
+          details: { outcome: 're_evaluate', code: 'policy_registry_changed', connectorId: connector.connectorId },
+        });
+        return {
+          kind: 're_evaluate',
+          operationId: context.operation.operationId,
+          code: 'policy_registry_changed',
+          detail: 'the connector now offers weaker guarantees than this operation was prepared with',
+        };
+      }
+
+      const policy = await this.policy.current({
+        companyId: request.companyId,
+        action: context.proposal.action,
+      });
+      const binding = bindWorkflowResource(
+        context.proposal.workflow,
+        context.proposal.action,
+        context.proposal.parameters,
+      );
+      const verdict = evaluateExecutionGuard({ context, binding, policy });
+
+      if (verdict.kind === 'blocked') {
+        await appendAudit(scope.audit, this.ids, this.clock, {
+          companyId: request.companyId,
+          caseId: context.serviceCase.caseId,
+          kind: 'operation_result_recorded',
+          occurredAt: now,
+          actorId: request.actorId,
+          operationId: context.operation.operationId,
+          details: {
+            outcome: 'blocked',
+            code: verdict.block.code,
+            reason: verdict.block.reason,
+            detail: verdict.block.detail,
+            dispatchAttempted: false,
+          },
+        });
+        return { kind: 'blocked', operationId: context.operation.operationId, block: verdict.block };
+      }
+      if (verdict.kind === 're_evaluate') {
+        await appendAudit(scope.audit, this.ids, this.clock, {
+          companyId: request.companyId,
+          caseId: context.serviceCase.caseId,
+          kind: 'operation_result_recorded',
+          occurredAt: now,
+          actorId: request.actorId,
+          operationId: context.operation.operationId,
+          details: { outcome: 're_evaluate', code: verdict.code, detail: verdict.detail, dispatchAttempted: false },
+        });
+        return {
+          kind: 're_evaluate',
+          operationId: context.operation.operationId,
+          code: verdict.code,
+          detail: verdict.detail,
+        };
+      }
+
+      const claim =
+        claimMode.kind === 'reclaim'
+          ? await scope.operations.reclaimDispatch({
+              companyId: request.companyId,
+              operationId: context.operation.operationId,
+              claimedBy: request.actorId,
+              claimedAt: now,
+              expectedStatus: context.operation.status,
+              expiredClaimToken: claimMode.expiredClaimToken,
+              leaseExpiresAt,
+            })
+          : await scope.operations.claimDispatch({
+              companyId: request.companyId,
+              operationId: context.operation.operationId,
+              claimedBy: request.actorId,
+              claimedAt: now,
+              expectedStatus: context.operation.status,
+              leaseExpiresAt,
+            });
+
+      if (claim.kind === 'not_found') {
+        return { kind: 'not_found', operationId: request.operationId };
+      }
+      if (claim.kind === 'already_claimed') {
+        await appendAudit(scope.audit, this.ids, this.clock, {
+          companyId: request.companyId,
+          caseId: context.serviceCase.caseId,
+          kind: 'operation_claimed',
+          occurredAt: now,
+          actorId: request.actorId,
+          operationId: context.operation.operationId,
+          details: {
+            claim: 'already_claimed',
+            claimedBy: claim.claimedBy,
+            claimedAt: claim.claimedAt,
+            duplicateConfirmation: true,
+          },
+        });
+        return {
+          kind: 'concurrent_dispatch',
+          operationId: context.operation.operationId,
+          claimedBy: claim.claimedBy,
+          claimedAt: claim.claimedAt,
+        };
+      }
+      if (claim.kind === 'blocked') {
+        return {
+          kind: 'blocked',
+          operationId: context.operation.operationId,
+          block: { code: 'contract_guard', reason: claim.reason, detail: claim.detail },
+        };
+      }
+
+      const operation = claim.operation;
+      const attemptNumber = operation.attempts.length + 1;
+      await scope.cases.recordPendingAction({
+        companyId: request.companyId,
+        caseId: operation.caseId,
+        operationId: operation.operationId,
+        action: operation.action,
+        status: 'in_flight',
+        requiresReconciliation: false,
+        updatedAt: now,
+      });
+      await scope.cases.updateStatus(request.companyId, operation.caseId, 'awaiting_backend', now);
+      await scope.cases.recordConfirmedStep({
+        companyId: request.companyId,
+        caseId: operation.caseId,
+        stepId: `dispatch-${attemptNumber}`,
+        step: 'dispatched',
+        recordedAt: now,
+        operationId: operation.operationId,
+      });
+      await appendAudit(scope.audit, this.ids, this.clock, {
+        companyId: request.companyId,
+        caseId: operation.caseId,
+        kind: 'operation_claimed',
+        occurredAt: now,
+        actorId: request.actorId,
+        operationId: operation.operationId,
+        details: {
+          claim: 'claimed',
+          operationKey: operation.operationKey,
+          attemptNumber,
+          leaseExpiresAt,
+        },
+      });
+      await appendAudit(scope.audit, this.ids, this.clock, {
+        companyId: request.companyId,
+        caseId: operation.caseId,
+        kind: 'operation_dispatched',
+        occurredAt: now,
+        actorId: request.actorId,
+        operationId: operation.operationId,
+        details: { operationKey: operation.operationKey, attemptNumber, connectorId: connector.connectorId },
+      });
+
+      return {
+        kind: 'claimed',
+        claimToken: claim.claimToken,
+        claimedAt: claim.claimedAt,
+        operation,
+        context,
+        connector,
+        guaranteedIdempotent: context.operation.connector.idempotentWrite && connector.guarantees.idempotentWrite,
+        lookupSupported: context.operation.connector.lookupSupported && connector.guarantees.lookupSupported,
+      };
+    });
+
+    if (claimed.kind !== 'claimed') return claimed;
+
+    // A handoff may have taken the case between the claim and this line. Re-read the
+    // lease, so no request is issued once an operator owns the case.
+    const lease = await this.store.transaction(request.companyId, (scope) =>
+      scope.operations.readLease({ companyId: request.companyId, operationId: request.operationId }),
+    );
+    if (lease.kind === 'cancelled') {
+      await this.recordInterruption(request, claimed, lease.handoffId, lease.reason);
+      return {
+        kind: 'handoff_interrupted',
+        operation: claimed.operation,
+        ...(lease.handoffId === undefined ? {} : { handoffId: lease.handoffId }),
+        reason: lease.reason,
+      };
+    }
+    if (lease.kind !== 'held' || lease.claimToken !== claimed.claimToken) {
+      await this.recordInterruption(request, claimed, undefined, `dispatching lease is ${lease.kind}`);
+      return { kind: 'lease_lost', operation: claimed.operation };
+    }
+
+    const call: ExecutionCall = {
+      action: claimed.context.proposal.action,
+      parameters: claimed.context.proposal.parameters,
+      parametersDigest: claimed.context.proposal.parametersDigest,
+    };
+
+    let result: ConnectorExecutionResult<unknown>;
+    try {
+      result = await claimed.connector.execute(call, {
+        companyId: request.companyId,
+        caseId: claimed.context.serviceCase.caseId,
+        correlationId: request.correlationId,
+        operationId: claimed.operation.operationId,
+        operationKey: claimed.operation.operationKey,
+      });
+    } catch (error) {
+      // A thrown call is ambiguous, never a rejection: the request may have been applied.
+      result = {
+        status: 'unknown',
+        observedAt: this.clock.now(),
+        reason: 'transport',
+        error: { code: 'connector_threw', detail: describeError(error), retryable: false },
+      };
+    }
+
+    return this.recordResult(request, claimed, result);
+  }
+
+  private missingContext(operationId: string, kind: string): DispatchOutcome {
+    if (kind === 'operation_not_found') {
+      return { kind: 'not_found', operationId };
+    }
+    return {
+      kind: 'blocked',
+      operationId,
+      block: {
+        code: 'contract_guard',
+        reason: 'company_mismatch',
+        detail: `the dispatch context is incomplete: ${kind}`,
+      },
+    };
+  }
+
+  private async recordInterruption(
+    request: DispatchRequest,
+    claimed: ClaimedDispatch,
+    handoffId: string | undefined,
+    reason: string,
+  ): Promise<void> {
+    const now = this.clock.now();
+    await this.store.transaction(request.companyId, async (scope) => {
+      await appendAudit(scope.audit, this.ids, this.clock, {
+        companyId: request.companyId,
+        caseId: claimed.context.serviceCase.caseId,
+        kind: 'operation_result_recorded',
+        occurredAt: now,
+        actorId: request.actorId,
+        operationId: claimed.operation.operationId,
+        details: {
+          outcome: 'not_dispatched',
+          reason,
+          ...(handoffId === undefined ? {} : { handoffId }),
+          operationKey: claimed.operation.operationKey,
+        },
+      });
+    });
+  }
+
+  private async recordResult(
+    request: DispatchRequest,
+    claimed: ClaimedDispatch,
+    result: ConnectorExecutionResult<unknown>,
+  ): Promise<DispatchOutcome> {
+    const attemptNumber = claimed.operation.attempts.length + 1;
+    const startedAt = claimed.claimedAt;
+
+    const mapped = mapExecutionResult(result, claimed.lookupSupported, claimed.guaranteedIdempotent);
+
+    const operation = await this.store.transaction(request.companyId, async (scope) => {
+      const recordInput: RecordAttemptResultInput = {
+        companyId: request.companyId,
+        operationId: claimed.operation.operationId,
+        claimToken: claimed.claimToken,
+        attempt: {
+          attemptNumber,
+          operationKey: claimed.operation.operationKey,
+          startedAt,
+          finishedAt: result.observedAt,
+          outcome: mapped.attemptOutcome,
+        },
+        status: mapped.status,
+        statusDetail: mapped.statusDetail,
+        ...(mapped.externalReference === undefined ? {} : { externalReference: mapped.externalReference }),
+        requiresReconciliation: mapped.requiresReconciliation,
+      };
+      const recorded = await scope.operations.recordAttemptResult(recordInput);
+
+      await this.projectOutcome(scope, recorded, result.observedAt);
+      await appendAudit(scope.audit, this.ids, this.clock, {
+        companyId: request.companyId,
+        caseId: recorded.caseId,
+        kind: 'operation_result_recorded',
+        occurredAt: result.observedAt,
+        actorId: request.actorId,
+        operationId: recorded.operationId,
+        details: {
+          connectorId: recorded.connector.connectorId,
+          operationKey: recorded.operationKey,
+          attemptNumber,
+          status: recorded.status,
+          statusDetail: recorded.statusDetail,
+          requiresReconciliation: recorded.requiresReconciliation,
+          ...(recorded.externalReference === undefined ? {} : { externalReference: recorded.externalReference }),
+          ...(mapped.errorCode === undefined ? {} : { errorCode: mapped.errorCode }),
+          ...(mapped.unknownReason === undefined ? {} : { unknownReason: mapped.unknownReason }),
+        },
+      });
+      return recorded;
+    });
+
+    switch (mapped.outcomeKind) {
+      case 'confirmed': {
+        const externalReference = mapped.externalReference ?? '';
+        if (result.status === 'confirmed' && result.data !== undefined) {
+          return { kind: 'confirmed', operation, externalReference, data: result.data as Record<string, unknown> };
+        }
+        return { kind: 'confirmed', operation, externalReference };
+      }
+      case 'rejected':
+        return { kind: 'rejected', operation, error: mapped.error as ConnectorError };
+      case 'failed':
+        return { kind: 'failed', operation, error: mapped.error as ConnectorError, retry: planOperationRetry(operation) };
+      case 'unknown':
+        return {
+          kind: 'unknown',
+          operation,
+          reason: mapped.unknownReason ?? 'transport',
+          nextStep: planOperationRetry(operation).retry === 'reconcile_first' ? 'lookup' : 'manual_review',
+        };
+    }
+  }
+
+  /**
+   * Keep the case readable from the operation: pending action, confirmed step and status.
+   * The status is only moved while automation owns the case; a handoff that landed during
+   * the call keeps its own state and the recorded outcome stays visible to the operator.
+   */
+  private async projectOutcome(scope: ExecutionScope, operation: Operation, observedAt: string): Promise<void> {
+    await scope.cases.recordPendingAction({
+      companyId: operation.companyId,
+      caseId: operation.caseId,
+      operationId: operation.operationId,
+      action: operation.action,
+      status: operation.status,
+      requiresReconciliation: operation.requiresReconciliation,
+      updatedAt: observedAt,
+    });
+
+    if (operation.status === 'confirmed') {
+      await scope.cases.recordConfirmedStep({
+        companyId: operation.companyId,
+        caseId: operation.caseId,
+        stepId: `outcome-${operation.operationId}`,
+        step: 'outcome_confirmed',
+        recordedAt: observedAt,
+        operationId: operation.operationId,
+      });
+    }
+
+    const serviceCase = await scope.cases.findById(operation.companyId, operation.caseId);
+    if (serviceCase === null) return;
+    const automationOwnsCase =
+      serviceCase.owner.kind === 'automation' &&
+      !serviceCase.owner.automationPaused &&
+      serviceCase.status !== 'handed_off';
+    if (!automationOwnsCase) return;
+
+    const statusKey = projectionKey(operation);
+    if (statusKey === null) return;
+    await scope.cases.updateStatus(operation.companyId, operation.caseId, this.caseStatusProjection[statusKey], observedAt);
+  }
+
+  private async recordUnresolved(
+    companyId: string,
+    operation: Operation,
+    reason: 'lookup_unsupported' | 'lookup_unavailable',
+    error?: ConnectorError,
+  ): Promise<void> {
+    const occurredAt = this.clock.now();
+    await this.store.transaction(companyId, async (scope) => {
+      await appendAudit(scope.audit, this.ids, this.clock, {
+        companyId,
+        caseId: operation.caseId,
+        kind: 'operation_reconciled',
+        occurredAt,
+        operationId: operation.operationId,
+        details: {
+          resolved: false,
+          reason,
+          operationKey: operation.operationKey,
+          ...(error === undefined ? {} : { errorCode: error.code, errorDetail: error.detail }),
+        },
+      });
+    });
+  }
+
+  private assertSameWrite(existing: Operation, request: PrepareOperationRequest): Operation {
+    if (
+      existing.companyId !== request.companyId ||
+      existing.caseId !== request.caseId ||
+      existing.proposalId !== request.proposalId ||
+      existing.action !== request.action ||
+      existing.parametersDigest !== request.parametersDigest
+    ) {
+      throw new ExecutionConflictError(
+        `operation key ${existing.operationKey} already belongs to ${existing.proposalId}`,
+      );
+    }
+    return existing;
+  }
+}
+
+function projectionKey(operation: Operation): 'confirmed' | 'rejected' | 'failed' | 'unknown' | null {
+  switch (operation.status) {
+    case 'confirmed':
+      return 'confirmed';
+    case 'rejected':
+      return 'rejected';
+    case 'failed':
+      return 'failed';
+    case 'unknown':
+      return 'unknown';
+    default:
+      return null;
+  }
+}
+
+interface MappedResult {
+  readonly outcomeKind: 'confirmed' | 'rejected' | 'failed' | 'unknown';
+  readonly status: OperationStatus;
+  readonly statusDetail: OperationStatusDetail;
+  readonly attemptOutcome: 'succeeded' | 'rejected' | 'failed' | 'unknown';
+  readonly requiresReconciliation: boolean;
+  readonly externalReference?: string;
+  readonly error?: ConnectorError;
+  readonly errorCode?: string;
+  readonly unknownReason?: 'timeout' | 'transport' | 'unparsable_response';
+}
+
+function mapExecutionResult(
+  result: ConnectorExecutionResult<unknown>,
+  lookupSupported: boolean,
+  idempotentWrite: boolean,
+): MappedResult {
+  switch (result.status) {
+    case 'confirmed':
+      return {
+        outcomeKind: 'confirmed',
+        status: 'confirmed',
+        statusDetail: 'dispatched',
+        attemptOutcome: 'succeeded',
+        requiresReconciliation: false,
+        externalReference: result.externalReference,
+      };
+    case 'rejected':
+      return {
+        outcomeKind: 'rejected',
+        status: 'rejected',
+        statusDetail: result.error.code === 'policy_denied' ? 'policy_denied' : 'validation_failed',
+        attemptOutcome: 'rejected',
+        requiresReconciliation: false,
+        error: result.error,
+        errorCode: result.error.code,
+      };
+    case 'failed':
+      return {
+        outcomeKind: 'failed',
+        status: 'failed',
+        statusDetail: 'provider_error',
+        attemptOutcome: 'failed',
+        // A failed write is only safely repeatable when the provider deduplicates the key.
+        // Otherwise somebody has to confirm it was not applied first.
+        requiresReconciliation: lookupSupported && !idempotentWrite,
+        error: result.error,
+        errorCode: result.error.code,
+      };
+    case 'unknown':
+      return {
+        outcomeKind: 'unknown',
+        status: 'unknown',
+        statusDetail: 'timeout_after_write',
+        attemptOutcome: 'unknown',
+        requiresReconciliation: true,
+        error: result.error,
+        errorCode: result.error?.code,
+        unknownReason: result.reason,
+      };
+  }
+}
+
+/** The exact resource a proposal writes to, for callers that hold the proposal. */
+export function proposalBinding(proposal: ActionProposal): ResourceBinding {
+  return bindWorkflowResource(proposal.workflow, proposal.action, proposal.parameters);
+}
