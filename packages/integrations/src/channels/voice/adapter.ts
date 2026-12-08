@@ -483,4 +483,3 @@ function failureReason(reason: Extract<VoiceProviderEvent, { kind: 'call_failed'
       return 'provider_error' as const;
   }
 }
-
