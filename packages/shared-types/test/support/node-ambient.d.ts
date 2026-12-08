@@ -24,6 +24,27 @@ declare module 'node:test' {
   export = test;
 }
 
+declare module 'node:crypto' {
+  interface Hash {
+    update(data: string, inputEncoding?: 'utf8'): Hash;
+    digest(encoding: 'hex'): string;
+  }
+  export function createHash(algorithm: string): Hash;
+}
+
+declare module 'node:child_process' {
+  interface SpawnSyncResult {
+    status: number | null;
+    stdout: string;
+    stderr: string;
+  }
+  export function spawnSync(
+    command: string,
+    args: readonly string[],
+    options: { input?: string; encoding?: 'utf8' },
+  ): SpawnSyncResult;
+}
+
 declare module 'node:assert/strict' {
   function assert(value: unknown, message?: string): asserts value;
   namespace assert {
