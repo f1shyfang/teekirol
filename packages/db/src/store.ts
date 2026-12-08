@@ -1,0 +1,148 @@
+/**
+ * The concierge case store.
+ *
+ * `transaction(companyId, work)` is the only way to write. It opens one PostgreSQL
+ * transaction, binds every repository in the scope to that company, and hands the
+ * work a scope whose reads and writes see the same snapshot. Exiting the callback
+ * commits; throwing rolls back, so a deduplicated delivery that is not followed by
+ * an appended message leaves no trace.
+ *
+ * The scope implements `TransactionScope` from @teekirol/shared-types and adds the
+ * repositories the concierge needs beyond that interface (`messages`,
+ * `verifications`, `policies`, `approvals`, `handoffs`, `proposals`).
+ */
+import { randomUUID } from 'node:crypto';
+
+import type { PrismaClient } from '@prisma/client';
+
+import type {
+  AuditRepository,
+  InboundDeliveryRepository,
+  ServiceCase,
+  TransactionScope,
+  TransactionalRepository,
+} from '@teekirol/shared-types';
+
+import {
+  DEFAULT_CLAIM_LEASE_MS,
+  type CreateConciergeStoreOptions,
+  type RepositoryContext,
+} from './context.js';
+import { companyScope } from './errors.js';
+import type { CaseListFilter } from './filters.js';
+import { createApprovalRepository, type ApprovalRepository } from './repositories/approvals.js';
+import { createAuditRepository } from './repositories/audit.js';
+import { createCaseRepository, type ConciergeCaseRepository } from './repositories/cases.js';
+import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
+import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
+import { createOperationRepository, type ConciergeOperationRepository } from './repositories/operations.js';
+import { createOwnershipRepository } from './repositories/ownership.js';
+import { createPolicyRepository, type PolicyRepository } from './repositories/policies.js';
+import { createProposalRepository, type ProposalRepository } from './repositories/proposals.js';
+import { createVerificationRepository, type VerificationRepository } from './repositories/verifications.js';
+
+export interface ConciergeTransactionScope extends TransactionScope {
+  readonly cases: ConciergeCaseRepository;
+  readonly deliveries: InboundDeliveryRepository;
+  readonly ownership: ReturnType<typeof createOwnershipRepository>;
+  readonly operations: ConciergeOperationRepository;
+  readonly audit: AuditRepository;
+  readonly messages: CaseMessageRepository;
+  readonly verifications: VerificationRepository;
+  readonly policies: PolicyRepository;
+  readonly approvals: ApprovalRepository;
+  readonly handoffs: HandoffRepository;
+  readonly proposals: ProposalRepository;
+}
+
+export interface ConciergeStore extends TransactionalRepository {
+  readonly prisma: PrismaClient;
+  transaction<T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>): Promise<T>;
+  /** Read one case, company-scoped, in its own transaction. */
+  readCase(companyId: string, caseId: string): Promise<ServiceCase | null>;
+  /** Read cases for an operator queue; each case is assembled inside one transaction. */
+  listCases(companyId: string, filter?: CaseListFilter): Promise<ServiceCase[]>;
+  /** Create or rename the company row that scopes every other record. */
+  ensureCompany(input: { companyId: string; name: string }): Promise<void>;
+  disconnect(): Promise<void>;
+}
+
+function buildScope(context: RepositoryContext, startedAt: string): ConciergeTransactionScope {
+  return {
+    context: {
+      transactionId: randomUUID(),
+      companyId: context.companyId,
+      startedAt,
+    },
+    cases: createCaseRepository(context),
+    deliveries: createDeliveryRepository(context),
+    ownership: createOwnershipRepository(context),
+    operations: createOperationRepository(context),
+    audit: createAuditRepository(context),
+    messages: createMessageRepository(context),
+    verifications: createVerificationRepository(context),
+    policies: createPolicyRepository(context),
+    approvals: createApprovalRepository(context),
+    handoffs: createHandoffRepository(context),
+    proposals: createProposalRepository(context),
+  };
+}
+
+const TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const;
+
+export function createConciergeStore(options: CreateConciergeStoreOptions): ConciergeStore {
+  const { prisma } = options;
+  const clock = options.clock ?? (() => new Date());
+  const claimLeaseMs = options.claimLeaseMs ?? DEFAULT_CLAIM_LEASE_MS;
+
+  const store: ConciergeStore = {
+    prisma,
+
+    transaction<T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>): Promise<T> {
+      if (typeof companyId !== 'string' || companyId.length === 0) {
+        throw companyScope('a company id is required to open a transaction', { companyId });
+      }
+      return prisma.$transaction(async (tx) => {
+        const context: RepositoryContext = { tx, companyId, clock, claimLeaseMs };
+        const startedAt = clock().toISOString();
+        if (Number.isNaN(Date.parse(startedAt))) {
+          throw companyScope('the injected clock did not return a valid timestamp', { startedAt });
+        }
+        return work(buildScope(context, startedAt));
+      }, TRANSACTION_OPTIONS);
+    },
+
+    async readCase(companyId: string, caseId: string): Promise<ServiceCase | null> {
+      return store.transaction(companyId, (scope) => scope.cases.findById(companyId, caseId));
+    },
+
+    async listCases(companyId: string, filter: CaseListFilter = {}): Promise<ServiceCase[]> {
+      return store.transaction(companyId, async (scope) => {
+        const rows = await scope.cases.listIds(companyId, filter);
+        const cases: ServiceCase[] = [];
+        for (const caseId of rows) {
+          const found = await scope.cases.findById(companyId, caseId);
+          if (found !== null) cases.push(found);
+        }
+        return cases;
+      });
+    },
+
+    async ensureCompany(input): Promise<void> {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        throw companyScope('a company id is required', { companyId: input.companyId });
+      }
+      await prisma.company.upsert({
+        where: { companyId: input.companyId },
+        create: { companyId: input.companyId, name: input.name },
+        update: { name: input.name },
+      });
+    },
+
+    async disconnect(): Promise<void> {
+      await prisma.$disconnect();
+    },
+  };
+
+  return store;
+}
