@@ -185,7 +185,7 @@ async function submit(session, fields) {
     body: form.toString(),
   });
   const body = await response.text();
-  return { status: response.status, body, location: response.headers.get('location') };
+  return { status: response.status, body, location: response.headers.get('location'), session: cookieFrom(response) };
 }
 
 function textOf(html) {
@@ -597,6 +597,28 @@ async function expiredSessionScenario(state) {
   assertEqual('re-verification does not create a booking operation', detail.operations.length, 1);
 }
 
+async function freshChatScenario(state) {
+  const completed = await openChat(state.session);
+  assertIncludes('the completed chat offers a fresh chat', textOf(completed.body), 'Start a new chat');
+  assertIncludes('the completed chat still shows the booking reference', textOf(completed.body), state.reference);
+
+  const started = await submit(state.session, { intent: 'start-new-chat' });
+  assertEqual('starting a new chat redirects to the conversation', started.status, 303);
+  if (!started.session || started.session === state.session) throw new Error('the fresh chat needs a different session cookie');
+  const fresh = await openChat(started.session);
+  assertNotIncludes('the fresh chat omits the previous booking reference', fresh.body, state.reference);
+  assertEqual('the fresh chat starts without a case', field(fresh.body, 'caseId'), null);
+
+  const submitted = await submit(started.session, {
+    intent: 'send', clientMessageId: randomUUID(), text: 'Can I move my booking again?',
+  });
+  assertEqual('the fresh chat accepts another request', submitted.status, 302);
+  const nextCase = field((await openChat(started.session)).body, 'caseId');
+  check('the fresh request opens a different case', nextCase !== null && nextCase !== state.caseId);
+  assertIncludes('the original session can still read its conversation', textOf((await openChat(state.session)).body), state.reference);
+  assertEqual('the fresh request did not replay the completed operation', (await operatorCase(state.caseId)).operations.length, 1);
+}
+
 async function lostSlotScenario(fixtureDir, restartApi) {
   note('gate 7: a slot lost before confirmation is refused with fresh alternatives');
   let session = (await openChat(null)).session;
@@ -839,6 +861,7 @@ async function main() {
     await restartApi();
     await restartScenario(fixtureDir, state);
     await expiredSessionScenario(state);
+    await freshChatScenario(state);
     await lostSlotScenario(fixtureDir, restartApi);
     await handoffScenario(fixtureDir);
   } finally {

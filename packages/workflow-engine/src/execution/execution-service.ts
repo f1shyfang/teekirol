@@ -46,7 +46,8 @@ import {
 export interface ExecutionServiceDependencies {
   readonly store: ExecutionStorePort;
   readonly connectors: ExecutionConnectorResolver;
-  readonly policy: PolicyRegistryPort;
+  /** Local policy source for stores that do not provide a transaction-scoped registry. */
+  readonly policy?: PolicyRegistryPort;
   readonly clock: ExecutionClock;
   readonly ids: IdSource;
   /** How long a dispatch claim stays exclusive before recovery may reclaim it. */
@@ -92,7 +93,7 @@ interface ClaimedDispatch {
 export class ExecutionService {
   private readonly store: ExecutionStorePort;
   private readonly connectors: ExecutionConnectorResolver;
-  private readonly policy: PolicyRegistryPort;
+  private readonly policy?: PolicyRegistryPort;
   private readonly clock: ExecutionClock;
   private readonly ids: IdSource;
   private readonly leaseTtlMs: number;
@@ -320,7 +321,9 @@ export class ExecutionService {
         };
       }
 
-      const policy = await this.policy.current({
+      const registry = scope.policy ?? this.policy;
+      if (registry === undefined) throw new ExecutionStateError('no dispatch policy registry is configured');
+      const policy = await registry.current({
         companyId: request.companyId,
         action: context.proposal.action,
       });

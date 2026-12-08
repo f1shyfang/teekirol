@@ -274,6 +274,11 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
     const address = assistant.address();
     assert.ok(address !== null && typeof address !== 'string');
     const options = testOptions(companyId, directory, () => now, `http://127.0.0.1:${address.port}`);
+    if (scenario === 'dispatch') {
+      const singleConnection = new URL(options.config.databaseUrl);
+      singleConnection.searchParams.set('connection_limit', '1');
+      options.config = { ...options.config, databaseUrl: singleConnection.toString() };
+    }
     let running = await startPilot(options);
     try {
       const session = await startSession(running.url);
@@ -321,7 +326,19 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
         };
       }
       const deliveryId = randomUUID();
-      const failed = await send(running.url, session, deliveryId, 'Yes, move it.');
+      const submission = send(running.url, session, deliveryId, 'Yes, move it.');
+      if (scenario === 'dispatch') {
+        // The first submission dispatches under a one-connection main pool. The second
+        // retries the same delivery through the independent chat lock without a second write.
+        const [, concurrent] = await Promise.all([
+          submission,
+          send(running.url, session, deliveryId, 'Yes, move it.'),
+        ]);
+        // The injected interruption affects either retry of the confirmed result.
+        assert.equal(concurrent.status, 500);
+        await concurrent.text();
+      }
+      const failed = await submission;
       assert.equal(failed.status, 500);
       await failed.text();
       const operation = (await running.composition.repositories.operations.listForCase(companyId, caseId))[0];
@@ -350,6 +367,34 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       assert.equal(replies.length, 1);
       assert.equal((replies[0] as { inReplyToMessageId?: string }).inReplyToMessageId, retry.messageId);
       assert.equal(assistantCalls, 2);
+
+      if (scenario === 'dispatch') {
+        const load = async (sessionId: string): Promise<ChatSessionResponse> => {
+          const response = await fetch(`${running.url}/channels/web-chat/conversation`, {
+            headers: { [CHAT_SESSION_HEADER]: sessionId },
+          });
+          assert.equal(response.status, 200);
+          return response.json();
+        };
+        assert.equal((await load(session)).view?.status, 'resolved');
+        const followUp = await readSendResponse(await send(running.url, session, randomUUID(), 'I need another change.'));
+        const completed = await load(session);
+        assert.equal(completed.view?.caseId, caseId);
+        assert.ok(completed.transcript.some((message) => message.messageId === retry.messageId));
+        assert.ok(completed.transcript.some((message) => message.messageId === followUp.messageId));
+        assert.ok(completed.transcript.some((message) => message.text.includes('Choose Start a new chat')));
+        assert.equal(assistantCalls, 2);
+
+        const freshSession = await startSession(running.url);
+        assert.deepEqual((await load(freshSession)).transcript, []);
+        const freshRequest = await readSendResponse(await send(running.url, freshSession, randomUUID(), 'Can I move my booking again?'));
+        const next = await load(freshSession);
+        assert.ok(next.lockedCase?.caseId);
+        assert.notEqual(next.lockedCase.caseId, caseId);
+        assert.notEqual(freshRequest.messageId, retry.messageId);
+        assert.deepEqual((await load(session)).transcript, completed.transcript);
+        assert.equal((await running.composition.repositories.operations.listForCase(companyId, caseId)).length, 1);
+      }
     } finally {
       await running.close();
     }

@@ -52,8 +52,7 @@ export interface CurrentPolicyRecord {
 /**
  * Reads the rules in force right now.
  *
- * This must be a local or cached read: `ExecutionService` calls it inside the dispatch
- * transaction that also claims the operation. Returning `null` means the action is not
+ * This must use the dispatch transaction or be a local or cached read. Returning `null` means the action is not
  * enabled or has no policy, which is a registry change and forces re-evaluation.
  */
 export interface PolicyRegistryPort {
@@ -170,6 +169,8 @@ export interface ExecutionCaseRepository extends CaseRepository {
 export interface ExecutionScope extends TransactionScope {
   readonly cases: ExecutionCaseRepository;
   readonly operations: ExecutionOperationRepository;
+  /** Policy reads that use the same transaction as the dispatch claim. */
+  readonly policy?: PolicyRegistryPort;
   /**
    * Read the actor, case, scoped verification, proposal, operation, current decision,
    * approval and handoff for one dispatch. Everything is read inside the transaction so

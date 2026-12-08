@@ -18,10 +18,8 @@ import { chatCookieHeader, clearChatCookie, isSecureRequest, readChatSession } f
 /**
  * Loader and action for the customer chat route.
  *
- * The loader resumes the browser session, and the action handles exactly three customer
- * decisions: send a message, verify for the scoped case action, and confirm the parameters
- * on screen. Everything else — the request, the options, the fee, the operation result —
- * comes back from the API, so this module owns no case state of its own.
+ * The loader resumes the browser session. The action starts a new chat on request and
+ * submits messages, scoped verification and confirmation of the parameters on screen.
  */
 
 export interface ChatNotice {
@@ -123,6 +121,20 @@ export async function chatAction({ request, context }: ActionFunctionArgs): Prom
 
   const form = await request.formData();
   const intent = String(form.get('intent') ?? '');
+
+  if (intent === 'start-new-chat') {
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    try {
+      const started = await api.startChatSession();
+      headers.set('Set-Cookie', chatCookieHeader(started.session.sessionId, secure));
+      return redirect('/concierge/chat', { status: 303, headers });
+    } catch {
+      return json({
+        ...errorData(null, sessionId),
+        notice: { tone: 'error', message: "Couldn't start a new chat. Try again." },
+      } satisfies ChatRouteData, { status: 502, headers });
+    }
+  }
 
   try {
     if (intent === 'send') return await submitMessage(api, sessionId, form);

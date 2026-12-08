@@ -361,19 +361,24 @@ test('a crashed claim is retaken before dispatch but not after an attempt', asyn
       }),
     );
     assert.equal(first.kind, 'claimed');
+    if (first.kind !== 'claimed') return;
 
-    const reclaimed = await harness.store.transaction(COMPANY_A, (scope) =>
-      scope.operations.claimDispatch({
+    const reclaim = (claimedBy: string, claimedAt: string) =>
+      harness.store.transaction(COMPANY_A, (scope) => scope.operations.claimDispatch({
         companyId: COMPANY_A,
         operationId: operation.operationId,
-        claimedBy: 'dispatcher-voice-restarted',
-        claimedAt: '2026-03-04T02:21:10.000Z',
+        claimedBy,
+        claimedAt,
         expectedStatus: 'in_flight',
-      }),
-    );
-    assert.equal(reclaimed.kind, 'claimed', 'a crash before dispatch may reclaim its own lease');
-    if (reclaimed.kind !== 'claimed') return;
-    assert.notEqual(reclaimed.claimToken, first.kind === 'claimed' ? first.claimToken : '');
+        expiredClaimToken: first.claimToken,
+      }));
+    const reclaimTime = '2026-03-04T02:21:10.000Z';
+    const candidates = await Promise.all([reclaim('recovery-one', reclaimTime), reclaim('recovery-two', reclaimTime)]);
+    assert.deepEqual(candidates.map(({ kind }) => kind).sort(), ['already_claimed', 'claimed']);
+    const reclaimed = candidates.find(({ kind }) => kind === 'claimed');
+    assert.ok(reclaimed?.kind === 'claimed');
+    assert.notEqual(reclaimed.claimToken, first.claimToken);
+    assert.equal((await reclaim('stale-recovery', '2026-03-04T02:21:12.000Z')).kind, 'already_claimed');
 
     // Now simulate the request reaching the provider before the process died: an
     // attempt exists while the operation is still in flight.

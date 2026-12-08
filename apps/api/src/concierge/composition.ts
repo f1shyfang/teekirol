@@ -17,7 +17,6 @@ import { DurableChatSessionStore } from './chat-session-store.js';
 import { loadConciergeConfig, type ConciergeConfig } from './config.js';
 import {
   createExecutionWiring,
-  createPolicyRegistryPort,
   systemClock,
   systemIds,
   type ExecutionWiring,
@@ -175,11 +174,9 @@ export async function createConciergeComposition(
     },
   });
 
-  const policyPort = createPolicyRegistryPort(repositories, clock);
   const execution = createExecutionWiring({
     repositories,
     connector,
-    policy: policyPort,
     clock,
     ids: systemIds,
     claimLeaseMs: config.claimLeaseMs,

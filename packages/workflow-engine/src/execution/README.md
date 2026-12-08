@@ -194,9 +194,9 @@ operation state, ask the provider for an outcome, and run recovery that cannot r
   through `OperationsService`. Ownership moves only through `CaseOwnershipRepository`'s
   conditional claim, which is also where automation pauses.
 
-`PolicyRegistryPort.current` must be a local or cached read: it is called inside the
-claiming transaction. Returning `null` means the action is not enabled and forces
-re-evaluation.
+`ExecutionScope.policy` allows the store to read the policy on the claiming transaction's
+connection. A registry supplied directly to `ExecutionService` must use local or cached
+data. Returning `null` means the action is not enabled and forces re-evaluation.
 
 ## Contract gaps recorded for A/B
 

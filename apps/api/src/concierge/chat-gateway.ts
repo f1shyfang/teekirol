@@ -224,7 +224,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     const proposalId = await this.repositories.messages.findInboundConfirmationProposalId(message);
     if (finished && proposalId === null) {
       return this.reply(caseId, session, message, {
-        text: 'This request is finished. If you need another change, tell me what you need and I will start a new one.',
+        text: 'This request is finished. Choose Start a new chat to make another request.',
         claim: { kind: 'next_step', summary: 'The case is resolved.' },
         kind: 'text',
       });

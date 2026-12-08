@@ -46,6 +46,7 @@ function conversation(overrides: Partial<ChatSessionResponse> = {}): ChatSession
 }
 
 function fakeApi(script: {
+  start?: ChatSessionResponse | Error;
   load?: (sessionId: string) => ChatSessionResponse | Error;
   send?: SendMessageResponse | Error;
   verify?: VerificationResponse | Error;
@@ -55,7 +56,8 @@ function fakeApi(script: {
   const api: WebChatApi = {
     async startChatSession() {
       calls.started += 1;
-      return conversation();
+      if (script.start instanceof Error) throw script.start;
+      return script.start ?? conversation();
     },
     async loadConversation({ sessionId }) {
       calls.loaded.push(sessionId);
@@ -113,6 +115,37 @@ const actionArgs = (request: Request, api: WebChatApi): ActionFunctionArgs => ({
   request,
   params: {},
   context: { webChatApi: api },
+});
+
+test('a fresh chat changes the cookie only after an explicit action succeeds', async () => {
+  const url = 'http://localhost/concierge/chat';
+  const oldCookie = `teekirol_chat=${SESSION_ID}`;
+  const freshSessionId = 'chatSession9182a0bbccddeeff0022';
+  const fresh = conversation({ session: { ...conversation().session, sessionId: freshSessionId } });
+  const { api, calls } = fakeApi({ start: fresh, load: (id) => id === SESSION_ID ? conversation() : fresh });
+
+  const loaded = await chatLoader(loaderArgs(get(url, oldCookie), api));
+  assert.equal((await loaded.json()).sessionId, SESSION_ID);
+  assert.equal(calls.started, 0);
+
+  const fields = { intent: 'start-new-chat', text: 'Old request', clientMessageId: 'old-id' };
+  const failed = fakeApi({ start: new Error('Unavailable') });
+  const failure = await chatAction(actionArgs(post(url, fields, oldCookie), failed.api));
+  assert.equal(failure.status, 502);
+  assert.equal(failure.headers.get('Set-Cookie'), null);
+  assert.equal((await failure.json()).sessionId, SESSION_ID);
+
+  const started = await chatAction(actionArgs(post(url, fields, oldCookie), api));
+  assert.equal(started.status, 303);
+  assert.equal(started.headers.get('Location'), '/concierge/chat');
+  assert.match(started.headers.get('Set-Cookie') ?? '', new RegExp(`teekirol_chat=${freshSessionId};`));
+  assert.equal(calls.started, 1);
+  assert.deepEqual(calls.sent, []);
+  assert.deepEqual(calls.confirmed, []);
+  const newPage = await chatLoader(loaderArgs(get(url, `teekirol_chat=${freshSessionId}`), api));
+  const data = await newPage.json();
+  assert.equal(data.sessionId, freshSessionId);
+  assert.deepEqual(data.transcript, []);
 });
 
 test('a first visit starts a session and sets an HttpOnly cookie', async () => {

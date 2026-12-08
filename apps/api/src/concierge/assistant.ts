@@ -143,34 +143,33 @@ export class AssistantClient {
 
   async health(): Promise<boolean> {
     try {
-      const response = await this.request('/health', { method: 'GET' });
-      return response.ok;
+      const { ok } = await this.request('/health', { method: 'GET' });
+      return ok;
     } catch {
       return false;
     }
   }
 
   private async post(path: string, body: unknown): Promise<AssistantTurnResult> {
-    const response = await this.request(path, {
+    const { ok, status, text } = await this.request(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
-    const text = await response.text();
     let parsed: unknown;
     try {
       parsed = text.trim() === '' ? {} : JSON.parse(text);
     } catch {
       throw new AssistantUnavailableError('the response was not JSON');
     }
-    if (!response.ok) {
+    if (!ok) {
       const detail = (parsed as { detail?: unknown }).detail;
       const code =
         typeof detail === 'object' && detail !== null && 'code' in detail
           ? String((detail as { code: unknown }).code)
           : 'request_failed';
       throw new AssistantRejectedError(
-        response.status,
+        status,
         code,
         typeof detail === 'string' ? detail : JSON.stringify(detail ?? parsed),
       );
@@ -182,7 +181,7 @@ export class AssistantClient {
     return result.data;
   }
 
-  private async request(path: string, init: RequestInit): Promise<Response> {
+  private async request(path: string, init: RequestInit): Promise<{ ok: boolean; status: number; text: string }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -191,10 +190,12 @@ export class AssistantClient {
         ...((init.headers as Record<string, string> | undefined) ?? {}),
       };
       if (this.token !== null) headers.authorization = `Bearer ${this.token}`;
-      return await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, headers, signal: controller.signal });
+      const response = await this.fetchImpl(`${this.baseUrl}${path}`, { ...init, headers, signal: controller.signal });
+      const text = await response.text();
+      return { ok: response.ok, status: response.status, text };
     } catch (error) {
       const detail =
-        error instanceof Error && error.name === 'AbortError'
+        controller.signal.aborted
           ? `no response within ${this.timeoutMs}ms`
           : error instanceof Error
             ? error.message

@@ -3,20 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { bookingChangeParametersSchema, type BookingConnector } from '@teekirol/integrations';
 import type {
   ActionKind,
-  AuditEvent,
   AuthenticatedActor,
   CaseRepository,
   ConnectorExecutionResult,
   ConnectorLookupResult,
-  Operation,
-  OperationStatus,
 } from '@teekirol/shared-types';
-import { isTerminalOperationStatus, operationKeySchema } from '@teekirol/shared-types';
 import {
   ExecutionService,
   HandoffService,
   RecoveryService,
-  type CurrentPolicyRecord,
   type DispatchContextRecord,
   type DispatchOutcome,
   type ExecutionCall,
@@ -27,23 +22,14 @@ import {
   type ExecutionStorePort,
   type IdSource,
   type LeaseState,
-  type PolicyRegistryPort,
 } from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
 import type { ConciergeRepositories } from './repositories.js';
 
 /**
- * Reliable execution on top of the merged persistence package.
- *
- * `ExecutionService`, `RecoveryService` and `HandoffService` are used as published. This
- * module supplies the store port they expect: one company-scoped transaction whose scope
- * exposes the case and operation repositories, the dispatch context read inside the claim
- * transaction, and the lease operations PostgreSQL already stores on `Operation`.
- *
- * The two additions B has not published are lease reads and the expired-lease reclaim.
- * They read the columns the schema already has (`claimToken`, `claimExpiresAt`) and call
- * B's conditional `claimDispatch`; no dispatch rule is reimplemented here.
+ * Adapts the company-scoped store for execution, recovery and handoffs. Policy and lease
+ * operations share the transaction used for the dispatch claim or handoff.
  */
 
 export interface ExecutionWiring {
@@ -51,21 +37,11 @@ export interface ExecutionWiring {
   readonly execution: ExecutionService;
   readonly recovery: RecoveryService;
   readonly handoffs: HandoffService;
-  readonly policy: PolicyRegistryPort;
-}
-
-interface LeaseRow {
-  readonly operationId: string;
-  readonly status: OperationStatus;
-  readonly claimToken: string | null;
-  readonly claimExpiresAt: Date | null;
-  readonly claimedBy: string | null;
 }
 
 export interface ExecutionWiringOptions {
   readonly repositories: ConciergeRepositories;
   readonly connector: BookingConnector;
-  readonly policy: PolicyRegistryPort;
   readonly clock: ExecutionClock;
   readonly ids: IdSource;
   readonly claimLeaseMs: number;
@@ -92,8 +68,7 @@ function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
 }
 
 export function createExecutionWiring(options: ExecutionWiringOptions): ExecutionWiring {
-  const { repositories, connector, policy, clock, ids, claimLeaseMs } = options;
-  const prisma = repositories.store.prisma;
+  const { repositories, connector, clock, ids, claimLeaseMs } = options;
   const booking = connectorPort(connector);
 
   const connectors: ExecutionConnectorResolver = {
@@ -107,19 +82,6 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
     },
   };
 
-  async function readLeaseRow(companyId: string, operationId: string): Promise<LeaseRow | null> {
-    return prisma.operation.findFirst({
-      where: { companyId, operationId },
-      select: {
-        operationId: true,
-        status: true,
-        claimToken: true,
-        claimExpiresAt: true,
-        claimedBy: true,
-      },
-    });
-  }
-
   const store: ExecutionStorePort = {
     transaction<T>(companyId: string, work: (scope: ExecutionScope) => Promise<T>): Promise<T> {
       return repositories.store.transaction(companyId, async (scope) => {
@@ -128,6 +90,13 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
           deliveries: scope.deliveries,
           ownership: scope.ownership,
           audit: scope.audit,
+          policy: {
+            async current(input) {
+              const rows = await scope.policies.listEffective(input.companyId, clock.now(), input.action);
+              if (rows.length !== 1) return null;
+              return { policyId: rows[0].policyId, version: rows[0].version };
+            },
+          },
           cases: {
             ...(scope.cases as CaseRepository),
             async findProposal(callCompanyId, caseId, proposalId) {
@@ -159,35 +128,9 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
                 claimedAt: input.claimedAt,
                 expectedStatus: input.expectedStatus,
               }),
-            async reclaimDispatch(input) {
-              const row = await readLeaseRow(input.companyId, input.operationId);
-              if (row === null) return { kind: 'not_found' };
-              if (row.claimToken !== input.expiredClaimToken) {
-                return {
-                  kind: 'already_claimed',
-                  operationId: input.operationId,
-                  claimedAt: row.claimExpiresAt?.toISOString() ?? input.claimedAt,
-                  claimedBy: row.claimedBy ?? 'unknown',
-                };
-              }
-              if (row.claimExpiresAt !== null && row.claimExpiresAt.getTime() > Date.parse(input.claimedAt)) {
-                return {
-                  kind: 'already_claimed',
-                  operationId: input.operationId,
-                  claimedAt: row.claimExpiresAt.toISOString(),
-                  claimedBy: row.claimedBy ?? 'unknown',
-                };
-              }
-              return scope.operations.claimDispatch({
-                companyId: input.companyId,
-                operationId: input.operationId,
-                claimedBy: input.claimedBy,
-                claimedAt: input.claimedAt,
-                expectedStatus: input.expectedStatus,
-              });
-            },
+            reclaimDispatch: (input) => scope.operations.claimDispatch(input),
             readLease: async ({ companyId, operationId }): Promise<LeaseState> => {
-              const row = await readLeaseRow(companyId, operationId);
+              const row = await scope.operations.readLease(companyId, operationId);
               if (row === null || row.claimToken === null || row.claimExpiresAt === null) {
                 return { kind: 'none' };
               }
@@ -199,22 +142,13 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
                 claimedBy: row.claimedBy ?? 'unknown',
               };
             },
-            cancelLease: async (input): Promise<Operation> => {
-              // Expiring the lease is what stops the next dispatch; the request already
-              // issued still records its result under the unchanged claim token.
-              await prisma.operation.updateMany({
-                where: { companyId: input.companyId, operationId: input.operationId },
-                data: {
-                  claimExpiresAt: new Date(input.cancelledAt),
-                  claimedBy: `handoff:${input.handoffId ?? input.reason}`.slice(0, 200),
-                },
-              });
-              const operation = await repositories.operations.findById(input.companyId, input.operationId);
-              if (operation === null) {
-                throw new Error(`operation ${input.operationId} is not in company ${input.companyId}`);
-              }
-              return operation;
-            },
+            // Keep the token so an already-issued request can still record its result.
+            cancelLease: (input) => scope.operations.expireLease({
+              companyId: input.companyId,
+              operationId: input.operationId,
+              cancelledAt: input.cancelledAt,
+              claimedBy: `handoff:${input.handoffId ?? input.reason}`.slice(0, 200),
+            }),
             recordAttemptResult: (input) => scope.operations.recordAttemptResult(input),
             recordLookup: (input) => scope.operations.recordLookup(input),
           },
@@ -259,7 +193,6 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
   const execution = new ExecutionService({
     store,
     connectors,
-    policy,
     clock,
     ids,
     leaseTtlMs: claimLeaseMs,
@@ -267,23 +200,7 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
   const recovery = new RecoveryService({ store, execution, clock });
   const handoffs = new HandoffService({ store, clock, ids });
 
-  return { store, execution, recovery, handoffs, policy };
-}
-
-/** The company's current policy for one action, read inside the dispatch transaction. */
-export function createPolicyRegistryPort(
-  repositories: ConciergeRepositories,
-  clock: ExecutionClock,
-): PolicyRegistryPort {
-  return {
-    async current(input): Promise<CurrentPolicyRecord | null> {
-      const rows = await repositories.store.transaction(input.companyId, (scope) =>
-        scope.policies.listEffective(input.companyId, clock.now(), input.action),
-      );
-      if (rows.length !== 1) return null;
-      return { policyId: rows[0].policyId, version: rows[0].version };
-    },
-  };
+  return { store, execution, recovery, handoffs };
 }
 
 /** Stable id source: operation ids and claim tokens come from one generator. */

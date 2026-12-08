@@ -49,8 +49,10 @@ export default function ConciergeChat() {
   const submitted = useActionData() as ChatRouteData | undefined;
   const data = resolveChatPage(loaded, submitted ?? null);
   const navigation = useNavigation();
-  const busy = navigation.state === 'submitting';
+  const busy = navigation.state !== 'idle';
+  const startingChat = busy && navigation.formData?.get('intent') === 'start-new-chat';
   const { view, lockedCase } = data;
+  const finished = view?.status === 'resolved' || view?.status === 'closed';
 
   return (
     <>
@@ -119,30 +121,41 @@ export default function ConciergeChat() {
               </ol>
             )}
 
-            <Form method="post" className="chat-composer" replace>
-              <input type="hidden" name="intent" value="send" />
-              <input type="hidden" name="clientMessageId" value={data.clientMessageId} />
-              <div className="chat-field">
-                <label htmlFor="chat-message">Your message</label>
-                <textarea
-                  id="chat-message"
-                  name="text"
-                  rows={3}
-                  defaultValue={data.text}
-                  aria-invalid={data.errors.text ? true : undefined}
-                  aria-describedby={data.errors.text ? 'chat-message-error' : undefined}
-                  required
-                />
-                {data.errors.text ? (
-                  <p className="chat-field-error" id="chat-message-error">
-                    {data.errors.text}
-                  </p>
-                ) : null}
-              </div>
-              <button type="submit" className="chat-button-primary" disabled={busy || !data.sessionId}>
-                {busy ? 'Sending…' : 'Send message'}
-              </button>
-            </Form>
+            {!finished ? (
+              <Form method="post" className="chat-composer" replace>
+                <input type="hidden" name="intent" value="send" />
+                <input type="hidden" name="clientMessageId" value={data.clientMessageId} />
+                <div className="chat-field">
+                  <label htmlFor="chat-message">Your message</label>
+                  <textarea
+                    id="chat-message"
+                    name="text"
+                    rows={3}
+                    defaultValue={data.text}
+                    aria-invalid={data.errors.text ? true : undefined}
+                    aria-describedby={data.errors.text ? 'chat-message-error' : undefined}
+                    required
+                  />
+                  {data.errors.text ? (
+                    <p className="chat-field-error" id="chat-message-error">
+                      {data.errors.text}
+                    </p>
+                  ) : null}
+                </div>
+                <button type="submit" className="chat-button-primary" disabled={busy || !data.sessionId}>
+                  {busy ? 'Sending…' : 'Send message'}
+                </button>
+              </Form>
+            ) : null}
+            {data.sessionId && (finished || lockedCase) ? (
+              <Form method="post" className="chat-composer" replace>
+                <input type="hidden" name="intent" value="start-new-chat" />
+                <p className="chat-hint" id="new-chat-hint">Starting a new chat replaces the conversation shown here.</p>
+                <button type="submit" className="chat-button-secondary" disabled={busy} aria-describedby="new-chat-hint">
+                  {startingChat ? 'Starting…' : 'Start a new chat'}
+                </button>
+              </Form>
+            ) : null}
           </section>
 
           <aside className="chat-panel chat-panel-case" aria-labelledby="request-heading">

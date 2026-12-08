@@ -63,6 +63,18 @@ export interface ConciergeOperationRepository extends OperationRepository {
   linkExecution(input: { companyId: string; operationId: string; executionId: string | null }): Promise<void>;
   /** Everything `evaluateDispatchGuard` needs, re-read inside the claiming transaction. */
   loadDispatchRecords(companyId: string, operationId: string): Promise<DispatchRecords>;
+  claimDispatch(input: ClaimOperationDispatchInput & { expiredClaimToken?: string }): Promise<DispatchClaim>;
+  readLease(companyId: string, operationId: string): Promise<{
+    claimToken: string | null;
+    claimExpiresAt: Date | null;
+    claimedBy: string | null;
+  } | null>;
+  expireLease(input: {
+    companyId: string;
+    operationId: string;
+    cancelledAt: string;
+    claimedBy: string;
+  }): Promise<OperationDocument>;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -189,7 +201,26 @@ export function createOperationRepository(context: RepositoryContext): Concierge
       return { serviceCase, operation, proposal, verification, decision, approval, handoff };
     },
 
-    async claimDispatch(input: ClaimOperationDispatchInput): Promise<DispatchClaim> {
+    async readLease(callCompanyId, operationId) {
+      assertCompany(context, callCompanyId);
+      return tx.operation.findFirst({
+        where: { companyId, operationId },
+        select: { claimToken: true, claimExpiresAt: true, claimedBy: true },
+      });
+    },
+
+    async expireLease(input) {
+      assertCompany(context, input.companyId);
+      await tx.operation.updateMany({
+        where: { companyId, operationId: input.operationId },
+        data: { claimExpiresAt: new Date(input.cancelledAt), claimedBy: input.claimedBy },
+      });
+      const operation = await readOperation(tx, companyId, input.operationId);
+      if (operation === null) throw notFound('the operation does not exist in this company', { operationId: input.operationId });
+      return operation;
+    },
+
+    async claimDispatch(input): Promise<DispatchClaim> {
       assertCompany(context, input.companyId);
       if (!UUID_PATTERN.test(input.operationId)) {
         throw contractViolation('a dispatch claim needs the operation uuid', {
@@ -200,6 +231,7 @@ export function createOperationRepository(context: RepositoryContext): Concierge
       const claimedAt = new Date(input.claimedAt);
       const expiresAt = new Date(claimedAt.getTime() + context.claimLeaseMs);
       const token = randomUUID();
+      const expiredClaimToken = input.expiredClaimToken ?? null;
 
       const claimed = await tx.$queryRaw<{ operationId: string }[]>`
         WITH candidate AS (
@@ -213,6 +245,10 @@ export function createOperationRepository(context: RepositoryContext): Concierge
             AND o."status" NOT IN ('confirmed', 'rejected', 'failed', 'unknown')
             AND o."statusDetail" <> 'timeout_after_write'
             AND o."requiresReconciliation" = false
+            AND (
+              ${expiredClaimToken}::uuid IS NULL
+              OR (o."claimToken" = ${expiredClaimToken}::uuid AND o."claimExpiresAt" <= ${claimedAt}::timestamptz)
+            )
             AND c."ownerKind" = 'automation'
             AND c."automationPaused" = false
             AND NOT EXISTS (
@@ -231,6 +267,7 @@ export function createOperationRepository(context: RepositoryContext): Concierge
                 )
               )
             )
+          FOR UPDATE OF o
         )
         UPDATE "Operation" o
         SET "status" = 'in_flight',
@@ -253,7 +290,7 @@ export function createOperationRepository(context: RepositoryContext): Concierge
         return { kind: 'claimed', operation, claimToken: token, claimedAt: claimedAt.toISOString() };
       }
 
-      return diagnoseFailedClaim(input.operationId, claimedAt, input.expectedStatus);
+      return diagnoseFailedClaim(input.operationId, claimedAt, input.expectedStatus, expiredClaimToken);
     },
 
     async recordAttemptResult(input: RecordAttemptResultInput): Promise<OperationDocument> {
@@ -396,6 +433,7 @@ export function createOperationRepository(context: RepositoryContext): Concierge
     operationId: string,
     claimedAt: Date,
     expectedStatus: string,
+    expiredClaimToken: string | null,
   ): Promise<DispatchClaim> {
     const operation = await readOperationRow(tx, companyId, operationId);
     if (operation === null) {
@@ -425,6 +463,14 @@ export function createOperationRepository(context: RepositoryContext): Concierge
         kind: 'blocked',
         reason: 'requires_reconciliation',
         detail: 'the previous outcome is unknown; look the operation up before dispatching again',
+      };
+    }
+    if (expiredClaimToken !== null && operation.claimToken !== expiredClaimToken) {
+      return {
+        kind: 'already_claimed',
+        operationId,
+        claimedAt: operation.claimedAt?.toISOString() ?? claimedAt.toISOString(),
+        claimedBy: operation.claimedBy ?? 'unknown',
       };
     }
     const activeHandoff = await readActiveHandoff(tx, companyId, operation.caseId);
