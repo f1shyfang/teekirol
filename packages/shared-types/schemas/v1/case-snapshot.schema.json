@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/case-snapshot.schema.json",
+  "title": "Case snapshot",
+  "description": "A consistent view of one case with the records needed to decide whether an action may proceed: actors and their authorities, the scoped verification, the proposal and confirmation, the policy decision, the approval, the operations, and any handoff.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contractVersion", "snapshotAt", "actors", "case", "operations"],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "snapshotAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "actors": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": { "$ref": "actor.schema.json" }
+    },
+    "case": { "$ref": "case.schema.json" },
+    "verification": { "$ref": "verification.schema.json" },
+    "proposal": { "$ref": "action-proposal.schema.json" },
+    "decision": { "$ref": "policy-decision.schema.json" },
+    "approval": { "$ref": "approval.schema.json" },
+    "operations": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "$ref": "operation.schema.json" }
+    },
+    "handoff": { "$ref": "handoff.schema.json" },
+    "messages": {
+      "type": "array",
+      "maxItems": 200,
+      "items": { "oneOf": [{ "$ref": "inbound-message.schema.json" }, { "$ref": "outbound-message.schema.json" }] }
+    }
+  }
+}

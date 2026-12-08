@@ -1,0 +1,15 @@
+{
+  "contractVersion": "1.0",
+  "eventId": "66666666-0000-4000-8000-000000000001",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "occurredAt": "2026-03-04T02:20:00.000Z",
+  "kind": "operation_result_recorded",
+  "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+  "operationId": "ffffffff-0000-4000-8000-000000000001",
+  "details": {
+    "status": "confirmed",
+    "externalReference": "BK-88213",
+    "policyVersion": "3.2.0"
+  }
+}

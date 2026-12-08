@@ -1,0 +1,282 @@
+{
+  "contractVersion": "1.0",
+  "snapshotAt": "2026-03-04T02:21:00.000Z",
+  "actors": [
+    {
+      "contractVersion": "1.0",
+      "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "kind": "customer",
+      "displayName": "Sam Rivera",
+      "authenticatedAt": "2026-03-04T02:15:00.000Z",
+      "identityAssurance": "challenge_verified",
+      "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+      "authorities": [
+        {
+          "resourceType": "booking",
+          "resourceId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+          "permissions": [
+            "read",
+            "write"
+          ]
+        },
+        {
+          "resourceType": "payment",
+          "resourceId": "99999999-0000-4000-8000-000000000001",
+          "permissions": [
+            "read",
+            "write"
+          ]
+        }
+      ]
+    },
+    {
+      "contractVersion": "1.0",
+      "actorId": "aaaaaaaa-0000-4000-8000-000000000002",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "kind": "operator",
+      "displayName": "Priya Nair",
+      "authenticatedAt": "2026-03-04T02:15:00.000Z",
+      "identityAssurance": "operator_sso",
+      "authorities": [
+        {
+          "resourceType": "case",
+          "resourceId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+          "permissions": [
+            "read",
+            "write",
+            "approve"
+          ]
+        }
+      ]
+    }
+  ],
+  "case": {
+    "contractVersion": "1.0",
+    "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+    "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+    "status": "awaiting_operator",
+    "createdAt": "2026-03-04T02:15:00.000Z",
+    "updatedAt": "2026-03-04T02:19:00.000Z",
+    "workflow": "update_booking",
+    "request": {
+      "summary": "Customer asked to move booking BK-88213 to Friday 6 March at 10:00.",
+      "details": {
+        "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051"
+      }
+    },
+    "primaryChannel": "voice",
+    "owner": {
+      "kind": "operator",
+      "ownerId": "aaaaaaaa-0000-4000-8000-000000000002",
+      "claimedAt": "2026-03-04T02:21:00.000Z",
+      "claimVersion": 2,
+      "automationPaused": true
+    },
+    "participants": [
+      {
+        "participantId": "77777777-0000-4000-8000-000000000001",
+        "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "role": "customer",
+        "channelAddress": {
+          "channel": "voice",
+          "address": "+61412345678"
+        },
+        "verifiedAt": "2026-03-04T02:15:00.000Z",
+        "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+      },
+      {
+        "participantId": "77777777-0000-4000-8000-000000000002",
+        "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "role": "customer",
+        "channelAddress": {
+          "channel": "web_chat",
+          "address": "chat-session-8f21a0"
+        },
+        "verifiedAt": "2026-03-04T02:19:00.000Z",
+        "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+      }
+    ],
+    "linkedChannels": [
+      {
+        "channelAddress": {
+          "channel": "web_chat",
+          "address": "chat-session-8f21a0"
+        },
+        "linkedAt": "2026-03-04T02:19:00.000Z",
+        "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+      }
+    ],
+    "verification": {
+      "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+      "status": "succeeded",
+      "expiresAt": "2026-03-04T03:15:00.000Z"
+    },
+    "decisions": [
+      {
+        "decisionId": "dddddddd-0000-4000-8000-000000000001",
+        "outcome": "allow",
+        "policyVersion": "3.2.0"
+      }
+    ],
+    "pendingActions": [
+      {
+        "operationId": "ffffffff-0000-4000-8000-000000000001",
+        "action": "booking.update",
+        "status": "unknown",
+        "requiresReconciliation": true
+      }
+    ],
+    "lastConfirmedStep": {
+      "stepId": "booking-change-1",
+      "step": "dispatched",
+      "recordedAt": "2026-03-04T02:19:00.000Z",
+      "operationId": "ffffffff-0000-4000-8000-000000000001"
+    }
+  },
+  "verification": {
+    "contractVersion": "1.0",
+    "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+    "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+    "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+    "subjectActorId": "aaaaaaaa-0000-4000-8000-000000000001",
+    "workflow": "update_booking",
+    "scope": {
+      "resourceType": "booking",
+      "resourceId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+      "actions": [
+        "booking.update"
+      ]
+    },
+    "level": "challenge",
+    "status": "succeeded",
+    "attempts": {
+      "used": 1,
+      "limit": 3
+    },
+    "startedAt": "2026-03-04T02:15:00.000Z",
+    "expiresAt": "2026-03-04T03:15:00.000Z",
+    "completedAt": "2026-03-04T02:15:40.000Z",
+    "secretsRecorded": false
+  },
+  "proposal": {
+    "contractVersion": "1.0",
+    "proposalId": "cccccccc-0000-4000-8000-000000000001",
+    "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+    "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+    "workflow": "update_booking",
+    "action": "booking.update",
+    "proposedBy": {
+      "kind": "ai"
+    },
+    "proposedAt": "2026-03-04T02:16:00.000Z",
+    "parameters": {
+      "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+      "serviceId": "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d",
+      "fromSlot": {
+        "date": "2026-03-05",
+        "startTime": "09:00"
+      },
+      "toSlot": {
+        "date": "2026-03-06",
+        "startTime": "10:00"
+      },
+      "feeMinor": 1500,
+      "currency": "AUD"
+    },
+    "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+    "status": "confirmed",
+    "confirmation": {
+      "contractVersion": "1.0",
+      "confirmationId": "cccccccc-0000-4000-8000-000000000002",
+      "proposalId": "cccccccc-0000-4000-8000-000000000001",
+      "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+      "confirmedBy": {
+        "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "kind": "customer"
+      },
+      "confirmedAt": "2026-03-04T02:17:00.000Z",
+      "channel": "voice",
+      "materialEffects": [
+        "A change fee of AUD 15.00 applies.",
+        "The existing slot on Thursday 5 March at 09:00 is released."
+      ]
+    }
+  },
+  "decision": {
+    "contractVersion": "1.0",
+    "decisionId": "dddddddd-0000-4000-8000-000000000001",
+    "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+    "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+    "proposalId": "cccccccc-0000-4000-8000-000000000001",
+    "action": "booking.update",
+    "evaluatedAt": "2026-03-04T02:18:00.000Z",
+    "policy": {
+      "policyId": "booking-changes",
+      "version": "3.2.0",
+      "effectiveFrom": "2026-01-01T00:00:00.000Z"
+    },
+    "outcome": "allow",
+    "reason": {
+      "code": "policy_allowed",
+      "detail": "One move per booking with a 15.00 AUD fee is allowed up to 24 hours before the slot."
+    },
+    "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a"
+  },
+  "operations": [
+    {
+      "contractVersion": "1.0",
+      "operationId": "ffffffff-0000-4000-8000-000000000001",
+      "operationKey": "booking.change-6b6a5f4e-20260306-1",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+      "proposalId": "cccccccc-0000-4000-8000-000000000001",
+      "action": "booking.update",
+      "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+      "requestedAt": "2026-03-04T02:19:00.000Z",
+      "status": "unknown",
+      "statusDetail": "timeout_after_write",
+      "attempts": [
+        {
+          "attemptNumber": 1,
+          "operationKey": "booking.change-6b6a5f4e-20260306-1",
+          "startedAt": "2026-03-04T02:19:00.000Z",
+          "outcome": "unknown"
+        }
+      ],
+      "requiresReconciliation": true,
+      "connector": {
+        "connectorId": "booking-sandbox",
+        "idempotentWrite": true,
+        "lookupSupported": true
+      }
+    }
+  ],
+  "messages": [],
+  "handoff": {
+    "contractVersion": "1.0",
+    "handoffId": "11111111-0000-4000-8000-000000000001",
+    "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+    "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+    "createdAt": "2026-03-04T02:20:00.000Z",
+    "reason": "uncertain_operation",
+    "status": "in_progress",
+    "requestedBy": {
+      "kind": "automation"
+    },
+    "assignedTo": {
+      "operatorId": "aaaaaaaa-0000-4000-8000-000000000002"
+    },
+    "summary": {
+      "request": "Move booking BK-88213 to Friday 6 March at 10:00.",
+      "verificationStatus": "verified",
+      "policyDecisionId": "dddddddd-0000-4000-8000-000000000001",
+      "attemptedOperationIds": [
+        "ffffffff-0000-4000-8000-000000000001"
+      ],
+      "nextStep": "Look up BK-88213 in the booking system before changing it again."
+    },
+    "automationPaused": true,
+    "acceptedAt": "2026-03-04T02:21:00.000Z"
+  }
+}

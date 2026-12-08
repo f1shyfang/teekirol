@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/handoff.schema.json",
+  "title": "Handoff",
+  "description": "Transfer of a case to a human operator, with everything the operator needs to continue. While an operator owns the case no automated write may be dispatched.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "handoffId",
+    "companyId",
+    "caseId",
+    "createdAt",
+    "reason",
+    "status",
+    "requestedBy",
+    "summary",
+    "automationPaused"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "handoffId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "createdAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "reason": {
+      "type": "string",
+      "enum": [
+        "customer_request",
+        "approval_required",
+        "identity_unresolved",
+        "cannot_complete",
+        "uncertain_operation",
+        "policy_review"
+      ]
+    },
+    "status": { "type": "string", "enum": ["requested", "accepted", "in_progress", "completed", "cancelled"] },
+    "requestedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["customer", "automation", "operator"] },
+        "actorId": { "$ref": "common.schema.json#/$defs/uuid" }
+      }
+    },
+    "assignedTo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operatorId"],
+      "properties": {
+        "operatorId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "queueId": { "$ref": "common.schema.json#/$defs/shortText" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request", "verificationStatus", "attemptedOperationIds", "nextStep"],
+      "properties": {
+        "request": { "$ref": "common.schema.json#/$defs/bodyText" },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["verified", "pending", "failed", "expired", "not_started"]
+        },
+        "policyDecisionId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "attemptedOperationIds": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "$ref": "common.schema.json#/$defs/uuid" }
+        },
+        "nextStep": { "$ref": "common.schema.json#/$defs/explanation" }
+      }
+    },
+    "automationPaused": {
+      "type": "boolean",
+      "description": "True while the operator owns the case. Automated dispatch must not resume until ownership returns to automation."
+    },
+    "acceptedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "completedAt": { "$ref": "common.schema.json#/$defs/timestamp" }
+  }
+}

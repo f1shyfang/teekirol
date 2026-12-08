@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/connector-response.schema.json",
+  "title": "Connector response",
+  "description": "The result of a connector call. status distinguishes a definitive rejection from an unknown outcome: rejected means the backend refused and nothing changed, unknown means the request may have been applied and must be reconciled by lookup before any retry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contractVersion", "invocationId", "connectorId", "operation", "observedAt", "status"],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "invocationId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "connectorId": { "$ref": "common.schema.json#/$defs/shortText" },
+    "operation": { "type": "string", "enum": ["read", "execute", "lookup"] },
+    "observedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "status": { "type": "string", "enum": ["ok", "rejected", "failed", "unknown"] },
+    "data": { "$ref": "common.schema.json#/$defs/parameters" },
+    "externalReference": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "detail", "retryable"],
+      "properties": {
+        "code": { "$ref": "common.schema.json#/$defs/shortText" },
+        "detail": { "$ref": "common.schema.json#/$defs/explanation" },
+        "retryable": {
+          "type": "boolean",
+          "description": "False for a rejection and for an unknown outcome, which is resolved by lookup rather than a retry."
+        }
+      }
+    },
+    "lookup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["found", "operationKey", "status"],
+      "properties": {
+        "found": { "type": "boolean" },
+        "operationKey": { "$ref": "common.schema.json#/$defs/operationKey" },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "in_flight", "confirmed", "rejected", "failed", "unknown"]
+        },
+        "externalReference": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    }
+  }
+}

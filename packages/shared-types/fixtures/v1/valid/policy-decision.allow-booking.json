@@ -1,0 +1,20 @@
+{
+  "contractVersion": "1.0",
+  "decisionId": "dddddddd-0000-4000-8000-000000000001",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "proposalId": "cccccccc-0000-4000-8000-000000000001",
+  "action": "booking.update",
+  "evaluatedAt": "2026-03-04T02:18:00.000Z",
+  "policy": {
+    "policyId": "booking-changes",
+    "version": "3.2.0",
+    "effectiveFrom": "2026-01-01T00:00:00.000Z"
+  },
+  "outcome": "allow",
+  "reason": {
+    "code": "policy_allowed",
+    "detail": "One move per booking with a 15.00 AUD fee is allowed up to 24 hours before the slot."
+  },
+  "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a"
+}

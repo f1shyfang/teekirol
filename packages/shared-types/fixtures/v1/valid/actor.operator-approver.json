@@ -1,0 +1,20 @@
+{
+  "contractVersion": "1.0",
+  "actorId": "aaaaaaaa-0000-4000-8000-000000000003",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "kind": "operator",
+  "displayName": "Daniel Okafor",
+  "authenticatedAt": "2026-03-04T02:15:00.000Z",
+  "identityAssurance": "operator_sso",
+  "authorities": [
+    {
+      "resourceType": "case",
+      "resourceId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+      "permissions": [
+        "read",
+        "write",
+        "approve"
+      ]
+    }
+  ]
+}

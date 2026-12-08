@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/connector-request.schema.json",
+  "title": "Connector request",
+  "description": "A read, execute or lookup call into one company integration. Execute and lookup calls carry the operation key so a retry can be deduplicated and a timed-out write can be resolved by status rather than repeated.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "invocationId",
+    "connectorId",
+    "operation",
+    "companyId",
+    "caseId",
+    "requestedAt",
+    "correlationId",
+    "payload"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "invocationId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "connectorId": { "$ref": "common.schema.json#/$defs/shortText" },
+    "operation": { "type": "string", "enum": ["read", "execute", "lookup"] },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "action": { "$ref": "common.schema.json#/$defs/actionKind" },
+    "operationId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "operationKey": { "$ref": "common.schema.json#/$defs/operationKey" },
+    "parametersDigest": { "$ref": "common.schema.json#/$defs/digest" },
+    "requestedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "correlationId": { "$ref": "common.schema.json#/$defs/shortText" },
+    "payload": { "$ref": "common.schema.json#/$defs/parameters" }
+  }
+}

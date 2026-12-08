@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/inbound-message-batch.schema.json",
+  "title": "Inbound message batch",
+  "description": "A group of inbound messages as delivered by one or more channel adapters, used to check duplicate delivery before any case event is written.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contractVersion", "receivedAt", "messages"],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "receivedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "messages": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "items": { "$ref": "inbound-message.schema.json" }
+    }
+  }
+}
