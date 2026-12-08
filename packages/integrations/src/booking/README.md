@@ -35,7 +35,7 @@ evidence is quoted for a release gate.
 | `fake-provider.ts` | `InMemoryBookingProvider` / `createBookingFixtureProvider`, fault injection, snapshot/restore, `BookingFixtureStore`, `createMemoryFixtureStore`. |
 | `pilot-fixture.ts` | `PILOT_BOOKING`, `pilotChangeParameters()`, `pilotParametersDigest()`, `createPilotBookingProvider()`. |
 | `http-provider.ts` | `BOOKING_HTTP_ADAPTER_CONTRACT`, `HttpBookingProvider`, `createHttpBookingProvider`. |
-| `test/` | `node:test` suite; `tsconfig.test.json` compiles it into `dist-test/`. |
+| `test/` | `node:test` suite; the package `tsconfig.test.json` compiles it into `dist-test/`. |
 
 ## Connector methods
 
@@ -222,17 +222,14 @@ idempotency header.
 
 ## Wiring for J
 
-1. `packages/integrations/package.json`: add `"@teekirol/shared-types": "workspace:*"` and
-   `"zod": "^3.24.0"` (this directory imports both), plus a test script, e.g.
-   `"test": "tsc -p src/booking/tsconfig.test.json && node --test src/booking/dist-test/test"`.
-   The booking test tsconfig emits into `src/booking/dist-test`, which is git-ignored here.
-2. `packages/integrations/src/index.ts`: `export * from './booking/index.js';` (that file is
-   shared wiring, so it is left untouched).
-3. The package tsconfig currently compiles the whole of `src`, tests included. Either add
-   `"exclude": ["src/**/test"]` and rely on the test script, or leave it: the tests typecheck
-   cleanly against the package build because their Node ambient declarations live in
-   `src/booking/test/support/node-ambient.d.ts`. They will conflict if `@types/node` is added
-   later — that reconciliation belongs to the manifest owner.
+1. `packages/integrations/package.json`: `"@teekirol/shared-types": "workspace:*"`,
+   `"zod": "^3.24.0"` and `"@types/node"` are declared, and the test script compiles the whole
+   of `src` into `dist-test` and runs every adapter suite, booking included.
+2. `packages/integrations/src/index.ts` re-exports `./booking/index.js` beside `./identity` and
+   `./channels/web-chat`. The refund, card-replacement and channel families are package
+   subpaths instead, because their barrels export colliding names.
+3. The package build excludes `src/**/*.test.ts`, so `dist` stays free of tests; the tests
+   compile separately and rely on `@types/node` rather than hand-written ambient declarations.
 4. Composition root: build one provider explicitly —
    `createPilotBookingProvider()` for local work, `createHttpBookingProvider()` when a
    sandbox URL and a header source exist — and one `createBookingConnector(provider)`.

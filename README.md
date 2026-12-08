@@ -53,9 +53,11 @@ The initial schema stores workflow definitions, executions, and execution trace 
 - `docker compose ps` shows the local containers and their health.
 
 Package tests are per package and need no database: `@teekirol/shared-types` checks the
-contracts and fixtures, `@teekirol/integrations` runs the booking connector suite against
-the fixture provider, and `@teekirol/api` checks the local booking fixture ledger. Nothing
-in the default workflow contacts a booking, messaging, or payment backend.
+contracts and fixtures, `@teekirol/integrations` runs every adapter suite against fixture
+providers, fakes and fixture signing keys, `@teekirol/api` checks the local booking fixture
+ledger and the channel callback controllers, and `@teekirol/web` checks the chat route's
+loader and action. Nothing in the default workflow contacts a booking, messaging, or payment
+backend.
 
 The API's concierge booking composition writes its fixture ledger to a local JSON file,
 `.concierge/booking-fixture.json` by default, relative to the working directory. Set
@@ -69,6 +71,25 @@ python3 -m venv apps/ai-service/.venv
 apps/ai-service/.venv/bin/pip install -r apps/ai-service/requirements.txt
 apps/ai-service/.venv/bin/uvicorn app.main:app --app-dir apps/ai-service --reload
 ```
+
+## Adapters
+
+`@teekirol/integrations` exposes each adapter family through a package subpath. The
+`pnpm test` suite exercises fixture providers, in-memory stores, and fixture signing keys.
+
+| Subpath | Locally verified | Still needs a provider |
+| --- | --- | --- |
+| `.`, `./booking`, `./identity`, `./channels/web-chat` | booking connector, verification provider, web chat session, deduplication, transcript and view | booking and identity verification sandboxes |
+| `./refund` | refund connector, wire contract, sandbox provider, timeout and replay behaviour | a refund provider account and credentials |
+| `./card-replacement` | connector, parameter and quote rules, fixture provider | a card provider account and credentials |
+| `./channels/email` | callback authentication, threading, duplicate delivery, outbound consent | a provider callback secret, sender domain and delivery webhook |
+| `./channels/sms` | signature and replay guard, normalisation, consent, replies, workflow | an SMS sender and a provider callback secret |
+| `./channels/voice` | callback authorisation, Australian callbacks, consent, disconnect recovery | a provisioned Australian number and telephony credentials |
+| `./channels/whatsapp` | webhook signature, inbound and outbound messages, continuity | a business account, app secret and display number |
+
+`CONCIERGE_MODE=fixture` enables the booking web chat, PostgreSQL case store, and local operator
+queue. Refund and card replacement still need runtime wiring. Email, SMS, voice, and WhatsApp
+include signed callback controllers that require provider configuration and registration.
 
 ## Design and brand kit
 
@@ -85,4 +106,4 @@ Read [DESIGN.md](DESIGN.md) before implementing web UI. Open the [visual kit](do
 - `packages/integrations`: external adapters and webhook verification
 - `packages/ui`: shared React components
 
-The service endpoints and package exports are starting points. Workflow execution, integrations, queues, authentication, and AI features have not yet been implemented.
+See the [pilot rehearsal](tests/acceptance/pilot/README.md) and [launch acceptance results](tests/acceptance/RESULTS.md) for verification and remaining dependencies.

@@ -7,7 +7,8 @@
     "dev": "remix vite:dev",
     "build": "remix vite:build",
     "start": "remix-serve build/server/index.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p test/tsconfig.json && node --test \"$PWD\"/node_modules/.verify-web/test/web-chat/route.test.js"
   },
   "dependencies": {
     "@remix-run/node": "^2.16.0",

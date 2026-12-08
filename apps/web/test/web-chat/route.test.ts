@@ -4,14 +4,17 @@ import { test } from 'node:test';
 import type { LoaderFunctionArgs, ActionFunctionArgs } from '@remix-run/node';
 import {
   WebChatApiError,
+  customerChatViewSchema,
   webChatEndpoints,
   type ChatSessionResponse,
   type ConfirmationResponse,
+  type CustomerChatView,
   type SendMessageResponse,
   type VerificationResponse,
   type WebChatApi,
 } from '@teekirol/integrations';
 
+import { resolveChatPage } from '../../app/lib/web-chat/page.js';
 import { chatAction, chatLoader, type ChatRouteData } from '../../app/lib/web-chat/route.server.js';
 
 const SESSION_ID = 'chatSession8f21a0bbccddeeff0011';
@@ -337,4 +340,142 @@ test('an API outage is reported with a retry action, not a broken page', async (
 test('the route paths the tests use are the ones the client calls', () => {
   assert.equal(webChatEndpoints.conversation, '/channels/web-chat/conversation');
   assert.equal(webChatEndpoints.messages, '/channels/web-chat/messages');
+});
+
+// ---------------------------------------------------------------------- page composition
+
+/**
+ * The rendered page on a refused confirmation.
+ *
+ * The API records a refused confirmation as a reply on the transcript
+ * (`recordRefusalReply`), so the transcript already carries "nothing was charged" and the
+ * fresh alternatives. The submission returns the same sentence as its notice, and the
+ * page must not say it twice.
+ */
+const REFUSAL =
+  'That time is no longer available, and nothing was charged. The times I can still move you to are 2026-03-06 at 14:00 (AUD 15.00), 2026-03-07 at 09:00 (AUD 15.00). Tell me which one you want and I will check it again before changing anything.';
+
+function message(role: 'customer' | 'concierge', text: string, messageId: string) {
+  return {
+    messageId,
+    role,
+    channel: 'web_chat' as const,
+    text,
+    at: '2026-03-04T02:16:00.000Z',
+    resolution: null,
+  };
+}
+
+/** A live view with one fresh option and no confirmed change, built through the schema. */
+function refreshView(): CustomerChatView {
+  return customerChatViewSchema.parse({
+    contractVersion: '1.0',
+    caseId: CASE_ID,
+    companyId: '4f3d2c1b-0a99-4b88-8776-655443322110',
+    status: 'awaiting_customer',
+    workflow: 'update_booking',
+    requestSummary: 'Move the booking to a different time.',
+    primaryChannel: 'web_chat',
+    updatedAt: '2026-03-04T02:20:00.000Z',
+    verification: null,
+    verificationRequired: false,
+    verificationScope: null,
+    action: {
+      state: 'failed',
+      proposalId: null,
+      parametersDigest: null,
+      note: 'That time was taken before the change was made.',
+      details: [],
+      fee: null,
+      effects: [],
+      options: [
+        {
+          optionId: 'cccccccc-0000-4000-8000-000000000009',
+          label: '2026-03-07 at 09:00',
+          fee: { amountMinor: 1500, currency: 'AUD', text: 'AUD 15.00' },
+          slot: { date: '2026-03-07', startTime: '09:00' },
+        },
+      ],
+      operation: null,
+      canConfirm: false,
+      blockedReason: { code: 'slot_unavailable', detail: 'The requested slot was taken.' },
+    },
+    resume: {
+      fromStep: 'options_presented',
+      recordedAt: '2026-03-04T02:20:00.000Z',
+      summary: 'The refused change left the booking untouched.',
+      resumable: true,
+    },
+  });
+}
+
+function page(overrides: Partial<ChatRouteData> = {}): ChatRouteData {
+  return {
+    sessionId: SESSION_ID,
+    view: null,
+    lockedCase: null,
+    transcript: [],
+    clientMessageId: 'wc-2026-03-04-0002',
+    text: '',
+    notice: null,
+    errors: {},
+    loadError: null,
+    ...overrides,
+  };
+}
+
+test('a refusal already on the transcript is not repeated, and the fresh option stays', () => {
+  const transcript = [
+    message('customer', 'Friday 6 March at 10:00 suits me, please change it.', '22222222-0000-4000-8000-000000000001'),
+    message('concierge', REFUSAL, '22222222-0000-4000-8000-000000000002'),
+  ];
+  const loaded = page({ view: refreshView(), transcript });
+  const resolved = resolveChatPage(
+    loaded,
+    page({ view: null, transcript, notice: { tone: 'error', message: REFUSAL }, errors: {} }),
+  );
+
+  assert.equal(resolved.notice, null, 'the alert would repeat what the reply already says');
+  const rendered = JSON.stringify(resolved);
+  assert.equal(rendered.split('nothing was charged').length - 1, 1, 'the charge is named once');
+  assert.equal(rendered.split(REFUSAL).length - 1, 1, 'the refusal sentence appears once');
+  assert.equal(resolved.transcript.length, 2);
+  assert.equal(resolved.view?.action.state, 'failed', 'the refusal does not hide the request');
+  assert.equal(resolved.view?.action.options[0]?.label, '2026-03-07 at 09:00');
+  assert.equal(resolved.view?.action.operation, null, 'a refused change has no operation');
+});
+
+test('a submission error and the customer text land on the page form', () => {
+  const submitted = page({
+    text: '   ',
+    clientMessageId: 'wc-2026-03-04-0003',
+    errors: { text: 'Enter a message' },
+  });
+  const resolved = resolveChatPage(page(), submitted);
+
+  assert.equal(resolved.errors.text, 'Enter a message');
+  assert.equal(resolved.text, '   ', 'the typed text survives a recoverable error');
+  assert.equal(resolved.clientMessageId, 'wc-2026-03-04-0003', 'a retry repeats the same id');
+});
+
+test('a notice the conversation does not carry is shown', () => {
+  const submitted = page({
+    notice: { tone: 'warning', message: 'The details changed since you looked.' },
+  });
+  const resolved = resolveChatPage(page({ transcript: [] }), submitted);
+
+  assert.equal(resolved.notice?.tone, 'warning');
+  assert.equal(resolved.notice?.message, 'The details changed since you looked.');
+});
+
+test('a submission answered for another conversation is not attached to this page', () => {
+  const loaded = page({ transcript: [message('customer', 'hello', '22222222-0000-4000-8000-000000000001')] });
+  const stale = page({
+    sessionId: 'chatSession0000000000000000000',
+    errors: { acknowledge: 'Confirm that you accept the effects to continue.' },
+    notice: { tone: 'error', message: 'That request is not available in this conversation.' },
+  });
+
+  assert.deepEqual(resolveChatPage(loaded, stale), loaded);
+  assert.deepEqual(resolveChatPage(loaded, null), loaded);
 });

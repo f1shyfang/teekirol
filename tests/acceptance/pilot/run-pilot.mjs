@@ -14,10 +14,11 @@
  * | 1 | `GET /health` on a plain API start with no concierge configuration |
  * | 2 | a configured pilot refuses to start without its credentials, and refuses an unsupported mode |
  * | 3 | the AI service keeps `/health` open and refuses `/v1/*` without the service token |
- * | 4 | a confirmed booking change, with the reference the backend wrote |
+ * | 4 | a confirmation refused for its missing acknowledgement, as a field error, then a
+ *       confirmed booking change with the reference the backend wrote |
  * | 5 | the API killed after confirmation, restarted, the case resumed, still exactly one write |
  * | 6 | a repeated confirmation after the restart adds no second fee and no second operation |
- * | 7 | a lost slot is refused with fresh alternatives and nothing charged |
+ * | 7 | a lost slot is refused once, with fresh alternatives and nothing charged |
  * | 8 | an operator sees, claims and holds the case; the concierge stops writing while it does |
  *
  * It does not verify a launch gate. Gates need provider-backed evidence: five live channels, a
@@ -79,6 +80,11 @@ function assertIncludes(name, haystack, needle) {
 
 function assertNotIncludes(name, haystack, needle) {
   check(name, typeof haystack === 'string' && !haystack.includes(needle), `expected not to find ${JSON.stringify(needle)}`);
+}
+
+/** How often a sentence survives into the page the customer reads. */
+function countOf(haystack, needle) {
+  return typeof haystack === 'string' ? haystack.split(needle).length - 1 : 0;
 }
 
 function note(line) {
@@ -344,7 +350,7 @@ async function aiGates() {
 
   const authorised = await fetch(`${AI_URL}/v1/turns`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${AI_TOKEN}` },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${serviceToken}` },
     body: '{}',
   });
   check(
@@ -355,7 +361,7 @@ async function aiGates() {
 }
 
 async function confirmedChangeScenario(fixtureDir) {
-  note('gate 5: a confirmed booking change through the customer web chat');
+  note('gate 5: the acknowledgement is required, then a confirmed booking change');
   let session = (await openChat(null)).session;
   check('the chat page issues a session cookie', typeof session === 'string' && session.length > 10);
 
@@ -389,6 +395,23 @@ async function confirmedChangeScenario(fixtureDir) {
   const parametersDigest = field(page.body, 'parametersDigest');
   check('the confirmation form is bound to a proposal and its digest', proposalId !== null && parametersDigest !== null);
 
+  const operationKey = `teekirol.booking.update.${proposalId}`;
+
+  // The acknowledgement is a page-level field error: the action refuses the submission and
+  // the page it returns has to say which field needs it. Nothing reaches the backend.
+  const unacknowledged = await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest });
+  assertEqual('a confirmation without the acknowledgement is refused', unacknowledged.status, 400);
+  assertIncludes(
+    'the page shows the field error the action returned',
+    textOf(unacknowledged.body),
+    'Confirm that you accept the effects to continue.',
+  );
+  assertEqual(
+    'the refused confirmation wrote nothing',
+    chargesFor(readLedger(fixtureDir), operationKey).length,
+    0,
+  );
+
   const confirmed = await submit(session, {
     intent: 'confirm',
     caseId,
@@ -398,7 +421,6 @@ async function confirmedChangeScenario(fixtureDir) {
   });
   assertEqual('the confirmation is accepted', confirmed.status, 302);
 
-  const operationKey = `teekirol.booking.update.${proposalId}`;
   const ledger = readLedger(fixtureDir);
   assertEqual('the booking backend applied the change once', chargesFor(ledger, operationKey).length, 1);
   const record = operationRecord(ledger, operationKey);
@@ -494,6 +516,13 @@ async function lostSlotScenario(fixtureDir, restartApi) {
   assertEqual('the lost slot is refused', rejected.status, 409);
   assertIncludes('the refusal says nothing was charged', rejectedText, 'nothing was charged');
   assertIncludes('the refusal offers the remaining time', rejectedText, '2026-03-07 at 09:00');
+  // The refusal is recorded on the transcript as well as returned to the form. The page must
+  // read as one reply, not as the same sentence twice.
+  assertEqual(
+    'the refusal is written once on the returned page',
+    countOf(rejectedText, 'nothing was charged'),
+    1,
+  );
 
   const operationKey = `teekirol.booking.update.${proposalId}`;
   let ledger = readLedger(fixtureDir);

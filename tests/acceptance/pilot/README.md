@@ -32,6 +32,6 @@ The runner creates a fixture verification code and local service and operator to
 
 ## Evidence
 
-The checks cover health and pilot startup configuration, internal AI authentication, booking confirmation and fee, API restart and case resume, repeat confirmation, lost availability with a fresh option, and operator takeover and release. The runner compares the operation and reference in PostgreSQL with the change and charge in the separate booking ledger.
+The checks cover health and pilot startup configuration, internal AI authentication, a confirmation refused for the missing acknowledgement and the field error the page then shows, booking confirmation and fee, API restart and case resume, repeat confirmation, lost availability with a fresh option that is reported once, and operator takeover and release. The runner compares the operation and reference in PostgreSQL with the change and charge in the separate booking ledger.
 
 The launch criteria require additional evidence from the live channels and provider sandboxes, including an inbound call to a provisioned Australian local number. See the [acceptance results](../RESULTS.md).

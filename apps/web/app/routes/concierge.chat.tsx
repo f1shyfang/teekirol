@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 
 import type { ActionFunctionArgs, LinksFunction, LoaderFunctionArgs, MetaFunction } from '@remix-run/node';
-import { Form, Link, useLoaderData, useNavigation } from '@remix-run/react';
+import { Form, Link, useActionData, useLoaderData, useNavigation } from '@remix-run/react';
 
 import {
   ACTION_LABELS,
@@ -14,6 +14,7 @@ import {
   operationDetailLabel,
   type Tone,
 } from '../lib/web-chat/format';
+import { resolveChatPage } from '../lib/web-chat/page';
 import type { ChatFieldErrors, ChatNotice, ChatRouteData } from '../lib/web-chat/route.server';
 import { chatAction, chatLoader } from '../lib/web-chat/route.server';
 
@@ -37,11 +38,15 @@ export const action = (args: ActionFunctionArgs) => chatAction(args);
  *
  * The screen has two jobs: keep the conversation readable, and show one request at a time
  * with the exact details, the fee, the current verification scope and the state of the
- * booking-system operation. It renders only what the loader received; the loader and action
- * in `app/lib/web-chat/route.server.ts` own the session and the API calls.
+ * booking-system operation. The conversation comes from the loader; the outcome of the
+ * customer's last submission — a field error, the text they typed, a refusal — comes from
+ * the action, and `resolveChatPage` merges the two. The loader and action in
+ * `app/lib/web-chat/route.server.ts` own the session and the API calls.
  */
 export default function ConciergeChat() {
-  const data = useLoaderData() as ChatRouteData;
+  const loaded = useLoaderData() as ChatRouteData;
+  const submitted = useActionData() as ChatRouteData | undefined;
+  const data = resolveChatPage(loaded, submitted ?? null);
   const navigation = useNavigation();
   const busy = navigation.state === 'submitting';
   const { view, lockedCase } = data;

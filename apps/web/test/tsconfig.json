@@ -8,9 +8,14 @@
     "esModuleInterop": true,
     "resolveJsonModule": true,
     "declaration": false,
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "rootDir": "..",
     "outDir": "../node_modules/.verify-web"
   },
-  "include": [".", "../app/lib/web-chat"]
+  "include": [
+    ".",
+    "../app/lib/web-chat"
+  ]
 }
