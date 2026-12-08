@@ -1,5 +1,5 @@
 import type { ConciergeStore, ConciergeTransactionScope, PrismaClient } from '@teekirol/db';
-import { toOperation, toPolicyDecision, toVerification } from '@teekirol/db';
+import { isConciergePersistenceError, toOperation, toPolicyDecision, toVerification } from '@teekirol/db';
 import type {
   ActionProposal,
   Approval,
@@ -47,8 +47,8 @@ import type { VerificationMetadataStore } from './verification.js';
  *
  * Two deliberate gaps are recorded in `docs/concierge-pilot.md`: PostgreSQL has no columns
  * for the verification's channel binding (kept in a local side file), and there is no
- * repository method to set a case's verification summary (this adapter keeps it in step
- * after a verification is recorded or settled).
+ * repository method to set a case's verification summary when a challenge is issued
+ * (this adapter publishes it on insert and the store updates it when an attempt settles).
  */
 export interface ConciergeRepositories {
   readonly store: ConciergeStore;
@@ -230,31 +230,27 @@ export function createConciergeRepositories(
     },
 
     async recordAttempt(input) {
-      const current = await verifications.find(input.companyId, input.verificationId);
-      if (current === null) return { kind: 'not_found' };
-      if (current.verification.attempts.used !== input.expectedAttemptsUsed) {
-        return { kind: 'attempt_conflict', record: current };
+      try {
+        const stored = await open(input.companyId, (scope) =>
+          scope.verifications.settle({
+            companyId: input.companyId,
+            verificationId: input.verificationId,
+            expectedStatus: 'pending',
+            expectedAttemptsUsed: input.expectedAttemptsUsed,
+            status: input.nextStatus,
+            attemptsUsed: input.expectedAttemptsUsed + 1,
+            completedAt: input.completedAt,
+            failureReason: input.failureReason,
+          }),
+        );
+        return { kind: 'recorded', record: await withMetadata(stored) };
+      } catch (error) {
+        if (!isConciergePersistenceError(error)) throw error;
+        if (error.code === 'not_found') return { kind: 'not_found' };
+        if (error.code !== 'conflict') throw error;
+        const current = await verifications.find(input.companyId, input.verificationId);
+        return current === null ? { kind: 'not_found' } : { kind: 'attempt_conflict', record: current };
       }
-
-      const result = await prisma.verificationRecord.updateMany({
-        where: {
-          companyId: input.companyId,
-          verificationId: input.verificationId,
-          attemptsUsed: input.expectedAttemptsUsed,
-          status: current.verification.status,
-        },
-        data: {
-          status: input.nextStatus,
-          attemptsUsed: input.expectedAttemptsUsed + 1,
-          completedAt: input.completedAt === undefined ? null : new Date(input.completedAt),
-          failureReason: input.failureReason ?? null,
-        },
-      });
-      const refreshed = await verifications.find(input.companyId, input.verificationId);
-      if (refreshed === null) return { kind: 'not_found' };
-      if (result.count === 0) return { kind: 'attempt_conflict', record: refreshed };
-      await syncCaseSummary(refreshed.verification);
-      return { kind: 'recorded', record: refreshed };
     },
 
     async transition(input) {

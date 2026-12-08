@@ -219,6 +219,13 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
         failureReason: undefined,
       };
       conversation.hasVerified = true;
+      if (conversation.lastStep.step === 'request_opened') {
+        conversation.lastStep = {
+          stepId: `identity-verified:${verification.verificationId}`,
+          step: 'identity_verified',
+          recordedAt: input.now,
+        };
+      }
       conversation.updatedAt = input.now;
       return this.verificationResult(conversation, 'verified', 'Verified for this booking.');
     }
@@ -380,11 +387,10 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
       decision: null,
       operations: [],
       messages: [],
-      lastStep: { stepId: 'booking-change-1', step: 'identity_verified', recordedAt: now },
+      lastStep: { stepId: 'case-opened', step: 'request_opened', recordedAt: now },
       greeted: false,
       hasVerified: false,
     };
-    conversation.lastStep = { stepId: 'booking-change-1', step: 'options_presented', recordedAt: now };
     this.conversations.set(address, conversation);
     return conversation;
   }
@@ -426,7 +432,6 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
       parametersDigest: conversation.proposal.parametersDigest,
     };
     conversation.status = 'awaiting_customer';
-    conversation.lastStep = { stepId: 'booking-change-1', step: 'options_presented', recordedAt: now };
   }
 
   private verificationValid(conversation: DevConversation, now: string): boolean {

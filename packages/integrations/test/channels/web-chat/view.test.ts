@@ -10,10 +10,35 @@ import {
   toChatTranscript,
 } from '../../../src/channels/web-chat/view.js';
 import refundAwaitingApproval from '@teekirol/shared-types/fixtures/v1/valid/case-snapshot.refund-awaiting-approval.json';
+import requestOpened from '@teekirol/shared-types/fixtures/v1/valid/case.request-opened.json';
 import { fixtures } from './fixtures.js';
 
 const CONFIRMED_AT = '2026-03-04T02:25:00.000Z';
 const confirmed = fixtures.caseSnapshot;
+
+test('a newly opened request has a resume point without a verification claim', () => {
+  const snapshot = caseSnapshotSchema.parse({
+    contractVersion: '1.0',
+    snapshotAt: CONFIRMED_AT,
+    case: requestOpened,
+    actors: confirmed.actors,
+    operations: [],
+    verification: {
+      ...confirmed.verification,
+      status: 'pending',
+      attempts: { used: 0, limit: 3 },
+      completedAt: undefined,
+    },
+  });
+  const view = deriveCustomerChatView(snapshot, { now: CONFIRMED_AT });
+  assert.equal(view.verification?.verified, false);
+  assert.deepEqual(view.resume, {
+    fromStep: 'request_opened',
+    recordedAt: requestOpened.createdAt,
+    summary: 'We received your request.',
+    resumable: false,
+  });
+});
 
 function withOperation(snapshot: CaseSnapshot, operation: Partial<Operation> | null): CaseSnapshot {
   const base = snapshot.operations[0];

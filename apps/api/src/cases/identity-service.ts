@@ -248,13 +248,6 @@ const RESUME_RECOVERY: Readonly<Record<ResumeDenialReason, string>> = {
   channel_not_bound: 'I need to verify you on this conversation before I open the request.',
 };
 
-const LATER_CONFIRMED_STEPS = new Set<CaseResumeState['lastConfirmedStep']['step']>([
-  'parameters_confirmed',
-  'dispatched',
-  'outcome_confirmed',
-  'handoff',
-]);
-
 function sameAddress(left: ChannelAddress, right: ChannelAddress): boolean {
   return left.channel === right.channel && left.address === right.address;
 }
@@ -615,16 +608,6 @@ export class CaseIdentityService {
       channelAddress: command.presentedAddress,
       at,
     });
-
-    if (!LATER_CONFIRMED_STEPS.has(serviceCase.lastConfirmedStep.step)) {
-      await this.deps.cases.recordConfirmedStep({
-        companyId: command.companyId,
-        caseId: serviceCase.caseId,
-        stepId: `identity-verified:${verified.verificationId}`,
-        step: 'identity_verified',
-        recordedAt: at,
-      });
-    }
 
     await this.deps.audit.append(
       auditEventSchema.parse({

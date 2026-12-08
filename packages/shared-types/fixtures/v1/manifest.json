@@ -253,6 +253,15 @@
       "note": "A booking change case with a verified cross-channel participant."
     },
     {
+      "id": "valid/case.request-opened",
+      "schema": "case",
+      "path": "valid/case.request-opened.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A newly opened booking request awaiting identity verification."
+    },
+    {
       "id": "valid/confirmation.booking-change",
       "schema": "confirmation",
       "path": "valid/confirmation.booking-change.json",

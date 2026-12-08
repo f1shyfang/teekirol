@@ -784,6 +784,26 @@ add(
 )
 add("valid/case.booking-change-open.json", "case", booking_case(), "A booking change case with a verified cross-channel participant.")
 add(
+    "valid/case.request-opened.json",
+    "case",
+    booking_case(
+        status="open",
+        updatedAt=T0,
+        primaryChannel="web_chat",
+        participants=[{
+            "participantId": chat_participant["participantId"],
+            "role": "customer",
+            "channelAddress": chat_participant["channelAddress"],
+        }],
+        linkedChannels=[],
+        verification={"verificationId": VERIFICATION, "status": "pending", "expiresAt": EXPIRY},
+        decisions=[],
+        pendingActions=[],
+        lastConfirmedStep={"stepId": "case-opened", "step": "request_opened", "recordedAt": T0},
+    ),
+    "A newly opened booking request awaiting identity verification.",
+)
+add(
     "valid/case-snapshot.booking-confirmed.json",
     "case-snapshot",
     booking_snapshot(),

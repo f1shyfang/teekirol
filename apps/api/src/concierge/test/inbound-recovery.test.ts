@@ -2,7 +2,7 @@ import 'reflect-metadata';
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { NestFactory } from '@nestjs/core';
 import { CHAT_SESSION_HEADER, pilotChangeParameters } from '@teekirol/integrations';
 import { createActionProposal } from '@teekirol/shared-types';
-import type { ChatSessionResponse, SendMessageResponse, VerificationResponse } from '@teekirol/integrations';
+import type { ChatSession, ChatSessionResponse, ConfirmationResponse, SendMessageResponse, VerificationResponse } from '@teekirol/integrations';
 
 import { createConciergeComposition } from '../composition.js';
 import { loadConciergeConfig } from '../config.js';
@@ -22,6 +22,101 @@ const originalText = 'Please move my booking to Friday at 10:00.';
 const verificationCode = '482013';
 const initialTime = '2026-03-01T00:00:00.000Z';
 const laterTime = '2026-03-01T00:00:01.000Z';
+
+test('browser chat keeps legacy history isolated and refuses ambiguous sessions after restart', { skip: !databaseUrl }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'concierge-chat-isolation-'));
+  const companyId = randomUUID();
+  let now = initialTime;
+  const options = testOptions(companyId, directory, () => now, 'http://127.0.0.1:1');
+  const filePath = options.config.files.chatSessions;
+  const owner: ChatSession = {
+    companyId,
+    sessionId: '01a9bcde-fa32-4e97-881a-77f36bb8ceb9',
+    address: 'chat-session-01a9bcdefa32',
+    createdAt: initialTime,
+    authenticatedAt: initialTime,
+  };
+  writeFileSync(filePath, JSON.stringify({ version: 1, sessions: [owner] }));
+  let running = await startPilot(options);
+  t.after(async () => {
+    await running.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const load = (sessionId: string) => fetch(`${running.url}/channels/web-chat/conversation`, {
+    headers: { [CHAT_SESSION_HEADER]: sessionId },
+  });
+
+  const delivery = await readSendResponse(await send(running.url, owner.sessionId, randomUUID(), originalText));
+  const locked = (await (await load(owner.sessionId)).json()) as ChatSessionResponse;
+  const caseId = locked.lockedCase?.caseId;
+  assert.ok(caseId);
+  const scope = { caseId, action: 'booking.update' as const };
+  const verify = { ...scope, code: verificationCode };
+  const renew = { ...scope, requestNewCode: true as const };
+  now = laterTime;
+  const passed = await post(running.url, 'verification', verify, owner.sessionId);
+  assert.equal(((await passed.json()) as VerificationResponse).outcome, 'verified');
+  const outsiderId = await startSession(running.url);
+
+  await running.close();
+  running = await startPilot(options);
+  const resumed = (await (await load(owner.sessionId)).json()) as ChatSessionResponse;
+  assert.ok(resumed.view);
+  assert.equal(resumed.session.address, owner.address);
+  const original = resumed.transcript.find((message) => message.messageId === delivery.messageId);
+  assert.equal(original?.role, 'customer');
+  assert.equal(original?.text, originalText);
+  const outsider = (await (await load(outsiderId)).json()) as ChatSessionResponse;
+  assert.equal(outsider.view, null);
+  assert.equal(outsider.lockedCase, null);
+  assert.deepEqual(outsider.transcript, []);
+
+  const proposal = createActionProposal({
+    proposalId: randomUUID(), companyId, caseId, workflow: 'update_booking', action: 'booking.update',
+    proposedBy: { kind: 'ai' }, proposedAt: now, parameters: { ...pilotChangeParameters() },
+    status: 'awaiting_confirmation',
+  });
+  await running.composition.repositories.cases.recordProposal(proposal);
+  const confirm = { caseId, proposalId: proposal.proposalId, parametersDigest: proposal.parametersDigest };
+  const outsiderConfirmation = await post(running.url, 'confirmation', { ...confirm, acknowledgedEffects: true }, outsiderId);
+  assert.equal(((await outsiderConfirmation.json()) as ConfirmationResponse).blockedReason?.code, 'request_unavailable');
+  const outsiderVerification = await post(running.url, 'verification', verify, outsiderId);
+  assert.equal(((await outsiderVerification.json()) as VerificationResponse).outcome, 'not_available');
+
+  now = '2026-03-01T00:16:00.000Z';
+  const expired = (await (await load(owner.sessionId)).json()) as ChatSessionResponse;
+  assert.equal(expired.lockedCase?.canRequestNewCode, true);
+  const outsiderRenewal = await post(running.url, 'verification', renew, outsiderId);
+  assert.equal(((await outsiderRenewal.json()) as VerificationResponse).outcome, 'not_available');
+
+  await running.close();
+  const legacyPeer = { ...owner, sessionId: '01a9bcde-fa32-4f62-83a8-83ebe47e0237' };
+  const document = JSON.parse(readFileSync(filePath, 'utf8')) as { version: 1; sessions: ChatSession[] };
+  writeFileSync(filePath, JSON.stringify({ ...document, sessions: [...document.sessions, legacyPeer] }));
+  running = await startPilot(options);
+  for (const sessionId of [owner.sessionId, legacyPeer.sessionId]) {
+    const responses = await Promise.all([
+      load(sessionId),
+      send(running.url, sessionId, randomUUID(), originalText),
+      post(running.url, 'verification', verify, sessionId),
+      post(running.url, 'verification', renew, sessionId),
+      post(running.url, 'confirmation', { ...confirm, acknowledgedEffects: true }, sessionId),
+    ]);
+    for (const response of responses) {
+      assert.equal(response.status, 401);
+      assert.equal((await response.json()).code, 'unknown_session');
+    }
+  }
+  const { gateway, repositories, store } = running.composition;
+  const staleBinding = { ...owner, caseId };
+  assert.deepEqual(await gateway.load({ session: staleBinding, now }), { kind: 'no_case' });
+  assert.equal((await gateway.verify({ ...renew, session: staleBinding, now })).outcome, 'not_available');
+  assert.equal((await gateway.confirm({ ...confirm, session: staleBinding, now })).blockedReason?.code, 'request_unavailable');
+  assert.equal(await store.prisma.inboundDelivery.count({ where: { companyId } }), 1);
+  assert.equal(await store.prisma.verificationRecord.count({ where: { companyId } }), 1);
+  assert.deepEqual(await repositories.operations.listForCase(companyId, caseId), []);
+  assert.equal((await load(outsiderId)).status, 200);
+});
 
 for (const cut of ['receipt', 'case', 'reply'] as const) {
   test(`an inbound retry resumes after a failure at the ${cut} boundary`, { skip: !databaseUrl }, async () => {

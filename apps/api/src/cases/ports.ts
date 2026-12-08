@@ -168,6 +168,7 @@ export type TransitionVerificationResult =
 export interface VerificationRepository {
   insert(record: VerificationRecord): Promise<VerificationRecord>;
   find(companyId: string, verificationId: string): Promise<VerificationRecord | null>;
+  /** A successful attempt also advances a newly opened case to identity verified. */
   recordAttempt(input: RecordAttemptInput): Promise<RecordAttemptResult>;
   transition(input: TransitionVerificationInput): Promise<TransitionVerificationResult>;
   /** Pending records at or past `at`, oldest expiry first, for the expiry sweeper. */

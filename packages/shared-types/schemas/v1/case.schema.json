@@ -155,6 +155,7 @@
         "step": {
           "type": "string",
           "enum": [
+            "request_opened",
             "identity_verified",
             "options_presented",
             "parameters_confirmed",

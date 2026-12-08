@@ -8,7 +8,7 @@ import type {
 
 import type { ChatIntake } from './inbound.js';
 import type { OutboundChatTransport, OutboundReplyLedger, SendChatResult } from './outbound.js';
-import type { ChatSession, ChatSessionStore } from './session.js';
+import { chatSessionSchema, type ChatSession, type ChatSessionStore } from './session.js';
 
 /**
  * In-memory implementations of the web chat ports.
@@ -20,10 +20,16 @@ import type { ChatSession, ChatSessionStore } from './session.js';
 
 export class InMemoryChatSessionStore implements ChatSessionStore {
   private readonly sessions = new Map<string, ChatSession>();
+  private readonly addresses = new Set<string>();
 
   async create(session: ChatSession): Promise<ChatSession> {
-    this.sessions.set(session.sessionId, session);
-    return session;
+    const parsed = chatSessionSchema.parse(session);
+    if (this.sessions.has(parsed.sessionId) || this.addresses.has(parsed.address)) {
+      throw new Error('Chat session id or address is already registered');
+    }
+    this.sessions.set(parsed.sessionId, parsed);
+    this.addresses.add(parsed.address);
+    return parsed;
   }
 
   async find(sessionId: string): Promise<ChatSession | null> {
@@ -33,7 +39,7 @@ export class InMemoryChatSessionStore implements ChatSessionStore {
   async attachCase(sessionId: string, caseId: string): Promise<ChatSession | null> {
     const session = this.sessions.get(sessionId);
     if (!session) return null;
-    const updated = { ...session, caseId };
+    const updated = chatSessionSchema.parse({ ...session, caseId });
     this.sessions.set(sessionId, updated);
     return updated;
   }

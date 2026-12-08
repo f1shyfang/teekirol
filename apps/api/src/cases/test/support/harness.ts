@@ -58,7 +58,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const cases = new InMemoryCaseRepository(
     options.cases ?? [bookingCase(), confirmedBookingCase(), bookingCase({ caseId: '6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3930' })],
   );
-  const verifications = new InMemoryVerificationRepository();
+  const verifications = new InMemoryVerificationRepository(cases);
   const audit = new RecordingAudit();
   const provider = new FakeProvider();
   const resources = new InMemoryResourceDirectory();

@@ -471,15 +471,18 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   // ------------------------------------------------------------------------------ reads
 
   private async caseIdFor(session: ChatSession): Promise<string | null> {
-    if (session.caseId !== undefined) return session.caseId;
+    if (session.companyId !== this.config.companyId) return null;
+    const stored = await this.options.sessions.find(session.sessionId);
+    if (stored === null || stored.companyId !== session.companyId || stored.address !== session.address) return null;
+    if (stored.caseId !== undefined) return stored.caseId;
     const found = await this.repositories.findCaseIdByAddress(
       this.config.companyId,
       'web_chat',
-      session.address,
+      stored.address,
     );
     if (found === null) return null;
-    await this.options.sessions.attachCase(session.sessionId, found);
-    return found;
+    const attached = await this.options.sessions.attachCase(stored.sessionId, found);
+    return attached?.caseId ?? null;
   }
 
   private bookingIdOf(serviceCase: ServiceCase): string {
@@ -1323,11 +1326,9 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       },
       decisions: [],
       pendingActions: [],
-      // A case is opened at the identity step; the contract has no `request_opened` step yet
-      // (recorded as a contract gap in docs/concierge-pilot.md).
       lastConfirmedStep: {
         stepId: 'case-opened',
-        step: 'identity_verified',
+        step: 'request_opened',
         recordedAt: now,
       },
     };

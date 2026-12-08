@@ -83,17 +83,20 @@ export const casePendingActionSchema = z
   })
   .strict();
 
+export const confirmedStepKindSchema = z.enum([
+  'request_opened',
+  'identity_verified',
+  'options_presented',
+  'parameters_confirmed',
+  'dispatched',
+  'outcome_confirmed',
+  'handoff',
+]);
+
 export const caseConfirmedStepSchema = z
   .object({
     stepId: shortTextSchema,
-    step: z.enum([
-      'identity_verified',
-      'options_presented',
-      'parameters_confirmed',
-      'dispatched',
-      'outcome_confirmed',
-      'handoff',
-    ]),
+    step: confirmedStepKindSchema,
     recordedAt: timestampSchema,
     operationId: uuidSchema.optional(),
   })

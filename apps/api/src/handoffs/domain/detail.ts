@@ -87,6 +87,7 @@ export function deriveNextStep(snapshot: CaseSnapshot, now: string): string {
   }
 
   switch (serviceCase.lastConfirmedStep.step) {
+    case 'request_opened':
     case 'identity_verified':
       return 'Read the live record for the request, then present the options and any fee to the customer.';
     case 'options_presented':

@@ -17,6 +17,7 @@ import {
   bookingChangeConfirmation,
   bookingConfirmedSnapshot,
   nextUuid,
+  openedRequestCase,
   operationResultAuditEvent,
   pendingUpdateReply,
   webChatInbound,
@@ -63,6 +64,65 @@ test('a case stored from the shared snapshot reads back as the same contract doc
       scope.audit.listForCase(COMPANY_A, snapshot.case.caseId),
     );
     assert.deepEqual(events, [operationResultAuditEvent()]);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('successful verification advances a newly opened case and preserves later steps on renewal', async () => {
+  const harness = await freshHarness();
+  try {
+    const opened = openedRequestCase();
+    const challenge = {
+      ...bookingConfirmedSnapshot().verification!,
+      status: 'pending' as const,
+      attempts: { used: 0, limit: 3 },
+      completedAt: undefined,
+    };
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.insert(opened);
+      await scope.verifications.record(challenge);
+    });
+
+    const attempt = { companyId: COMPANY_A, verificationId: challenge.verificationId, expectedStatus: 'pending' as const };
+    await harness.store.transaction(COMPANY_A, (scope) => scope.verifications.settle({
+      ...attempt, expectedAttemptsUsed: 0, status: 'pending', attemptsUsed: 1, failureReason: 'incorrect_response',
+    }));
+    assert.deepEqual((await harness.store.readCase(COMPANY_A, opened.caseId))?.lastConfirmedStep, opened.lastConfirmedStep);
+
+    const completedAt = '2026-03-04T02:20:00.000Z';
+    await assert.rejects(
+      () => harness.store.transaction(COMPANY_A, (scope) => scope.verifications.settle({
+        ...attempt, expectedAttemptsUsed: 0, status: 'succeeded', attemptsUsed: 1, completedAt,
+      })),
+      (error: unknown) => errorCode(error) === 'conflict',
+    );
+    assert.deepEqual((await harness.store.readCase(COMPANY_A, opened.caseId))?.lastConfirmedStep, opened.lastConfirmedStep);
+
+    await harness.store.transaction(COMPANY_A, (scope) => scope.verifications.settle({
+      ...attempt, expectedAttemptsUsed: 1, status: 'succeeded', attemptsUsed: 2, completedAt,
+    }));
+    const verifiedCase = await harness.store.readCase(COMPANY_A, opened.caseId);
+    assert.equal(verifiedCase?.verification.status, 'succeeded');
+    assert.deepEqual(verifiedCase?.lastConfirmedStep, {
+      stepId: `identity-verified:${challenge.verificationId}`,
+      step: 'identity_verified',
+      recordedAt: completedAt,
+    });
+
+    const optionsPresented = {
+      stepId: 'offer-1', step: 'options_presented' as const, recordedAt: '2026-03-04T02:25:00.000Z',
+    };
+    const renewalId = nextUuid();
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.recordConfirmedStep({ companyId: COMPANY_A, caseId: opened.caseId, ...optionsPresented });
+      await scope.verifications.record({ ...challenge, verificationId: renewalId, startedAt: optionsPresented.recordedAt });
+      await scope.verifications.settle({
+        ...attempt, verificationId: renewalId, expectedAttemptsUsed: 0, status: 'succeeded', attemptsUsed: 1,
+        completedAt: '2026-03-04T02:30:00.000Z',
+      });
+    });
+    assert.deepEqual((await harness.store.readCase(COMPANY_A, opened.caseId))?.lastConfirmedStep, optionsPresented);
   } finally {
     await harness.close();
   }

@@ -30,6 +30,20 @@ function parseDocument(value: unknown): SessionDocument {
   };
 }
 
+/** A legacy collision makes the whole binding unusable, regardless of case or tenant. */
+function findUnambiguousSession(
+  sessions: readonly ChatSession[],
+  key: 'sessionId' | 'address',
+  value: string,
+): ChatSession | null {
+  const matches = sessions.filter((session) => session[key] === value);
+  if (matches.length !== 1) return null;
+  const [match] = matches;
+  const otherKey = key === 'sessionId' ? 'address' : 'sessionId';
+  const collision = sessions.some((session) => session !== match && session[otherKey] === match[otherKey]);
+  return collision ? null : match;
+}
+
 export class DurableChatSessionStore implements ChatSessionStore {
   private readonly file: DurableJsonFile<SessionDocument>;
 
@@ -44,37 +58,40 @@ export class DurableChatSessionStore implements ChatSessionStore {
   async create(session: ChatSession): Promise<ChatSession> {
     const parsed = chatSessionSchema.parse(session);
     this.file.update((document) => {
-      const sessions = document.sessions.filter((entry) => entry.sessionId !== parsed.sessionId);
-      return { version: 1, sessions: [...sessions, parsed] };
+      if (document.sessions.some((entry) => entry.sessionId === parsed.sessionId || entry.address === parsed.address)) {
+        throw new Error('Chat session id or address is already registered');
+      }
+      return { version: 1, sessions: [...document.sessions, parsed] };
     });
     return parsed;
   }
 
   async find(sessionId: string): Promise<ChatSession | null> {
-    const document = this.file.read();
-    return document.sessions.find((session) => session.sessionId === sessionId) ?? null;
+    return findUnambiguousSession(this.file.read().sessions, 'sessionId', sessionId);
   }
 
   async attachCase(sessionId: string, caseId: string): Promise<ChatSession | null> {
-    let attached: ChatSession | null = null;
-    this.file.update((document) => ({
+    const document = this.file.read();
+    const session = findUnambiguousSession(document.sessions, 'sessionId', sessionId);
+    if (session === null) return null;
+    const attached = chatSessionSchema.parse({ ...session, caseId });
+    this.file.write({
       version: 1,
-      sessions: document.sessions.map((session) => {
-        if (session.sessionId !== sessionId) return session;
-        attached = chatSessionSchema.parse({ ...session, caseId });
-        return attached;
-      }),
-    }));
+      sessions: document.sessions.map((entry) => entry === session ? attached : entry),
+    });
     return attached;
   }
 
-  /** The session a channel address speaks as; the address is derived from the session id. */
+  /** Resolves the unique session that speaks as a channel address. */
   async findByAddress(address: string): Promise<ChatSession | null> {
-    return this.file.read().sessions.find((session) => session.address === address) ?? null;
+    return findUnambiguousSession(this.file.read().sessions, 'address', address);
   }
 
   /** Sessions attached to one case, used to resume the conversation that started it. */
   async forCase(caseId: string): Promise<readonly ChatSession[]> {
-    return this.file.read().sessions.filter((session) => session.caseId === caseId);
+    const { sessions } = this.file.read();
+    return sessions.filter((session) =>
+      session.caseId === caseId && findUnambiguousSession(sessions, 'sessionId', session.sessionId) !== null,
+    );
   }
 }

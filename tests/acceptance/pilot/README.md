@@ -36,4 +36,6 @@ The rehearsal retries a stored inbound message after an API restart, including t
 
 It also exercises startup and authentication, the confirmation form and fee, case resume, repeat confirmation, lost availability, and operator takeover and release. The runner compares the operation and reference in PostgreSQL with the change and charge in the separate booking ledger.
 
+The operator queue must show `request_opened` before verification and after an incorrect code. A successful challenge advances the case to `identity_verified`. Verifying again to read a resolved case must preserve the later milestone and its original timestamp.
+
 The launch criteria require additional evidence from the live channels and provider sandboxes, including an inbound call to a provisioned Australian local number. See the [acceptance results](../RESULTS.md).

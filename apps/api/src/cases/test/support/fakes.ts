@@ -161,6 +161,8 @@ export class InMemoryCaseRepository implements CaseRepository {
 export class InMemoryVerificationRepository implements VerificationRepository {
   private readonly records = new Map<string, VerificationRecord>();
 
+  constructor(private readonly cases: InMemoryCaseRepository) {}
+
   async insert(record: VerificationRecord): Promise<VerificationRecord> {
     this.records.set(key(record.verification.companyId, record.verification.verificationId), clone(record));
     return clone(record);
@@ -174,7 +176,7 @@ export class InMemoryVerificationRepository implements VerificationRepository {
   async recordAttempt(input: Parameters<VerificationRepository['recordAttempt']>[0]) {
     const current = this.records.get(key(input.companyId, input.verificationId));
     if (!current) return { kind: 'not_found' as const };
-    if (current.verification.attempts.used !== input.expectedAttemptsUsed) {
+    if (current.verification.status !== 'pending' || current.verification.attempts.used !== input.expectedAttemptsUsed) {
       return { kind: 'attempt_conflict' as const, record: clone(current) };
     }
     const nextUsed = current.verification.attempts.used + 1;
@@ -192,6 +194,17 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       },
     };
     this.records.set(key(input.companyId, input.verificationId), updated);
+    const caseId = updated.verification.caseId;
+    if (input.nextStatus === 'succeeded' && input.completedAt !== undefined && caseId !== undefined &&
+        this.cases.get(input.companyId, caseId)?.lastConfirmedStep.step === 'request_opened') {
+      await this.cases.recordConfirmedStep({
+        companyId: input.companyId,
+        caseId,
+        stepId: `identity-verified:${input.verificationId}`,
+        step: 'identity_verified',
+        recordedAt: input.completedAt,
+      });
+    }
     return { kind: 'recorded' as const, record: clone(updated) };
   }
 

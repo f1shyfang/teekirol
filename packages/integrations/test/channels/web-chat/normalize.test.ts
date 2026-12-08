@@ -15,6 +15,7 @@ function newSession() {
     companyId: COMPANY_ID,
     createdAt: RECEIVED_AT,
     sessionId: 'chatSession8f21a0bbccddeeff0011',
+    randomUuid: () => 'e6a7b83d-4439-4ee8-8566-9cad9506a52a',
   });
 }
 
@@ -36,7 +37,7 @@ test('normalises an authenticated web chat submission into the inbound-message c
   assert.equal(message.delivery.receivedAt, RECEIVED_AT);
   assert.equal(message.delivery.authenticated, true);
   assert.equal(message.delivery.attempts, 1);
-  assert.equal(message.from.address, 'chat-session-chatsession8');
+  assert.equal(message.from.address, 'chat-session-e6a7b83d-4439-4ee8-8566-9cad9506a52a');
   assert.equal(message.contentType, 'text');
   assert.equal(message.text, 'I need to move my booking to Friday.');
   assert.equal(message.consent?.status, 'not_requested');

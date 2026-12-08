@@ -22,7 +22,7 @@ export const chatSessionSchema = z
     address: shortTextSchema,
     createdAt: timestampSchema,
     authenticatedAt: timestampSchema,
-    /** Set only after the case is linked to this address by verification. */
+    /** The current case for this conversation. Access still requires case verification. */
     caseId: uuidSchema.optional(),
   })
   .strict();
@@ -31,20 +31,16 @@ export type ChatSession = z.infer<typeof chatSessionSchema>;
 
 /** The store the API keeps sessions in; B can back it with PostgreSQL. */
 export interface ChatSessionStore {
+  /** Registers a new, unique session id and channel address. */
   create(session: ChatSession): Promise<ChatSession>;
+  /** Resolves only sessions with an unambiguous id and address binding. */
   find(sessionId: string): Promise<ChatSession | null>;
-  /** Records the case this session resumed and the last time it was used. */
+  /** Records the case this session is handling. */
   attachCase(sessionId: string, caseId: string): Promise<ChatSession | null>;
 }
 
 export const CHAT_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{24,96}$/;
 export const CHAT_SESSION_ADDRESS_PREFIX = 'chat-session-';
-
-/** A channel address a web chat session speaks as, for example `chat-session-8f21a0`. */
-export function chatSessionAddress(sessionId: string): string {
-  const compact = sessionId.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
-  return `${CHAT_SESSION_ADDRESS_PREFIX}${compact.slice(0, 12)}`;
-}
 
 export function isChatSessionId(value: unknown): value is string {
   return typeof value === 'string' && CHAT_SESSION_ID_PATTERN.test(value);
@@ -53,9 +49,8 @@ export function isChatSessionId(value: unknown): value is string {
 /**
  * Issue a session for `companyId`.
  *
- * The id is a random bearer token, and `address` is derived from it, so an address is
- * never a phone number, an email address or another contact detail that a second person
- * could present.
+ * The channel address uses independent randomness so it can be stored alongside case and
+ * message records without exposing information about the bearer token.
  */
 export function createChatSession(input: {
   readonly companyId: string;
@@ -63,14 +58,15 @@ export function createChatSession(input: {
   readonly sessionId?: string;
   readonly randomUuid?: RandomUuid;
 }): ChatSession {
-  const sessionId = input.sessionId ?? (input.randomUuid ?? defaultRandomUuid)();
+  const randomUuid = input.randomUuid ?? defaultRandomUuid;
+  const sessionId = input.sessionId ?? randomUuid();
   if (!isChatSessionId(sessionId)) {
     throw new TypeError('web chat: session ids must be 24-96 url-safe characters');
   }
   return chatSessionSchema.parse({
     sessionId,
     companyId: input.companyId,
-    address: chatSessionAddress(sessionId),
+    address: `${CHAT_SESSION_ADDRESS_PREFIX}${uuidSchema.parse(randomUuid())}`,
     createdAt: input.createdAt,
     authenticatedAt: input.createdAt,
   });

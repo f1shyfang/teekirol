@@ -225,6 +225,14 @@ async function operatorQueue(status) {
   return (await response.json()).data;
 }
 
+async function caseHistoryStep(caseId) {
+  const { status } = await operatorCase(caseId);
+  const queue = await operatorQueue(status);
+  const entry = queue.entries.find((row) => row.caseId === caseId);
+  if (!entry) throw new Error(`Case ${caseId} was missing from the ${status} queue`);
+  return entry.lastConfirmedStep;
+}
+
 function readLedger(fixtureDir) {
   const file = join(fixtureDir, 'booking-fixture.json');
   if (!existsSync(file)) return null;
@@ -363,14 +371,19 @@ async function aiGates() {
 }
 
 async function interruptedDeliveryScenario(restartApi) {
-  const { createChatSession, normalizeInboundChatEvent } = apiRequire('@teekirol/integrations');
+  const { normalizeInboundChatEvent } = apiRequire('@teekirol/integrations');
   const { PrismaClient, createConciergeStore } = apiRequire('@teekirol/db');
   const db = new PrismaClient();
   try {
     const { session } = await openChat(null);
     const receivedAt = new Date().toISOString();
     const event = { clientMessageId: randomUUID(), text: 'Please check my booking.' };
-    const chat = createChatSession({ companyId: COMPANY_ID, sessionId: session, createdAt: receivedAt });
+    const response = await fetch(`${API_URL}/channels/web-chat/conversation`, {
+      headers: { 'x-teekirol-chat-session': session },
+    });
+    if (!response.ok) throw new Error(`Could not load the issued chat session (${response.status})`);
+    const { session: issued } = await response.json();
+    const chat = { ...issued, companyId: COMPANY_ID, authenticatedAt: issued.createdAt };
     const normalized = normalizeInboundChatEvent({ session: chat, event, receivedAt });
     if (normalized.kind !== 'accepted') throw new Error('Invalid rehearsal chat message');
     // Recreate the committed receipt left by a process which exited before handling the turn.
@@ -440,8 +453,12 @@ async function confirmedChangeScenario(fixtureDir) {
   check('the page carries the case id', caseId !== null);
   const action = field(page.body, 'action') ?? 'booking.update';
 
+  assertEqual('the operator sees an opened request before verification', (await caseHistoryStep(caseId)).step, 'request_opened');
+  await submit(session, { intent: 'verify', caseId, action, code: 'invalid' });
+  assertEqual('a failed verification leaves the opening milestone intact', (await caseHistoryStep(caseId)).step, 'request_opened');
   const verified = await submit(session, { intent: 'verify', caseId, action, code: VERIFICATION_CODE });
   assertEqual('a correct code is accepted', verified.status, 302);
+  assertEqual('the correct code advances the verification milestone', (await caseHistoryStep(caseId)).step, 'identity_verified');
   page = await openChat(session);
 
   const afterVerification = textOf(page.body);
@@ -543,6 +560,7 @@ async function restartScenario(fixtureDir, state) {
 }
 
 async function expiredSessionScenario(state) {
+  const historyBeforeRenewal = await caseHistoryStep(state.caseId);
   const { PrismaClient } = apiRequire('@teekirol/db');
   const db = new PrismaClient();
   try {
@@ -575,6 +593,7 @@ async function expiredSessionScenario(state) {
   assertIncludes('the verified browser can read the original booking reference again', textOf(restored.body), state.reference);
   const detail = await operatorCase(state.caseId);
   assertEqual('re-verification preserves the resolved case', detail.status, 'resolved');
+  assertEqual('re-verification preserves the completed milestone and its timestamp', await caseHistoryStep(state.caseId), historyBeforeRenewal);
   assertEqual('re-verification does not create a booking operation', detail.operations.length, 1);
 }
 

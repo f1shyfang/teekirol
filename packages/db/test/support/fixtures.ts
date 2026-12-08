@@ -93,6 +93,10 @@ export function bookingChangeCase(): ServiceCase {
   return load<ServiceCase>('case.booking-change-open.json');
 }
 
+export function openedRequestCase(): ServiceCase {
+  return load<ServiceCase>('case.request-opened.json');
+}
+
 export function succeededVerification(): Verification {
   return load<Verification>('verification.succeeded-booking.json');
 }

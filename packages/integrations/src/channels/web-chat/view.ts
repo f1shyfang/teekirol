@@ -1,6 +1,7 @@
 import {
   bodyTextSchema,
   caseStatusSchema,
+  confirmedStepKindSchema,
   digestSchema,
   channelSchema,
   explanationSchema,
@@ -102,14 +103,7 @@ export type ChatMessageView = z.infer<typeof chatMessageSchema>;
 
 export const chatResumeSchema = z
   .object({
-    fromStep: z.enum([
-      'identity_verified',
-      'options_presented',
-      'parameters_confirmed',
-      'dispatched',
-      'outcome_confirmed',
-      'handoff',
-    ]),
+    fromStep: confirmedStepKindSchema,
     recordedAt: timestampSchema,
     summary: explanationSchema,
     resumable: z.boolean(),
@@ -482,7 +476,8 @@ export function toChatTranscript(
 }
 
 const RESUME_SUMMARIES: Readonly<Record<ChatResume['fromStep'], string>> = {
-  identity_verified: 'Continue where you left off. Your identity is verified for this request.',
+  request_opened: 'We received your request.',
+  identity_verified: 'Identity verification was completed for this request.',
   options_presented: 'Continue where you left off and choose a time.',
   parameters_confirmed: 'You confirmed the change. We are completing it.',
   dispatched: 'The change was submitted. We are checking the result.',

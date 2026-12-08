@@ -4,8 +4,8 @@
  * The secrets of a verification (codes, responses, documents) are never stored:
  * the contract only allows `secretsRecorded: false`, and the row is rejected if it
  * ever says otherwise. `settle` moves a verification from one status to the next
- * conditionally, and keeps the case's verification summary in step so a resumed
- * conversation cannot read a stale expiry.
+ * conditionally, synchronizes the current case summary, and records the first
+ * successful verification milestone while the case is still newly opened.
  */
 import type { Verification, VerificationStatus } from '@teekirol/shared-types';
 import { verificationSchema } from '@teekirol/shared-types';
@@ -22,6 +22,8 @@ export interface SettleVerificationInput {
   readonly verificationId: string;
   /** The status the caller observed; a concurrent settle loses instead of overwriting. */
   readonly expectedStatus: VerificationStatus;
+  /** When spending an attempt, require the observed count and a remaining slot. */
+  readonly expectedAttemptsUsed?: number;
   readonly status: VerificationStatus;
   readonly attemptsUsed?: number;
   readonly completedAt?: string;
@@ -104,6 +106,9 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         WHERE v."companyId" = ${companyId}::uuid
           AND v."verificationId" = ${input.verificationId}::uuid
           AND v."status" = ${input.expectedStatus}::"VerificationStatus"
+          AND (${input.expectedAttemptsUsed ?? null}::integer IS NULL OR
+               (v."attemptsUsed" = ${input.expectedAttemptsUsed ?? null}::integer AND
+                v."attemptsUsed" < v."attemptsLimit"))
         RETURNING v."caseId", v."expiresAt"
       `;
 
@@ -132,6 +137,18 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
             AND c."caseId" = ${caseId}::uuid
             AND c."verificationId" = ${input.verificationId}::uuid
         `;
+
+        if (input.status === 'succeeded' && input.completedAt !== undefined) {
+          await tx.serviceCase.updateMany({
+            where: { companyId, caseId, lastStep: 'request_opened' },
+            data: {
+              lastStepId: `identity-verified:${input.verificationId}`,
+              lastStep: 'identity_verified',
+              lastStepRecordedAt: toDate(input.completedAt),
+              lastStepOperationId: null,
+            },
+          });
+        }
       }
 
       const stored = await readVerification(tx, companyId, input.verificationId);

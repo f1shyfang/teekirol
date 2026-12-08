@@ -13,6 +13,7 @@ import {
   REGISTERED_VOICE,
   START,
   SUBJECT,
+  bookingCase,
 } from './support/documents.js';
 import { FakeClock } from './support/fakes.js';
 import { createHarness } from './support/harness.js';
@@ -36,11 +37,20 @@ test('a challenge is delivered to the registered contact, and the start result c
 });
 
 test('a wrong answer spends one attempt and the right answer verifies the subject', async () => {
-  const harness = createHarness();
+  const opened = bookingCase({
+    participants: [{
+      participantId: '77777777-0000-4000-8000-000000000002',
+      role: 'customer',
+      channelAddress: CHAT_SESSION,
+    }],
+    lastConfirmedStep: { stepId: 'case-opened', step: 'request_opened', recordedAt: START },
+  });
+  const harness = createHarness({ cases: [opened] });
   const started = await harness.startBookingVerification(CHAT_SESSION);
   assert.equal(started.kind, 'started');
   if (started.kind !== 'started') return;
   harness.provider.expect(started.verification.verificationId, FIXTURE_RESPONSE);
+  assert.deepEqual(harness.cases.get(COMPANY, CASE_ID)?.lastConfirmedStep, opened.lastConfirmedStep);
 
   const wrong = await harness.service.submitVerificationResult({
     companyId: COMPANY,
@@ -53,6 +63,7 @@ test('a wrong answer spends one attempt and the right answer verifies the subjec
   if (wrong.kind !== 'incorrect_response') return;
   assert.equal(wrong.attemptsRemaining, 2);
   assert.equal(wrong.verification.status, 'pending');
+  assert.deepEqual(harness.cases.get(COMPANY, CASE_ID)?.lastConfirmedStep, opened.lastConfirmedStep);
   assert.ok(!JSON.stringify(wrong).includes('nope-8c2f1b'));
 
   const right = await harness.service.submitVerificationResult({
@@ -72,6 +83,11 @@ test('a wrong answer spends one attempt and the right answer verifies the subjec
     { resourceType: 'booking', resourceId: BOOKING, permissions: ['read', 'write'] },
   ]);
   assert.equal(right.verification.status, 'succeeded');
+  assert.deepEqual(harness.cases.get(COMPANY, CASE_ID)?.lastConfirmedStep, {
+    stepId: `identity-verified:${started.verification.verificationId}`,
+    step: 'identity_verified',
+    recordedAt: START,
+  });
   assert.equal(right.channelLink.kind, 'linked');
   assert.deepEqual(findVerificationSecrets(right), []);
   assert.ok(!JSON.stringify(right).includes(FIXTURE_RESPONSE));

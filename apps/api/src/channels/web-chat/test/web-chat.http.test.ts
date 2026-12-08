@@ -175,6 +175,7 @@ test('scoped verification gates the case panel and the confirmation', async (t) 
   assert.equal(conversation.view?.action.options.length, 2);
   assert.equal(conversation.view?.verificationRequired, false);
   assert.equal(conversation.view?.verification?.attemptsUsed, 2);
+  assert.equal(conversation.view?.resume.fromStep, 'identity_verified');
 });
 
 test('the confirmation is bound to the exact confirmed parameters', async (t) => {
@@ -293,6 +294,7 @@ test('expired verification hides booking history until a fresh code succeeds', a
   assert.equal(resumed.lockedCase, null);
   assert.deepEqual(resumed.transcript, visible.transcript);
   assert.deepEqual(resumed.view?.action.operation, visible.view?.action.operation);
+  assert.deepEqual(resumed.view?.resume, visible.view?.resume);
 
   assert.ok(reverified.body.expiresAt);
   now = reverified.body.expiresAt;
