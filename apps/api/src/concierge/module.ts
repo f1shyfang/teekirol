@@ -129,7 +129,7 @@ export class ConciergeModule {
       imports: [
         WebChatModule.forRoot({
           sessions: composition.sessions,
-          deliveries: composition.chat.deliveries,
+          deliveries: null,
           transport: composition.chat.transport,
           replies: composition.chat.replies,
           clock: composition.clock,

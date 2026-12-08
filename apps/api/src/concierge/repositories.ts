@@ -1,4 +1,4 @@
-import type { ConciergeStore, ConciergeTransactionScope } from '@teekirol/db';
+import type { ConciergeStore, ConciergeTransactionScope, PrismaClient } from '@teekirol/db';
 import { toOperation, toPolicyDecision, toVerification } from '@teekirol/db';
 import type {
   ActionProposal,
@@ -79,12 +79,20 @@ export interface ConciergeRepositories {
   };
   readonly messages: {
     recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
-    recordOutbound(message: OutboundMessage): Promise<OutboundMessage>;
+    findInbound(companyId: string, messageId: string): Promise<InboundMessage | null>;
+    hasReplyTo(message: InboundMessage): Promise<boolean>;
+    withChatSession<T>(companyId: string, address: string, process: () => Promise<T>): Promise<T>;
+    recordInboundConfirmation(message: InboundMessage, confirmation: Confirmation): Promise<void>;
+    findInboundConfirmationProposalId(message: InboundMessage): Promise<string | null>;
+    findInboundVerificationId(message: InboundMessage): Promise<string | null>;
+    findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
+    recordOutbound(message: OutboundMessage, heldVerificationId?: string): Promise<OutboundMessage>;
     /** Claim the first message of a conversation once its case exists. */
     attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
     listForCase(companyId: string, caseId: string, limit?: number): Promise<(InboundMessage | OutboundMessage)[]>;
   };
   readCase(companyId: string, caseId: string): Promise<ServiceCase | null>;
+  recoverInboundCaseStatus(serviceCase: ServiceCase, status: CaseStatus, now: string): Promise<void>;
   /** The case a conversation address is a participant of, for crash recovery before linking. */
   findCaseIdByAddress(
     companyId: string,
@@ -103,8 +111,21 @@ export interface ConciergeRepositories {
 
 export interface ConciergeRepositoryOptions {
   readonly store: ConciergeStore;
+  readonly chatLockClient: PrismaClient;
   readonly config: ConciergeConfig;
   readonly verificationMetadata: VerificationMetadataStore;
+}
+
+export function currentProposalForCase(rows: readonly ActionProposal[]): ActionProposal | undefined {
+  // Rows are ordered by proposal time, then ID. A replacement recorded in the same
+  // millisecond can have a lower ID than the superseded proposal.
+  const latest = rows.at(-1);
+  if (latest === undefined || latest.status === 'awaiting_confirmation' || latest.status === 'proposed') {
+    return latest;
+  }
+  return rows.filter((row) => row.proposedAt === latest.proposedAt && (
+    row.status === 'awaiting_confirmation' || row.status === 'proposed'
+  )).at(-1) ?? latest;
 }
 
 function asCaseRepository(store: ConciergeStore): IdentityCaseRepository {
@@ -147,7 +168,7 @@ function asCaseRepository(store: ConciergeStore): IdentityCaseRepository {
 export function createConciergeRepositories(
   options: ConciergeRepositoryOptions,
 ): ConciergeRepositories {
-  const { store, config, verificationMetadata } = options;
+  const { store, chatLockClient, config, verificationMetadata } = options;
   const prisma = store.prisma;
 
   const open = <T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>) =>
@@ -185,9 +206,7 @@ export function createConciergeRepositories(
 
   const verifications: VerificationRepository = {
     async insert(record) {
-      const stored = await open(record.verification.companyId, (scope) =>
-        scope.verifications.record(record.verification),
-      );
+      // A committed verification must always have the metadata needed to resume it.
       await verificationMetadata.put({
         verificationId: record.verification.verificationId,
         companyId: record.verification.companyId,
@@ -196,6 +215,9 @@ export function createConciergeRepositories(
         challengeHandle: record.challengeHandle,
         connectorId: record.connectorId,
       });
+      const stored = await open(record.verification.companyId, (scope) =>
+        scope.verifications.record(record.verification),
+      );
       await syncCaseSummary(stored);
       return { ...record, verification: stored };
     },
@@ -371,8 +393,44 @@ export function createConciergeRepositories(
   const messages: ConciergeRepositories['messages'] = {
     recordInbound: (message) =>
       open(message.companyId, (scope) => scope.messages.recordInbound(message)),
-    recordOutbound: (message) =>
-      open(message.companyId, (scope) => scope.messages.recordOutbound(message)),
+    async findInbound(companyId, messageId) {
+      const message = await open(companyId, (scope) => scope.messages.findById(companyId, messageId));
+      return message !== null && 'delivery' in message ? message : null;
+    },
+    hasReplyTo: (message) =>
+      open(message.companyId, (scope) =>
+        scope.messages.hasReplyTo(message.companyId, message.from.address, message.messageId),
+      ),
+    withChatSession(companyId, address, process) {
+      // Scope the lock to the conversation so different first submissions cannot both create
+      // a case. PostgreSQL releases it when this connection dies. The processing writes use
+      // their own transactions so a retry can pick up any work committed before interruption.
+      const key = JSON.stringify(['web-chat-intake', companyId, address]);
+      return chatLockClient.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
+        return process();
+      }, { maxWait: 10_000, timeout: 2_147_483_647 });
+    },
+    async recordInboundConfirmation(message, confirmation) {
+      await open(message.companyId, async (scope) => {
+        // Persist the link atomically with the confirmation so a retry can resume dispatch
+        // for these exact parameters without asking the assistant to reinterpret the text.
+        await scope.cases.recordConfirmation(confirmation);
+        await scope.messages.recordConfirmationLink(message, confirmation.proposalId);
+      });
+    },
+    findInboundConfirmationProposalId: (message) =>
+      open(message.companyId, (scope) => scope.messages.findConfirmationLink(message)),
+    findInboundVerificationId: (message) =>
+      open(message.companyId, (scope) => scope.messages.findVerificationLink(message)),
+    findHeldInbound: (companyId, address, verificationId) =>
+      open(companyId, (scope) => scope.messages.findHeldInbound(companyId, address, verificationId)),
+    recordOutbound: (message, heldVerificationId) =>
+      open(message.companyId, async (scope) => {
+        const reply = await scope.messages.recordOutbound(message);
+        await scope.messages.setVerificationLink(reply, heldVerificationId ?? null);
+        return reply;
+      }),
     attachToCase: (companyId, caseId, messageId) =>
       open(companyId, (scope) => scope.messages.attachToCase(companyId, caseId, messageId)),
     listForCase: (companyId, caseId, limit = 200) =>
@@ -494,9 +552,7 @@ export function createConciergeRepositories(
       messages.listForCase(companyId, caseId, 200),
     ]);
 
-    const proposal = proposalRows
-      .slice()
-      .sort((left, right) => Date.parse(right.proposedAt) - Date.parse(left.proposedAt))[0];
+    const proposal = currentProposalForCase(proposalRows);
     const decision = proposal === undefined ? null : await latestDecision(companyId, proposal.proposalId);
     const approval = proposal === undefined ? null : await approvals.findForProposal(companyId, proposal.proposalId);
     // The console and the customer both read the case as one document, so a handoff that has
@@ -533,6 +589,20 @@ export function createConciergeRepositories(
     handoffs,
     messages,
     readCase: (companyId, caseId) => cases.findById(companyId, caseId),
+    async recoverInboundCaseStatus(serviceCase, status, now) {
+      await prisma.serviceCase.updateMany({
+        where: {
+          companyId: serviceCase.companyId,
+          caseId: serviceCase.caseId,
+          status: { equals: serviceCase.status, notIn: ['resolved', 'closed', 'awaiting_operator'] },
+          claimVersion: serviceCase.owner.claimVersion,
+          ownerKind: 'automation',
+          automationPaused: false,
+          handoffs: { none: { status: { in: ['requested', 'accepted', 'in_progress'] } } },
+        },
+        data: { status, updatedAt: new Date(now) },
+      });
+    },
     async findCaseIdByAddress(companyId, channel, address) {
       const row = await prisma.caseParticipant.findFirst({
         where: { companyId, channel, address },

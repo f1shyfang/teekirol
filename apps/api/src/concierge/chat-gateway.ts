@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 
+import { isConciergePersistenceError } from '@teekirol/db';
 import {
   buildConciergeReply,
   deterministicUuid,
   maskResourceId,
   resolutionClaimForOperation,
-  toChatTranscript,
   type BookingConnector,
+  type ChatIntakeResult,
   type ChatSession,
   type ChatOption,
 } from '@teekirol/integrations';
@@ -25,11 +26,12 @@ import type {
   ServiceCase,
   Verification,
 } from '@teekirol/shared-types';
-import { createActionProposal, parametersDigest } from '@teekirol/shared-types';
-import { createApprovalRequest, type PolicyRegistry } from '@teekirol/workflow-engine';
+import { createActionProposal, isVerifiedParticipant, parametersDigest } from '@teekirol/shared-types';
+import { createApprovalRequest, ExecutionConflictError, ExecutionStateError, type PolicyRegistry } from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
 import type { CaseIdentityService } from '../cases/identity-service.js';
+import type { VerificationRecord } from '../cases/ports.js';
 import type { HandoffIntakeService, RequestHandoffInput } from '../handoffs/handoff-intake.service.js';
 import type {
   ChatCaseGateway,
@@ -41,7 +43,7 @@ import { AssistantRejectedError, AssistantUnavailableError, type AssistantClient
 import { availabilityWindow, readBookingFacts, type LiveBookingFacts } from './booking-facts.js';
 import type { DurableChatSessionStore } from './chat-session-store.js';
 import type { ConciergeConfig } from './config.js';
-import type { ConciergeRepositories } from './repositories.js';
+import { currentProposalForCase, type ConciergeRepositories } from './repositories.js';
 import type { ExecutionWiring } from './execution.js';
 
 /**
@@ -84,6 +86,7 @@ export interface ConciergeChatGatewayOptions {
 
 const WORKFLOW = 'update_booking' as const;
 const ACTION: ActionKind = 'booking.update';
+type VerifyChatInput = Parameters<ChatCaseGateway['verify']>[0];
 
 interface Resumed {
   readonly kind: 'resumed';
@@ -124,6 +127,8 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
     const resumed = await this.resume(input.session, caseId, input.now, 'read');
     if (resumed.kind !== 'resumed') {
+      const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
+      const canRequestNewCode = this.canRenewVerification(latest, input.session, serviceCase, input.now);
       return {
         kind: 'locked',
         caseId,
@@ -133,8 +138,10 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           resourceSuffix: maskResourceId(this.bookingIdOf(serviceCase)),
           actions: [ACTION],
         },
-        detail:
-          resumed.kind === 'verification_required'
+        ...(canRequestNewCode ? { canRequestNewCode } : {}),
+        detail: canRequestNewCode
+          ? 'Your verification expired. Request a new code to see your conversation.'
+          : resumed.kind === 'verification_required'
             ? 'This request is already in progress. Confirm it is you before I can show the details.'
             : 'This request is not available in this conversation. Confirm it is you, or ask for an adviser.',
       };
@@ -149,82 +156,108 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     };
   }
 
-  async transcript(session: ChatSession) {
-    const caseId = await this.caseIdFor(session);
-    if (caseId === null) return [];
-    const messages = await this.repositories.messages.listForCase(this.config.companyId, caseId, 200);
-    return toChatTranscript(messages);
-  }
-
   // ------------------------------------------------------------------------ inbound
 
-  async accept(message: InboundMessage): Promise<{ reply?: OutboundMessage }> {
-    const session = await this.options.sessions.findByAddress(message.from.address);
-    if (session === null) {
-      // The controller resolves the session before calling; without one there is no
-      // conversation to attach this message to, and guessing is not allowed.
-      this.log(`concierge chat: no session for address ${message.from.address}`);
-      return {};
-    }
+  async accept(input: InboundMessage): Promise<ChatIntakeResult> {
+    return this.repositories.messages.withChatSession(input.companyId, input.from.address, async () => {
+      const session = await this.options.sessions.findByAddress(input.from.address);
+      if (session === null || session.companyId !== input.companyId || session.companyId !== this.config.companyId) {
+        throw new Error('The inbound message has no matching chat session');
+      }
 
-    const delivery = await this.repositories.messages.recordInbound(message);
-    if (delivery.kind === 'duplicate') return {};
+      const delivery = await this.repositories.messages.recordInbound(input);
+      const message = await this.repositories.messages.findInbound(input.companyId, delivery.messageId);
+      if (message === null) throw new Error('The inbound message could not be read back');
+      if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(message)) {
+        const held = await this.repositories.messages.findInboundVerificationId(message);
+        if (held === null) return delivery;
+        if (message.caseId !== undefined) {
+          const latest = await this.repositories.latestVerification(message.companyId, message.caseId);
+          if (latest?.verification.verificationId === held && latest.verification.status === 'pending' &&
+            Date.parse(latest.verification.expiresAt) >= Date.parse(this.options.clock.now())) {
+            return delivery;
+          }
+        }
+      }
 
-    const caseId = await this.caseIdFor(session);
-    if (caseId === null) {
-      const created = await this.openCase(message, session);
-      return created.reply === undefined ? {} : { reply: created.reply };
-    }
+      const caseId = message.caseId ?? await this.caseIdFor(session);
+      const serviceCase = caseId === null
+        ? await this.openCase(message, session)
+        : await this.repositories.readCase(input.companyId, caseId);
+      if (serviceCase === null) throw new Error('The inbound message has no matching case');
 
-    const serviceCase = await this.repositories.readCase(this.config.companyId, caseId);
-    if (serviceCase === null) return {};
+      await this.repositories.messages.attachToCase(input.companyId, serviceCase.caseId, message.messageId);
+      const reply = await this.processInbound(session, serviceCase, message);
+      return { messageId: message.messageId, reply };
+    });
+  }
+
+  private async processInbound(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    message: InboundMessage,
+  ): Promise<OutboundMessage | undefined> {
+    const { caseId } = serviceCase;
+    const companyId = this.config.companyId;
+    const finished = serviceCase.status === 'resolved' || serviceCase.status === 'closed';
 
     // A person taking over stops automated writes for the whole conversation, whether the
     // handoff has been accepted yet or only requested. The case owner is the other signal:
     // an operator-claimed case must not be changed by the concierge behind their back.
-    const activeHandoff = await this.repositories.handoffs.findActive(this.config.companyId, caseId);
+    const handoffs = await this.repositories.handoffs.listForCase(companyId, caseId);
+    const activeHandoff = handoffs.find((handoff) =>
+      handoff.status === 'requested' || handoff.status === 'accepted' || handoff.status === 'in_progress',
+    );
     const operatorOwned =
       serviceCase.owner.kind === 'operator' || serviceCase.owner.automationPaused;
-    if (activeHandoff !== null || operatorOwned || serviceCase.status === 'awaiting_operator') {
-      return {
-        reply: await this.reply(caseId, session, message, {
-          text: 'An adviser is looking after this request and will reply here. Nothing else will be changed automatically.',
-          claim: { kind: 'next_step', summary: 'An operator owns this case.' },
-          kind: 'text',
-        }),
-      };
+    if (!finished && (activeHandoff !== undefined || operatorOwned || serviceCase.status === 'awaiting_operator')) {
+      if (activeHandoff?.status === 'requested' && !operatorOwned && serviceCase.status !== 'awaiting_operator') {
+        await this.repositories.cases.updateStatus(companyId, caseId, 'awaiting_operator', this.options.clock.now());
+      }
+      return this.reply(caseId, session, message, {
+        text: 'An adviser is looking after this request and will reply here. Nothing else will be changed automatically.',
+        claim: { kind: 'next_step', summary: 'An operator owns this case.' },
+        kind: 'text',
+      });
     }
 
-    if (serviceCase.status === 'resolved' || serviceCase.status === 'closed') {
-      return {
-        reply: await this.reply(caseId, session, message, {
-          text: 'This request is finished. If you need another change, tell me what you need and I will start a new one.',
-          claim: { kind: 'next_step', summary: 'The case is resolved.' },
-          kind: 'text',
-        }),
-      };
+    const proposalId = await this.repositories.messages.findInboundConfirmationProposalId(message);
+    if (finished && proposalId === null) {
+      return this.reply(caseId, session, message, {
+        text: 'This request is finished. If you need another change, tell me what you need and I will start a new one.',
+        claim: { kind: 'next_step', summary: 'The case is resolved.' },
+        kind: 'text',
+      });
     }
 
-    const resumed = await this.resume(session, caseId, message.delivery.receivedAt, 'write');
-    if (resumed.kind !== 'resumed') {
-      return { reply: await this.ensureVerification(session, serviceCase, message) };
+    const authorized = await this.resume(session, caseId, this.options.clock.now(), 'write');
+    if (authorized.kind !== 'resumed') {
+      return this.ensureVerification(session, serviceCase, message);
     }
 
-    return { reply: await this.runTurn(session, resumed, message) };
+    if (proposalId !== null) {
+      const proposal = await this.repositories.proposals.findById(companyId, proposalId);
+      if (proposal?.caseId !== caseId || proposal.confirmation === undefined) {
+        throw new Error('The inbound confirmation could not be read back');
+      }
+      return this.dispatchInboundConfirmation(session, authorized, message, proposal, proposal.confirmation, true);
+    }
+
+    return this.runTurn(session, authorized, message);
   }
 
   // --------------------------------------------------------------------- verification
 
-  async verify(input: {
-    session: ChatSession;
-    caseId: string;
-    action: ActionKind;
-    resourceId?: string;
-    code: string;
-    now: string;
-  }): Promise<ChatVerificationResult> {
+  async verify(input: VerifyChatInput): Promise<ChatVerificationResult> {
+    if (input.session.companyId !== this.config.companyId) return this.notAvailable();
+    return this.repositories.messages.withChatSession(this.config.companyId, input.session.address, () =>
+      this.verifySession(input),
+    );
+  }
+
+  private async verifySession(input: VerifyChatInput): Promise<ChatVerificationResult> {
     const caseId = await this.caseIdFor(input.session);
-    if (caseId === null || caseId !== input.caseId) return this.notAvailable();
+    if (caseId === null || caseId !== input.caseId || input.action !== ACTION) return this.notAvailable();
 
     const serviceCase = await this.repositories.readCase(this.config.companyId, caseId);
     if (serviceCase === null) return this.notAvailable();
@@ -233,32 +266,16 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     }
 
     const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
+    if ('requestNewCode' in input) {
+      if (!this.canRenewVerification(latest, input.session, serviceCase, this.options.clock.now())) {
+        return this.notAvailable();
+      }
+      return this.startChatVerification(input.session, serviceCase, 'expired');
+    }
     if (latest === null) {
       // A verification is started when the first message arrives; if it is missing, start
       // one for the held request instead of failing the customer's attempt.
-      const started = await this.options.identity.startVerification({
-        companyId: this.config.companyId,
-        caseId,
-        workflow: WORKFLOW,
-        resourceType: 'booking',
-        resourceId: this.bookingIdOf(serviceCase),
-        actions: [ACTION],
-        presentedAddress: this.address(input.session),
-        correlationId: `chat-verify-${caseId}`,
-      });
-      if (started.kind !== 'started') {
-        return this.verificationFailure(started.reason, started.recovery);
-      }
-      return {
-        outcome: 'failed',
-        detail: started.deliveryHint
-          ? `I sent a new code to ${started.deliveryHint}. Enter it to continue.`
-          : 'I sent a new code. Enter it to continue.',
-        verification: null,
-        attemptsUsed: 0,
-        attemptsLimit: this.config.verification.attemptLimit,
-        expiresAt: started.verification.expiresAt,
-      };
+      return this.startChatVerification(input.session, serviceCase, 'failed');
     }
 
     const result = await this.options.identity.submitVerificationResult({
@@ -272,15 +289,26 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     switch (result.kind) {
       case 'verified': {
         await this.options.sessions.attachCase(input.session.sessionId, caseId);
-        await this.processHeldTurn(
-          input.session,
-          caseId,
-          result.verification.completedAt ?? input.now,
+        const held = await this.repositories.messages.findHeldInbound(
+          this.config.companyId,
+          input.session.address,
+          result.verification.verificationId,
         );
+        if (held?.caseId === caseId) {
+          await this.processInbound(input.session, serviceCase, held);
+        } else if (!this.hasVerifiedParticipant(input.session, serviceCase) &&
+          serviceCase.status !== 'resolved' && serviceCase.status !== 'closed') {
+          await this.processHeldTurn(input.session, caseId, result.verification.completedAt ?? input.now);
+        }
         return {
           outcome: 'verified',
-          detail: 'Thanks, that is you. I am checking the live booking now.',
-          verification: latest.verification,
+          detail: 'Thanks. You can see your conversation now.',
+          verification: {
+            ...latest.verification,
+            status: 'succeeded',
+            completedAt: result.verification.completedAt,
+            attempts: { ...latest.verification.attempts, used: result.verification.attemptsUsed },
+          },
           attemptsUsed: result.verification.attemptsUsed,
           attemptsLimit: this.config.verification.attemptLimit,
           expiresAt: result.verification.expiresAt,
@@ -309,6 +337,57 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     }
   }
 
+  private hasVerifiedParticipant(session: ChatSession, serviceCase: ServiceCase): boolean {
+    return serviceCase.participants.some((participant) =>
+      participant.channelAddress.channel === 'web_chat' &&
+      participant.channelAddress.address === session.address &&
+      isVerifiedParticipant(participant),
+    );
+  }
+
+  private canRenewVerification(
+    latest: VerificationRecord | null,
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    now: string,
+  ): boolean {
+    if (latest === null || latest.channelAddress.channel !== 'web_chat' ||
+      latest.channelAddress.address !== session.address || Date.parse(now) < Date.parse(latest.verification.expiresAt)) {
+      return false;
+    }
+    const { status, attempts } = latest.verification;
+    return status === 'succeeded' ||
+      ((status === 'pending' || status === 'expired') && attempts.used === 0 && this.hasVerifiedParticipant(session, serviceCase));
+  }
+
+  private async startChatVerification(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    outcome: 'expired' | 'failed',
+  ): Promise<ChatVerificationResult> {
+    const started = await this.options.identity.startVerification({
+      companyId: this.config.companyId,
+      caseId: serviceCase.caseId,
+      workflow: WORKFLOW,
+      resourceType: 'booking',
+      resourceId: this.bookingIdOf(serviceCase),
+      actions: [ACTION],
+      presentedAddress: this.address(session),
+      correlationId: `chat-verify-${serviceCase.caseId}`,
+    });
+    if (started.kind !== 'started') return this.verificationFailure(started.reason, started.recovery);
+    return {
+      outcome,
+      detail: started.deliveryHint
+        ? `I sent a new code to ${started.deliveryHint}. Enter it to continue.`
+        : 'I sent a new code. Enter it to continue.',
+      verification: null,
+      attemptsUsed: 0,
+      attemptsLimit: this.config.verification.attemptLimit,
+      expiresAt: started.verification.expiresAt,
+    };
+  }
+
   // ------------------------------------------------------------------------ confirmation
 
   async confirm(input: {
@@ -327,7 +406,11 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (proposal === null || proposal.caseId !== caseId) {
       return this.blocked('request_unavailable', 'That request is not available in this conversation.');
     }
-    if (proposal.parametersDigest !== input.parametersDigest || parametersDigest(proposal.parameters) !== input.parametersDigest) {
+    if (
+      (proposal.status !== 'awaiting_confirmation' && proposal.status !== 'proposed' && proposal.status !== 'confirmed') ||
+      proposal.parametersDigest !== input.parametersDigest ||
+      parametersDigest(proposal.parameters) !== input.parametersDigest
+    ) {
       return {
         outcome: 'parameters_changed',
         detail: 'The details changed since you looked. Check the current details and confirm again.',
@@ -360,7 +443,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       }
     }
 
-    const confirmation =
+    let confirmation =
       proposal.confirmation ??
       {
         contractVersion: '1.0' as const,
@@ -374,7 +457,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       };
 
     try {
-      await this.repositories.cases.recordConfirmation(confirmation);
+      confirmation = await this.repositories.cases.recordConfirmation(confirmation);
     } catch (error) {
       this.log(`concierge chat: confirmation was refused for ${proposal.proposalId}: ${describe(error)}`);
       return this.blocked('confirmation_refused', 'The details changed. Reload and confirm the current details.');
@@ -531,6 +614,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     }
 
     const proposalRows = await this.repositories.proposals.findForCase(this.config.companyId, caseId);
+    const currentProposal = currentProposalForCase(proposalRows);
     const operations = await this.repositories.operations.listForCase(this.config.companyId, caseId);
     const handoff = await this.repositories.handoffs.findActive(this.config.companyId, caseId);
 
@@ -548,7 +632,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         actor,
         case: serviceCase,
         verification,
-        ...(proposalRows.length === 0 ? {} : { proposal: proposalRows[proposalRows.length - 1] }),
+        ...(currentProposal === undefined ? {} : { proposal: currentProposal }),
         operations: operations.slice(-20),
         ...(handoff === null ? {} : { handoff }),
         live: read.facts,
@@ -600,14 +684,16 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     }
 
     // Record the proposal and its policy decision before any confirmation is accepted.
-    let proposal = proposalRows[proposalRows.length - 1];
+    let proposal = currentProposal;
     if (turn.proposal !== null) {
-      const recorded = await this.recordProposal(turn, serviceCase, now);
-      if (recorded === null) return this.policyBlockedReply(session, message, serviceCase, now);
+      const recorded = await this.recordProposal(turn, serviceCase, now, currentProposal);
+      if (recorded === null) {
+        return this.blockedReply(session, message, serviceCase, now, 'This change is no longer available. Check the current details before confirming.');
+      }
       proposal = recorded;
     }
 
-    if (proposal !== undefined && proposal.status !== 'confirmed') {
+    if (turn.proposal !== null && proposal?.status === 'awaiting_confirmation') {
       const decision = await this.evaluate(proposal, now);
       if (decision === null) {
         return this.policyBlockedReply(session, message, serviceCase, now);
@@ -647,36 +733,19 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
     // The service records an explicit confirmation only when the customer affirmed or the
     // browser confirmed. That confirmation is bound to the proposal digest.
-    if (turn.confirmation !== null && proposal !== undefined) {
-      const confirmation = this.confirmationFor(turn, proposal, actor, now);
-      if (confirmation === null) {
+    if (turn.confirmation !== null) {
+      const confirmation = proposal === undefined ? null : this.confirmationFor(turn, proposal, actor, now);
+      if (confirmation === null || proposal === undefined) {
         return this.blockedReply(session, message, serviceCase, now, 'The details changed. Check the new details and confirm again.');
       }
       try {
-        await this.repositories.cases.recordConfirmation(confirmation);
+        await this.repositories.messages.recordInboundConfirmation(message, confirmation);
       } catch (error) {
+        if (!isConciergePersistenceError(error)) throw error;
         this.log(`concierge chat: the confirmation was refused: ${describe(error)}`);
         return this.blockedReply(session, message, serviceCase, now, 'The details changed. Check the new details and confirm again.');
       }
-      const outcome = await this.dispatch(session, resumed, proposal, confirmation, now);
-      if (outcome.operation === null) {
-        return this.reply(caseId, session, message, {
-          text: outcome.detail,
-          claim: { kind: 'next_step', summary: outcome.detail },
-          kind: 'text',
-        });
-      }
-      // The claim is derived from the stored operation, never from the dispatch outcome
-      // text: a reply cannot report a change the record does not confirm.
-      const stored = await this.repositories.operations.findById(this.config.companyId, outcome.operation.operationId);
-      const claim = stored === null
-        ? ({ kind: 'next_step', summary: outcome.detail } as ResolutionClaim)
-        : resolutionClaimForOperation(stored);
-      return this.reply(caseId, session, message, {
-        text: outcome.detail,
-        claim,
-        kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
-      });
+      return this.dispatchInboundConfirmation(session, resumed, message, proposal, confirmation);
     }
 
     // Everything else is the service's own reply, which is already an outbound-message.
@@ -687,10 +756,58 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     });
   }
 
+  private async dispatchInboundConfirmation(
+    session: ChatSession,
+    resumed: Resumed,
+    message: InboundMessage,
+    proposal: ActionProposal,
+    confirmation: Confirmation,
+    recovering = false,
+  ): Promise<OutboundMessage> {
+    const { companyId, caseId } = proposal;
+    const now = this.options.clock.now();
+    if (recovering) {
+      const operations = await this.repositories.operations.listForCase(companyId, caseId);
+      const operation = operations.find((row) => row.proposalId === proposal.proposalId);
+      if (operation !== undefined && operation.status !== 'pending') {
+        const status = operation.status;
+        const text = status === 'in_flight'
+          ? 'I am waiting for the booking system to confirm the change.'
+          : await this.replyForOperation(session, resumed, operation, proposal, now, status);
+        const nextStatus = status === 'confirmed'
+          ? 'resolved'
+          : status === 'rejected' || status === 'failed' ? 'awaiting_customer' : 'awaiting_backend';
+        if (resumed.serviceCase.status !== nextStatus) {
+          await this.repositories.recoverInboundCaseStatus(resumed.serviceCase, nextStatus, now);
+        }
+        const claim = resolutionClaimForOperation(operation);
+        return this.reply(caseId, session, message, {
+          text,
+          claim,
+          kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
+        });
+      }
+    }
+
+    const outcome = await this.dispatch(session, resumed, proposal, confirmation, now);
+    const stored = outcome.operation === null
+      ? null
+      : await this.repositories.operations.findById(companyId, outcome.operation.operationId);
+    const claim: ResolutionClaim = stored === null
+      ? { kind: 'next_step', summary: outcome.detail }
+      : resolutionClaimForOperation(stored);
+    return this.reply(caseId, session, message, {
+      text: outcome.detail,
+      claim,
+      kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
+    });
+  }
+
   private async recordProposal(
     turn: AssistantTurnResult,
     serviceCase: ServiceCase,
     now: string,
+    current: ActionProposal | undefined,
   ): Promise<ActionProposal | null> {
     const raw = turn.proposal;
     if (raw === null) return null;
@@ -705,6 +822,19 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       return null;
     }
 
+    const status = parsed.status;
+    if (status !== 'awaiting_confirmation') {
+      if (current?.proposalId !== parsed.proposalId || current?.parametersDigest !== parsed.parametersDigest) {
+        return null;
+      }
+      if (status === 'confirmed') {
+        return turn.confirmation !== null && (current?.status === 'awaiting_confirmation' || current?.status === 'confirmed')
+          ? current
+          : null;
+      }
+      if (status !== 'rejected' && status !== 'expired') return null;
+    }
+
     const proposal = createActionProposal({
       proposalId: String(parsed.proposalId),
       caseId: serviceCase.caseId,
@@ -714,7 +844,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       proposedBy: { kind: 'ai' },
       proposedAt: String(parsed.proposedAt ?? now),
       parameters: parsed.parameters as Record<string, unknown>,
-      status: 'awaiting_confirmation',
+      status,
     });
     if (proposal.parametersDigest !== parsed.parametersDigest) {
       this.log('concierge chat: the proposal digest did not match its parameters; it was refused');
@@ -722,7 +852,8 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     }
 
     try {
-      return await this.repositories.cases.recordProposal(proposal);
+      const recorded = await this.repositories.cases.recordProposal(proposal);
+      return recorded.status === status ? recorded : null;
     } catch (error) {
       this.log(`concierge chat: the proposal could not be recorded: ${describe(error)}`);
       return null;
@@ -801,6 +932,9 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         },
       });
     } catch (error) {
+      if (!(error instanceof ExecutionConflictError || error instanceof ExecutionStateError || isConciergePersistenceError(error))) {
+        throw error;
+      }
       this.log(`concierge chat: the operation could not be prepared: ${describe(error)}`);
       return this.blocked('operation_refused', 'The change could not be recorded. Reload and confirm again.');
     }
@@ -1074,7 +1208,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     caseId: string,
     session: ChatSession,
     message: InboundMessage | null,
-    input: { text: string; claim: ResolutionClaim; kind: 'text' | 'template' | 'readback' },
+    input: { text: string; claim: ResolutionClaim; kind: 'text' | 'template' | 'readback'; heldVerificationId?: string },
   ): Promise<OutboundMessage> {
     const sentAt = this.options.clock.now();
     const reply = buildConciergeReply({
@@ -1087,7 +1221,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       kind: input.kind,
       ...(message === null ? {} : { inReplyToMessageId: message.messageId }),
     });
-    return this.repositories.messages.recordOutbound(reply);
+    return this.repositories.messages.recordOutbound(reply, input.heldVerificationId);
   }
 
   private async ensureVerification(
@@ -1097,11 +1231,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   ): Promise<OutboundMessage> {
     const caseId = serviceCase.caseId;
     const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
-    if (latest !== null && latest.verification.status === 'pending') {
+    if (latest !== null && latest.verification.status === 'pending' &&
+      Date.parse(latest.verification.expiresAt) >= Date.parse(this.options.clock.now())) {
       return this.reply(caseId, session, message, {
         text: 'Enter the code I sent you and I will check the live booking.',
         claim: { kind: 'next_step', summary: 'The customer still needs to enter the verification code.' },
         kind: 'text',
+        heldVerificationId: latest.verification.verificationId,
       });
     }
     if (latest !== null && (latest.verification.status === 'locked' || latest.verification.status === 'failed')) {
@@ -1145,13 +1281,14 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       text: `Before I show or change anything, I need to confirm it is you. I sent a code to ${started.deliveryHint}; enter it here and I will check the live booking.`,
       claim: { kind: 'next_step', summary: 'A verification code was sent.' },
       kind: 'text',
+      heldVerificationId: started.verification.verificationId,
     });
   }
 
   private async openCase(
     message: InboundMessage,
     session: ChatSession,
-  ): Promise<{ reply?: OutboundMessage }> {
+  ): Promise<ServiceCase> {
     const now = message.delivery.receivedAt;
     const caseId = randomUUID();
     const bookingId = this.config.booking.bookingId;
@@ -1195,18 +1332,9 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       },
     };
 
-    await this.repositories.cases.insert(serviceCase);
+    const created = await this.repositories.cases.insert(serviceCase);
     await this.options.sessions.attachCase(session.sessionId, caseId);
-    // The message was deduplicated before this case existed, so it was stored unassigned.
-    // Claiming it here is what puts the customer's own words in the transcript and lets the
-    // request run once they verify.
-    await this.repositories.messages.attachToCase(
-      this.config.companyId,
-      caseId,
-      message.messageId,
-    );
-    const reply = await this.ensureVerification(session, serviceCase, message);
-    return { reply };
+    return created;
   }
 
   private async policyBlockedReply(
@@ -1270,7 +1398,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   private optionsFor(snapshot: CaseSnapshot): ChatOption[] {
     const proposal = snapshot.proposal;
-    if (proposal === undefined || proposal.status === 'confirmed') return [];
+    if (proposal?.status !== 'awaiting_confirmation' && proposal?.status !== 'proposed') return [];
     const parameters = proposal.parameters as {
       toSlot?: { date?: string; startTime?: string };
       feeMinor?: number;

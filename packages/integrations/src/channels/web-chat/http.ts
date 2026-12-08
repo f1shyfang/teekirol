@@ -81,6 +81,7 @@ export const chatLockedCaseSchema = z
       })
       .strict(),
     detail: explanationSchema,
+    canRequestNewCode: z.boolean().optional(),
   })
   .strict();
 
@@ -115,16 +116,17 @@ export const sendMessageResponseSchema = z
 
 export type SendMessageResponse = z.infer<typeof sendMessageResponseSchema>;
 
-export const verificationRequestSchema = z
-  .object({
-    caseId: uuidSchema,
-    action: actionKindSchema,
-    /** Optional: the API resolves the scoped resource from the case, and refuses a mismatch. */
-    resourceId: uuidSchema.optional(),
-    /** One-time response value. It is forwarded to the verification provider and never stored. */
-    code: shortTextSchema,
-  })
-  .strict();
+const verificationScopeSchema = z.object({
+  caseId: uuidSchema,
+  action: actionKindSchema,
+  /** Optional: the API resolves the scoped resource from the case, and refuses a mismatch. */
+  resourceId: uuidSchema.optional(),
+});
+
+export const verificationRequestSchema = z.union([
+  verificationScopeSchema.extend({ code: shortTextSchema }).strict(),
+  verificationScopeSchema.extend({ requestNewCode: z.literal(true) }).strict(),
+]);
 
 export type VerificationRequest = z.infer<typeof verificationRequestSchema>;
 
@@ -193,14 +195,7 @@ export interface WebChatApi {
     readonly text: string;
   }): Promise<SendMessageResponse>;
   /** Verify this customer for one scoped case action. The code is never echoed back. */
-  submitVerification(input: {
-    readonly sessionId: string;
-    readonly caseId: string;
-    readonly action: z.infer<typeof actionKindSchema>;
-    /** Optional: the API resolves the resource from the case and refuses a mismatch. */
-    readonly resourceId?: string;
-    readonly code: string;
-  }): Promise<VerificationResponse>;
+  submitVerification(input: VerificationRequest & { readonly sessionId: string }): Promise<VerificationResponse>;
   /** Confirm the exact parameters the customer was shown, bound by digest. */
   confirmAction(input: {
     readonly sessionId: string;
@@ -340,17 +335,12 @@ export function createHttpWebChatClient(options: HttpWebChatClientOptions): WebC
         body: sendMessageRequestSchema.parse({ clientMessageId: input.clientMessageId, text: input.text }),
         schema: sendMessageResponseSchema,
       }),
-    submitVerification: (input) =>
+    submitVerification: ({ sessionId, ...request }) =>
       call({
         method: 'POST',
         path: webChatEndpoints.verification,
-        sessionId: input.sessionId,
-        body: verificationRequestSchema.parse({
-          caseId: input.caseId,
-          action: input.action,
-          ...(input.resourceId ? { resourceId: input.resourceId } : {}),
-          code: input.code,
-        }),
+        sessionId,
+        body: verificationRequestSchema.parse(request),
         schema: verificationResponseSchema,
       }),
     confirmAction: (input) =>

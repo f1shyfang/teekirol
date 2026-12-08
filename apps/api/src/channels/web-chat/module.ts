@@ -36,8 +36,8 @@ import {
 export interface WebChatModuleOptions {
   /** Durable session store. Defaults to an in-memory store. */
   readonly sessions?: ChatSessionStore;
-  /** Delivery deduplication, unique on company, channel, address and delivery id. */
-  readonly deliveries?: InboundDeliveryRepository;
+  /** Pass null when the gateway owns durable deduplication. */
+  readonly deliveries?: InboundDeliveryRepository | null;
   /** Where an outbound reply is delivered; for web chat this records it for the transcript. */
   readonly transport?: OutboundChatTransport;
   /** Guards against sending the same reply twice after a retry. */
@@ -74,7 +74,7 @@ export class WebChatModule {
       { provide: WEB_CHAT_SESSION_STORE, useValue: options.sessions ?? new InMemoryChatSessionStore() },
       {
         provide: WEB_CHAT_DELIVERY_REPOSITORY,
-        useValue: options.deliveries ?? new InMemoryDeliveryRepository(),
+        useValue: options.deliveries === undefined ? new InMemoryDeliveryRepository() : options.deliveries,
       },
       { provide: WEB_CHAT_TRANSPORT, useValue: options.transport ?? new RecordingChatTransport() },
       { provide: WEB_CHAT_OUTBOUND_LEDGER, useValue: options.replies ?? new InMemoryOutboundReplyLedger() },

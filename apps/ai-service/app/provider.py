@@ -55,11 +55,37 @@ AFFIRMATIONS = (
     "do it",
     "that's fine",
     "that is fine",
+    "that works",
     "sounds good",
     "perfect",
     "fine",
 )
-NEGATIONS = ("no", "nope", "not", "don't", "do not", "cancel that", "stop", "wait", "actually no")
+CONFIRMATION_ACTIONS = (
+    "confirm",
+    "confirm it",
+    "confirm it again",
+    "confirm the change",
+    "confirm this change",
+    "confirm the booking change",
+    "do it",
+    "go ahead",
+    "go ahead with the change",
+    "make the change",
+    "please do",
+    "proceed",
+)
+AFFIRMATION_PATTERN = re.compile(
+    r"(?:(?:" + "|".join(AFFIRMATIONS) + r")(?:,? (?:please|thanks|thank you))?"
+    r"|(?:(?:" + "|".join(AFFIRMATIONS) + r"),? )?(?:please )?(?:"
+    + "|".join(CONFIRMATION_ACTIONS) + r")(?:,? please)?"
+    r"|i confirm(?: it| (?:the|this) (?:booking )?change)?)[.!]?"
+)
+DECLINE_PATTERN = re.compile(
+    r"(?:no(?:pe)?|actually,? no)(?:, [^?？]+|,? (?:thanks|thank you))?[.!]?"
+    r"|(?:no,? )?(?:please )?(?:cancel (?:it|that|(?:the|this) (?:booking )?change)|never mind|stop|wait|not yet)[.!]?"
+    r"|(?:no,? )?(?:please )?(?:don't|do not) (?:confirm|change|move|reschedule|book|go ahead)\b[^?？]*"
+    r"|(?:no,? )?i (?:don't|do not) (?:want|confirm|accept|approve|agree to)\b[^?？]*"
+)
 
 HANDOFF_WORDS = ("human", "operator", "manager", "real person", "speak to someone", "talk to someone", "transfer me")
 MOVE_WORDS = (
@@ -109,6 +135,15 @@ WEEKDAY_PATTERN = re.compile(
     re.IGNORECASE,
 )
 ORDINAL_PATTERN = re.compile(r"\b(first|second|third|fourth|1st|2nd|3rd|4th)\b", re.IGNORECASE)
+
+_SLOT_DATE = "|".join(pattern.pattern for pattern in (ISO_DATE_PATTERN, DAY_MONTH_PATTERN, MONTH_DAY_PATTERN))
+_SLOT_TIME = "|".join(pattern.pattern for pattern in TIME_PATTERNS)
+AFFIRMATION_WITH_SLOT_PATTERN = re.compile(
+    rf"(?P<assent>.+?),? (?:for |on |to )?(?P<slot>"
+    rf"{WEEKDAY_PATTERN.pattern}(?: (?:{_SLOT_DATE}))?(?: (?:at )?(?:{_SLOT_TIME}))?"
+    rf"|(?:{_SLOT_DATE})(?: (?:at )?(?:{_SLOT_TIME}))?"
+    rf"|(?:at )?(?:{_SLOT_TIME})|(?:the )?{ORDINAL_PATTERN.pattern}(?: option)?)[.!]?"
+)
 
 WEEKDAY_ALIASES = {
     "monday": "monday",
@@ -181,11 +216,11 @@ class DeterministicIntentProvider:
 
     def interpret(self, request: InterpretationRequest) -> Interpretation:
         text = request.text.strip()
-        lowered = text.lower()
+        lowered = " ".join(text.lower().replace("’", "'").split())
         references = _extract_references(text)
         declined = _is_declined(lowered)
-        affirmation = False if declined else _is_affirmation(lowered)
         slot_hint = _extract_slot_hint(text, lowered)
+        affirmation = not declined and _is_affirmation(lowered, slot_hint)
 
         if any(word in lowered for word in HANDOFF_WORDS):
             return Interpretation(
@@ -285,19 +320,19 @@ def _extract_references(text: str) -> tuple[str, ...]:
 
 
 def _is_declined(lowered: str) -> bool:
-    return any(re.search(rf"\b{re.escape(word)}\b", lowered) for word in NEGATIONS)
+    return DECLINE_PATTERN.fullmatch(lowered) is not None
 
 
-def _is_affirmation(lowered: str) -> bool:
-    stripped = re.sub(r"[^a-z' ]", " ", lowered).strip()
-    if not stripped:
+def _is_affirmation(lowered: str, slot_hint: SlotHint | None) -> bool:
+    # Require a whole reply that grants consent. Approval words can also occur in
+    # questions, acknowledgments with reservations, and requests to decide later.
+    if AFFIRMATION_PATTERN.fullmatch(lowered) is not None:
+        return True
+    named_slot = AFFIRMATION_WITH_SLOT_PATTERN.fullmatch(lowered)
+    if named_slot is None or slot_hint is None or AFFIRMATION_PATTERN.fullmatch(named_slot["assent"]) is None:
         return False
-    for word in AFFIRMATIONS:
-        if stripped == word or stripped.startswith(f"{word} "):
-            return True
-        if re.search(rf"\b{re.escape(word)}\b", stripped) and len(stripped.split()) <= 8:
-            return True
-    return False
+    # A malformed time must not fall back to confirming the only slot on that day.
+    return slot_hint.time is not None or not any(pattern.search(named_slot["slot"]) for pattern in TIME_PATTERNS)
 
 
 def _extract_slot_hint(text: str, lowered: str) -> SlotHint | None:

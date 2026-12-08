@@ -38,7 +38,7 @@ Each token is defined in `ports.ts`. Nothing in the channel imports another app.
 | `WEB_CHAT_DELIVERY_REPOSITORY` | `InboundDeliveryRepository` | Delivery deduplication; unique on company, channel, address and delivery id |
 | `WEB_CHAT_TRANSPORT` | `OutboundChatTransport` | Outbound reply delivery (for web chat this records the reply for the transcript) |
 | `WEB_CHAT_OUTBOUND_LEDGER` | `OutboundReplyLedger` | Stops the same reply being sent twice after a retry |
-| `WEB_CHAT_GATEWAY` | `ChatCaseGateway` | Case, identity, policy, execution and AI work: `load`, `accept`, `verify`, `confirm`, optional `transcript` |
+| `WEB_CHAT_GATEWAY` | `ChatCaseGateway` | Case, identity, policy, execution and AI work: `load`, `accept`, `verify`, `confirm` |
 | `WEB_CHAT_CLOCK` | `ChatClock` | Server clock; injected so tests move time |
 | `WEB_CHAT_COMPANY_ID` | `string` | The tenant a single-tenant deployment serves |
 
@@ -57,7 +57,7 @@ requests and responses are the Zod schemas in the same file, parsed on both side
 | `POST` | `/channels/web-chat/sessions` | `201 ChatSessionResponse` | Optional `{ companyId }`; otherwise the configured company |
 | `GET` | `/channels/web-chat/conversation` | `200 ChatSessionResponse` | Session, customer view, locked case, transcript |
 | `POST` | `/channels/web-chat/messages` | `202 SendMessageResponse` | Deduplicated on `clientMessageId` |
-| `POST` | `/channels/web-chat/verification` | `200 VerificationResponse` | Scoped to one case action; the code is never stored or echoed |
+| `POST` | `/channels/web-chat/verification` | `200 VerificationResponse` | Checks a code or requests a fresh challenge for one scoped case action |
 | `POST` | `/channels/web-chat/confirmation` | `200 ConfirmationResponse` | Bound to `parametersDigest`, so changed details invalidate it |
 
 The session id travels in the `x-teekirol-chat-session` header (`CHAT_SESSION_HEADER`). Errors are
@@ -93,8 +93,7 @@ These are still needed and are not in this commit:
 
 ## Running the tests
 
-There is no test runner package. Each suite is TypeScript compiled by its own `test/tsconfig.json`
-and executed by `node` with the built-in test runner:
+The suites use Node's built-in test runner:
 
 ```sh
 # packages/integrations
@@ -102,14 +101,13 @@ and executed by `node` with the built-in test runner:
 node node_modules/.verify/test/channels/web-chat/<name>.test.js
 
 # apps/api
-../../node_modules/.bin/tsc -p test/tsconfig.json
-node node_modules/.verify/test/channels/web-chat/web-chat.http.test.js
+pnpm test
 
 # apps/web
 ../../node_modules/.bin/tsc -p test/tsconfig.json
 node node_modules/.verify-web/test/web-chat/route.test.js
 ```
 
-The compiled output sits under `node_modules`, so `node --test` refuses to collect it; run each
-compiled file directly instead. `packages/integrations/dist` must be built first because the API
-and the web app import the package entrypoint.
+The integration and web commands execute the files directly because the compiler puts them
+under `node_modules`. Build `packages/integrations/dist` first because the API and the web app
+import the package entrypoint.

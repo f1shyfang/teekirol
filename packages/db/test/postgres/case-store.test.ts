@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import type { Prisma } from '@prisma/client';
 import type { Confirmation, InboundMessage } from '@teekirol/shared-types';
 
 import { COMPANY_A, COMPANY_B, errorCode, freshHarness, type Harness } from '../support/harness.js';
@@ -117,6 +118,37 @@ test('two adapters delivering the same event at once accept it exactly once', as
 
     const rows = await harness.prisma.caseMessage.count({ where: { companyId: COMPANY_A } });
     assert.equal(rows, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a receipt without a transcript entry can be completed under its original message id', async () => {
+  const harness = await freshHarness();
+  try {
+    const { caseId: _caseId, ...message } = webChatInbound();
+    await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.deliveries.recordDelivery({
+        companyId: COMPANY_A,
+        messageId: message.messageId,
+        subscription: { ...message.delivery, address: message.from.address },
+      }),
+    );
+
+    const retry = {
+      ...message,
+      messageId: nextUuid(),
+      delivery: { ...message.delivery, receivedAt: '2026-03-02T12:00:00.000Z' },
+    };
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      assert.deepEqual(await scope.messages.recordInbound(retry), { kind: 'accepted', messageId: message.messageId });
+      const duplicate = await scope.messages.recordInbound(retry);
+      assert.equal(duplicate.kind, 'duplicate');
+      assert.equal(duplicate.messageId, message.messageId);
+      const stored = await scope.messages.findById(COMPANY_A, message.messageId);
+      assert.ok(stored !== null && 'delivery' in stored);
+      assert.equal(stored.delivery.receivedAt, message.delivery.receivedAt);
+    });
   } finally {
     await harness.close();
   }
@@ -292,6 +324,108 @@ test('a confirmation is bound to the proposal parameters it was shown', async ()
     );
     assert.equal(proposal?.status, 'confirmed');
     assert.deepEqual(proposal?.confirmation, bookingChangeConfirmation());
+  } finally {
+    await harness.close();
+  }
+});
+
+test('replaced and rejected proposals stay invalid when the same terms are offered again', async () => {
+  const harness = await freshHarness();
+  try {
+    const snapshot = bookingConfirmedSnapshot();
+    const original = { ...snapshot.proposal!, confirmation: undefined, status: 'awaiting_confirmation' as const };
+    const replacement = { ...original, proposalId: nextUuid() };
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.insert(snapshot.case);
+      await scope.cases.recordProposal(original);
+      await scope.cases.recordProposal(replacement);
+      assert.equal((await scope.cases.recordProposal(original)).status, 'superseded');
+      assert.equal((await scope.cases.recordProposal({ ...replacement, status: 'rejected' })).status, 'rejected');
+    });
+
+    const fresh = { ...original, proposalId: nextUuid(), proposedAt: '2026-03-04T03:00:00.000Z' };
+    await harness.store.transaction(COMPANY_A, (scope) => scope.cases.recordProposal(fresh));
+
+    const confirmation = bookingChangeConfirmation();
+    for (const stale of [original, replacement]) {
+      await assert.rejects(
+        () => harness.store.transaction(COMPANY_A, (scope) => scope.cases.recordConfirmation({
+          ...confirmation, proposalId: stale.proposalId,
+        })),
+        (error: unknown) => errorCode(error) === 'conflict',
+      );
+    }
+    const stored = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.cases.recordConfirmation({ ...confirmation, proposalId: fresh.proposalId }));
+    assert.equal(stored.proposalId, fresh.proposalId);
+    assert.equal(await harness.prisma.confirmationRecord.count({ where: { companyId: COMPANY_A } }), 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('legacy proposals with tied timestamps resolve to the last proposal ID', async () => {
+  const harness = await freshHarness();
+  try {
+    const snapshot = bookingConfirmedSnapshot();
+    const olderId = '10000000-0000-4000-8000-000000000001';
+    const newerId = '10000000-0000-4000-8000-000000000002';
+    const original = { ...snapshot.proposal!, proposalId: olderId, confirmation: undefined, status: 'awaiting_confirmation' as const };
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.insert(snapshot.case);
+      await scope.cases.recordProposal(original);
+    });
+    const stored = await harness.prisma.actionProposalRecord.findUniqueOrThrow({ where: { proposalId: olderId } });
+    await harness.prisma.actionProposalRecord.create({
+      data: { ...stored, proposalId: newerId, parameters: stored.parameters as Prisma.InputJsonValue },
+    });
+
+    await assert.rejects(
+      () => harness.store.transaction(COMPANY_A, (scope) => scope.cases.recordConfirmation({
+        ...bookingChangeConfirmation(), proposalId: olderId,
+      })),
+      (error: unknown) => errorCode(error) === 'conflict',
+    );
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.recordProposal({ ...original, proposalId: newerId, status: 'rejected' });
+      assert.equal((await scope.proposals.findById(COMPANY_A, olderId))?.status, 'superseded');
+    });
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a stale confirmation waits for a concurrent withdrawal and cannot restore it', async () => {
+  const harness = await freshHarness();
+  try {
+    const snapshot = bookingConfirmedSnapshot();
+    const proposal = { ...snapshot.proposal!, confirmation: undefined, status: 'awaiting_confirmation' as const };
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.insert(snapshot.case);
+      await scope.cases.recordProposal(proposal);
+    });
+
+    let notifyWithdrawal!: () => void;
+    const withdrawalWritten = new Promise<void>((resolve) => { notifyWithdrawal = resolve; });
+    let allowCommit!: () => void;
+    const waitToCommit = new Promise<void>((resolve) => { allowCommit = resolve; });
+    const withdraw = harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.recordProposal({ ...proposal, status: 'rejected' });
+      notifyWithdrawal();
+      await waitToCommit;
+    });
+
+    await Promise.race([withdraw, withdrawalWritten]);
+    const staleAttempt = assert.rejects(
+      () => harness.store.transaction(COMPANY_A, (scope) => {
+        const confirmation = scope.cases.recordConfirmation(bookingChangeConfirmation());
+        allowCommit();
+        return confirmation;
+      }),
+      (error: unknown) => errorCode(error) === 'conflict',
+    );
+    await Promise.all([withdraw, staleAttempt]);
+    assert.equal(await harness.prisma.confirmationRecord.count({ where: { companyId: COMPANY_A } }), 0);
   } finally {
     await harness.close();
   }

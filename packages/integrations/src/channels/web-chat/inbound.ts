@@ -133,8 +133,12 @@ export function normalizeInboundChatEvent(input: {
  * `buildConciergeReply`; the adapter only sends it.
  */
 export interface ChatIntake {
-  accept(message: InboundMessage): Promise<{ readonly reply?: OutboundMessage }>;
+  accept(message: InboundMessage): Promise<ChatIntakeResult>;
 }
+
+export type ChatIntakeResult =
+  | { readonly kind?: 'accepted'; readonly messageId?: string; readonly reply?: OutboundMessage }
+  | { readonly kind: 'duplicate'; readonly messageId: string; readonly firstReceivedAt: string };
 
 export type InboundChatOutcome =
   | { readonly kind: 'accepted'; readonly messageId: string; readonly reply?: OutboundMessage }
@@ -144,18 +148,14 @@ export type InboundChatOutcome =
 
 export interface InboundChatDependencies {
   readonly sessions: ChatSessionStore;
-  /** A's repository boundary: unique on company, channel, address and delivery id. */
-  readonly deliveries: InboundDeliveryRepository;
+  /** Omit when intake owns durable deduplication and recovery. */
+  readonly deliveries?: InboundDeliveryRepository;
   readonly intake: ChatIntake;
 }
 
 /**
- * Accept one web chat submission: resolve the session, normalise, deduplicate, then hand
- * the message to `intake`.
- *
- * Order matters. The delivery record is written before the message reaches the case, so
- * a repeated submission returns `duplicate` and appends nothing — including when the
- * repeat arrives on a second tab or after a retry that followed a timeout.
+ * Normalize one browser submission and hand it to intake. Durable intake must see retries
+ * so it can resume a delivery whose transcript entry was recorded before processing finished.
  */
 export async function acceptChatMessage(
   dependencies: InboundChatDependencies,
@@ -178,27 +178,23 @@ export async function acceptChatMessage(
   }
 
   const message = normalized.message;
-  const delivery = await dependencies.deliveries.recordDelivery({
-    companyId: message.companyId,
-    messageId: message.messageId,
-    subscription: {
-      channel: 'web_chat',
-      address: message.from.address,
-      deliveryId: message.delivery.deliveryId,
-      receivedAt: message.delivery.receivedAt,
-    },
-  });
-
-  if (delivery.kind === 'duplicate') {
-    return {
-      kind: 'duplicate',
-      messageId: delivery.messageId,
-      firstReceivedAt: delivery.firstReceivedAt,
-    };
+  if (dependencies.deliveries !== undefined) {
+    const delivery = await dependencies.deliveries.recordDelivery({
+      companyId: message.companyId,
+      messageId: message.messageId,
+      subscription: {
+        channel: 'web_chat',
+        address: message.from.address,
+        deliveryId: message.delivery.deliveryId,
+        receivedAt: message.delivery.receivedAt,
+      },
+    });
+    if (delivery.kind === 'duplicate') return delivery;
   }
 
   const intake = await dependencies.intake.accept(message);
-  return { kind: 'accepted', messageId: message.messageId, reply: intake.reply };
+  if (intake.kind === 'duplicate') return intake;
+  return { kind: 'accepted', messageId: intake.messageId ?? message.messageId, reply: intake.reply };
 }
 
 /** Validate text a customer typed before it reaches the channel, for form-level errors. */

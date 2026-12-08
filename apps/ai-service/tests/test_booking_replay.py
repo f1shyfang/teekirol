@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.contracts import ContractRuntime
@@ -303,6 +304,109 @@ def test_changed_fee_wording_and_digest_are_the_only_difference(
     assert runtime.violations("action-proposal", reprice["proposal"]) == []
 
 
+@pytest.mark.parametrize(
+    ("ambiguous_reply", "affirmative_reply"),
+    [
+        ("Is it okay to decide later?", "Yes, go ahead."),
+        ("Can I confirm later?", "Yes please."),
+        ("How do I confirm", "I confirm the change."),
+        ("Okay, I need to check first.", "Okay."),
+        ("Yes, but only if the fee changes.", "Please confirm it."),
+        ("Confirm the change?", "Confirm the change."),
+        ("Is it not okay to decide later?", "Yes, Friday at 10am."),
+        ("Is Friday at 10am okay?", "Yes, go ahead with the change."),
+        ("Yes, Friday at 99am.", "Yes, Friday at 10am."),
+        ("Can I cancel the booking change later?", "Yes, go ahead."),
+    ],
+)
+def test_paid_booking_change_requires_explicit_assent(
+    client: TestClient,
+    connector: FakeBookingConnector,
+    actor: dict[str, Any],
+    case_document: dict[str, Any],
+    verification: dict[str, Any],
+    ambiguous_reply: str,
+    affirmative_reply: str,
+) -> None:
+    connector.lose_slot(Slot(**FRIDAY_1430))
+    proposal_turn = turn(
+        client,
+        text="Move it to Friday at 10am.",
+        requested_at=T1,
+        live=connector.read_facts(T1),
+        actor=actor,
+        case=case_document,
+        verification=verification,
+    )
+    proposal = proposal_turn["proposal"]
+    assert proposal["status"] == "awaiting_confirmation"
+    assert proposal["parameters"]["feeMinor"] > 0
+
+    ambiguous = turn(
+        client,
+        text=ambiguous_reply,
+        requested_at=T2,
+        live=connector.read_facts(T2),
+        actor=actor,
+        case=case_document,
+        verification=verification,
+    )
+    assert ambiguous["kind"] != "confirmation_ready"
+    assert ambiguous["confirmation"] is None
+
+    assent = turn(
+        client,
+        text=affirmative_reply,
+        requested_at=T3,
+        live=connector.read_facts(T3),
+        actor=actor,
+        case=case_document,
+        verification=verification,
+    )
+    assert assent["kind"] == "confirmation_ready"
+    assert assent["confirmation"]["proposalId"] == proposal["proposalId"]
+    assert assent["confirmation"]["parametersDigest"] == proposal["parametersDigest"]
+
+
+@pytest.mark.parametrize("decline", [
+    "No, I do not want this change.",
+    "no I do not want this change",
+    "no please do not change it",
+    "never mind",
+    "cancel the booking change",
+])
+def test_declined_proposal_is_returned_and_the_same_slot_can_be_quoted_again(
+    client: TestClient,
+    connector: FakeBookingConnector,
+    actor: dict[str, Any],
+    case_document: dict[str, Any],
+    verification: dict[str, Any],
+    decline: str,
+) -> None:
+    context = {"actor": actor, "case": case_document, "verification": verification}
+    selected = "Move it to Friday at 10am."
+    original = turn(client, text=selected, requested_at=T1, live=connector.read_facts(T1), **context)["proposal"]
+    refusal = turn(
+        client, text=decline, requested_at=T2, live=connector.read_facts(T2),
+        proposal=original, **context,
+    )
+    rejected = refusal["proposal"]
+    assert rejected == {**original, "status": "rejected"}
+    assert refusal["confirmation"] is None
+
+    later_assent = turn(
+        client, text="Yes, go ahead.", requested_at=T3, live=connector.read_facts(T3), proposal=rejected, **context,
+    )
+    assert later_assent["confirmation"] is None
+
+    fresh = turn(
+        client, text=selected, requested_at=T4, live=connector.read_facts(T4), proposal=rejected, **context,
+    )["proposal"]
+    assert fresh["status"] == "awaiting_confirmation"
+    assert fresh["proposalId"] != original["proposalId"]
+    assert fresh["parametersDigest"] == original["parametersDigest"]
+
+
 def test_slot_lost_after_quote_offers_current_alternatives(
     client: TestClient,
     runtime: ContractRuntime,
@@ -335,6 +439,7 @@ def test_slot_lost_after_quote_offers_current_alternatives(
     )
     assert after_loss["confirmation"] is None
     assert after_loss["kind"] == "options"
+    assert after_loss["proposal"]["status"] == "expired"
     assert [offer["slot"] for offer in after_loss["offers"]] == [FRIDAY_1430]
     assert after_loss["resolutionClaimKind"] == "next_step"
     text = assert_valid_message(runtime, after_loss)["content"]["text"]

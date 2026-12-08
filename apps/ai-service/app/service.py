@@ -444,18 +444,16 @@ class ConversationService:
 
         if interpretation.declined:
             current = self._current_proposal(context)
+            rejected = None
             if current is not None and current.get("status") == "awaiting_confirmation":
-                self.store.set_proposal(
-                    str(service_case["caseId"]),
-                    superseded_proposal(self.runtime, current, status="rejected"),
-                )
+                rejected = superseded_proposal(self.runtime, current, status="rejected")
             draft = replies.clarification_reply(
                 self.runtime,
                 provider,
                 question="No problem — nothing has been changed. What day or time would you like instead?",
                 channel=request.channel,
             )
-            return draft, "clarification", None, None, []
+            return draft, "clarification", rejected, None, []
 
         if interpretation.intent.value == "unsupported":
             draft = replies.unsupported_reply(self.runtime, provider, channel=request.channel)
@@ -594,14 +592,15 @@ class ConversationService:
         live = self._require_fresh_read(context)
         offer = self._offer_with_effects(offer, live)
         parameters = booking_parameters(live, offer)
-        proposal = build_proposal(
-            self.runtime,
-            case_id=str(context.case["caseId"]),
-            company_id=str(context.case["companyId"]),
-            parameters=parameters,
-            proposed_at=context.now,
-            proposal_id=proposal_id_for(str(context.case["caseId"]), parameters, self.runtime),
-        )
+        if current is not None and parameters_match(self.runtime, current, parameters):
+            if current.get("status") == "confirmed":
+                return self._already_confirmed_flow(request, context, provider, current)
+            if current.get("status") == "awaiting_confirmation":
+                proposal = dict(current)
+            else:
+                proposal = self._new_proposal(request, context, parameters)
+        else:
+            proposal = self._new_proposal(request, context, parameters)
 
         changed_from = None
         previous = current or self.store.latest_proposal(str(context.case["caseId"]))
@@ -612,8 +611,6 @@ class ConversationService:
                 self.runtime, previous, parameters
             ):
                 changed_from = previous_fee
-            if previous.get("proposalId") != proposal["proposalId"]:
-                superseded_proposal(self.runtime, previous)
 
         text, grounding = replies.proposal_reply(
             self.runtime, provider, offer=offer, channel=request.channel, changed_from=changed_from
@@ -622,6 +619,18 @@ class ConversationService:
             kind="proposal", text=text, claim=replies.claim_next_step(text), grounding=grounding
         )
         return draft, "proposal", proposal, None, [offer]
+
+    def _new_proposal(
+        self, request: TurnRequest, context: AuthorizedContext, parameters: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        return build_proposal(
+            self.runtime,
+            case_id=str(context.case["caseId"]),
+            company_id=str(context.case["companyId"]),
+            parameters=parameters,
+            proposed_at=context.now,
+            proposal_id=proposal_id_for(request.caseId, parameters, self.runtime, message_id=request.messageId),
+        )
 
     def _confirmation_flow(
         self,
@@ -643,41 +652,30 @@ class ConversationService:
         offers = offers_from_facts(live)
         matching = next((offer for offer in offers if offer.slot == slot), None)
         if matching is None:
-            self.store.set_proposal(
-                str(context.case["caseId"]), superseded_proposal(self.runtime, current, status="expired")
-            )
-            alternatives = offers
-            if alternatives:
+            expired = superseded_proposal(self.runtime, current, status="expired")
+            if offers:
                 draft = self._options_draft(
                     provider,
-                    alternatives,
+                    offers,
                     request.channel,
                     lead_in=f"{format_slot(slot)} is no longer available.",
                 )
-                return draft, "options", None, None, alternatives
-            raise GuardFailure(
-                "slot_unavailable",
-                "the slot the customer chose is gone and no alternative was quoted",
-                f"{format_slot(slot)} is no longer available, so nothing has been booked. "
+                return draft, "options", expired, None, offers
+            draft = replies.clarification_reply(
+                self.runtime,
+                provider,
+                question=f"{format_slot(slot)} is no longer available, so nothing has been booked. "
                 "I can pass this to a team member.",
-                kind="clarification",
+                channel=request.channel,
             )
+            return draft, "clarification", expired, None, []
 
         matching = self._offer_with_effects(matching, live)
         parameters = booking_parameters(live, matching)
         if not parameters_match(self.runtime, current, parameters):
             # The fee, slot or service changed since the customer confirmed: any earlier
             # confirmation is void and the customer has to confirm the new parameters.
-            self.store.set_proposal(
-                str(context.case["caseId"]), superseded_proposal(self.runtime, current)
-            )
-            replacement = build_proposal(
-                self.runtime,
-                case_id=str(context.case["caseId"]),
-                company_id=str(context.case["companyId"]),
-                parameters=parameters,
-                proposed_at=context.now,
-            )
+            replacement = self._new_proposal(request, context, parameters)
             text, grounding = replies.proposal_reply(
                 self.runtime,
                 provider,

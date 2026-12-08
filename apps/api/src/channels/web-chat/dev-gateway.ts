@@ -3,7 +3,6 @@ import {
   deterministicUuid,
   maskResourceId,
   resolutionClaimForOperation,
-  toChatTranscript,
   type ChatSession,
 } from '@teekirol/integrations';
 import {
@@ -70,7 +69,6 @@ interface Slots {
 interface DevConversation {
   readonly caseId: string;
   readonly proposalId: string;
-  readonly verificationId: string;
   readonly operationId: string;
   readonly actorId: string;
   readonly participantId: string;
@@ -87,6 +85,7 @@ interface DevConversation {
   messages: (InboundMessage | OutboundMessage)[];
   lastStep: ServiceCase['lastConfirmedStep'];
   greeted: boolean;
+  hasVerified: boolean;
 }
 
 function addDays(now: string, days: number): string {
@@ -118,6 +117,7 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     if (!conversation) return { kind: 'no_case' };
 
     if (!this.verificationValid(conversation, input.now)) {
+      const canRequestNewCode = this.canRenewVerification(conversation, input.now);
       return {
         kind: 'locked',
         caseId: conversation.caseId,
@@ -127,7 +127,10 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
           resourceSuffix: maskResourceId(DEV_BOOKING_ID),
           actions: ['booking.update'],
         },
-        detail: 'This request is already in progress. Confirm it is you to continue.',
+        ...(canRequestNewCode ? { canRequestNewCode } : {}),
+        detail: canRequestNewCode
+          ? 'Your verification expired. Request a new code to see your conversation.'
+          : 'This request is already in progress. Confirm it is you to continue.',
       };
     }
     return { kind: 'visible', snapshot: this.snapshot(conversation), options: this.options(conversation) };
@@ -163,16 +166,10 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     return { reply };
   }
 
-  async verify(input: {
-    session: ChatSession;
-    caseId: string;
-    action: ActionKind;
-    resourceId?: string;
-    code: string;
-    now: string;
-  }): Promise<ChatVerificationResult> {
+  async verify(input: Parameters<ChatCaseGateway['verify']>[0]): Promise<ChatVerificationResult> {
     const conversation = this.conversations.get(input.session.address);
-    if (!conversation || conversation.caseId !== input.caseId) {
+    if (!conversation || conversation.caseId !== input.caseId || input.action !== 'booking.update' ||
+      (input.resourceId !== undefined && input.resourceId !== DEV_BOOKING_ID)) {
       return {
         outcome: 'not_available',
         detail: 'That request is not available in this conversation.',
@@ -184,19 +181,32 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     }
 
     const verification = conversation.verification;
+    if ('requestNewCode' in input) {
+      if (!this.canRenewVerification(conversation, input.now)) {
+        return this.verificationResult(conversation, 'not_available', 'A new code is not available for this request.');
+      }
+      conversation.verification = {
+        ...verification,
+        verificationId: deterministicUuid(`renew:${verification.verificationId}`),
+        status: 'pending',
+        attempts: { used: 0, limit: DEV_ATTEMPT_LIMIT },
+        startedAt: input.now,
+        expiresAt: addMinutes(input.now, DEV_VERIFICATION_MINUTES),
+        completedAt: undefined,
+      };
+      return this.verificationResult(conversation, 'expired', 'I sent a new code. Enter it to continue.');
+    }
     if (verification.status === 'locked') {
       return this.verificationResult(conversation, 'locked', 'Too many attempts. An adviser can verify you another way.');
     }
-    if (Date.parse(input.now) > Date.parse(verification.expiresAt)) {
-      conversation.verification = { ...verification, status: 'expired', failureReason: 'expired' };
+    if (Date.parse(input.now) >= Date.parse(verification.expiresAt)) {
+      if (verification.status === 'pending') {
+        conversation.verification = { ...verification, status: 'expired', failureReason: 'expired' };
+      }
       return this.verificationResult(conversation, 'expired', 'That verification window has closed. Start again.');
     }
-    if (input.resourceId && input.resourceId !== DEV_BOOKING_ID) {
-      return this.verificationResult(
-        conversation,
-        'failed',
-        'That verification does not cover this request.',
-      );
+    if (verification.status === 'succeeded') {
+      return this.verificationResult(conversation, 'not_available', 'You already verified for this request.');
     }
 
     const used = verification.attempts.used + 1;
@@ -208,6 +218,7 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
         completedAt: input.now,
         failureReason: undefined,
       };
+      conversation.hasVerified = true;
       conversation.updatedAt = input.now;
       return this.verificationResult(conversation, 'verified', 'Verified for this booking.');
     }
@@ -330,12 +341,6 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     };
   }
 
-  /** The transcript this session may read, including while its case is still locked. */
-  async transcript(session: ChatSession) {
-    const conversation = this.conversations.get(session.address);
-    return conversation ? toChatTranscript(conversation.messages) : [];
-  }
-
   private conversationFor(address: string, now: string): DevConversation {
     const existing = this.conversations.get(address);
     if (existing) return existing;
@@ -344,7 +349,6 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     const conversation: DevConversation = {
       caseId: deterministicUuid(`case:${suffix}`),
       proposalId: deterministicUuid(`proposal:${suffix}`),
-      verificationId: deterministicUuid(`verification:${suffix}`),
       operationId: deterministicUuid(`operation:${suffix}`),
       actorId: deterministicUuid(`actor:${suffix}`),
       participantId: deterministicUuid(`participant:${suffix}`),
@@ -378,6 +382,7 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
       messages: [],
       lastStep: { stepId: 'booking-change-1', step: 'identity_verified', recordedAt: now },
       greeted: false,
+      hasVerified: false,
     };
     conversation.lastStep = { stepId: 'booking-change-1', step: 'options_presented', recordedAt: now };
     this.conversations.set(address, conversation);
@@ -427,7 +432,15 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
   private verificationValid(conversation: DevConversation, now: string): boolean {
     return (
       conversation.verification.status === 'succeeded' &&
-      Date.parse(now) <= Date.parse(conversation.verification.expiresAt)
+      Date.parse(now) < Date.parse(conversation.verification.expiresAt)
+    );
+  }
+
+  private canRenewVerification(conversation: DevConversation, now: string): boolean {
+    const { status, attempts, expiresAt } = conversation.verification;
+    return Date.parse(now) >= Date.parse(expiresAt) && (
+      status === 'succeeded' ||
+      (conversation.hasVerified && (status === 'pending' || status === 'expired') && attempts.used === 0)
     );
   }
 
@@ -550,7 +563,7 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
           role: 'customer',
           channelAddress: { channel: 'web_chat', address: conversation.address },
           ...(verified
-            ? { verifiedAt: conversation.verification.completedAt ?? conversation.updatedAt, verificationId: conversation.verificationId }
+            ? { verifiedAt: conversation.verification.completedAt ?? conversation.updatedAt, verificationId: conversation.verification.verificationId }
             : {}),
         },
       ],
@@ -559,12 +572,12 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
             {
               channelAddress: { channel: 'web_chat', address: conversation.address },
               linkedAt: conversation.verification.completedAt ?? conversation.updatedAt,
-              verificationId: conversation.verificationId,
+              verificationId: conversation.verification.verificationId,
             },
           ]
         : [],
       verification: {
-        verificationId: conversation.verificationId,
+        verificationId: conversation.verification.verificationId,
         status: conversation.verification.status,
         expiresAt: conversation.verification.expiresAt,
       },
@@ -597,7 +610,7 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
           kind: 'customer',
           authenticatedAt: conversation.createdAt,
           identityAssurance: verified ? 'challenge_verified' : 'contact_evidence',
-          ...(verified ? { verificationId: conversation.verificationId } : {}),
+          ...(verified ? { verificationId: conversation.verification.verificationId } : {}),
           authorities: [
             { resourceType: 'booking', resourceId: DEV_BOOKING_ID, permissions: ['read', 'write'] },
           ],

@@ -6,8 +6,8 @@
  * The rules that keep two channels from double-acting live here and in
  * PostgreSQL, not in the caller:
  *
- * - a confirmation is only stored if its digest equals the proposal's current
- *   digest (the insert selects from the proposal, so a concurrent change loses);
+ * - proposals and confirmations share a case lock so a replaced or withdrawn
+ *   proposal cannot be confirmed, even when two channels race;
  * - a second confirmation for the same parameters resolves to the first one;
  * - one approval row per proposal, bound to the same digest;
  * - a channel is only linked through a succeeded, unexpired verification of that
@@ -61,6 +61,36 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       throw notFound('the case does not exist in this company', { caseId });
     }
     return stored;
+  }
+
+  async function lockProposalCase(caseId: string): Promise<void> {
+    const rows = await tx.$queryRaw<{ caseId: string }[]>`
+      SELECT "caseId" FROM "ServiceCase"
+      WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
+      FOR NO KEY UPDATE
+    `;
+    if (rows.length === 0) throw notFound('the case does not exist in this company', { caseId });
+  }
+
+  async function supersedeOlderPendingProposals(proposal: {
+    caseId: string;
+    proposalId: string;
+    proposedAt: Date;
+  }): Promise<void> {
+    // Older releases could leave multiple pending proposals on a case. Keep only
+    // the newest actionable proposal, using ID to order timestamp ties in those rows.
+    await tx.actionProposalRecord.updateMany({
+      where: {
+        companyId,
+        caseId: proposal.caseId,
+        status: { in: ['proposed', 'awaiting_confirmation'] },
+        OR: [
+          { proposedAt: { lt: proposal.proposedAt } },
+          { proposedAt: proposal.proposedAt, proposalId: { lt: proposal.proposalId } },
+        ],
+      },
+      data: { status: 'superseded' },
+    });
   }
 
   return {
@@ -260,10 +290,45 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
         });
       }
 
-      try {
-        await tx.actionProposalRecord.createMany({
-          data: [
-            {
+      await lockProposalCase(proposal.caseId);
+      const existing = await readProposalRow(tx, companyId, proposal.proposalId);
+      if (existing !== null && (
+        existing.parametersDigest !== proposal.parametersDigest ||
+        existing.caseId !== proposal.caseId ||
+        existing.action !== actionKindToDb(proposal.action)
+      )) {
+        throw conflict('the proposal id is already used for different parameters', {
+          proposalId: proposal.proposalId,
+        });
+      }
+
+      const withdrawn = proposal.status === 'rejected' || proposal.status === 'superseded' || proposal.status === 'expired';
+      if (withdrawn) {
+        if (existing === null) {
+          throw notFound('the proposal does not exist in this company', { proposalId: proposal.proposalId });
+        }
+        const updated = await tx.actionProposalRecord.updateMany({
+          where: {
+            companyId,
+            proposalId: proposal.proposalId,
+            status: { in: ['proposed', 'awaiting_confirmation'] },
+          },
+          data: { status: proposal.status },
+        });
+        if (updated.count !== 0) await supersedeOlderPendingProposals(existing);
+      } else if (existing === null) {
+        const proposedAt = toDate(proposal.proposedAt);
+        const newer = await tx.actionProposalRecord.findFirst({
+          where: { companyId, caseId: proposal.caseId, proposedAt: { gt: proposedAt } },
+          select: { proposalId: true },
+        });
+        if (newer !== null) {
+          throw conflict('the case already has a newer proposal', { proposalId: proposal.proposalId });
+        }
+
+        try {
+          await tx.actionProposalRecord.create({
+            data: {
               proposalId: proposal.proposalId,
               companyId: proposal.companyId,
               caseId: proposal.caseId,
@@ -271,31 +336,29 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
               action: actionKindToDb(proposal.action),
               proposedByKind: proposal.proposedBy.kind,
               proposedByActorId: proposal.proposedBy.actorId ?? null,
-              proposedAt: toDate(proposal.proposedAt),
+              proposedAt,
               parameters: jsonInput(proposal.parameters),
               parametersDigest: proposal.parametersDigest,
               status: proposal.confirmation === undefined ? proposal.status : 'awaiting_confirmation',
             },
-          ],
-          skipDuplicates: true,
-        });
-      } catch (error) {
-        translatePrismaError(error, 'the proposal could not be recorded', {
-          proposalId: proposal.proposalId,
-        });
-      }
+          });
+        } catch (error) {
+          translatePrismaError(error, 'the proposal could not be recorded', { proposalId: proposal.proposalId });
+        }
 
-      const existing = await readProposalRow(tx, companyId, proposal.proposalId);
-      if (existing === null) {
-        throw notFound('the case does not exist in this company', { caseId: proposal.caseId });
-      }
-      if (
-        existing.parametersDigest !== proposal.parametersDigest ||
-        existing.caseId !== proposal.caseId ||
-        existing.action !== actionKindToDb(proposal.action)
-      ) {
-        throw conflict('the proposal id is already used for different parameters', {
-          proposalId: proposal.proposalId,
+        await tx.actionProposalRecord.updateMany({
+          where: {
+            companyId,
+            caseId: proposal.caseId,
+            proposalId: { not: proposal.proposalId },
+            status: { in: ['proposed', 'awaiting_confirmation'] },
+          },
+          data: { status: 'superseded' },
+        });
+      } else if (existing.status === 'proposed' && proposal.status === 'awaiting_confirmation') {
+        await tx.actionProposalRecord.updateMany({
+          where: { companyId, proposalId: proposal.proposalId, status: 'proposed' },
+          data: { status: 'awaiting_confirmation' },
         });
       }
 
@@ -505,6 +568,11 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
    */
   async function recordConfirmationInto(input: Confirmation): Promise<Confirmation> {
     const confirmation = parseContract(confirmationSchema, input, 'confirmation');
+    const target = await readProposalRow(tx, companyId, confirmation.proposalId);
+    if (target === null) {
+      throw notFound('the proposal does not exist in this company', { proposalId: confirmation.proposalId });
+    }
+    await lockProposalCase(target.caseId);
     const proposal = await readProposalRow(tx, companyId, confirmation.proposalId);
     if (proposal === null) {
       throw notFound('the proposal does not exist in this company', {
@@ -517,6 +585,29 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
         confirmationDigest: confirmation.parametersDigest,
         proposalDigest: proposal.parametersDigest,
       });
+    }
+    if (proposal.status !== 'confirmed') {
+      if (proposal.status !== 'awaiting_confirmation' && proposal.status !== 'proposed') {
+        throw conflict('the proposal is no longer awaiting confirmation', { proposalId: proposal.proposalId });
+      }
+      const newer = await tx.actionProposalRecord.findFirst({
+        where: {
+          companyId,
+          caseId: proposal.caseId,
+          OR: [
+            { proposedAt: { gt: proposal.proposedAt } },
+            {
+              proposedAt: proposal.proposedAt,
+              proposalId: { gt: proposal.proposalId },
+              status: { in: ['proposed', 'awaiting_confirmation'] },
+            },
+          ],
+        },
+        select: { proposalId: true },
+      });
+      if (newer !== null) {
+        throw conflict('the case already has a newer proposal', { proposalId: proposal.proposalId });
+      }
     }
 
     await tx.$queryRaw<{ confirmationId: string }[]>`
@@ -532,6 +623,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       WHERE p."companyId" = ${companyId}::uuid
         AND p."proposalId" = ${confirmation.proposalId}::uuid
         AND p."parametersDigest" = ${confirmation.parametersDigest}
+        AND p."status" IN ('proposed', 'awaiting_confirmation')
       ON CONFLICT ("companyId", "proposalId", "parametersDigest") DO NOTHING
       RETURNING "confirmationId"
     `;
@@ -542,7 +634,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       WHERE "companyId" = ${companyId}::uuid
         AND "proposalId" = ${confirmation.proposalId}::uuid
         AND "parametersDigest" = ${confirmation.parametersDigest}
-        AND ("confirmationId" IS NULL OR "confirmationId" = ${confirmation.confirmationId}::uuid)
+        AND "status" IN ('proposed', 'awaiting_confirmation')
     `;
 
     const stored = await tx.confirmationRecord.findUnique({
@@ -559,6 +651,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
         proposalId: confirmation.proposalId,
       });
     }
+    if (proposal.status !== 'confirmed') await supersedeOlderPendingProposals(proposal);
     return toConfirmation(stored);
   }
 }

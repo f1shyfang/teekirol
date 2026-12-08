@@ -22,6 +22,7 @@ import type { ChatRouteData } from './route.server';
  */
 export function resolveChatPage(page: ChatRouteData, submitted: ChatRouteData | null): ChatRouteData {
   if (submitted === null || submitted.sessionId !== page.sessionId) return page;
+  if (page.lockedCase !== null && submitted.view !== null) return page;
 
   const notice =
     submitted.notice !== null && !isOnTranscript(submitted.notice.message, page, submitted)
@@ -30,6 +31,7 @@ export function resolveChatPage(page: ChatRouteData, submitted: ChatRouteData | 
 
   return {
     ...page,
+    retryMessage: submitted.retryMessage,
     text: submitted.text === '' ? page.text : submitted.text,
     clientMessageId: submitted.clientMessageId,
     errors: submitted.errors,

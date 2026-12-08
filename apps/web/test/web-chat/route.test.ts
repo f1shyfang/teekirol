@@ -11,6 +11,7 @@ import {
   type CustomerChatView,
   type SendMessageResponse,
   type VerificationResponse,
+  type VerificationRequest,
   type WebChatApi,
 } from '@teekirol/integrations';
 
@@ -19,12 +20,18 @@ import { chatAction, chatLoader, type ChatRouteData } from '../../app/lib/web-ch
 
 const SESSION_ID = 'chatSession8f21a0bbccddeeff0011';
 const CASE_ID = '6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928';
+const LOCKED_CASE = {
+  caseId: CASE_ID,
+  workflow: 'update_booking',
+  scope: { resourceType: 'booking', resourceSuffix: '…4051', actions: ['booking.update'] },
+  detail: 'This request is already in progress. Confirm it is you to continue.',
+} satisfies NonNullable<ChatSessionResponse['lockedCase']>;
 
 interface Calls {
   started: number;
   loaded: string[];
   sent: { sessionId: string; clientMessageId: string; text: string }[];
-  verified: { caseId: string; action: string; code: string; resourceId?: string }[];
+  verified: VerificationRequest[];
   confirmed: { caseId: string; proposalId: string; parametersDigest: string }[];
 }
 
@@ -61,8 +68,8 @@ function fakeApi(script: {
       if (script.send instanceof Error) throw script.send;
       return script.send ?? { outcome: 'accepted', messageId: '22222222-0000-4000-8000-000000000001' };
     },
-    async submitVerification({ caseId, action, code, resourceId }) {
-      calls.verified.push({ caseId, action, code, ...(resourceId ? { resourceId } : {}) });
+    async submitVerification({ sessionId: _sessionId, ...request }) {
+      calls.verified.push(request);
       if (script.verify instanceof Error) throw script.verify;
       return (
         script.verify ?? {
@@ -126,16 +133,11 @@ test('a first visit starts a session and sets an HttpOnly cookie', async () => {
   assert.match(data.clientMessageId, /^[0-9a-f-]{36}$/);
 });
 
-test('a returning browser resumes its conversation and keeps the same session', async () => {
+test('a returning browser keeps its session and verification form without exposing a locked transcript', async () => {
   const { api, calls } = fakeApi({
     load: () =>
       conversation({
-        lockedCase: {
-          caseId: CASE_ID,
-          workflow: 'update_booking',
-          scope: { resourceType: 'booking', resourceSuffix: '…4051', actions: ['booking.update'] },
-          detail: 'This request is already in progress. Confirm it is you to continue.',
-        },
+        lockedCase: LOCKED_CASE,
         transcript: [
           {
             messageId: '22222222-0000-4000-8000-000000000001',
@@ -156,7 +158,8 @@ test('a returning browser resumes its conversation and keeps the same session', 
 
   assert.deepEqual(calls.loaded, [SESSION_ID]);
   assert.equal(data.lockedCase?.caseId, CASE_ID);
-  assert.equal(data.transcript.length, 1);
+  assert.deepEqual(data.transcript, []);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
   assert.match(
     response.headers.get('Set-Cookie') ?? '',
     new RegExp(`teekirol_chat=${SESSION_ID}`),
@@ -198,6 +201,23 @@ test('a message is submitted with the id the form rendered, so a retry is dedupl
   ]);
 });
 
+test('an interrupted send retries the original message without reusing its id for a new draft', async () => {
+  const url = 'http://localhost/concierge/chat';
+  const cookie = `teekirol_chat=${SESSION_ID}`;
+  const original = { intent: 'send', text: 'Please check my booking.', clientMessageId: 'retry-message-001' };
+  const interrupted = fakeApi({ send: new Error('connection closed') });
+  const failed = await chatAction(actionArgs(post(url, original, cookie), interrupted.api));
+  assert.equal(failed.status, 502);
+  const recovered = fakeApi();
+  const loaded = await chatLoader(loaderArgs(get(url, cookie), recovered.api));
+  const page = resolveChatPage(await loaded.json(), await failed.json());
+  assert.deepEqual(page.retryMessage, { text: original.text, clientMessageId: original.clientMessageId });
+  assert.notEqual(page.clientMessageId, original.clientMessageId);
+  const response = await chatAction(actionArgs(post(url, { intent: 'send', ...page.retryMessage }, cookie), recovered.api));
+  assert.equal(response.status, 302);
+  assert.deepEqual(recovered.calls.sent, interrupted.calls.sent);
+});
+
 test('an empty message keeps what the customer typed and names the field', async () => {
   const { api, calls } = fakeApi();
   const response = await chatAction(
@@ -212,6 +232,32 @@ test('an empty message keeps what the customer typed and names the field', async
   assert.equal(data.errors.text, 'Enter a message');
   assert.equal(data.text, '   ');
   assert.equal(calls.sent.length, 0, 'nothing reaches the API');
+});
+
+test('requesting a fresh verification code uses the scoped form without sending a code', async () => {
+  const { api, calls } = fakeApi({
+    load: () => conversation({ lockedCase: LOCKED_CASE }),
+    verify: {
+      outcome: 'expired',
+      detail: 'I sent a new code. Enter it to continue.',
+      verification: null,
+      attemptsUsed: 0,
+      attemptsLimit: 3,
+      expiresAt: '2026-03-04T03:15:00.000Z',
+    },
+  });
+  const response = await chatAction(actionArgs(post(
+    'http://localhost/concierge/chat',
+    { intent: 'renew-verification', caseId: CASE_ID, action: 'booking.update' },
+    `teekirol_chat=${SESSION_ID}`,
+  ), api));
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls.verified, [{ caseId: CASE_ID, action: 'booking.update', requestNewCode: true }]);
+  const data = (await response.json()) as ChatRouteData;
+  assert.equal(data.notice?.message, 'I sent a new code. Enter it to continue.');
+  assert.equal(data.lockedCase?.canRequestNewCode, undefined);
+  assert.deepEqual(data.transcript, []);
 });
 
 test('a failed verification shows the remaining attempts without repeating the code', async () => {
@@ -323,8 +369,8 @@ test('an expired session during a submission clears the cookie instead of errori
   assert.match(response.headers.get('Set-Cookie') ?? '', /Max-Age=0/);
 });
 
-test('an API outage is reported with a retry action, not a broken page', async () => {
-  const { api } = fakeApi({ send: new WebChatApiError(503, 'request_failed', 'The API returned 503.') });
+test('an API outage keeps the generated submission id available for retry', async () => {
+  const { api, calls } = fakeApi({ send: new WebChatApiError(503, 'request_failed', 'The API returned 503.') });
   const response = await chatAction(
     actionArgs(
       post('http://localhost/concierge/chat', { intent: 'send', text: 'hello' }, `teekirol_chat=${SESSION_ID}`),
@@ -334,7 +380,7 @@ test('an API outage is reported with a retry action, not a broken page', async (
 
   assert.equal(response.status, 502);
   const data = (await response.json()) as ChatRouteData;
-  assert.match(data.loadError ?? '', /Try again/);
+  assert.deepEqual(data.retryMessage, { text: 'hello', clientMessageId: calls.sent[0].clientMessageId });
 });
 
 test('the route paths the tests use are the ones the client calls', () => {
@@ -466,6 +512,16 @@ test('a notice the conversation does not carry is shown', () => {
 
   assert.equal(resolved.notice?.tone, 'warning');
   assert.equal(resolved.notice?.message, 'The details changed since you looked.');
+});
+
+test('a newly locked conversation does not show a notice from the previously verified view', () => {
+  const locked = page({ lockedCase: LOCKED_CASE });
+  const previous = page({
+    view: refreshView(),
+    notice: { tone: 'error', message: REFUSAL },
+  });
+
+  assert.deepEqual(resolveChatPage(locked, previous), locked);
 });
 
 test('a submission answered for another conversation is not attached to this page', () => {

@@ -86,6 +86,21 @@ test('the confirmation step is offered only while the scoped verification is val
   });
 });
 
+test('withdrawn proposals do not expose confirmation controls or quote details', () => {
+  const snapshot = awaitingConfirmation(confirmed);
+  for (const status of ['rejected', 'superseded', 'expired'] as const) {
+    const view = deriveCustomerChatView({ ...snapshot, proposal: { ...snapshot.proposal!, status } }, {
+      now: CONFIRMED_AT,
+    });
+    assert.equal(view.action.state, 'none');
+    assert.equal(view.action.proposalId, null);
+    assert.equal(view.action.parametersDigest, null);
+    assert.equal(view.action.canConfirm, false);
+    assert.equal(view.action.fee, null);
+    assert.deepEqual(view.action.details, []);
+  }
+});
+
 test('pending, unknown and failed operations are distinct states', () => {
   const pending = deriveCustomerChatView(
     withOperation(confirmed, { status: 'pending', statusDetail: 'dispatched', requiresReconciliation: false }),

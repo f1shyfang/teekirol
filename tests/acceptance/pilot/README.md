@@ -32,6 +32,8 @@ The runner creates a fixture verification code and local service and operator to
 
 ## Evidence
 
-The checks cover health and pilot startup configuration, internal AI authentication, a confirmation refused for the missing acknowledgement and the field error the page then shows, booking confirmation and fee, API restart and case resume, repeat confirmation, lost availability with a fresh option that is reported once, and operator takeover and release. The runner compares the operation and reference in PostgreSQL with the change and charge in the separate booking ledger.
+The rehearsal retries a stored inbound message after an API restart, including two simultaneous submissions. It also restores a missing reply to a paid confirmation and checks the original booking reference and fee. It verifies that a question about deciding later leaves the booking alone, that a withdrawn offer stays withdrawn across restart and reselection, and that an expired browser session hides prior messages until the customer verifies again.
+
+It also exercises startup and authentication, the confirmation form and fee, case resume, repeat confirmation, lost availability, and operator takeover and release. The runner compares the operation and reference in PostgreSQL with the change and charge in the separate booking ledger.
 
 The launch criteria require additional evidence from the live channels and provider sandboxes, including an inbound call to a provisioned Australian local number. See the [acceptance results](../RESULTS.md).

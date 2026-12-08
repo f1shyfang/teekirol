@@ -364,6 +364,7 @@ function resolveActionState(snapshot: CaseSnapshot): ChatActionState {
   // side it is the same state as an accepted handoff, and no action is offered.
   if (serviceCase.status === 'handed_off' || serviceCase.status === 'awaiting_operator') return 'handed_off';
   if (serviceCase.owner.kind === 'operator' || serviceCase.owner.automationPaused) return 'handed_off';
+  if (isWithdrawn(proposal)) return 'none';
 
   // An operation only describes the proposal it was dispatched for. When a later proposal
   // supersedes it — a rejected slot replaced by fresh options, or a second change on the same
@@ -387,6 +388,10 @@ function resolveActionState(snapshot: CaseSnapshot): ChatActionState {
     return 'awaiting_confirmation';
   }
   return 'none';
+}
+
+function isWithdrawn(proposal: ActionProposal | undefined): boolean {
+  return proposal?.status === 'rejected' || proposal?.status === 'superseded' || proposal?.status === 'expired';
 }
 
 function blockedReasonFor(input: {
@@ -503,14 +508,16 @@ export function deriveCustomerChatView(
   snapshot: CaseSnapshot,
   options: CustomerChatViewOptions,
 ): CustomerChatView {
-  const { case: serviceCase, proposal } = snapshot;
+  const serviceCase = snapshot.case;
+  const withdrawn = isWithdrawn(snapshot.proposal);
+  const proposal = withdrawn ? undefined : snapshot.proposal;
   const locale = options.locale ?? 'en-AU';
   const timeZone = options.timeZone ?? 'Australia/Sydney';
   const state = resolveActionState(snapshot);
   const verification = verificationSummary(snapshot.verification, options.now);
   const verificationValid = verificationIsValid(snapshot.verification, proposal, options.now);
   const fee = readFee((proposal?.parameters ?? {}) as Record<string, unknown>, locale);
-  const operation = latestOperation(snapshot.operations);
+  const operation = withdrawn ? undefined : latestOperation(snapshot.operations);
   const resourceType = proposal ? WORKFLOW_RESOURCE_TYPE[proposal.workflow] : 'case';
   const resourceSuffix = verification
     ? verification.resourceSuffix

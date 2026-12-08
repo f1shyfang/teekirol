@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpException,
@@ -22,7 +23,6 @@ import {
   sendMessageRequestSchema,
   startChatSessionRequestSchema,
   verificationRequestSchema,
-  type ChatMessageView,
   type ChatSession,
   type ChatSessionResponse,
   type ChatSessionStore,
@@ -33,7 +33,7 @@ import {
   type VerificationResponse,
   type WebChatApi,
 } from '@teekirol/integrations';
-import type { InboundDeliveryRepository, InboundMessage } from '@teekirol/shared-types';
+import type { InboundDeliveryRepository } from '@teekirol/shared-types';
 
 import type { ChatCaseGateway, ChatClock } from './ports.js';
 import {
@@ -104,7 +104,7 @@ function sessionView(session: ChatSession) {
 export class WebChatController {
   constructor(
     @Inject(WEB_CHAT_SESSION_STORE) private readonly sessions: ChatSessionStore,
-    @Inject(WEB_CHAT_DELIVERY_REPOSITORY) private readonly deliveries: InboundDeliveryRepository,
+    @Inject(WEB_CHAT_DELIVERY_REPOSITORY) private readonly deliveries: InboundDeliveryRepository | null,
     @Inject(WEB_CHAT_TRANSPORT) private readonly transport: OutboundChatTransport,
     @Inject(WEB_CHAT_OUTBOUND_LEDGER) private readonly replies: OutboundReplyLedger,
     @Inject(WEB_CHAT_CLOCK) private readonly clock: ChatClock,
@@ -125,6 +125,7 @@ export class WebChatController {
 
   /** `loadConversation`: resume the session, its case panel and its transcript. */
   @Get('conversation')
+  @Header('Cache-Control', 'no-store')
   async conversation(@Headers(CHAT_SESSION_HEADER) sessionId?: string): Promise<ChatSessionResponse> {
     const session = await this.requireSession(sessionId);
     return this.conversationResponse(session);
@@ -143,8 +144,8 @@ export class WebChatController {
     const outcome = await acceptChatMessage(
       {
         sessions: this.sessions,
-        deliveries: this.deliveries,
-        intake: { accept: (message: InboundMessage) => this.gateway.accept(message) },
+        ...(this.deliveries === null ? {} : { deliveries: this.deliveries }),
+        intake: this.gateway,
       },
       {
         sessionId: session.sessionId,
@@ -189,11 +190,8 @@ export class WebChatController {
     const now = this.clock.now();
 
     const result = await this.gateway.verify({
+      ...request,
       session,
-      caseId: request.caseId,
-      action: request.action,
-      ...(request.resourceId ? { resourceId: request.resourceId } : {}),
-      code: request.code,
       now,
     });
 
@@ -241,7 +239,6 @@ export class WebChatController {
       return { session: sessionView(session), view: null, lockedCase: null, transcript: [] };
     }
     if (state.kind === 'locked') {
-      const transcript: readonly ChatMessageView[] = (await this.gateway.transcript?.(session)) ?? [];
       return {
         session: sessionView(session),
         view: null,
@@ -254,8 +251,9 @@ export class WebChatController {
             actions: [...state.scope.actions],
           },
           detail: state.detail,
+          ...(state.canRequestNewCode ? { canRequestNewCode: true } : {}),
         },
-        transcript: [...transcript],
+        transcript: [],
       };
     }
     return {

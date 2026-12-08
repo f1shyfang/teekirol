@@ -37,6 +37,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -44,6 +45,7 @@ const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
 const WEB_DIR = join(ROOT, 'apps/web');
 const AI_DIR = join(ROOT, 'apps/ai-service');
+const apiRequire = createRequire(join(API_DIR, 'package.json'));
 
 const API_PORT = Number(process.env.PILOT_API_PORT ?? 13101);
 const WEB_PORT = Number(process.env.PILOT_WEB_PORT ?? 13111);
@@ -360,6 +362,72 @@ async function aiGates() {
   );
 }
 
+async function interruptedDeliveryScenario(restartApi) {
+  const { createChatSession, normalizeInboundChatEvent } = apiRequire('@teekirol/integrations');
+  const { PrismaClient, createConciergeStore } = apiRequire('@teekirol/db');
+  const db = new PrismaClient();
+  try {
+    const { session } = await openChat(null);
+    const receivedAt = new Date().toISOString();
+    const event = { clientMessageId: randomUUID(), text: 'Please check my booking.' };
+    const chat = createChatSession({ companyId: COMPANY_ID, sessionId: session, createdAt: receivedAt });
+    const normalized = normalizeInboundChatEvent({ session: chat, event, receivedAt });
+    if (normalized.kind !== 'accepted') throw new Error('Invalid rehearsal chat message');
+    // Recreate the committed receipt left by a process which exited before handling the turn.
+    await createConciergeStore({ prisma: db }).transaction(COMPANY_ID, (scope) =>
+      scope.messages.recordInbound(normalized.message),
+    );
+    await restartApi();
+    const retry = () => submit(session, { intent: 'send', ...event });
+    const submissions = await Promise.all([retry(), retry()]);
+    assertEqual('both retries complete through web chat', submissions.map((response) => response.status), [302, 302]);
+    const page = await openChat(session);
+    const caseId = field(page.body, 'caseId');
+    check('a redelivery after interrupted intake opens the case', caseId !== null);
+    const scopedAddress = { companyId: COMPANY_ID, channel: 'web_chat', address: chat.address };
+    assertEqual('concurrent redelivery creates one case', await db.caseParticipant.count({ where: scopedAddress }), 1);
+    assertEqual('the interrupted request has one durable inbound message', await db.caseMessage.count({
+      where: { ...scopedAddress, direction: 'inbound' },
+    }), 1);
+    assertEqual('the interrupted request receives one durable response', await db.caseMessage.count({
+      where: { ...scopedAddress, direction: 'outbound' },
+    }), 1);
+  } finally {
+    await db.$disconnect();
+  }
+}
+
+async function withdrawnOfferScenario(fixtureDir, restartApi) {
+  const { session } = await openChat(null);
+  const send = (text) => submit(session, { intent: 'send', clientMessageId: randomUUID(), text });
+  await send('Please move my booking to Friday.');
+  const locked = await openChat(session);
+  const caseId = field(locked.body, 'caseId');
+  await submit(session, { intent: 'verify', caseId, action: 'booking.update', code: VERIFICATION_CODE });
+  await send('Friday 6 March at 14:00 suits me, please change it.');
+  const offered = await openChat(session);
+  const proposalId = field(offered.body, 'proposalId');
+  const parametersDigest = field(offered.body, 'parametersDigest');
+  check('the withdrawal scenario starts with a confirmable offer', Boolean(proposalId && parametersDigest));
+
+  await send('Is it okay to decide later?');
+  assertEqual('a question about deciding later creates no operation', (await operatorCase(caseId)).operations.length, 0);
+  await send('No, I do not want this change.');
+  await restartApi();
+  const resumed = await openChat(session);
+  assertEqual('the withdrawn offer has no confirmation form after restart', field(resumed.body, 'proposalId'), null);
+  await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest, acknowledge: 'on' });
+  await send('Yes, go ahead.');
+  assertEqual('neither a stale form nor later assent can execute the withdrawn offer', (await operatorCase(caseId)).operations.length, 0);
+  assertEqual('the withdrawn offer incurred no fee', chargesFor(readLedger(fixtureDir), `teekirol.booking.update.${proposalId}`).length, 0);
+  await send('Friday 6 March at 14:00 suits me, please change it.');
+  const fresh = await openChat(session);
+  const freshId = field(fresh.body, 'proposalId');
+  check('selecting the same slot again produces a fresh confirmation form', Boolean(freshId && freshId !== proposalId));
+  await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest, acknowledge: 'on' });
+  assertEqual('the old form stays invalid after the slot is offered again', (await operatorCase(caseId)).operations.length, 0);
+}
+
 async function confirmedChangeScenario(fixtureDir) {
   note('gate 5: the acknowledgement is required, then a confirmed booking change');
   let session = (await openChat(null)).session;
@@ -474,6 +542,42 @@ async function restartScenario(fixtureDir, state) {
   check('the case stays resolved after the repeat', again.status === 'resolved', `status ${again.status}`);
 }
 
+async function expiredSessionScenario(state) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const db = new PrismaClient();
+  try {
+    const expired = await db.verificationRecord.updateMany({
+      where: { companyId: COMPANY_ID, caseId: state.caseId, status: 'succeeded' },
+      data: { expiresAt: new Date(Date.now() - 1) },
+    });
+    assertEqual('one verification expired for the returning browser', expired.count, 1);
+  } finally {
+    await db.$disconnect();
+  }
+  const response = await fetch(`${API_URL}/channels/web-chat/conversation`, {
+    headers: { 'x-teekirol-chat-session': state.session },
+  });
+  assertEqual('the returning browser can still request verification', response.status, 200);
+  const conversation = await response.json();
+  assertEqual('the expired browser session is locked', conversation.lockedCase?.caseId, state.caseId);
+  assertEqual('the locked API response contains no case history', conversation.transcript, []);
+  assertNotIncludes('the locked API response omits the prior booking reference', JSON.stringify(conversation), state.reference);
+  const page = await openChat(state.session);
+  assertEqual('the locked customer page loads', page.status, 200);
+  assertNotIncludes('the locked page omits the customer’s prior message', page.body, 'I need to move my booking to Friday afternoon.');
+  assertNotIncludes('the locked HTML and hydration data omit the prior booking reference', page.body, state.reference);
+  const verification = { intent: 'verify', caseId: state.caseId, action: 'booking.update' };
+  assertIncludes('the expired case offers fresh verification', page.body, 'renew-verification');
+  await submit(state.session, { ...verification, intent: 'renew-verification' });
+  const renewed = await submit(state.session, { ...verification, code: VERIFICATION_CODE });
+  assertEqual('the customer can verify again to reopen the history', renewed.status, 302);
+  const restored = await openChat(state.session);
+  assertIncludes('the verified browser can read the original booking reference again', textOf(restored.body), state.reference);
+  const detail = await operatorCase(state.caseId);
+  assertEqual('re-verification preserves the resolved case', detail.status, 'resolved');
+  assertEqual('re-verification does not create a booking operation', detail.operations.length, 1);
+}
+
 async function lostSlotScenario(fixtureDir, restartApi) {
   note('gate 7: a slot lost before confirmation is refused with fresh alternatives');
   let session = (await openChat(null)).session;
@@ -550,13 +654,8 @@ async function lostSlotScenario(fixtureDir, restartApi) {
   );
   assertIncludes('the fresh proposal shows the new slot', textOf(page.body), 'Saturday 7 March at 09:00');
 
-  const confirmed = await submit(session, {
-    intent: 'confirm',
-    caseId,
-    proposalId: alternativeProposal,
-    parametersDigest: alternativeDigest,
-    acknowledge: 'on',
-  });
+  const consent = { intent: 'send', clientMessageId: randomUUID(), text: 'Yes, go ahead.' };
+  const confirmed = await submit(session, consent);
   assertEqual('the alternative is confirmed', confirmed.status, 302);
   page = await openChat(session);
   const alternativeReference = /Reference (BK-\d+)/.exec(textOf(page.body))?.[1] ?? null;
@@ -570,6 +669,25 @@ async function lostSlotScenario(fixtureDir, restartApi) {
     operationRecord(ledger, alternativeKey)?.externalReference,
     alternativeReference,
   );
+  // Recreate the cut between committing this operation and appending its reply.
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const db = new PrismaClient();
+  try {
+    const inbound = await db.caseMessage.findFirstOrThrow({
+      where: { companyId: COMPANY_ID, caseId, direction: 'inbound', deliveryId: consent.clientMessageId },
+    });
+    const reply = { companyId: COMPANY_ID, caseId, direction: 'outbound', inReplyToMessageId: inbound.messageId };
+    const removed = await db.caseMessage.deleteMany({ where: reply });
+    assertEqual('the fixture reconstructs one missing confirmation reply', removed.count, 1);
+    await restartApi();
+    await submit(session, consent);
+    const recovered = await db.caseMessage.findMany({ where: reply });
+    assertEqual('replaying the paid confirmation restores exactly one reply', recovered.length, 1);
+    assertIncludes('the restored reply gives the original backend reference', recovered[0]?.text, alternativeReference);
+    assertEqual('restoring the reply does not charge again', chargesFor(readLedger(fixtureDir), alternativeKey).length, 1);
+  } finally {
+    await db.$disconnect();
+  }
   const finalDetail = await operatorCase(caseId);
   assertEqual(
     'the case holds one confirmed operation for the successful change',
@@ -692,6 +810,8 @@ async function main() {
     });
     await waitFor('the web app', `${WEB_URL}/concierge/chat`, 60_000, (response) => response.status !== 500);
 
+    await interruptedDeliveryScenario(restartApi);
+    await withdrawnOfferScenario(fixtureDir, restartApi);
     const state = await confirmedChangeScenario(fixtureDir);
     // Kill the process the way a crash would: the write is already in the backend and the
     // customer has not seen the result yet.
@@ -699,6 +819,7 @@ async function main() {
     await stop(api, 'SIGKILL');
     await restartApi();
     await restartScenario(fixtureDir, state);
+    await expiredSessionScenario(state);
     await lostSlotScenario(fixtureDir, restartApi);
     await handoffScenario(fixtureDir);
   } finally {

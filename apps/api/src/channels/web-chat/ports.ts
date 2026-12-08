@@ -1,10 +1,8 @@
-import type { ChatMessageView, ChatOption, ChatSession, WebChatApi } from '@teekirol/integrations';
+import type { ChatIntake, ChatOption, ChatSession, VerificationRequest, WebChatApi } from '@teekirol/integrations';
 import type {
   ActionKind,
   CaseSnapshot,
-  InboundMessage,
   Operation,
-  OutboundMessage,
   Verification,
 } from '@teekirol/shared-types';
 
@@ -42,6 +40,7 @@ export type ChatConversationState =
         readonly actions: readonly ActionKind[];
       };
       readonly detail: string;
+      readonly canRequestNewCode?: boolean;
     }
   | { readonly kind: 'visible'; readonly snapshot: CaseSnapshot; readonly options: readonly ChatOption[] };
 
@@ -70,20 +69,14 @@ export interface ChatConfirmationResult {
 /**
  * Case, identity, policy, execution and AI work for one web chat conversation.
  *
- * `accept` runs after the delivery record accepted the message, so it is called at most
- * once per delivery. It may reply immediately. `verify` and `confirm` are explicit customer
+ * Durable gateways receive retries as well as first submissions. `verify` and `confirm` are explicit customer
  * decisions and must re-check identity, scope and the current parameters; the channel only
  * forwards what the customer submitted.
  */
-export interface ChatCaseGateway {
+export interface ChatCaseGateway extends ChatIntake {
   load(input: { readonly session: ChatSession; readonly now: string }): Promise<ChatConversationState>;
-  accept(message: InboundMessage): Promise<{ readonly reply?: OutboundMessage }>;
-  verify(input: {
+  verify(input: VerificationRequest & {
     readonly session: ChatSession;
-    readonly caseId: string;
-    readonly action: ActionKind;
-    readonly resourceId?: string;
-    readonly code: string;
     readonly now: string;
   }): Promise<ChatVerificationResult>;
   confirm(input: {
@@ -93,12 +86,6 @@ export interface ChatCaseGateway {
     readonly parametersDigest: string;
     readonly now: string;
   }): Promise<ChatConfirmationResult>;
-  /**
-   * The transcript this session may read, used while a case is still locked.
-   *
-   * Optional so a gateway can omit it; without it a locked conversation shows no history.
-   */
-  transcript?(session: ChatSession): Promise<readonly ChatMessageView[]>;
 }
 
 /**

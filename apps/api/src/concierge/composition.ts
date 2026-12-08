@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import type { InMemoryBookingProvider } from '@teekirol/integrations';
 import {
   InMemoryBookingProvider as InMemoryBookingProviderClass,
-  InMemoryDeliveryRepository,
   createBookingConnector,
   pilotBookingSeed,
   type BookingConnector,
@@ -59,7 +58,6 @@ export interface ConciergeComposition {
   readonly booking: BookingConnector;
   readonly policyRepository: ReturnType<typeof createPolicyRepository>;
   readonly chat: {
-    readonly deliveries: import('@teekirol/shared-types').InboundDeliveryRepository;
     readonly replies: {
       hasSent(companyId: string, messageId: string): Promise<boolean>;
       recordSent(companyId: string, messageId: string, at: string): Promise<void>;
@@ -133,7 +131,7 @@ export async function createConciergeComposition(
   const config = options.config ?? loadConciergeConfig();
   const log = options.log ?? ((line: string) => console.log(line));
   const clock = options.clock ?? systemClock;
-  const prisma = options.prisma ?? new PrismaClient();
+  const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
 
   const store = createConciergeStore({ prisma, claimLeaseMs: config.claimLeaseMs });
   await store.ensureCompany({ companyId: config.companyId, name: config.companyName });
@@ -143,7 +141,9 @@ export async function createConciergeComposition(
   const policy = createPolicyRegistry(policyRepository);
 
   const verificationMetadata = new VerificationMetadataStore(config.files.verificationMetadata);
-  const repositories = createConciergeRepositories({ store, config, verificationMetadata });
+  // A delivery holds a lock while its steps commit. Keep lock waiters out of the store's pool.
+  const chatLockClient = new PrismaClient({ datasourceUrl: config.databaseUrl });
+  const repositories = createConciergeRepositories({ store, chatLockClient, config, verificationMetadata });
 
   const connector = bookingSimulator(config, log);
 
@@ -259,10 +259,6 @@ export async function createConciergeComposition(
   }
 
   const chat = {
-    // Fast path for a repeated browser submission inside this process. The durable
-    // deduplication is the case store's own `messages.recordInbound`, unique on the message
-    // id and the delivery record; a repeat after a restart is still refused there.
-    deliveries: new InMemoryDeliveryRepository(),
     replies: {
       // The case transcript is the reply ledger: the gateway records the outbound message
       // before the transport runs, so a retry after a restart cannot post it twice.
@@ -305,7 +301,7 @@ export async function createConciergeComposition(
     async stop(): Promise<void> {
       if (stopped) return;
       stopped = true;
-      await store.disconnect();
+      await Promise.all([store.disconnect(), chatLockClient.$disconnect()]);
     },
   };
 }

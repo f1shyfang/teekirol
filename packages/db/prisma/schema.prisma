@@ -376,6 +376,7 @@ model CaseMessage {
 
   @@unique([companyId, messageId])
   @@index([companyId, caseId, createdAt])
+  @@index([companyId, inReplyToMessageId])
 }
 
 model VerificationRecord {
@@ -567,8 +568,8 @@ model HandoffRecord {
 }
 
 model PolicyVersionRecord {
-  companyId              String    @db.Uuid
-  company                Company   @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+  companyId              String   @db.Uuid
+  company                Company  @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
   policyId               String    @db.VarChar(200)
   version                String    @db.VarChar(20)
   /// Null when the rule applies to every action.
@@ -586,17 +587,22 @@ model PolicyVersionRecord {
 }
 
 model InboundDelivery {
-  companyId       String    @db.Uuid
-  company         Company   @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
-  channel         Channel
-  address         String    @db.VarChar(320)
-  deliveryId      String    @db.VarChar(200)
-  messageId       String    @db.Uuid
-  receivedAt      DateTime  @db.Timestamptz(3)
-  firstReceivedAt DateTime  @default(now()) @db.Timestamptz(3)
+  companyId              String    @db.Uuid
+  company                Company   @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+  channel                Channel
+  address                String   @db.VarChar(320)
+  deliveryId             String   @db.VarChar(200)
+  messageId              String   @db.Uuid
+  receivedAt             DateTime @db.Timestamptz(3)
+  firstReceivedAt        DateTime @default(now()) @db.Timestamptz(3)
+  /// A typed confirmation was recorded for this web chat delivery.
+  confirmationProposalId String? @db.Uuid
+  /// The challenge holding this delivery until the customer verifies.
+  heldVerificationId     String? @db.Uuid
 
   @@id([companyId, channel, address, deliveryId])
   @@index([companyId, messageId])
+  @@index([companyId, heldVerificationId])
 }
 
 model AuditEventRecord {

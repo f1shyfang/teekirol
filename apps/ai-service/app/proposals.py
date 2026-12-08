@@ -34,10 +34,15 @@ def booking_parameters(facts: LiveBookingFacts, offer: Offer) -> dict[str, Any]:
     return parameters
 
 
-def proposal_id_for(case_id: str, parameters: Mapping[str, Any], runtime: ContractRuntime) -> str:
-    """Stable per (case, parameters) so a retried turn reuses one proposal id."""
+def proposal_id_for(
+    case_id: str, parameters: Mapping[str, Any], runtime: ContractRuntime, *, message_id: str | None = None
+) -> str:
+    """A retried message reuses its proposal ID, even when the same slot was quoted before."""
     digest = runtime.parameters_digest(parameters)
-    return str(uuid.uuid5(PROPOSAL_NAMESPACE, f"{case_id}|{digest}"))
+    key = f"{case_id}|{digest}"
+    if message_id is not None:
+        key = f"{key}|{message_id}"
+    return str(uuid.uuid5(PROPOSAL_NAMESPACE, key))
 
 
 def build_proposal(

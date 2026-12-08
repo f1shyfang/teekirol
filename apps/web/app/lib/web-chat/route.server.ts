@@ -36,6 +36,7 @@ export interface ChatFieldErrors {
 }
 
 export interface ChatRouteData {
+  readonly retryMessage?: { readonly clientMessageId: string; readonly text: string };
   readonly sessionId: string | null;
   readonly view: CustomerChatView | null;
   readonly lockedCase: ChatLockedCase | null;
@@ -49,11 +50,12 @@ export interface ChatRouteData {
 }
 
 function pageData(conversation: ChatSessionResponse, overrides: Partial<ChatRouteData> = {}): ChatRouteData {
+  const view = conversation.lockedCase === null ? conversation.view : null;
   return {
     sessionId: conversation.session.sessionId,
-    view: conversation.view,
+    view,
     lockedCase: conversation.lockedCase,
-    transcript: conversation.transcript,
+    transcript: view === null ? [] : conversation.transcript,
     clientMessageId: randomUUID(),
     text: '',
     notice: null,
@@ -63,7 +65,7 @@ function pageData(conversation: ChatSessionResponse, overrides: Partial<ChatRout
   };
 }
 
-function errorData(message: string, sessionId: string | null): ChatRouteData {
+function errorData(message: string | null, sessionId: string | null): ChatRouteData {
   return {
     sessionId,
     view: null,
@@ -81,18 +83,19 @@ export async function chatLoader({ request, context }: LoaderFunctionArgs): Prom
   const api = resolveWebChatApi(context);
   const secure = isSecureRequest(request);
   const existing = readChatSession(request);
+  const headers = new Headers({ 'Cache-Control': 'no-store' });
 
   if (existing) {
     try {
       const conversation = await api.loadConversation({ sessionId: existing });
-      return json(pageData(conversation), {
-        headers: { 'Set-Cookie': chatCookieHeader(conversation.session.sessionId, secure) },
-      });
+      headers.set('Set-Cookie', chatCookieHeader(conversation.session.sessionId, secure));
+      return json(pageData(conversation), { headers });
     } catch (error) {
       if (!(error instanceof WebChatApiError) || error.status !== 401) {
+        headers.set('Set-Cookie', chatCookieHeader(existing, secure));
         return json(errorData("Couldn't load your conversation. Try again.", existing), {
           status: 502,
-          headers: { 'Set-Cookie': chatCookieHeader(existing, secure) },
+          headers,
         });
       }
       // The session expired server-side: start a new conversation rather than looping.
@@ -101,13 +104,13 @@ export async function chatLoader({ request, context }: LoaderFunctionArgs): Prom
 
   try {
     const started = await api.startChatSession();
-    return json(pageData(started), {
-      headers: { 'Set-Cookie': chatCookieHeader(started.session.sessionId, secure) },
-    });
+    headers.set('Set-Cookie', chatCookieHeader(started.session.sessionId, secure));
+    return json(pageData(started), { headers });
   } catch {
+    headers.set('Set-Cookie', clearChatCookie(secure));
     return json(errorData("Couldn't start a conversation. Try again.", null), {
       status: 502,
-      headers: { 'Set-Cookie': clearChatCookie(secure) },
+      headers,
     });
   }
 }
@@ -123,7 +126,9 @@ export async function chatAction({ request, context }: ActionFunctionArgs): Prom
 
   try {
     if (intent === 'send') return await submitMessage(api, sessionId, form);
-    if (intent === 'verify') return await submitVerification(api, sessionId, form);
+    if (intent === 'verify' || intent === 'renew-verification') {
+      return await submitVerification(api, sessionId, form, intent === 'renew-verification');
+    }
     if (intent === 'confirm') return await submitConfirmation(api, sessionId, form);
   } catch (error) {
     if (error instanceof WebChatApiError && error.status === 401) {
@@ -150,12 +155,27 @@ async function submitMessage(api: WebChatApi, sessionId: string, form: FormData)
     );
   }
 
-  await api.sendMessage({ sessionId, clientMessageId, text: validated.text });
+  try {
+    await api.sendMessage({ sessionId, clientMessageId, text: validated.text });
+  } catch (error) {
+    if (error instanceof WebChatApiError && error.status < 500) throw error;
+    // The upstream service may already have accepted this submission. Keep its
+    // id and text together for retry; the regular composer represents a new message.
+    return json({
+      ...errorData(null, sessionId),
+      retryMessage: { clientMessageId, text: validated.text },
+    } satisfies ChatRouteData, { status: 502, headers: { 'Cache-Control': 'no-store' } });
+  }
   // `accepted` and `duplicate` both end on the transcript: a repeat never adds a message.
   return redirect('/concierge/chat');
 }
 
-async function submitVerification(api: WebChatApi, sessionId: string, form: FormData): Promise<Response> {
+async function submitVerification(
+  api: WebChatApi,
+  sessionId: string,
+  form: FormData,
+  requestNewCode: boolean,
+): Promise<Response> {
   const caseId = String(form.get('caseId') ?? '');
   const action = String(form.get('action') ?? '');
   const code = String(form.get('code') ?? '').trim();
@@ -163,7 +183,7 @@ async function submitVerification(api: WebChatApi, sessionId: string, form: Form
   if (!caseId || !action) {
     return json(errorData('Reload the page and try again.', sessionId), { status: 400 });
   }
-  if (code.length === 0) {
+  if (!requestNewCode && code.length === 0) {
     const conversation = await api.loadConversation({ sessionId });
     return json(pageData(conversation, { errors: { code: 'Enter the code we sent you' } }), { status: 400 });
   }
@@ -172,16 +192,17 @@ async function submitVerification(api: WebChatApi, sessionId: string, form: Form
     sessionId,
     caseId,
     action: action as ActionKind,
-    code,
+    ...(requestNewCode ? { requestNewCode: true } : { code }),
   });
   if (result.outcome === 'verified') return redirect('/concierge/chat');
 
   const conversation = await api.loadConversation({ sessionId });
+  const newCodeSent = requestNewCode && result.outcome === 'expired';
   return json(
     pageData(conversation, {
-      notice: { tone: result.outcome === 'failed' ? 'error' : 'warning', message: result.detail },
+      notice: { tone: newCodeSent ? 'info' : result.outcome === 'failed' ? 'error' : 'warning', message: result.detail },
     }),
-    { status: 400 },
+    { status: newCodeSent ? 200 : 400 },
   );
 }
 

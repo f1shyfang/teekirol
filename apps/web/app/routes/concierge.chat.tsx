@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-import type { ActionFunctionArgs, LinksFunction, LoaderFunctionArgs, MetaFunction } from '@remix-run/node';
+import type { ActionFunctionArgs, HeadersFunction, LinksFunction, LoaderFunctionArgs, MetaFunction } from '@remix-run/node';
 import { Form, Link, useActionData, useLoaderData, useNavigation } from '@remix-run/react';
 
 import {
@@ -30,6 +30,7 @@ export const meta: MetaFunction = () => [
 
 export const links: LinksFunction = () => [{ rel: 'stylesheet', href: chatStylesUrl }];
 
+export const headers: HeadersFunction = () => ({ 'Cache-Control': 'no-store' });
 export const loader = (args: LoaderFunctionArgs) => chatLoader(args);
 export const action = (args: ActionFunctionArgs) => chatAction(args);
 
@@ -78,12 +79,26 @@ export default function ConciergeChat() {
         ) : null}
 
         {data.notice ? <Notice notice={data.notice} /> : null}
+        {data.retryMessage ? (
+          <Alert tone="warning" title="Message delivery unconfirmed" message={data.retryMessage.text}>
+            <Form method="post" replace>
+              <input type="hidden" name="intent" value="send" />
+              <input type="hidden" name="clientMessageId" value={data.retryMessage.clientMessageId} />
+              <input type="hidden" name="text" value={data.retryMessage.text} />
+              <button className="chat-button-secondary" type="submit" disabled={busy}>Retry message</button>
+            </Form>
+          </Alert>
+        ) : null}
 
         <div className="chat-layout">
           <section className="chat-panel chat-panel-transcript" aria-labelledby="conversation-heading">
             <h2 id="conversation-heading">Conversation</h2>
             {data.transcript.length === 0 ? (
-              <p className="chat-empty">No messages yet. Tell us what you need and we will check it.</p>
+              <p className="chat-empty">
+                {lockedCase
+                  ? 'Confirm it is you to see your conversation.'
+                  : 'No messages yet. Tell us what you need and we will check it.'}
+              </p>
             ) : (
               <ol className="chat-messages">
                 {data.transcript.map((message) => (
@@ -135,9 +150,7 @@ export default function ConciergeChat() {
 
             {lockedCase ? (
               <>
-                <p className="chat-summary">
-                  A request is already in progress in this conversation. {lockedCase.detail}
-                </p>
+                <p className="chat-summary">{lockedCase.detail}</p>
                 <VerificationForm
                   caseId={lockedCase.caseId}
                   action={lockedCase.scope.actions[0] ?? 'booking.update'}
@@ -146,6 +159,7 @@ export default function ConciergeChat() {
                   }.`}
                   errors={data.errors}
                   busy={busy}
+                  requestNewCode={lockedCase.canRequestNewCode}
                 />
               </>
             ) : null}
@@ -314,44 +328,48 @@ function VerificationForm({
   description,
   errors,
   busy,
+  requestNewCode = false,
 }: {
   caseId: string;
   action: keyof typeof ACTION_LABELS;
   description: string;
   errors: ChatFieldErrors;
   busy: boolean;
+  requestNewCode?: boolean;
 }) {
   return (
     <section className="chat-verify" aria-labelledby="verify-heading">
       <h3 id="verify-heading">Confirm it is you</h3>
       <p>{description}</p>
       <Form method="post">
-        <input type="hidden" name="intent" value="verify" />
+        <input type="hidden" name="intent" value={requestNewCode ? 'renew-verification' : 'verify'} />
         <input type="hidden" name="caseId" value={caseId} />
         <input type="hidden" name="action" value={action} />
-        <div className="chat-field">
-          <label htmlFor="chat-code">Code we sent you</label>
-          <input
-            id="chat-code"
-            name="code"
-            inputMode="numeric"
-            autoComplete="one-time-code"
-            aria-invalid={errors.code ? true : undefined}
-            aria-describedby={errors.code ? 'chat-code-error' : 'chat-code-hint'}
-            required
-          />
-          {errors.code ? (
-            <p className="chat-field-error" id="chat-code-error">
-              {errors.code}
-            </p>
-          ) : (
-            <p className="chat-hint" id="chat-code-hint">
-              The code is checked, then discarded. It is never added to the conversation.
-            </p>
-          )}
-        </div>
+        {requestNewCode ? null : (
+          <div className="chat-field">
+            <label htmlFor="chat-code">Code we sent you</label>
+            <input
+              id="chat-code"
+              name="code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              aria-invalid={errors.code ? true : undefined}
+              aria-describedby={errors.code ? 'chat-code-error' : 'chat-code-hint'}
+              required
+            />
+            {errors.code ? (
+              <p className="chat-field-error" id="chat-code-error">
+                {errors.code}
+              </p>
+            ) : (
+              <p className="chat-hint" id="chat-code-hint">
+                The code is checked, then discarded. It is never added to the conversation.
+              </p>
+            )}
+          </div>
+        )}
         <button type="submit" className="chat-button-primary" disabled={busy}>
-          {busy ? 'Verifying…' : 'Verify'}
+          {requestNewCode ? (busy ? 'Sending…' : 'Send a new code') : (busy ? 'Verifying…' : 'Verify')}
         </button>
       </Form>
     </section>
