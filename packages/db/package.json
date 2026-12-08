@@ -1,1 +1,28 @@
-{"name":"@teekirol/db","version":"0.0.0","private":true,"main":"./dist/index.js","types":"./dist/index.d.ts","scripts":{"build":"prisma generate && tsc -p tsconfig.json","typecheck":"tsc -p tsconfig.json --noEmit","db:generate":"prisma generate","db:migrate":"prisma migrate dev","db:seed":"tsx prisma/seed.ts"},"dependencies":{"@prisma/client":"^6.8.0"},"devDependencies":{"prisma":"^6.8.0","tsx":"^4.19.0"}}
+{
+  "name": "@teekirol/db",
+  "version": "0.0.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "prisma generate && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:migrate:deploy": "prisma migrate deploy",
+    "db:seed": "tsx prisma/seed.ts",
+    "test": "npm run test:unit",
+    "test:unit": "tsc -p tsconfig.test.json && node --test dist-test/test/unit",
+    "test:postgres": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/postgres",
+    "verify": "npm run typecheck && npm run test:unit && npm run verify:postgres",
+    "verify:postgres": "bash scripts/verify-postgres.sh"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.8.0",
+    "@teekirol/shared-types": "workspace:*"
+  },
+  "devDependencies": {
+    "prisma": "^6.8.0",
+    "tsx": "^4.19.0"
+  }
+}
