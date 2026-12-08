@@ -1,4 +1,4 @@
-import type { SmsReplayGuard } from '@teekirol/integrations/dist/channels/sms/index.js';
+import type { SmsReplayGuard } from '@teekirol/integrations/channels/sms';
 
 /**
  * In-process replay guard for signed callbacks.

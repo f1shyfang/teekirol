@@ -9,7 +9,7 @@ import {
   createFixtureAdapter,
   type EmailInboundHandler,
   type EmailInboundResult,
-} from '@teekirol/integrations';
+} from '@teekirol/integrations/channels/email';
 
 import { EmailCallbackController } from './email-callback.controller.js';
 import { toCallbackRequest } from './email-callback.request.js';
@@ -17,8 +17,9 @@ import { toCallbackRequest } from './email-callback.request.js';
 /**
  * The callback route: authentication, status codes and the handler contract.
  *
- * The last two tests wire the real email adapter from `@teekirol/integrations` behind the
- * route, which is the composition the integration owner repeats with a configured provider.
+ * The last two tests wire the real email adapter from `@teekirol/integrations/channels/email`
+ * behind the route, which is the composition the integration owner repeats with a configured
+ * provider.
  */
 
 class StubHandler implements EmailInboundHandler {

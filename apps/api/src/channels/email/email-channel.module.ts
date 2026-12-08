@@ -1,6 +1,6 @@
 import { Module, type DynamicModule } from '@nestjs/common';
 
-import type { EmailInboundHandler } from '@teekirol/integrations';
+import type { EmailInboundHandler } from '@teekirol/integrations/channels/email';
 
 import { EMAIL_INBOUND_HANDLER, EmailCallbackController } from './email-callback.controller.js';
 

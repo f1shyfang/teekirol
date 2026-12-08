@@ -12,12 +12,36 @@
     "./booking": {
       "types": "./dist/booking/index.d.ts",
       "default": "./dist/booking/index.js"
+    },
+    "./card-replacement": {
+      "types": "./dist/card-replacement/index.d.ts",
+      "default": "./dist/card-replacement/index.js"
+    },
+    "./channels/email": {
+      "types": "./dist/channels/email/index.d.ts",
+      "default": "./dist/channels/email/index.js"
+    },
+    "./channels/sms": {
+      "types": "./dist/channels/sms/index.d.ts",
+      "default": "./dist/channels/sms/index.js"
+    },
+    "./channels/voice": {
+      "types": "./dist/channels/voice/index.d.ts",
+      "default": "./dist/channels/voice/index.js"
+    },
+    "./channels/whatsapp": {
+      "types": "./dist/channels/whatsapp/index.d.ts",
+      "default": "./dist/channels/whatsapp/index.js"
+    },
+    "./refund": {
+      "types": "./dist/refund/index.d.ts",
+      "default": "./dist/refund/index.js"
     }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p src/booking/tsconfig.test.json && node --test src/booking/dist-test/test"
+    "test": "tsc -p tsconfig.test.json && node --test dist-test"
   },
   "dependencies": {
     "@teekirol/shared-types": "workspace:*",

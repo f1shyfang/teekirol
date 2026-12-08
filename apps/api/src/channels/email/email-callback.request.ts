@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 
-import type { EmailCallbackRequest } from '@teekirol/integrations';
+import type { EmailCallbackRequest } from '@teekirol/integrations/channels/email';
 
 /**
  * Turns the framework request into the callback shape the email adapter authenticates.

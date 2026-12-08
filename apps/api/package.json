@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/concierge"
+    "test": "tsc -p tsconfig.test.json && node --test dist-test"
   },
   "dependencies": {
     "@nestjs/common": "^11.0.0",

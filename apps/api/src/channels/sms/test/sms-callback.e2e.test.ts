@@ -13,7 +13,7 @@ import {
   type SmsConversationPort,
   type SmsInboundTurn,
   type SmsReplyInstruction,
-} from '@teekirol/integrations/dist/channels/sms/index.js';
+} from '@teekirol/integrations/channels/sms';
 
 import { createSmsChannelModule } from '../sms-channel.module.js';
 import { nodeCryptoHmac } from '../node-crypto-hmac.js';

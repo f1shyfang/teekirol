@@ -8,8 +8,8 @@ import type {
   VoiceCallSession,
   VoiceConsentInput,
   VoiceSessionTransition,
-} from '@teekirol/integrations';
-import { silentVoiceChannelLogger } from '@teekirol/integrations';
+} from '@teekirol/integrations/channels/voice';
+import { silentVoiceChannelLogger } from '@teekirol/integrations/channels/voice';
 import type { OutboundMessage } from '@teekirol/shared-types';
 
 import { extractCallbackPayload, toVoiceCallbackRequest, type VoiceHttpRequest } from './voice-http.js';

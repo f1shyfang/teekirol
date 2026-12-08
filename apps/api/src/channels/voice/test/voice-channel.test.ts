@@ -11,7 +11,7 @@ import {
   type VoiceChannelAdapter,
   type VoiceChannelLogger,
   type VoiceProviderEvent,
-} from '@teekirol/integrations';
+} from '@teekirol/integrations/channels/voice';
 
 import { VoiceCallbackController } from '../voice-callback.controller.js';
 import { VoiceChannelService } from '../voice-channel.service.js';

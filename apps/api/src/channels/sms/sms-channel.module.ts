@@ -1,5 +1,5 @@
 import { Module, type DynamicModule } from '@nestjs/common';
-import type { SmsChannelWorkflow, SmsClock } from '@teekirol/integrations/dist/channels/sms/index.js';
+import type { SmsChannelWorkflow, SmsClock } from '@teekirol/integrations/channels/sms';
 
 import { SMS_CHANNEL_CLOCK, SMS_CHANNEL_WORKFLOW, SmsCallbackController } from './sms-callback.controller.js';
 

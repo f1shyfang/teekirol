@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import type { DynamicModule } from '@nestjs/common';
-import type { VoiceChannelAdapter, VoiceChannelLogger } from '@teekirol/integrations';
-import { silentVoiceChannelLogger } from '@teekirol/integrations';
+import type { VoiceChannelAdapter, VoiceChannelLogger } from '@teekirol/integrations/channels/voice';
+import { silentVoiceChannelLogger } from '@teekirol/integrations/channels/voice';
 
 import { VoiceCallbackController } from './voice-callback.controller.js';
 import { VoiceChannelService } from './voice-channel.service.js';

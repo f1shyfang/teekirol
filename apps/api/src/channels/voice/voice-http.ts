@@ -1,4 +1,4 @@
-import type { VoiceCallbackRequest } from '@teekirol/integrations';
+import type { VoiceCallbackRequest } from '@teekirol/integrations/channels/voice';
 
 /**
  * The HTTP shapes the callback route needs.

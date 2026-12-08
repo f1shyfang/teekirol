@@ -1,7 +1,7 @@
 import { BadRequestException, Controller, HttpCode, HttpException, HttpStatus, Inject, Post, Req, UnauthorizedException } from '@nestjs/common';
 
 import { deliveryKey } from '@teekirol/shared-types';
-import type { EmailInboundHandler, EmailInboundResult } from '@teekirol/integrations';
+import type { EmailInboundHandler, EmailInboundResult } from '@teekirol/integrations/channels/email';
 
 import { callbackRequestError, toCallbackRequest, type EmailCallbackHttpRequest } from './email-callback.request.js';
 

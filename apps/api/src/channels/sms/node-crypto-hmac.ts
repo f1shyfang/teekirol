@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 
-import type { SmsHmac } from '@teekirol/integrations/dist/channels/sms/index.js';
+import type { SmsHmac } from '@teekirol/integrations/channels/sms';
 
 /**
  * The real callback MAC, wired from `node:crypto`.

@@ -4,7 +4,7 @@ import {
   type SmsCallbackResult,
   type SmsChannelWorkflow,
   type SmsClock,
-} from '@teekirol/integrations/dist/channels/sms/index.js';
+} from '@teekirol/integrations/channels/sms';
 
 /**
  * The provider callback endpoint.

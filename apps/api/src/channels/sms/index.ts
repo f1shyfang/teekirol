@@ -1,7 +1,7 @@
 /**
  * SMS channel wiring for the API.
  *
- * The package at `@teekirol/integrations/dist/channels/sms` owns the provider-neutral
+ * The package subpath `@teekirol/integrations/channels/sms` owns the provider-neutral
  * workflow; this directory owns what a Nest process adds: the HTTP callback surface, the
  * runtime MAC, configuration and the in-process replay guard. Nothing here sends a live SMS
  * or holds a provider credential — the transport and secrets are supplied by the

@@ -1,4 +1,4 @@
-import { isSmsAddress, type SmsEndpoint, type SmsEndpointDirectory, type SmsSigningSecretResolver } from '@teekirol/integrations/dist/channels/sms/index.js';
+import { isSmsAddress, type SmsEndpoint, type SmsEndpointDirectory, type SmsSigningSecretResolver } from '@teekirol/integrations/channels/sms';
 
 /**
  * Channel configuration.
