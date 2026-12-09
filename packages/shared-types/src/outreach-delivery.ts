@@ -108,6 +108,49 @@ export const outreachDeliverySchema = z
 
 export type OutreachDelivery = z.infer<typeof outreachDeliverySchema>;
 
+/** The run, case and grant a delivery must belong to before its reply can be kept. */
+export interface HeldDeliveryScope {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly runId: string;
+  readonly grantId?: string;
+}
+
+/**
+ * Whether a reply may be kept for this send while the inquiry is held in review.
+ *
+ * The exception intake takes is for one kind of send only: one that really left, whose outcome
+ * nobody has settled yet. Anything else is not a message that can be answered, so it keeps the
+ * conservative quarantine.
+ *
+ * - Did the send ever leave? `leaseGeneration` is the send's own claim count: `prepare` writes
+ *   attempt 1 at generation 0, and only a claim moves it. A prepared intent no dispatcher ever
+ *   claimed therefore carries no message, whatever its attempt field was prewritten with.
+ * - Is its outcome still open? An acknowledgement is a receipt, and `in_flight`, `unknown` and
+ *   `review` are the states of a send nobody can account for. A `failed` row is open only while
+ *   it still asks for reconciliation and names no provider reference: a refusal the provider
+ *   wrote down is an immutable fact, and so is a proved absence, so neither leaves anything for
+ *   a reply to answer.
+ * - Is it this inquiry's send? The delivery must belong to the run, case and grant the reply was
+ *   matched to. A send of another run or another approval is somebody else's message.
+ */
+export function deliveryMayHoldReply(delivery: OutreachDelivery, scope: HeldDeliveryScope): boolean {
+  if (delivery.companyId !== scope.companyId) return false;
+  if (delivery.caseId !== scope.caseId) return false;
+  if (delivery.runId !== scope.runId) return false;
+  if (scope.grantId !== undefined && delivery.grantId !== scope.grantId) return false;
+  if (delivery.leaseGeneration < 1) return false;
+  if (delivery.state === 'accepted') return delivery.acknowledgedAt !== undefined;
+  if (delivery.state === 'in_flight' || delivery.state === 'unknown' || delivery.state === 'review') {
+    return true;
+  }
+  return (
+    delivery.state === 'failed' &&
+    delivery.requiresReconciliation &&
+    delivery.providerReceiptRef === undefined
+  );
+}
+
 export interface ClaimOutreachDeliveryInput {
   readonly companyId: string;
   readonly intentId: string;
@@ -454,6 +497,24 @@ export type OutreachEvidence = z.infer<typeof outreachEvidenceSchema>;
 export interface RecordOutreachEvidenceInput {
   readonly companyId: string;
   readonly evidence: Omit<OutreachEvidence, 'contractVersion'>;
+  /**
+   * Internal opt-in for one intake, decided by the caller under the case lock.
+   *
+   * A run held in review has stopped work, so a reply for it is quarantined by default. The one
+   * exception is a review whose durable cause is a send outcome nobody has settled yet: that
+   * answer is the reply the inquiry is waiting for, and quarantining it would leave an operator's
+   * receipt-then-resume with no answer at all. The caller sets this only after reading the run's
+   * own review cause from the audit trail and finding it strictly send-only.
+   *
+   * It asserts nothing else. The store decides the disposition itself, from the rows it re-reads
+   * under the run's own lock: the row is kept only while the run is still in review, the answer
+   * names that run's own case and nothing has been published for it, and the send is the one this
+   * run was dispatched for — its own run, case and grant, at a generation the claim moved, and
+   * in a state `deliveryMayHoldReply` reads as a message nobody has settled. A refusal the
+   * provider wrote down, a proved absence and a prepared intent that never left the building all
+   * keep the quarantine. Leaving the flag out preserves the conservative default.
+   */
+  readonly allowRunInReview?: boolean;
 }
 
 export type RecordOutreachEvidenceOutcome =
@@ -474,7 +535,9 @@ export type RecordOutreachEvidenceOutcome =
  * deduplicates on (companyId, dedupeKey), where the key is a digest of the provider
  * account and event id, and decides `pending_acknowledgement` from the delivery's current
  * state inside the same transaction, so the reply cannot be lost between the two writes.
- * `purgeExpired` is the retention boundary: evidence past its expiry is deleted in a
+ * A reply for a run that is not live is quarantined, because such a run has stopped work; the
+ * narrow exception is `allowRunInReview`, and the store decides the rest of that disposition
+ * itself. `purgeExpired` is the retention boundary: evidence past its expiry is deleted in a
  * bounded batch, while the publication keeps the attributed answer and its provenance.
  */
 export interface OutreachEvidenceRepository {

@@ -131,6 +131,10 @@ export function webEnv() {
     PORT: String(WEB_PORT),
     NODE_ENV: 'production',
     CONCIERGE_API_URL: API_URL,
+    // The operator console's own server-side client reads `TEEKIROL_API_URL`, which is not part
+    // of the chat route's configuration. It is set here, test-only, so the console reaches the
+    // same loopback API the customer channel drives.
+    TEEKIROL_API_URL: API_URL,
   };
 }
 

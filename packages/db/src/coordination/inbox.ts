@@ -32,6 +32,7 @@ import type {
 import {
   CONTRACT_VERSION,
   coordinationAuditEventSchema,
+  deliveryMayHoldReply,
   outreachEvidenceSchema,
   outreachPublicationSchema,
 } from '@teekirol/shared-types';
@@ -40,7 +41,7 @@ import { assertCompany, type RepositoryContext } from '../context.js';
 import { parseContract, toDate } from '../contract.js';
 import { conflict, contractViolation, notFound } from '../errors.js';
 import { jsonInput } from '../serialize.js';
-import { toAuditEvent, toEvidence, toInboxEvent, toPublication } from './rows.js';
+import { toAuditEvent, toDelivery, toEvidence, toInboxEvent, toPublication } from './rows.js';
 
 /** Evidence states that already count as an answer for conflict detection. */
 const ANSWER_STATES = ['pending_acknowledgement', 'accepted'] as const;
@@ -213,11 +214,39 @@ export function createOutreachEvidenceRepository(context: RepositoryContext): Ou
         ? 'accepted'
         : 'pending_acknowledgement';
       if (prior !== null && prior.answer !== evidence.answer) state = 'conflicting';
-      const runStatus = await tx.coordinationRun.findFirst({ where: { companyId, runId: evidence.runId } });
+      const runStatus = await tx.coordinationRun.findFirst({
+        where: { companyId, runId: evidence.runId },
+        select: { status: true, caseId: true, grantId: true },
+      });
       if (runStatus === null) {
         throw notFound('the evidence names a run that does not exist', { runId: evidence.runId });
       }
-      if (runStatus.status !== 'running' && runStatus.status !== 'waiting') state = 'quarantined';
+      // A run in review has stopped work, so a reply for it is quarantined — unless the intake
+      // asked for the one narrow exception, under the case lock, after reading the run's own
+      // review cause. The opt-in is a boolean and nothing more: the remaining conditions are read
+      // here, so it cannot widen into a run that moved on. It keeps an answer only while the run
+      // is still held in review, for this run's own case, with no result published for it, and
+      // only for the send this run really dispatched — the same run, case and grant, at a
+      // generation the claim moved, in a state a reply can still answer. A refusal, a proved
+      // absence and a prepared intent that never left keep the quarantine, and so do a conflict,
+      // a closed run and a published result.
+      const heldForReceipt =
+        input.allowRunInReview === true &&
+        runStatus.status === 'needs_review' &&
+        runStatus.caseId === evidence.caseId &&
+        deliveryMayHoldReply(toDelivery(delivery), {
+          companyId,
+          caseId: runStatus.caseId,
+          runId: evidence.runId,
+          ...(runStatus.grantId === null ? {} : { grantId: runStatus.grantId }),
+        }) &&
+        (await tx.outreachPublication.findFirst({
+          where: { companyId, runId: evidence.runId },
+          select: { publicationId: true },
+        })) === null;
+      if (runStatus.status !== 'running' && runStatus.status !== 'waiting' && !heldForReceipt) {
+        state = 'quarantined';
+      }
 
       const inserted = await tx.$queryRaw<{ evidenceId: string }[]>`
         INSERT INTO "OutreachEvidence" (

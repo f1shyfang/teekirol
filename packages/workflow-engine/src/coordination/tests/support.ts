@@ -15,6 +15,7 @@ import {
   OUTREACH_MESSAGE_SUBJECT,
   OUTREACH_PLAN_TEMPLATE,
   OUTREACH_QUESTION,
+  deliveryMayHoldReply,
   outreachConsentDigest,
   outreachConsentTermsSchema,
   outreachDestinationDigest,
@@ -368,6 +369,22 @@ export class FakeCoordinationStore implements CoordinationStore {
     const caseState = (caseId: string): CoordinationCaseGateState | null => {
       const row = world.cases.find((entry) => entry.companyId === companyId && entry.caseId === caseId);
       return row === undefined ? null : { ...row };
+    };
+    /**
+     * Open a run's evidence step, as the repository does in the transaction that accepts the
+     * answer: only a step nobody started, only while the run has not decided its outcome — a run
+     * in review included, where opening it is inert — and never for an answer past its expiry.
+     */
+    const wakeEvidenceStep = (runId: string, taskId: string, expiresAt: string, at: string): void => {
+      const run = world.runs.find((row) => row.companyId === companyId && row.runId === runId);
+      const step = world.tasks.find(
+        (row) => row.companyId === companyId && row.runId === runId && row.taskId === taskId,
+      );
+      if (run === undefined || step === undefined || step.state !== 'pending') return;
+      if (run.status !== 'running' && run.status !== 'waiting' && run.status !== 'needs_review') return;
+      if (Date.parse(expiresAt) <= Date.parse(at)) return;
+      const position = (world.tasks as CoordinationTask[]).indexOf(step);
+      (world.tasks as CoordinationTask[])[position] = { ...step, state: 'ready' };
     };
     const outstanding = (caseId: string): OutreachDelivery[] =>
       world.deliveries.filter(
@@ -737,6 +754,10 @@ export class FakeCoordinationStore implements CoordinationStore {
         },
         findById: async (callCompanyId: string, intentId: string) =>
           world.deliveries.find((row) => row.companyId === companyId && row.intentId === intentId) ?? null,
+        findByReplyHandleDigest: async (callCompanyId: string, replyHandleDigest: string) =>
+          world.deliveries.find(
+            (row) => row.companyId === companyId && row.replyHandleDigest === replyHandleDigest,
+          ) ?? null,
         markReview: async (input: {
           readonly companyId: string;
           readonly intentId: string;
@@ -916,6 +937,101 @@ export class FakeCoordinationStore implements CoordinationStore {
         },
       },
       evidence: {
+        recordInboxEvent: async (input: {
+          readonly companyId: string;
+          readonly event: Omit<OutreachInboxEvent, 'contractVersion'>;
+        }) => {
+          const existing = world.inbox.find(
+            (row) =>
+              row.companyId === companyId &&
+              row.providerAccountRef === input.event.providerAccountRef &&
+              row.eventId === input.event.eventId,
+          );
+          if (existing !== undefined) return { kind: 'duplicate' as const, event: existing };
+          const stored: OutreachInboxEvent = { contractVersion: '1.0', ...input.event };
+          (world.inbox as OutreachInboxEvent[]).push(stored);
+          return { kind: 'recorded' as const, event: stored };
+        },
+        linkInboxEvent: async (input: {
+          readonly companyId: string;
+          readonly providerAccountRef: string;
+          readonly eventId: string;
+          readonly intentId: string;
+          readonly evidenceId?: string;
+          readonly state: OutreachInboxEvent['state'];
+        }) => {
+          const index = world.inbox.findIndex(
+            (row) =>
+              row.companyId === companyId &&
+              row.providerAccountRef === input.providerAccountRef &&
+              row.eventId === input.eventId,
+          );
+          const current = world.inbox[index];
+          if (current === undefined) return;
+          (world.inbox as OutreachInboxEvent[])[index] = {
+            ...current,
+            intentId: input.intentId,
+            state: input.state,
+            ...(input.evidenceId === undefined ? {} : { evidenceId: input.evidenceId }),
+          };
+        },
+        /**
+         * The repository's own disposition: the send's state chooses held or accepted, a different
+         * earlier answer is a conflict, and a run that is not live quarantines the answer unless
+         * the intake opted into keeping it for a review nothing has closed — for the send that run
+         * really dispatched, which `deliveryMayHoldReply` decides from the row itself.
+         */
+        recordEvidence: async (input: {
+          readonly companyId: string;
+          readonly evidence: Omit<OutreachEvidence, 'contractVersion'>;
+          readonly allowRunInReview?: boolean;
+        }) => {
+          const duplicate = world.evidence.find(
+            (row) => row.companyId === companyId && row.dedupeKey === input.evidence.dedupeKey,
+          );
+          if (duplicate !== undefined) return { kind: 'duplicate' as const, evidence: duplicate };
+          const run = world.runs.find(
+            (row) => row.companyId === companyId && row.runId === input.evidence.runId,
+          );
+          const intent = world.deliveries.find(
+            (row) => row.companyId === companyId && row.intentId === input.evidence.intentId,
+          );
+          if (run === undefined || intent === undefined) {
+            throw new TypeError('the answer names no run or send intent in this company');
+          }
+          const prior = world.evidence.find(
+            (row) =>
+              row.companyId === companyId &&
+              row.runId === input.evidence.runId &&
+              (row.state === 'pending_acknowledgement' || row.state === 'accepted'),
+          );
+          const published = world.publications.some(
+            (row) => row.companyId === companyId && row.runId === input.evidence.runId,
+          );
+          const live = run.status === 'running' || run.status === 'waiting';
+          const heldForReceipt =
+            input.allowRunInReview === true &&
+            run.status === 'needs_review' &&
+            run.caseId === input.evidence.caseId &&
+            !published &&
+            deliveryMayHoldReply(intent, {
+              companyId,
+              caseId: run.caseId,
+              runId: input.evidence.runId,
+              ...(run.grantId === undefined ? {} : { grantId: run.grantId }),
+            });
+          let state: OutreachEvidence['state'] =
+            intent.state === 'accepted' ? 'accepted' : 'pending_acknowledgement';
+          if (prior !== undefined && prior.answer !== input.evidence.answer) state = 'conflicting';
+          if (!live && !heldForReceipt) state = 'quarantined';
+          const stored: OutreachEvidence = { contractVersion: '1.0', ...input.evidence, state };
+          (world.evidence as OutreachEvidence[]).push(stored);
+          if (state === 'conflicting') return { kind: 'conflict' as const, evidence: stored };
+          if (state === 'accepted') {
+            wakeEvidenceStep(stored.runId, stored.taskId, stored.expiresAt, stored.recordedAt);
+          }
+          return { kind: 'recorded' as const, evidence: stored };
+        },
         listForRun: async (callCompanyId: string, runId: string) =>
           world.evidence.filter((row) => row.companyId === companyId && row.runId === runId),
         listPending: async (callCompanyId: string) =>
@@ -953,16 +1069,7 @@ export class FakeCoordinationStore implements CoordinationStore {
           // The repository opens the evidence step in the same transaction that accepts the
           // answer. It only clears `pending`; whether the step may be claimed is the claim's
           // own dependency check.
-          const step = world.tasks.find(
-            (task) =>
-              task.companyId === companyId &&
-              task.runId === current.runId &&
-              task.taskId === current.taskId,
-          );
-          if (step !== undefined && step.state === 'pending') {
-            const position = (world.tasks as CoordinationTask[]).indexOf(step);
-            (world.tasks as CoordinationTask[])[position] = { ...step, state: 'ready' };
-          }
+          wakeEvidenceStep(accepted.runId, accepted.taskId, accepted.expiresAt, input.acceptedAt);
           return accepted;
         },
       },

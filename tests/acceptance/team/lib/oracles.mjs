@@ -104,6 +104,20 @@ export async function inboxEventCount(companyId) {
   return db().outreachInboxEvent.count({ where: { companyId } });
 }
 
+/**
+ * One case's append-only coordination audit, oldest first.
+ *
+ * The audit is what an operator's release reads its cause from, and it outlives the evidence
+ * and the send, so it is the record a review's own history has to be checked against: which
+ * review was opened, for what, and whether a held answer was recorded as pending.
+ */
+export async function auditsForCase(companyId, caseId) {
+  return db().coordinationAuditEvent.findMany({
+    where: { companyId, caseId },
+    orderBy: [{ occurredAt: 'asc' }, { eventId: 'asc' }],
+  });
+}
+
 /** The whole coordination record of one case, for state checks and the leak scan. */
 export async function coordinationForCase(companyId, caseId) {
   const consent = await db().outreachConsent.findFirst({

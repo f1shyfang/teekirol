@@ -74,9 +74,11 @@ import {
   forms,
   normalise,
   openChat,
+  openOperatorCase,
   operatorCase,
   operatorRequest,
   submitForm,
+  submitOperatorCase,
   textOf,
 } from './lib/http.mjs';
 import {
@@ -97,6 +99,7 @@ import {
   receiptText,
 } from './lib/ledgers.mjs';
 import {
+  auditsForCase,
   bookingOperations,
   closeDb,
   consentsForCase,
@@ -109,6 +112,7 @@ import {
   ensureForeignCase,
   evidenceForCase,
   inboxEventCount,
+  inboxEventsForCase,
   leakedSentinels,
   outboundMessages,
   publicationsForCase,
@@ -547,6 +551,86 @@ async function deliverReply({ receipt, label, body = 'Yes', eventId, receivedAt 
   const signed = signedCallback({ payload });
   const response = await postCallback(signed);
   return { response, payload, address, signed };
+}
+
+/**
+ * An instant as the rehearsal compares it, or null when there is no usable one.
+ *
+ * A `timestamptz(3)` column arrives from Prisma as a `Date`, and `String(date)` is a
+ * locale-dependent sentence with no milliseconds: comparing through it would let a stored
+ * instant differ from the merchant's own by up to a second. The ISO form of that same `Date`
+ * keeps the millisecond, so a stored time is compared with the time the merchant sent.
+ */
+function isoOf(value) {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (typeof value !== 'string' || value === '') return null;
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? null : at.toISOString();
+}
+
+// --------------------------------------------------------- operator console (real Remix pages)
+
+/**
+ * The console's own page for one case, read as the signed-in operator.
+ *
+ * The cookie carries the per-run operator token; `lib/http.mjs` builds it, so the value never
+ * appears here, in a check name or in a failure detail. The page is the API's own answer
+ * because `TEEKIROL_API_URL` is set beside `CONCIERGE_API_URL` in the web environment.
+ */
+async function consoleCase(caseId, label) {
+  const page = await openOperatorCase(caseId);
+  check(
+    `the operator console serves the case page: ${label}`,
+    page.status === 200,
+    `status ${page.status}`,
+  );
+  return { status: page.status, html: page.body, controls: consoleControls(page.body) };
+}
+
+/** The console's rendered forms, classified by the intent each one posts. */
+function consoleControls(html) {
+  const posts = forms(html).filter((form) => form.method === 'post');
+  const byIntent = (intent) =>
+    posts.find((form) =>
+      form.fields.some((entry) => entry.name === 'intent' && entry.value === intent),
+    ) ?? null;
+  return {
+    claim: byIntent('claim'),
+    release: byIntent('release'),
+    resume: byIntent('coordination-resume'),
+    reconcile: byIntent('coordination-reconcile'),
+  };
+}
+
+/**
+ * Submits one rendered console form and returns the page its action re-rendered.
+ *
+ * Nothing is posted around the page: the control has to be there, its hidden fields are
+ * submitted exactly as rendered, and "it went through" is the copy Remix re-rendered for the
+ * operator. A missing control is a failed check rather than a direct API call.
+ */
+async function submitConsoleForm(caseId, form, overrides, label) {
+  if (!check(`the console renders the control a person would submit: ${label}`, form !== null)) {
+    return { status: 0, body: '' };
+  }
+  const submitted = await submitOperatorCase(caseId, fieldsOf(form, overrides));
+  check(
+    `the console accepts the submitted form: ${label}`,
+    submitted.status === 200,
+    `status ${submitted.status}`,
+  );
+  return submitted;
+}
+
+/** Takes the case with the claim control of a page already read, and reports its own answer. */
+async function claimThroughConsole(caseId, page, label) {
+  const submitted = await submitConsoleForm(caseId, page.controls.claim, {}, `${label} (claim)`);
+  assertIncludes(
+    `the console reports the ownership it took: ${label}`,
+    textOf(submitted.body),
+    'You now own this case',
+  );
+  return submitted;
 }
 
 // ------------------------------------------------------------------ 1. configuration gates
@@ -2669,6 +2753,468 @@ async function pauseSendAndCrash(fixtureDir, markerDir, overrides, { greeting, l
   return { client, receipt };
 }
 
+// ------------------------------ 15b-15c. the send-only review hold, answered both ways round
+
+/**
+ * One inquiry held for review over its send alone, on a fixture directory of its own.
+ *
+ * The send is prepared the hard way — the transport records it and the process dies before the
+ * acknowledgement is stored — and the restart reads a transport directory that never held the
+ * record, so the sweep can prove nothing and holds the run for review instead of settling it.
+ * The receipt stays in the ledger the killed process wrote; the only thing pointed elsewhere is
+ * the fixture directory, which is setup, not a production switch.
+ *
+ * The claim lease is shortened through the API's own configuration for these two journeys, so
+ * the wait for the review is still bounded by a value the server set — six seconds instead of
+ * twenty — and nothing is rewritten in SQL. Everything counted afterwards is read from a ledger
+ * that holds exactly one send, because the directory is the journey's own.
+ */
+async function holdSendOnlyForReview(fixtureDir, markerDir, { greeting, label }) {
+  const unseenLedger = join(markerDir, 'merchant-ledger-unseen');
+  mkdirSync(unseenLedger, { recursive: true });
+  const prepared = await pauseSendAndCrash(
+    fixtureDir,
+    markerDir,
+    { CONCIERGE_RECOVERY_INTERVAL_MS: '500', CONCIERGE_CLAIM_LEASE_MS: '6000' },
+    {
+      greeting,
+      label,
+      restartOverrides: {
+        CONCIERGE_TEAM_LEDGER_DIR: unseenLedger,
+        CONCIERGE_RECOVERY_INTERVAL_MS: '500',
+      },
+    },
+  );
+  if (prepared === null) return null;
+
+  const reviewed = await pollUntil(
+    async () => {
+      const [run] = await runsForCase(COMPANY_ID, prepared.client.caseId);
+      return run?.status === 'needs_review' ? run : null;
+    },
+    { timeoutMs: 40_000 },
+  );
+  if (
+    !check(
+      `the unproven send holds the run for review: ${label}`,
+      reviewed !== null,
+      'no run reached needs_review',
+    )
+  ) {
+    return null;
+  }
+  return prepared;
+}
+
+/**
+ * The ordinary restart on the ledger that holds the receipt this journey's crash wrote.
+ *
+ * Nothing here is armed: the maintenance sweep looks the send up by the key it recorded, finds
+ * the receipt, and writes the settlement under the case lock. The restart dispatches nothing,
+ * resumes nothing and publishes nothing, so the run stays in review until a person acts.
+ */
+async function restartOnRecordedReceipt({ fixtureDir, client, receipt, label }) {
+  await restartApi(fixtureDir, { CONCIERGE_RECOVERY_INTERVAL_MS: '500' });
+  assertEqual(`the restart sent no second message: ${label}`, sendsOf(fixtureDir).length, 1);
+  assertEqual(
+    `the fixture still holds the one receipt: ${label}`,
+    sendsForCase(fixtureDir, client.caseId).length,
+    1,
+  );
+
+  const settled = await pollUntil(
+    async () => {
+      const row = await deliveryForCase(COMPANY_ID, client.caseId);
+      return row?.state === 'accepted' && row.acknowledgedAt !== null ? row : null;
+    },
+    { timeoutMs: 30_000 },
+  );
+  if (
+    !check(
+      `the recorded receipt settles the send: ${label}`,
+      settled !== null,
+      'the durable send was never accepted',
+    )
+  ) {
+    return null;
+  }
+  assertEqual(`the settled send keeps the recorded key: ${label}`, settled.sendKey, receipt.sendKey);
+  assertEqual(
+    `a settlement does not reopen the run on its own: ${label}`,
+    (await runsForCase(COMPANY_ID, client.caseId))[0]?.status,
+    'needs_review',
+  );
+  assertEqual(
+    `the settlement publishes nothing by itself: ${label}`,
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+  return settled;
+}
+
+/**
+ * The merchant's bound, signed reply on the recorded send's own handle, thread and principal,
+ * and what it becomes while its inquiry is held.
+ *
+ * `state` is the one fact the two orderings differ on: a send nobody has settled leaves the
+ * answer `pending_acknowledgement`, and a send the receipt settled accepts it at intake.
+ * Everything else — one row, the merchant's own received time, the send it answers, the
+ * directory entry and the principal behind it, one attached inbox event, no publication and no
+ * second review — holds either way.
+ */
+async function heldReplyIsRecorded({ client, receipt, label, eventId, receivedAt, state }) {
+  const delivered = await deliverReply({ receipt, label, body: 'Yes', eventId, receivedAt });
+  assertEqual(`the bound reply is accepted for intake: ${label}`, delivered.response.status, 202);
+  assertEqual(`the reply is recorded, not quarantined: ${label}`, delivered.response.body?.status, 'accepted');
+
+  const answers = await evidenceForCase(COMPANY_ID, client.caseId);
+  assertEqual(`the reply is one answer row: ${label}`, answers.length, 1);
+  assertEqual(`the answer's state follows its send: ${label}`, answers[0]?.state, state);
+  assertEqual(`the answer is the merchant answer: ${label}`, answers[0]?.answer, 'yes');
+  assertEqual(`the answer keeps the received time: ${label}`, isoOf(answers[0]?.receivedAt), receivedAt);
+  assertEqual(`the answer names the event it came from: ${label}`, answers[0]?.providerEventId, eventId);
+  const send = await deliveryForCase(COMPANY_ID, client.caseId);
+  assertEqual(`the answer is bound to the send it answers: ${label}`, answers[0]?.intentId, send?.intentId);
+  assertEqual(
+    `the answer is attributed to the directory merchant: ${label}`,
+    answers[0]?.merchantDisplayName,
+    MERCHANT.displayName,
+  );
+  assertEqual(
+    `the answer names the authenticated principal: ${label}`,
+    answers[0]?.merchantPrincipalRef,
+    MERCHANT.principalRef,
+  );
+
+  const inbox = await inboxEventsForCase(COMPANY_ID, client.caseId);
+  assertEqual(`the reply is one inbox event: ${label}`, inbox.length, 1);
+  assertEqual(`the inbox event is attached to the answer: ${label}`, inbox[0]?.state, 'attached');
+
+  assertEqual(
+    `the answer publishes nothing by itself: ${label}`,
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+  assertEqual(
+    `the review persists while the answer waits: ${label}`,
+    (await runsForCase(COMPANY_ID, client.caseId))[0]?.status,
+    'needs_review',
+  );
+  return answers[0];
+}
+
+/** The provider's redelivery of the identical bytes: no row, no message and no second answer. */
+async function replayIsDuplicate({ fixtureDir, client, receipt, label, eventId, receivedAt, publications }) {
+  const replay = await deliverReply({
+    receipt,
+    label: `${label} (replayed bytes)`,
+    body: 'Yes',
+    eventId,
+    receivedAt,
+  });
+  assertEqual(`the replayed reply is a duplicate: ${label}`, replay.response.body?.status, 'duplicate');
+  assertEqual(
+    `the replay adds no second answer: ${label}`,
+    (await evidenceForCase(COMPANY_ID, client.caseId)).length,
+    1,
+  );
+  assertEqual(
+    `the replay adds no inbox event: ${label}`,
+    (await inboxEventsForCase(COMPANY_ID, client.caseId)).length,
+    1,
+  );
+  assertEqual(
+    `the replay leaves ${publications === 1 ? 'one publication' : 'no publication'}: ${label}`,
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    publications,
+  );
+  assertEqual(`the replay sends no second message: ${label}`, sendsOf(fixtureDir).length, 1);
+}
+
+/**
+ * The part both orderings share once the send is settled and its answer accepted: the
+ * operator's own resume, the gated handback and the one answer the customer then reads.
+ *
+ * Nothing here settles a send or writes a record. The resume is the rendered control, the
+ * handback is a second and separate rendered control, and the publication is what the
+ * coordinator does on its own once automation owns the case again — a resumed run under an
+ * operator's claim dispatches nothing. The merchant's original received time is carried through
+ * every step and read back from the publication and from the customer's panel, so a fresher
+ * timestamp invented anywhere fails.
+ */
+async function resumeAndPublishHeldAnswer({ fixtureDir, client, receipt, label, eventId, receivedAt, evidenceId }) {
+  const offered = await consoleCase(client.caseId, `${label} (settled, before the resume)`);
+  const offeredText = textOf(offered.html);
+  assertIncludes(`the console shows the send as accepted: ${label}`, offeredText, 'Accepted by the transport');
+  assertIncludes(`the console shows the answer as accepted: ${label}`, offeredText, 'yes · accepted');
+  assertEqual(
+    `the console offers the resume once the answer is settled: ${label}`,
+    offered.controls.resume !== null,
+    true,
+  );
+  assertEqual(`the console offers no second check: ${label}`, offered.controls.reconcile, null);
+
+  const resumed = await submitConsoleForm(
+    client.caseId,
+    offered.controls.resume,
+    {},
+    `resuming the inquiry: ${label}`,
+  );
+  assertIncludes(
+    `the console reports the resume it took: ${label}`,
+    textOf(resumed.body),
+    'The inquiry resumed',
+  );
+  const runs = await runsForCase(COMPANY_ID, client.caseId);
+  assertEqual(`the resume keeps one run for the inquiry: ${label}`, runs.length, 1);
+  assertOneOf(`the resumed run is working again: ${label}`, runs[0]?.status, ['running', 'waiting']);
+  assertEqual(`the resume sent no message of its own: ${label}`, sendsOf(fixtureDir).length, 1);
+  assertEqual(
+    `the resume published nothing while the operator owns the case: ${label}`,
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+  const owned = await operatorCase(client.caseId);
+  assertEqual(
+    `resuming the work does not hand the case back: ${label}`,
+    owned.detail?.ownership?.owner?.kind,
+    'operator',
+  );
+  assertEqual(`the operator still holds the case after the resume: ${label}`, owned.detail?.ownership?.isYours, true);
+
+  const heldBack = await consoleCase(client.caseId, `${label} (before the handback)`);
+  const released = await submitConsoleForm(
+    client.caseId,
+    heldBack.controls.release,
+    { note: 'Rehearsal: handing back after the resumed inquiry was re-opened.' },
+    `handing the case back: ${label}`,
+  );
+  assertIncludes(
+    `the console reports the handback: ${label}`,
+    textOf(released.body),
+    'The case is back with automation',
+  );
+  assertEqual(
+    `the handback returns the case to automation: ${label}`,
+    (await operatorCase(client.caseId)).detail?.ownership?.owner?.kind,
+    'automation',
+  );
+  assertEqual(`the handback sent no message of its own: ${label}`, sendsOf(fixtureDir).length, 1);
+
+  await waitForPublication(client.caseId, label);
+  const published = await publicationsForCase(COMPANY_ID, client.caseId);
+  assertEqual(`the re-opened inquiry publishes exactly one answer: ${label}`, published.length, 1);
+  assertEqual(`the published result is the merchant's answer: ${label}`, published[0]?.outcome, 'answered');
+  assertEqual(`the published answer is the one the merchant sent: ${label}`, published[0]?.answer, 'yes');
+  assertEqual(
+    `the published answer keeps the original received time: ${label}`,
+    isoOf(published[0]?.answeredAt),
+    receivedAt,
+  );
+  assertEqual(
+    `the published answer is attributed to the directory merchant: ${label}`,
+    published[0]?.attributionDisplayName,
+    MERCHANT.displayName,
+  );
+  assertEqual(
+    `the published answer names the evidence behind it: ${label}`,
+    published[0]?.evidenceId,
+    evidenceId,
+  );
+
+  await waitForPanelState(client, 'answered', label);
+  const answer = statusOf((await panel(client)).view)?.answer ?? null;
+  assertEqual(
+    `the customer reads the answer's own received time: ${label}`,
+    isoOf(answer?.answeredAt),
+    receivedAt,
+  );
+  assertEqual(`the customer reads who answered: ${label}`, answer?.answeredBy, MERCHANT.displayName);
+  const answerText = coordinationSectionText((await openChat(client.session)).body);
+  assertEqual(`the customer reads one attributed answer: ${label}`, countOf(answerText, ANSWER_TEXT), 1);
+  assertEqual(
+    `the fixture still holds exactly one send for the case: ${label}`,
+    sendsForCase(fixtureDir, client.caseId).length,
+    1,
+  );
+
+  await replayIsDuplicate({ fixtureDir, client, receipt, label, eventId, receivedAt, publications: 1 });
+}
+
+/**
+ * The send-only review, answered on one side of its settlement or the other.
+ *
+ * `order` decides the single thing the two journeys differ on: a reply that arrives before
+ * anything has settled the send is held `pending_acknowledgement` and accepted by the receipt
+ * when it lands, while the same reply after the settlement is accepted at intake. The hold, the
+ * claim, the rendered console reads, the settlement, the resume, the separate handback and the
+ * one publication are shared, so what the two runs differ on is exactly the answer's own state —
+ * and both end in one attributed answer, one send and no second effect anywhere.
+ */
+async function sendOnlyReviewScenario(fixtureDir, {
+  number,
+  headline,
+  order,
+  marker,
+  greeting,
+  label,
+}) {
+  section(`${number}. ${headline}`);
+  const replyFirst = order === 'reply-before-settlement';
+
+  const held = await holdSendOnlyForReview(fixtureDir, join(fixtureDir, marker), { greeting, label });
+  if (held === null) return;
+  const { client, receipt } = held;
+
+  // A directory of this journey's own: every count below is read from a ledger that holds
+  // exactly the one send this case made.
+  assertEqual(`the ledger holds exactly one send: ${label}`, sendsOf(fixtureDir).length, 1);
+  assertEqual(`the one send belongs to this case: ${label}`, sendsForCase(fixtureDir, client.caseId).length, 1);
+
+  // The hold itself: no answer, nothing published, and the rendered console refuses the resume
+  // because the send is unproven while still offering the case-scoped check.
+  const heldPage = await consoleCase(client.caseId, `${label} (held for review)`);
+  const heldText = textOf(heldPage.html);
+  assertIncludes(`the console shows the inquiry held for review: ${label}`, heldText, 'Needs review');
+  assertIncludes(
+    `the console warns that a message may already have left: ${label}`,
+    heldText,
+    'A merchant message may already have left',
+  );
+  assertIncludes(
+    `the console names the ownership step that comes first: ${label}`,
+    heldText,
+    'Claim this case before resuming its inquiry',
+  );
+  assertEqual(`the console offers no resume while the send is unproven: ${label}`, heldPage.controls.resume, null);
+  assertEqual(`the console offers the case-scoped check: ${label}`, heldPage.controls.reconcile !== null, true);
+
+  const opened = (await auditsForCase(COMPANY_ID, client.caseId)).filter(
+    (row) => row.kind === 'operator_review_opened',
+  );
+  assertEqual(`the hold opened one review: ${label}`, opened.length, 1);
+  assertOneOf(`the review was opened for the send alone: ${label}`, opened[0]?.detail?.cause ?? null, [
+    'send_unsettled',
+    'send_unacknowledged',
+  ]);
+
+  // The case becomes the operator's, from the control on the page just read. A claim stops new
+  // sends and decides who may act; it resolves nothing about the message that may have left.
+  await claimThroughConsole(client.caseId, heldPage, label);
+  const claimed = await operatorCase(client.caseId);
+  assertEqual(`the claimed case is the operator's: ${label}`, claimed.detail?.ownership?.isYours, true);
+  assertEqual(`the claimed inquiry still needs review: ${label}`, claimed.detail?.coordination?.state, 'needs_review');
+  assertIncludes(
+    `the operator is told to reconcile the send before resuming: ${label}`,
+    claimed.detail?.coordination?.resumeBlockedReason,
+    'Reconcile the send, then resume',
+  );
+  assertEqual(
+    `the claimed inquiry publishes nothing: ${label}`,
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+  const heldPanel = statusOf((await panel(client)).view);
+  assertEqual(`the customer reads the inquiry as held: ${label}`, heldPanel?.state, 'needs_review');
+  assertEqual(`the customer is shown no answer: ${label}`, heldPanel?.answer ?? null, null);
+
+  let receivedAt = new Date().toISOString();
+  const eventId = `evt.${RUN}.${order}`;
+
+  if (replyFirst) {
+    await heldReplyIsRecorded({ client, receipt, label, eventId, receivedAt, state: 'pending_acknowledgement' });
+
+    // What the console shows for an answer nobody has settled: the answer, held, and still no
+    // resume, because the send is what has to be accounted for first.
+    const pendingPage = await consoleCase(client.caseId, `${label} (answer held)`);
+    const pendingText = textOf(pendingPage.html);
+    assertIncludes(`the console shows the answer as held: ${label}`, pendingText, 'yes · pending_acknowledgement');
+    assertIncludes(
+      `the console still warns that the message may have left: ${label}`,
+      pendingText,
+      'A merchant message may already have left',
+    );
+    assertEqual(`the console offers no resume while the answer waits: ${label}`, pendingPage.controls.resume, null);
+
+    await replayIsDuplicate({ fixtureDir, client, receipt, label, eventId, receivedAt, publications: 0 });
+
+    // The receipt the killed worker wrote. The restart on the ledger that holds it settles the
+    // send, and the answer that was waiting on it is promoted without a click.
+    if ((await restartOnRecordedReceipt({ fixtureDir, client, receipt, label })) === null) {
+      await stop(api);
+      api = null;
+      return;
+    }
+    const accepted = await pollUntil(
+      async () => {
+        const [answer] = await evidenceForCase(COMPANY_ID, client.caseId);
+        return answer?.state === 'accepted' ? answer : null;
+      },
+      { timeoutMs: 20_000 },
+    );
+    assertEqual(`the recorded receipt accepts the held answer: ${label}`, accepted?.state, 'accepted');
+    assertEqual(
+      `the accepted answer keeps the original received time: ${label}`,
+      isoOf(accepted?.receivedAt),
+      receivedAt,
+    );
+  } else {
+    if ((await restartOnRecordedReceipt({ fixtureDir, client, receipt, label })) === null) {
+      await stop(api);
+      api = null;
+      return;
+    }
+
+    // Before any reply: the receipt alone settled the send, so the console offers the resume,
+    // and still no second check.
+    const settledPage = await consoleCase(client.caseId, `${label} (settled, before the reply)`);
+    assertIncludes(
+      `the console shows the send as accepted: ${label}`,
+      textOf(settledPage.html),
+      'Accepted by the transport',
+    );
+    assertEqual(
+      `the console offers the resume before any reply arrives: ${label}`,
+      settledPage.controls.resume !== null,
+      true,
+    );
+    assertEqual(`the console offers no second check: ${label}`, settledPage.controls.reconcile, null);
+
+    receivedAt = new Date().toISOString();
+    await heldReplyIsRecorded({ client, receipt, label, eventId, receivedAt, state: 'accepted' });
+
+    const answeredPage = await consoleCase(client.caseId, `${label} (answered, still held)`);
+    assertIncludes(`the console shows the answer as accepted: ${label}`, textOf(answeredPage.html), 'yes · accepted');
+    assertEqual(
+      `the console still offers the resume after the reply: ${label}`,
+      answeredPage.controls.resume !== null,
+      true,
+    );
+    assertEqual(
+      `the customer still reads the inquiry as held: ${label}`,
+      statusOf((await panel(client)).view)?.state,
+      'needs_review',
+    );
+
+    await replayIsDuplicate({ fixtureDir, client, receipt, label, eventId, receivedAt, publications: 0 });
+  }
+
+  section(`${number}. The settled answer is resumed by a person, handed back, and published once`);
+  const [evidence] = await evidenceForCase(COMPANY_ID, client.caseId);
+  await resumeAndPublishHeldAnswer({
+    fixtureDir,
+    client,
+    receipt,
+    label,
+    eventId,
+    receivedAt,
+    evidenceId: evidence?.evidenceId ?? null,
+  });
+
+  await stop(api);
+  api = null;
+}
+
 // ---------------------------------------------------------------------------------- main
 
 async function main() {
@@ -2691,11 +3237,15 @@ async function main() {
   const groupC = join(root, 'group-c');
   const groupD = join(root, 'group-d');
   const groupE = join(root, 'group-e');
+  const groupF = join(root, 'group-f');
+  const groupG = join(root, 'group-g');
   mkdirSync(groupA, { recursive: true });
   mkdirSync(groupB, { recursive: true });
   mkdirSync(groupC, { recursive: true });
   mkdirSync(groupD, { recursive: true });
   mkdirSync(groupE, { recursive: true });
+  mkdirSync(groupF, { recursive: true });
+  mkdirSync(groupG, { recursive: true });
 
   try {
     await startAi();
@@ -2772,6 +3322,26 @@ async function main() {
     // The operator's own resume, from the case the console serves: an eligible inquiry is
     // re-opened and answers through a signed reply, and a cancelled one stays closed.
     await operatorResumeScenario(groupE);
+
+    // The same review, answered from the other side of the settlement and on a fixture
+    // directory of its own each time, so "one send, one answer, one publication" is counted
+    // from a ledger that holds nothing else.
+    await sendOnlyReviewScenario(groupF, {
+      number: '15b',
+      headline: 'A bound reply that arrives before its send receipt settles is held, not lost',
+      order: 'reply-before-settlement',
+      marker: 'crash-hold-before',
+      greeting: 'Ask the studio about step-free entry; the reply may arrive before anyone is sure it left.',
+      label: 'the inquiry whose reply beats its receipt',
+    });
+    await sendOnlyReviewScenario(groupG, {
+      number: '15c',
+      headline: 'The receipt settles first, so the same bound reply is accepted at intake',
+      order: 'reply-after-settlement',
+      marker: 'crash-hold-after',
+      greeting: 'Ask the studio about step-free entry; the send may be settled before the reply lands.',
+      label: 'the inquiry whose receipt settles first',
+    });
   } finally {
     await stop(web);
     await stop(api);

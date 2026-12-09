@@ -42,10 +42,12 @@ names one to keep.
 
 Five fixture directories are created inside that root — `group-a` (the shared sandbox journeys
 and the leak audit), `group-b` (the grant deadline and the expired approval), `group-c` (new work
-switched off), `group-d` (the expired verification) and `group-e` (the two paused sends, their
-receipts, the authorised cancellation and the operator handback). Each carries its own merchant
+switched off), `group-d` (the expired verification), `group-e` (the two paused sends, their
+receipts, the authorised cancellation and the operator handback) and `group-f`/`group-g` (the
+same send-only review answered before its settlement and after it). Each carries its own merchant
 ledger, sessions and verification records, so a receipt count is read as a before/after
-difference or per case, never as the whole directory.
+difference or per case, never as the whole directory. The last two hold one send each, so their
+counts are asserted as exactly one rather than as a difference.
 
 Two waits happen by design: the approval expiry (a 60s consent TTL) and the identity expiry (a
 60s verification TTL, which the API refuses to configure shorter). Each is bounded by a value the
@@ -64,6 +66,12 @@ settle anything, polls the durable run until the review is written, and only the
 the original ledger, whose startup sweep records the receipt it already holds. Nothing is
 copied into place, no receipt is written by the rehearsal, no clock is faked and no claim is
 shortened in SQL.
+
+The two journeys after it hold the same review on a fixture directory of their own each, and
+shorten that same lease through `CONCIERGE_CLAIM_LEASE_MS` for their own processes only, so the
+wait for the review is still a wait on a value the server set — six seconds instead of twenty —
+and the run stays bounded while an unrelated implementation change is in flight. Their counts
+are exact rather than differential, because each directory holds one send.
 
 ## What it establishes, and with which oracle
 
@@ -88,6 +96,8 @@ bytes with two independent HMAC proofs.
 | Receipt settlement | two inquiries are each paused after the fixture transport recorded the send, then crashed; each restart's sweep cannot settle either while the crashed claim is live. The operator claims the first case and cancels that receipt-bearing inquiry before anything is reconciled: it stays cancelled with the send a pending effect, and the console refuses the handback. The case-scoped reconcile records that one receipt as accepted, reports one send found and one settled, keeps the cancellation, and the handback then succeeds; a repeated check of the same case reports nothing settled and rewrites no acknowledgement. The second, identically prepared inquiry is untouched — same receipt count, still in flight, still unacknowledged — until a check names its own case, and no other durable row changes |
 | Operator resume | a crashed send nobody can prove holds the run for review; the public resume refuses a caller with no operator session, and a case automation still owns is refused until it is claimed, then refused again while the send is unproven. The restart on the original ledger settles the receipt it already held, and the run stays in review until the operator resumes it: one run, no second send, no publication before an answer, the claim untouched. The merchant’s signed reply then reaches the re-opened inquiry and publishes exactly one attributed answer. A cancelled inquiry and a review opened by a reply nobody could read are both refused, with no send, no publication and no run change |
 | Disabled but reconcilable | with `CONCIERGE_TEAM_ENABLED=false` and the fixture still configured, a new inquiry is blocked while the already-sent inquiry’s reply is accepted and published once |
+| Send-only hold, reply first | on a fixture directory holding one send, a bound signed reply against a run held for review over its send alone is recorded rather than quarantined: one evidence row `pending_acknowledgement` with its original received time, one `attached` inbox event, an `evidence_pending_acknowledgement` audit row, one review opened and none for the reply, the run still in review, no publication, and no resume offered while the send is unproven. A replay of the same bytes is a duplicate that adds no row. The restart on the ledger that holds the receipt accepts the held answer; the rendered console then offers the resume, the submitted form reports it re-opened the inquiry, and nothing publishes while the operator owns the case. After the separate handback exactly one attributed answer appears with the merchant’s original received time, and a replay after it is still a duplicate |
+| Send-only hold, receipt first | on a second such directory, the restart on the ledger that holds the receipt settles the send while the run stays in review, so the rendered console offers the resume before any reply. The bound signed reply is then accepted immediately — one `accepted` evidence row with its original received time, one inbox event, no publication — and the resume is still offered and still taken by the form. The same gated handback, one attributed answer with that received time, one send, and a replay that stays a duplicate |
 | Booking independence | a team inquiry on a case with a live booking proposal writes no operation and charges nothing, then the untouched booking proposal still confirms exactly once |
 | Expiry | an approval whose server-set 60s expiry has passed cannot be approved by a browser that is still verified, and the page offers no approve control; a run past its deadline closes as needing a person, shows that on the page and invents no answer. The verification keeps its 900s default in that scope, so what lapses is the authority and not the identity. No expiry is rewritten in SQL |
 | Expired identity | on its own API process with a 60s verification TTL, a lapsed browser is refused by the panel and by the inquiry endpoint, and the rendered renewal form restores it; nothing is sent either way |
@@ -143,6 +153,19 @@ These are read from the implementation, and they are the things to re-check when
   reconciled}` — so a check that found nothing and one whose send was already settled both read
   as what they were. A release answers with the flat ownership state (`data.owner`,
   `data.claimVersion`, `data.automatedWritesPaused`), not the detail view's `ownership` block.
+- **Operator console** — `GET/POST /operator/cases/:caseId` on the real Remix app, with the
+  `teekirol_operator_session` cookie carrying the same per-run token the API was started with.
+  The console forwards it to `TEEKIROL_API_URL`, which the rehearsal sets beside
+  `CONCIERGE_API_URL` in the web environment; the token is never printed. The page renders its
+  actions as forms with an `intent` field (`claim`, `release`, `coordination-reconcile`,
+  `coordination-resume`, …), and a document `POST` re-renders the route with the action's own
+  `notice` or `problem`, so the rehearsal reads the copy an operator would read instead of a
+  status code of its own.
+- **Held reply** — a bound, authenticated reply that arrives while its send intent is not
+  acknowledged is stored `pending_acknowledgement` against that prewritten intent, and becomes
+  `accepted` when the delivery is settled — whichever of the two writes happens first. It
+  publishes nothing by itself, opens no review of its own and does not clear the send's review;
+  a repeat of the same provider event is a duplicate either way.
 - **Fixture configuration** — `CONCIERGE_TEAM_*` from `apps/api/src/concierge/config.ts`:
   merchant ref, display name, destination, principal, account, directory id/version, both
   secrets, consent TTL, callback tolerance and maximum bytes, the reply-handle key, the policy

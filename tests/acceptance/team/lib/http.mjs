@@ -219,3 +219,49 @@ export async function operatorCases(status) {
   const response = await operatorRequest('GET', `/operator/cases?status=${status}&limit=200`);
   return response.body?.data?.entries ?? [];
 }
+
+/** ------------------------------------------------------- operator console (real Remix pages) */
+
+/**
+ * The operator console as a signed-in person uses it: the rendered page, and the form a
+ * person submits on it.
+ *
+ * The cookie carries the per-run operator token the API was started with, which is exactly
+ * what `apps/web`'s `readOperatorSession` forwards as a bearer token to `TEEKIROL_API_URL`.
+ * The value is never returned, printed or put into a check: only the page it renders is. A
+ * document `POST` (no `?_data`) is what a browser without client-side JavaScript sends, and
+ * Remix answers it by running the route's action and re-rendering the page with the action's
+ * own notice or problem — so the rehearsal reads the copy an operator would read.
+ */
+export const OPERATOR_SESSION_COOKIE = 'teekirol_operator_session';
+
+function operatorCookies() {
+  return `${OPERATOR_SESSION_COOKIE}=${encodeURIComponent(OPERATOR_TOKEN)}`;
+}
+
+export async function openOperatorCase(caseId) {
+  const response = await fetch(`${WEB_URL}/operator/cases/${encodeURIComponent(caseId)}`, {
+    redirect: 'manual',
+    headers: { cookie: operatorCookies() },
+  });
+  return { status: response.status, body: await response.text() };
+}
+
+export async function submitOperatorCase(caseId, fields) {
+  const form = new URLSearchParams();
+  for (const [name, value] of Object.entries(fields)) form.append(name, String(value));
+  const response = await fetch(`${WEB_URL}/operator/cases/${encodeURIComponent(caseId)}`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      cookie: operatorCookies(),
+    },
+    body: form.toString(),
+  });
+  return {
+    status: response.status,
+    body: await response.text(),
+    location: response.headers.get('location'),
+  };
+}

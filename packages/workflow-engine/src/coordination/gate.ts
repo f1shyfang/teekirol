@@ -109,7 +109,8 @@ export interface OutreachGateInput {
   readonly attempt: OutreachGateAttempt | null;
 }
 
-const CLOSED_CASE_STATUSES = new Set(['closed', 'resolved']);
+/** Case statuses that are finished work: nothing may be attached to them or released on them. */
+export const CLOSED_CASE_STATUSES: ReadonlySet<string> = new Set(['closed', 'resolved']);
 const LIVE_RUN_STATUSES = new Set<CoordinationRunStatus>(['running', 'waiting']);
 
 function blocked(reason: OutreachGateBlockReason, detail: string): OutreachGateDecision {

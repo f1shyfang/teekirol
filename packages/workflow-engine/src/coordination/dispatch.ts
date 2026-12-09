@@ -36,7 +36,9 @@ import {
   OUTREACH_MESSAGE_SUBJECT,
   OUTREACH_PURPOSE,
   OUTREACH_STEP_GRAPH,
+  RESUME_REVIEW_CAUSES,
   coordinationReviewCauses,
+  deliveryMayHoldReply,
   outreachConsentDigest,
   outreachDestinationDigest,
   reviewCauseFromLegacyReason,
@@ -54,6 +56,7 @@ import {
 
 import type { CoordinationDeps } from './deps.js';
 import {
+  CLOSED_CASE_STATUSES,
   evaluateOutreachGate,
   evaluateResumeGate,
   type OutreachGateBlockReason,
@@ -954,6 +957,87 @@ const UNSUPPORTED_REPLY = {
 } as const;
 
 /**
+ * The ambiguity one run's own record already carries.
+ *
+ * Both reads are needed: the rows still in storage, and the audit rows that outlive them. A
+ * conflict, an unread reply or a quarantined reply keeps saying a person decides, whether or not
+ * the evidence behind it survived retention, so release and intake judge it from the same two
+ * sources rather than from whichever review row happens to sort last.
+ */
+interface RecordedAmbiguity {
+  readonly conflictingEvidence: boolean;
+  readonly unsupportedEvidence: boolean;
+  readonly quarantinedFacts: boolean;
+}
+
+function recordedAmbiguity(
+  evidence: readonly OutreachEvidence[],
+  audits: readonly CoordinationAuditEvent[],
+): RecordedAmbiguity {
+  return {
+    conflictingEvidence:
+      evidence.some((row) => row.state === 'conflicting') ||
+      audits.some((row) => row.kind === 'evidence_conflicting'),
+    unsupportedEvidence:
+      evidence.some((row) => row.state === 'unsupported') ||
+      audits.some((row) => row.kind === 'evidence_unsupported'),
+    quarantinedFacts:
+      evidence.some((row) => row.state === 'quarantined') ||
+      audits.some(
+        (row) =>
+          row.kind === 'operator_review_opened' &&
+          row.detail?.cause === coordinationReviewCauses.replyQuarantined,
+      ),
+  };
+}
+
+/**
+ * Whether a run held in review may keep a timely answer, read under the case lock.
+ *
+ * The durable review cause is the narrow basis, read with the same reader and the same legacy
+ * mapping an operator's resume uses, so intake and release can never disagree about which reviews
+ * a settled send can clear. Only a send outcome nobody has accounted for is on that list. A
+ * cancelled, answered or inconclusive run, a run that already published its result, a closed case
+ * and a review opened for a conflict, an unread reply or a quarantine keep the conservative
+ * disposition instead: intake then records a quarantine and opens the review a person has to read.
+ *
+ * The cause is not the only question, because a later review does not erase an earlier one. A run
+ * whose record already carries a conflict, an unread reply or a quarantine is refused from those
+ * facts, whichever review row sorts last: their timestamps can tie, and the ids that break the tie
+ * are random. The send itself must also still be the one this inquiry dispatched and nobody has
+ * settled — `deliveryMayHoldReply` — so a refusal, a proved absence or an intent no dispatcher
+ * ever claimed answers exactly as it did before.
+ */
+async function reviewMayHoldReplyInScope(
+  scope: CoordinationScope,
+  caseState: CoordinationCaseGateState,
+  run: CoordinationRun,
+  intent: OutreachDelivery,
+): Promise<boolean> {
+  if (run.status !== 'needs_review') return false;
+  if (CLOSED_CASE_STATUSES.has(caseState.status)) return false;
+  const held = deliveryMayHoldReply(intent, {
+    companyId: run.companyId,
+    caseId: run.caseId,
+    runId: run.runId,
+    ...(run.grantId === undefined ? {} : { grantId: run.grantId }),
+  });
+  if (!held) return false;
+  const publication = await scope.coordination.publications.findForRun(run.companyId, run.runId);
+  if (publication !== null) return false;
+  const audits = await scope.coordination.audit.listForRun(run.companyId, run.runId);
+  const ambiguity = recordedAmbiguity(
+    await scope.coordination.evidence.listForRun(run.companyId, run.runId),
+    audits,
+  );
+  if (ambiguity.conflictingEvidence || ambiguity.unsupportedEvidence || ambiguity.quarantinedFacts) {
+    return false;
+  }
+  const cause = reviewCause(audits);
+  return cause !== null && RESUME_REVIEW_CAUSES.includes(cause);
+}
+
+/**
  * Take one already-authenticated merchant reply.
  *
  * The signature and the merchant identity were verified by the caller. This function
@@ -985,10 +1069,23 @@ export async function ingestTrustedReply(
     const caseState = await lockCase(scope, callback.companyId, located.caseId);
     if (caseState === null) return { kind: 'unmatched' as const, reason: 'the reply names no case' };
 
+    // Set only when this reply is kept for a run held in review; it changes the evidence the store
+    // may keep, never the run, the consent or the publication.
+    let heldForReceipt = false;
+
     const intent = await scope.coordination.deliveries.findById(callback.companyId, located.intentId);
     if (intent === null) return { kind: 'unmatched' as const, reason: 'the reply names no send' };
+    // The lock was taken on the case the reply handle resolved to before this re-read. The send
+    // and its run must still describe that same case, or the reply would be written under a lock
+    // that does not cover it.
+    if (intent.caseId !== located.caseId) {
+      return { kind: 'unmatched' as const, reason: 'the reply names a send that moved to another case' };
+    }
     const run = await scope.coordination.runs.findById(callback.companyId, intent.runId);
     if (run === null) return { kind: 'unmatched' as const, reason: 'the reply names no run' };
+    if (run.caseId !== located.caseId) {
+      return { kind: 'unmatched' as const, reason: 'the reply names a run that moved to another case' };
+    }
 
     const inbox = await scope.coordination.evidence.recordInboxEvent({
       companyId: callback.companyId,
@@ -1046,7 +1143,15 @@ export async function ingestTrustedReply(
       return quarantine('a reply arrived on an unexpected conversation');
     }
     if (run.status !== 'running' && run.status !== 'waiting') {
-      return quarantine('a reply arrived after the inquiry closed');
+      // A run held in review has stopped work, and a reply for it is quarantined by default. The
+      // one exception is the review this answer belongs to: the send that really left and whose
+      // outcome nobody has settled yet, under the same send-only causes an operator's resume may
+      // release. The answer is then kept — pending the receipt the send never produced — and
+      // nothing is reopened: intake never moves the run, interprets the answer or publishes it.
+      if (!(await reviewMayHoldReplyInScope(scope, caseState, run, intent))) {
+        return quarantine('a reply arrived after the inquiry closed');
+      }
+      heldForReceipt = true;
     }
     if (intent.state === 'cancelled') {
       return quarantine('a reply arrived for a cancelled send');
@@ -1142,7 +1247,16 @@ export async function ingestTrustedReply(
         expiresAt: intent.expiresAt,
         state: 'accepted',
       },
+      ...(heldForReceipt ? { allowRunInReview: true } : {}),
     });
+
+    // The store decides the disposition and re-reads the run inside its own transaction, so a run
+    // that closed or a result that was published while this reply was being recorded answers for
+    // it. A quarantine or an expiry reported back is therefore not an answer: it never becomes an
+    // attached event, a timely receipt or work, and it is recorded as the review it is.
+    if (recorded.evidence.state === 'quarantined' || recorded.evidence.state === 'expired') {
+      return quarantine('the reply could not be kept for this inquiry');
+    }
 
     await scope.coordination.evidence.linkInboxEvent({
       companyId: callback.companyId,
@@ -2032,7 +2146,7 @@ async function readReleaseFactsInScope(
   // retention never touches. The stored evidence is not enough: a conflict, an unread reply or a
   // quarantined reply that has since been purged still says a person, not a receipt, decides.
   const audits = await scope.coordination.audit.listForRun(companyId, run.runId);
-  const opened = audits.filter((row) => row.kind === 'operator_review_opened');
+  const ambiguity = recordedAmbiguity(evidence, audits);
   return {
     caseState,
     run,
@@ -2040,17 +2154,10 @@ async function readReleaseFactsInScope(
     publication: publication !== null,
     delivery,
     outstanding,
-    // Both reads are needed: the rows still in storage, and the audit rows that outlive them.
-    conflictingEvidence:
-      evidence.some((row) => row.state === 'conflicting') ||
-      audits.some((row) => row.kind === 'evidence_conflicting'),
-    unsupportedEvidence:
-      evidence.some((row) => row.state === 'unsupported') ||
-      audits.some((row) => row.kind === 'evidence_unsupported'),
-    quarantinedFacts:
-      evidence.some((row) => row.state === 'quarantined') ||
-      opened.some((row) => row.detail?.cause === coordinationReviewCauses.replyQuarantined),
-    reviewCause: reviewCause(opened),
+    conflictingEvidence: ambiguity.conflictingEvidence,
+    unsupportedEvidence: ambiguity.unsupportedEvidence,
+    quarantinedFacts: ambiguity.quarantinedFacts,
+    reviewCause: reviewCause(audits),
   };
 }
 
@@ -2063,7 +2170,8 @@ async function readReleaseFactsInScope(
  * as the causes they named. Anything else is null, and null refuses: a record that does not say
  * why the review opened is not evidence that a settled send can clear it.
  */
-function reviewCause(opened: readonly CoordinationAuditEvent[]): CoordinationReviewCause | null {
+function reviewCause(audits: readonly CoordinationAuditEvent[]): CoordinationReviewCause | null {
+  const opened = audits.filter((row) => row.kind === 'operator_review_opened');
   const latest = opened[opened.length - 1];
   if (latest === undefined) return null;
   const recorded = latest.detail?.cause;
