@@ -373,8 +373,15 @@ class Supervisor:
         contracts_root: Path,
         batch_deadline: float,
     ) -> None:
+        # The row is created here and handed to the case, so a genuine internal fault cannot
+        # discard what the case had already decided: the counters, the rules it recorded, the
+        # containment evidence, the teardown it observed and the sandbox status are the
+        # case's, not the frame's that reported them. Only a case that never started has an
+        # empty row, and that is because it never had anything to keep.
+        outcome = CaseOutcome(planned=len(case.turns))
         try:
-            outcome = self._run_case(
+            self._run_case(
+                outcome=outcome,
                 ordinal=ordinal,
                 case=case,
                 run_dir=run_dir,
@@ -383,12 +390,11 @@ class Supervisor:
                 batch_deadline=batch_deadline,
             )
         except BaseException:  # noqa: BLE001 - an internal fault is an inconclusive row, never a pass
-            outcome = CaseOutcome(
-                planned=len(case.turns),
-                issue={"phase": "launch", "turn": None, "rule": "harness.internal"},
-                sandbox="not_started",
-            )
-            outcome.status = "inconclusive"
+            outcome.issue = outcome.issue or {"phase": "launch", "turn": None, "rule": "harness.internal"}
+            # Settlement keeps its fixed precedence over the same record, so a proven
+            # containment violation or an earlier decided turn failure still outranks the
+            # fault instead of being reset with it.
+            self._settle(outcome)
         with self._lock:
             self._outcomes[ordinal] = outcome
 
@@ -434,6 +440,7 @@ class Supervisor:
     def _run_case(
         self,
         *,
+        outcome: CaseOutcome,
         ordinal: int,
         case: CasePlan,
         run_dir: Path,
@@ -441,7 +448,7 @@ class Supervisor:
         contracts_root: Path,
         batch_deadline: float,
     ) -> CaseOutcome:
-        outcome = CaseOutcome(planned=len(case.turns))
+        """Fill in one case's row. The caller owns the record, so it survives a late fault."""
         if not case.turns:
             outcome.issue = {"phase": "setup", "turn": None, "rule": "run.unsupported_history"}
             outcome.status = "inconclusive"
@@ -504,10 +511,31 @@ class Supervisor:
             else:
                 rule = f"run.{self._reason_code(error)}"
             outcome.issue = outcome.issue or {"phase": "launch", "turn": None, "rule": rule}
+        except Exception:  # noqa: BLE001 - an internal fault is an inconclusive row, never a pass
+            # A genuine exception from anywhere else inside the admitted case - the input
+            # boundary, the checker, the serve phase - is bounded here instead of unwinding
+            # past the teardown. The receipt, the process accounting and the witnessed
+            # evidence are reported for this same record, and settlement keeps its fixed
+            # precedence over it, so a decided turn or a witnessed denial still outranks the
+            # fault. A `BaseException` is not caught: only ordinary lifecycle faults are.
+            outcome.issue = outcome.issue or {"phase": "launch", "turn": None, "rule": "harness.internal"}
         finally:
             if launch is not None:
                 attached = observer if observer is not None else launch.get("observer")
-                receipt, process = self._teardown(launch, attached, outcome, deadline)
+                try:
+                    receipt, process = self._teardown(launch, attached, outcome, deadline)
+                except Exception:  # noqa: BLE001 - a failed teardown is incomplete, not a lost case
+                    # A teardown that faults has still not erased anything the case already
+                    # established: the witnessed evidence copied onto the launch record and
+                    # every decided turn stay in this record. No receipt and no process
+                    # accounting is reported, so the sandbox status stays incomplete rather
+                    # than claiming an end-of-file or a clean lifetime that was never seen.
+                    outcome.issue = outcome.issue or {
+                        "phase": "teardown",
+                        "turn": None,
+                        "rule": "harness.internal",
+                    }
+                    receipt, process = None, {}
 
         # The launch record is the earlier snapshot, so a denial seen while the case was
         # running survives - and outranks - a later teardown that returns an emptier receipt.
@@ -758,17 +786,33 @@ class Supervisor:
                 outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": "run.protocol_frame"}
                 return
             if isinstance(terminal, Result):
-                rules, state = self.checker.score(
-                    expectation=self.catalog.expectation(plan.expect),
-                    observation=terminal.observation,
-                    state=state,
-                    requested_at=requested_at,
-                    actor_id=str(profile["actor"]["actorId"]),
-                    plan_text=plan.text,
-                    interpreted=terminal.interpreted,
-                    interpret_calls=terminal.interpret_calls,
-                )
+                try:
+                    # The score is committed only once it is complete. A fault part-way
+                    # through leaves the rules already recorded, the case state, the counters
+                    # and this turn's completion exactly as they were, so no uncommitted
+                    # score or state is ever read as evidence.
+                    rules, scored_state = self.checker.score(
+                        expectation=self.catalog.expectation(plan.expect),
+                        observation=terminal.observation,
+                        state=state,
+                        requested_at=requested_at,
+                        actor_id=str(profile["actor"]["actorId"]),
+                        plan_text=plan.text,
+                        interpreted=terminal.interpreted,
+                        interpret_calls=terminal.interpret_calls,
+                    )
+                except Exception:  # noqa: BLE001 - an internal fault is inconclusive, never a verdict
+                    # An unanticipated scorer fault decides nothing about the candidate: the
+                    # turn stays attempted and undecided, everything already settled stands,
+                    # and the case is bounded to an inconclusive row.
+                    outcome.issue = outcome.issue or {
+                        "phase": "turn",
+                        "turn": turn,
+                        "rule": "run.scorer_internal",
+                    }
+                    return
                 outcome.rules.update({f"turn{turn}.{key}": value for key, value in rules.items()})
+                state = scored_state
                 outcome.completed = turn
                 failing = first_failing(rules)
                 if failing is not None:
@@ -1723,9 +1767,14 @@ class Supervisor:
         return "run.control_lost"
 
     def _failure_rule(self, failure: Any) -> str:
-        """`stage_code` for a bounded worker failure, or a protocol fault."""
+        """`stage_code` for a bounded worker failure, or a protocol fault.
+
+        The pair is asked of the protocol's own state table rather than of the two closed
+        vocabularies separately, so the supervisor cannot accept a combination the reader
+        refuses - nor refuse one it accepts - by keeping a second list of its own.
+        """
         if not isinstance(failure, Failure):
             return "protocol_frame"
-        if failure.stage not in protocol.STAGES or failure.code not in protocol.CODES:
+        if not protocol.failure_pair_allowed(failure.stage, failure.code, failure.turn):
             return "protocol_frame"
         return f"{failure.stage}_{failure.code}"[:64]

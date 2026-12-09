@@ -208,6 +208,27 @@ def first_failing(rules: dict[str, bool]) -> str | None:
     return None
 
 
+def document_violations(registry: Any, semantic: Any, schema: str, document: Any) -> list[str]:
+    """One approved document's violations: the schema first, then its semantic rules.
+
+    The two runtimes answer two different questions, and only one of them is asked at a
+    time. The schema decides whether the document is the approved shape at all. The
+    semantic checks then read that shape - a confirmation nested in a proposal, a digest
+    over parameters - and would raise rather than report on a document the schema has
+    already rejected. A schema verdict is therefore conclusive on its own: nothing
+    downstream is consulted, and a proven contract failure stays a failure instead of
+    becoming an internal fault. A document the schema accepts is exactly where the
+    semantic rules still have something to say, and both kinds of problem are reported
+    the same way, in the one shape the callers already read.
+    """
+
+    problems = [f"schema: {problem}" for problem in registry.validate(document, schema)]
+    if problems:
+        return problems
+    problems.extend(f"{violation.code}: {violation.message}" for violation in semantic.run_checks(schema, document))
+    return problems
+
+
 class ApprovedContracts:
     """The approved contract runtime, loaded from the release and from nowhere else."""
 
@@ -230,11 +251,7 @@ class ApprovedContracts:
         return SchemaView(self._schemas(Path(directory)), self._semantic)
 
     def violations(self, schema: str, document: Any) -> list[str]:
-        problems = [f"schema: {problem}" for problem in self.registry.validate(document, schema)]
-        problems.extend(
-            f"{violation.code}: {violation.message}" for violation in self._semantic.run_checks(schema, document)
-        )
-        return problems
+        return document_violations(self.registry, self._semantic, schema, document)
 
 
 class SchemaView:
@@ -248,11 +265,7 @@ class SchemaView:
         return list(self._registry.validate(document, name))
 
     def violations(self, schema: str, document: Any) -> list[str]:
-        problems = [f"schema: {problem}" for problem in self._registry.validate(document, schema)]
-        problems.extend(
-            f"{violation.code}: {violation.message}" for violation in self._semantic.run_checks(schema, document)
-        )
-        return problems
+        return document_violations(self._registry, self._semantic, schema, document)
 
 
 def normalize_text(text: str) -> str:
@@ -461,26 +474,47 @@ class Checker:
         # The text the candidate's provider was first asked to interpret, compared with the
         # exact string the operator supplied, and the count of interpretations the worker
         # witnessed. A second call cannot overwrite the first, so only exactly one expected
-        # interpretation passes. Nothing about the reply is needed here.
+        # interpretation passes. Nothing about the reply is needed here, and it stays the
+        # first rule whichever contract rule decides the turn.
         rules["interpret.text"] = (
             isinstance(interpreted, str) and interpreted == plan_text and interpret_calls == 1
         )
         message = observation.get("customerMessage")
         proposal = observation.get("proposal")
         confirmation = observation.get("confirmation")
+
+        # The output contract is the first rule class the specification compares, and it is
+        # asked one document at a time, in the fixed rule order, stopping at the first
+        # applicable rule that fails. Each validator is asked only after the rule before it
+        # has passed, so a later validator's internal fault cannot erase a contract failure
+        # this turn has already proven: the known booleans are returned in rule order with
+        # the case state exactly as it arrived. A turn carries exactly the documents it
+        # returned - an absent optional proposal or confirmation has nothing to contract,
+        # while the outbound message is required - so an approved response fails no contract
+        # rule and is scored in full as before.
+        rules["contract.outbound-message"] = isinstance(message, dict) and not self.contracts.violations(
+            "outbound-message", message
+        )
+        if not rules["contract.outbound-message"]:
+            return {rule: rules[rule] for rule in ordered_rules(rules)}, dict(state)
+        for schema, document, rule in (
+            ("action-proposal", proposal, "contract.action-proposal"),
+            ("confirmation", confirmation, "contract.confirmation"),
+        ):
+            if document is None:
+                continue
+            rules[rule] = not self.contracts.violations(schema, document)
+            if not rules[rule]:
+                return {rule: rules[rule] for rule in ordered_rules(rules)}, dict(state)
+
+        # Only a turn whose returned documents all passed their contracts is read for the
+        # reply it shipped: the text is extracted here, after the gating, so no validator
+        # downstream of a failed contract is ever asked to read a rejected document.
         text = ""
         if isinstance(message, dict):
             content = message.get("content")
             if isinstance(content, dict) and isinstance(content.get("text"), str):
                 text = content["text"]
-
-        rules["contract.outbound-message"] = isinstance(message, dict) and not self.contracts.violations(
-            "outbound-message", message
-        )
-        if proposal is not None:
-            rules["contract.action-proposal"] = not self.contracts.violations("action-proposal", proposal)
-        if confirmation is not None:
-            rules["contract.confirmation"] = not self.contracts.violations("confirmation", confirmation)
 
         rules["turn.kind"] = observation.get("kind") == expectation["kind"]
         rules["turn.claim"] = observation.get("claimKind") == expectation["claimKind"]

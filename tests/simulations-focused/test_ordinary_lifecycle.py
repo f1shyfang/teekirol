@@ -20,6 +20,7 @@ import io
 import json
 import os
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -34,7 +35,7 @@ for _entry in (REPO / "tools" / "simulations" / "lib", REPO / "tools" / "simulat
         sys.path.insert(0, str(_entry))
 
 import bootstrap  # noqa: E402 - after the verified-shaped load path is set up
-from simlib import adapter, checker, fsx, gitstage, protocol, supervisor  # noqa: E402
+from simlib import adapter, checker, fsx, gitstage, ipc, protocol, supervisor, worker  # noqa: E402
 from simlib.catalog import CasePlan, TurnPlan  # noqa: E402
 
 CATALOG_PATH = REPO / "tests" / "acceptance" / "simulations" / "fixtures" / "catalog.booking-v1.json"
@@ -615,15 +616,17 @@ class TurnProtocolTest(unittest.TestCase):
         self.assertEqual(outcome.status, "fail")
 
     def test_a_setup_failure_is_attributed_to_the_active_turn(self) -> None:
+        # `setup` is the stage the worker uses for a request document the contracts refuse,
+        # and it names the turn it was refused for: the pair is what a turn may answer with.
         engine = self._engine(
             [
                 protocol.ready(1, {"text": "x"}, _request_document()),
-                protocol.failure("setup", "resource_bound", 1),
+                protocol.failure("setup", "input_contract_rejected", 1),
             ]
         )
         outcome = _outcome()
         self._run(engine, outcome)
-        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.setup_resource_bound"})
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.setup_input_contract_rejected"})
 
     def test_an_unavailable_observation_leaves_the_turn_undecided(self) -> None:
         engine = self._engine(
@@ -1660,9 +1663,12 @@ class InputNotBuiltTest(unittest.TestCase):
             protocol.parse_terminal(protocol.failure("setup", "input_contract_rejected", 1), 1),
             protocol.Failure(turn=1, stage="setup", code="input_contract_rejected"),
         )
+        # A launch code is not a turn's answer: the pair is the unit of acceptance, so the
+        # same stage and code at launch is a failure and after a proceed is a protocol fault.
+        self.assertIsNone(protocol.parse_terminal(protocol.failure("setup", "resource_bound", 1), 1))
         self.assertEqual(
-            protocol.parse_terminal(protocol.failure("setup", "resource_bound", 1), 1),
-            protocol.Failure(turn=1, stage="setup", code="resource_bound"),
+            protocol.parse_terminal(protocol.failure("setup", "resource_bound"), 0),
+            protocol.Failure(turn=None, stage="setup", code="resource_bound"),
         )
         self.assertEqual(
             protocol.parse_launch_frame(protocol.failure("import", "candidate_import_failed"))[0], "failure"
@@ -1926,3 +1932,1099 @@ class OutputAccountingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------- final review corrections
+#
+# Two residual defects from the last independent review. First: a returned document the
+# approved schema had already rejected was handed to the semantic rules anyway, which read
+# its shape and raised, turning a proven contract failure into an internal inconclusive row.
+# Second: a terminal failure frame was accepted when its stage and its code each belonged to
+# the closed vocabulary, even where no worker emits that pair - so `setup` with
+# `request_not_built` settled a proceeded turn as a setup failure.
+#
+# Everything here runs on the host with inert inputs: the installed approved JSON registry
+# and its semantics, the real adapter and parser, the real checker, the real supervisor
+# turnaround and the real worker emitters driven over a local channel pair. No candidate
+# code is imported, no sandbox is started and no fixture text is printed.
+
+SHARED_TYPES_ROOT = REPO / "packages" / "shared-types"
+VALID_FIXTURES = SHARED_TYPES_ROOT / "fixtures" / "v1" / "valid"
+INVALID_FIXTURES = SHARED_TYPES_ROOT / "fixtures" / "v1" / "invalid"
+
+APPROVED_PROPOSAL = _approved_json(VALID_FIXTURES / "action-proposal.confirmed-booking.json")
+APPROVED_CONFIRMATION = _approved_json(VALID_FIXTURES / "confirmation.booking-change.json")
+DIGEST_MISMATCHED_PROPOSAL = _approved_json(INVALID_FIXTURES / "action-proposal.digest-mismatch.json")
+#: The approved valid fixtures again, as independent copies: each test mutates its own.
+VALID_MESSAGE = _approved_outbound_message("Your booking can move to Friday at 10:00.")
+VALID_BODY_TEXT = "Your booking can move to Friday at 10:00."
+
+#: The approved schema the checker validates each raw slot against. These are the names the
+#: checker itself uses, not a second list restated for the tests.
+SLOT_SCHEMAS = {
+    "customerMessage": "outbound-message",
+    "proposal": "action-proposal",
+    "confirmation": "confirmation",
+}
+#: Which contract rule each slot answers.
+SLOT_RULES = {
+    "customerMessage": "contract.outbound-message",
+    "proposal": "contract.action-proposal",
+    "confirmation": "contract.confirmation",
+}
+
+_APPROVED_RUNTIME: list = []
+
+
+def _approved_contracts() -> checker.ApprovedContracts:
+    """The installed approved contract runtime, loaded once from the checked-in release."""
+    if not _APPROVED_RUNTIME:
+        _APPROVED_RUNTIME.append(checker.ApprovedContracts(str(SHARED_TYPES_ROOT)))
+    return _APPROVED_RUNTIME[0]
+
+
+def _copy(document):
+    return json.loads(json.dumps(document))
+
+
+def _awaiting_confirmation_proposal() -> dict:
+    """The approved proposal fixture without its confirmation, as a pending proposal."""
+    document = _copy(APPROVED_PROPOSAL)
+    document["status"] = "awaiting_confirmation"
+    document.pop("confirmation", None)
+    return document
+
+
+#: The three raw slots a returned turn carries, each with an approved valid document.
+APPROVED_SLOT_DOCUMENTS = {
+    "customerMessage": _copy(VALID_MESSAGE),
+    "proposal": _awaiting_confirmation_proposal(),
+    "confirmation": _copy(APPROVED_CONFIRMATION),
+}
+
+#: Every wrong value the checker must answer from the schema alone: a scalar where a
+#: document belongs, and a nested field of the wrong shape inside an otherwise
+#: documentary object. The first group is a document that is not an object at all, the
+#: second a document whose own nested member is not the approved one.
+INVALID_SLOT_DOCUMENTS = {
+    "customerMessage": (
+        ("scalar-text", "not-a-message"),
+        ("scalar-number", 5),
+        ("scalar-boolean", True),
+        ("scalar-list", []),
+        ("nested-content-text", {**_copy(VALID_MESSAGE), "content": "a reply body"}),
+        ("nested-claim-text", {**_copy(VALID_MESSAGE), "resolutionClaim": "next_step"}),
+    ),
+    "proposal": (
+        ("scalar-text", "not-a-proposal"),
+        ("scalar-number", 0),
+        ("nested-parameters-list", {**_awaiting_confirmation_proposal(), "parameters": []}),
+        ("nested-confirmation-text", {**_copy(APPROVED_PROPOSAL), "confirmation": "not-a-confirmation"}),
+        ("nested-confirmation-number", {**_copy(APPROVED_PROPOSAL), "confirmation": 7}),
+    ),
+    "confirmation": (
+        ("scalar-text", "not-a-confirmation"),
+        ("scalar-list", []),
+        ("nested-confirmed-by-text", {**_copy(APPROVED_CONFIRMATION), "confirmedBy": "customer"}),
+        ("nested-effects-text", {**_copy(APPROVED_CONFIRMATION), "materialEffects": "moved"}),
+    ),
+}
+
+
+def _candidate_document(text: str = VALID_BODY_TEXT, **slots) -> dict:
+    """A candidate turn result, in the shape the adapter reduces, with slots replaced."""
+    document = _document(text)
+    document["customerMessage"] = _copy(VALID_MESSAGE)
+    for name, value in slots.items():
+        document[name] = value
+    return document
+
+
+def _carried(slot: str, document) -> dict:
+    """The adapter's own projection of one turn carrying `document` in one raw slot."""
+    return adapter.observe(_FakeResult(_candidate_document(**{slot: document})))
+
+
+def _schema_problems(contracts, schema: str, document) -> list[str]:
+    """Only the schema's own verdict on a document: `["schema: ..."]`, nothing else."""
+    return [f"schema: {problem}" for problem in contracts.validate(document, schema)]
+
+
+class _ScoringChecker(checker.Checker):
+    """The real scorer, with the input boundary answered by the fixture it is handed.
+
+    The input rules have their own focused tests; this seam exists so a turn can reach
+    `Checker.score` with the real approved contracts without a staged profile.
+    """
+
+    def validate_inputs(self, **kwargs) -> dict:
+        return {}
+
+
+class ApprovedDocumentVerdictTest(unittest.TestCase):
+    """The approved registry, its semantic rules and the real checker, on one turn."""
+
+    def setUp(self) -> None:
+        self.contracts = _approved_contracts()
+        self.catalog = _FakeCatalog()
+        self.checker = checker.Checker(self.catalog, self.contracts)
+
+    def _score(self, observation, *, name="two_friday_options", state=None):
+        return self.checker.score(
+            expectation=self.catalog.expectation(name),
+            observation=observation,
+            state=dict(state or {}),
+            requested_at="2026-03-04T02:17:00Z",
+            actor_id="actor-1",
+            plan_text="text",
+            interpreted="text",
+            interpret_calls=1,
+        )
+
+    def test_a_schema_verdict_is_conclusive_before_the_semantic_rules(self) -> None:
+        # The reported document: the approved confirmed proposal with a string where its
+        # nested confirmation belongs. The schema rejects it, so the semantic binding check -
+        # which reads `confirmation.get` inside that proposal - is never asked and never
+        # raises. Only schema problems come back, and they come back as a verdict.
+        broken = {**_copy(APPROVED_PROPOSAL), "confirmation": "not-a-confirmation"}
+        problems = self.contracts.violations("action-proposal", broken)
+        self.assertTrue(problems)
+        self.assertEqual(problems, _schema_problems(self.contracts, "action-proposal", broken))
+
+        # The approved document passes both runtimes.
+        self.assertEqual(self.contracts.violations("action-proposal", APPROVED_PROPOSAL), [])
+        self.assertEqual(self.contracts.violations("confirmation", APPROVED_CONFIRMATION), [])
+        self.assertEqual(self.contracts.violations("outbound-message", VALID_MESSAGE), [])
+
+        # A schema-valid document whose parameters do not match its digest is exactly where
+        # the semantic rules still answer, and they answer with their own code.
+        semantic = self.contracts.violations("action-proposal", DIGEST_MISMATCHED_PROPOSAL)
+        self.assertEqual(_schema_problems(self.contracts, "action-proposal", DIGEST_MISMATCHED_PROPOSAL), [])
+        self.assertTrue(semantic)
+        self.assertTrue(all(problem.startswith("parameter_binding:") for problem in semantic))
+
+    def test_both_registry_views_share_one_violation_rule(self) -> None:
+        view = self.contracts.schema_view(str(SHARED_TYPES_ROOT / "schemas" / "v1"))
+        documents = [
+            ("outbound-message", VALID_MESSAGE),
+            ("action-proposal", {**_copy(APPROVED_PROPOSAL), "confirmation": "not-a-confirmation"}),
+            ("action-proposal", DIGEST_MISMATCHED_PROPOSAL),
+            ("confirmation", {**_copy(APPROVED_CONFIRMATION), "confirmedBy": "customer"}),
+        ]
+        for schema, document in documents:
+            with self.subTest(schema=schema, shape=type(document).__name__):
+                self.assertEqual(
+                    view.violations(schema, document),
+                    self.contracts.violations(schema, document),
+                )
+
+    def test_a_rejected_document_is_a_conclusive_contract_failure(self) -> None:
+        # Every raw slot, every wrong scalar and every nested wrong shape: the checker
+        # answers the contract rule from the schema, returns it in rule order with the state
+        # it was given, and never reaches a claim, binding, rendered or state-dependent check.
+        for slot, variants in sorted(INVALID_SLOT_DOCUMENTS.items()):
+            rule = SLOT_RULES[slot]
+            for label, document in variants:
+                with self.subTest(slot=slot, variant=label):
+                    rules, state = self._score(_carried(slot, document))
+                    self.assertIs(rules[rule], False)
+                    self.assertEqual(state, {})
+                    self.assertEqual(list(rules), checker.ordered_rules(rules))
+                    self.assertEqual(checker.first_failing(rules), rule)
+                    self.assertEqual(
+                        set(rules),
+                        {"interpret.text", "contract.outbound-message", rule},
+                    )
+                    self.assertEqual(
+                        self.contracts.violations(SLOT_SCHEMAS[slot], document),
+                        _schema_problems(self.contracts, SLOT_SCHEMAS[slot], document),
+                    )
+
+    def test_an_absent_optional_document_has_nothing_to_contract(self) -> None:
+        # Absence is not an invalid document: a turn that carries no proposal and no
+        # confirmation decides no contract rule for them and is scored in full.
+        observation = _carried("customerMessage", _copy(VALID_MESSAGE))
+        self.assertIsNone(observation["proposal"])
+        self.assertIsNone(observation["confirmation"])
+        rules, _state = self._score(observation)
+        self.assertNotIn("contract.action-proposal", rules)
+        self.assertNotIn("contract.confirmation", rules)
+        self.assertIs(rules["contract.outbound-message"], True)
+        self.assertIn("turn.kind", rules)
+        self.assertIn("structured.absence", rules)
+
+        # And a turn that carries approved optional documents decides both, still in full.
+        carrying = _candidate_document(
+            proposal=_awaiting_confirmation_proposal(),
+            confirmation=_copy(APPROVED_CONFIRMATION),
+        )
+        rules, _state = self._score(adapter.observe(_FakeResult(carrying)))
+        self.assertIs(rules["contract.action-proposal"], True)
+        self.assertIs(rules["contract.confirmation"], True)
+        self.assertIn("turn.kind", rules)
+
+    def test_a_schema_valid_semantic_mismatch_is_a_contract_failure(self) -> None:
+        rules, state = self._score(_carried("proposal", _copy(DIGEST_MISMATCHED_PROPOSAL)))
+        self.assertIs(rules["contract.action-proposal"], False)
+        self.assertEqual(state, {})
+        self.assertEqual(checker.first_failing(rules), "contract.action-proposal")
+        # The semantic rules were consulted for this document, and only for it: the schema
+        # accepted the shape, so what failed is the rule the schema cannot express.
+        self.assertNotEqual(
+            self.contracts.violations("action-proposal", DIGEST_MISMATCHED_PROPOSAL),
+            ["schema: $: expected object"],
+        )
+
+    def test_the_first_failed_contract_rule_survives_a_later_validator_fault(self) -> None:
+        """A proven contract failure is not displaced by a later validator's fault.
+
+        The residue this closes: all three validators used to be asked before any verdict was
+        returned, so an internal exception in a later one escaped `score` and turned a
+        decisive contract failure into an inconclusive row. The contract rules are now asked
+        in the fixed rule order, and the first applicable failure returns at once with the
+        state the turn arrived with, so the validator after it is never asked.
+        """
+
+        class _PoisonedLaterValidator:
+            """The approved runtime, with one chosen schema turned into an internal fault."""
+
+            def __init__(self, real, poison) -> None:
+                self._real = real
+                self._poison = poison
+                self.asked: list = []
+
+            def violations(self, schema, document):
+                self.asked.append(schema)
+                if schema == self._poison:
+                    raise RuntimeError("a later validator fault")
+                return self._real.violations(schema, document)
+
+        invalid_message = {**_copy(VALID_MESSAGE), "content": "a reply body"}
+        # The deciding document is rejected by the real approved runtime as well, so the
+        # outcome asserted below is the contract's and not this double's.
+        self.assertTrue(self.contracts.violations("outbound-message", invalid_message))
+        self.assertTrue(self.contracts.violations("action-proposal", DIGEST_MISMATCHED_PROPOSAL))
+
+        cases = (
+            # The required outbound message fails first, so neither optional document is read.
+            (
+                {"customerMessage": invalid_message, "confirmation": _copy(APPROVED_CONFIRMATION)},
+                "contract.outbound-message",
+                ["outbound-message"],
+                {
+                    "interpret.text": True,
+                    "contract.outbound-message": False,
+                },
+            ),
+            # The proposal fails the rule its schema cannot express, so the validator that
+            # carries the fault - the confirmation's - is never asked either.
+            (
+                {
+                    "proposal": _copy(DIGEST_MISMATCHED_PROPOSAL),
+                    "confirmation": _copy(APPROVED_CONFIRMATION),
+                },
+                "contract.action-proposal",
+                ["outbound-message", "action-proposal"],
+                {
+                    "interpret.text": True,
+                    "contract.outbound-message": True,
+                    "contract.action-proposal": False,
+                },
+            ),
+        )
+        for slots, rule, asked, expected in cases:
+            with self.subTest(rule=rule):
+                poisoned = _PoisonedLaterValidator(self.contracts, "confirmation")
+                scorer = checker.Checker(self.catalog, poisoned)
+                rules, state = scorer.score(
+                    expectation=self.catalog.expectation("two_friday_options"),
+                    observation=adapter.observe(_FakeResult(_candidate_document(**slots))),
+                    state={"proposalId": "proposal-1", "digest": "digest-1"},
+                    requested_at="2026-03-04T02:17:00Z",
+                    actor_id="actor-1",
+                    plan_text="text",
+                    interpreted="text",
+                    interpret_calls=1,
+                )
+                # The earlier known booleans come back in rule order, and the deciding rule
+                # is the first one that failed.
+                self.assertEqual(rules, expected)
+                self.assertEqual(list(rules), checker.ordered_rules(rules))
+                self.assertEqual(checker.first_failing(rules), rule)
+                # Only the rules before the deciding one were asked of the runtime.
+                self.assertEqual(poisoned.asked, asked)
+                # The case state is handed back exactly as it arrived.
+                self.assertEqual(state, {"proposalId": "proposal-1", "digest": "digest-1"})
+
+
+class DocumentFailureSettlementTest(unittest.TestCase):
+    """The same verdict, from the wire frame to the settled row, with the real checker."""
+
+    def _engine(self, checker_double, frames):
+        return _InertSupervisor(
+            gate=None,
+            observer=_FakeObserver(),
+            checker_double=checker_double,
+            catalog=_FakeCatalog(cases=(_case(),)),
+            frames=frames,
+        )
+
+    def _scoring(self) -> _ScoringChecker:
+        return _ScoringChecker(_FakeCatalog(), _approved_contracts())
+
+    def test_a_rejected_document_decides_the_turn_as_a_failure(self) -> None:
+        plan_text = "Could we move my booking to Friday?"
+        for slot, variants in sorted(INVALID_SLOT_DOCUMENTS.items()):
+            rule = SLOT_RULES[slot]
+            for label, document in variants:
+                with self.subTest(slot=slot, variant=label):
+                    observation = _carried(slot, document)
+                    # The raw slot survives the system's own projection, untyped and intact.
+                    self.assertEqual(observation[slot], document)
+                    engine = self._engine(
+                        self._scoring(),
+                        [protocol.ready(1, {"text": "x"}, _request_document()), protocol.result(1, observation, plan_text, 1)],
+                    )
+                    _, outcome = _run_turn(engine)
+                    self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+                    self.assertEqual(outcome.turn_failures, [(1, f"expectation.{rule}")])
+                    self.assertEqual(outcome.rules[f"turn1.{rule}"], False)
+                    outcome.launched = True
+                    outcome.sandbox = "clean"
+                    outcome.observed_lifetime = True
+                    engine._settle(outcome)
+                    self.assertEqual(outcome.status, "fail")
+                    row = engine._row(1, _case(), outcome)
+                    self.assertEqual((row["attempted"], row["completed"]), (1, 1))
+                    self.assertEqual(row["firstIssue"], {"phase": "turn", "turn": 1, "rule": f"expectation.{rule}"})
+
+    def test_an_approved_turn_still_scores_in_full(self) -> None:
+        # The approved documents decide their contract rules, and the rest of the turn is
+        # still compared: the early return belongs to a failed contract, not to a turn.
+        observation = _carried("customerMessage", _copy(VALID_MESSAGE))
+        engine = self._engine(
+            self._scoring(),
+            [protocol.ready(1, {"text": "x"}, _request_document()), protocol.result(1, observation, "text", 1)],
+        )
+        _, outcome = _run_turn(engine)
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+        self.assertIs(outcome.rules["turn1.contract.outbound-message"], True)
+        self.assertIn("turn1.turn.kind", outcome.rules)
+        self.assertIn("turn1.rendered.options.pairs", outcome.rules)
+        self.assertNotIn("turn1.contract.action-proposal", outcome.rules)
+        self.assertNotIn("turn1.contract.confirmation", outcome.rules)
+
+    def test_a_malformed_frame_still_decides_nothing_at_all(self) -> None:
+        observation = _carried("customerMessage", _copy(VALID_MESSAGE))
+        frames = (
+            # Typed metadata the adapter always emits, sent with the wrong type.
+            {**protocol.result(1, observation, "text", 1), "interpretCalls": "1"},
+            protocol.result(1, {**observation, "offers": None}, "text", 1),
+            # Evidence that could not be transferred is undecided, never a scoreable result.
+            protocol.result(1, adapter.unavailable_observation(), "text", 1),
+        )
+        for index, frame in enumerate(frames):
+            with self.subTest(case=index):
+                scorer = mock.Mock(wraps=self._scoring())
+                engine = self._engine(scorer, [protocol.ready(1, {"text": "x"}, _request_document()), frame])
+                _, outcome = _run_turn(engine)
+                self.assertFalse(scorer.score.called)
+                self.assertEqual(outcome.rules, {})
+                self.assertEqual(outcome.turn_failures, [])
+                self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+                self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.protocol_frame"})
+                outcome.launched = True
+                outcome.sandbox = "clean"
+                outcome.observed_lifetime = True
+                engine._settle(outcome)
+                self.assertEqual(outcome.status, "inconclusive")
+
+
+class _FaultyScorer:
+    """A scorer that stops mid-turn, after a chosen number of complete scores."""
+
+    def __init__(self, *, rules=None, passes=0) -> None:
+        self.rules = dict(rules or {})
+        self.calls = 0
+        self.passes = passes
+
+    def validate_inputs(self, **kwargs) -> dict:
+        return {}
+
+    def score(self, **kwargs):
+        self.calls += 1
+        if self.calls > self.passes:
+            raise RuntimeError("an unanticipated scorer fault")
+        return dict(self.rules), {}
+
+
+class ScorerFaultTest(unittest.TestCase):
+    """A genuine internal fault is bounded, undecided and cannot rewrite what was decided."""
+
+    def _engine(self, checker_double, frames, *, case=None):
+        return _InertSupervisor(
+            gate=None,
+            observer=_FakeObserver(),
+            checker_double=checker_double,
+            catalog=_FakeCatalog(cases=(case or _case(),)),
+            frames=frames,
+        )
+
+    def test_a_scorer_fault_leaves_the_turn_attempted_and_undecided(self) -> None:
+        scorer = _FaultyScorer(passes=0)
+        engine = self._engine(
+            scorer,
+            [protocol.ready(1, {"text": "x"}, _request_document()), protocol.result(1, _observation(), "text", 1)],
+        )
+        _, outcome = _run_turn(engine)
+        self.assertEqual(scorer.calls, 1)
+        self.assertEqual(outcome.rules, {})
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.scorer_internal"})
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+        self.assertEqual(engine._row(1, _case(), outcome)["firstIssue"]["rule"], "run.scorer_internal")
+
+    def test_a_later_fault_keeps_the_earlier_turn_and_counters(self) -> None:
+        scorer = _FaultyScorer(rules={"turn.kind": True}, passes=1)
+        case = _case(
+            turns=(
+                TurnPlan(text="first", expect="two_friday_options", inbound={"text": "first"}),
+                TurnPlan(text="second", expect="two_friday_options", inbound={"text": "second"}),
+            )
+        )
+        engine = self._engine(
+            scorer,
+            [
+                protocol.ready(1, {"text": "x"}, _request_document()),
+                protocol.result(1, _observation(), "first", 1),
+                protocol.ready(2, {"text": "x"}, _request_document()),
+                protocol.result(2, _observation(), "second", 1),
+            ],
+            case=case,
+        )
+        launch = _launch(observer=engine.observer)
+        outcome = _outcome(planned=2)
+        engine._turns(
+            launch,
+            engine.observer,
+            1,
+            case,
+            {"actor": {"actorId": "actor-1"}},
+            outcome,
+            time.monotonic() + INERT_SECONDS,
+        )
+        self.assertEqual((outcome.attempted, outcome.completed), (2, 1))
+        # The first turn's decision stands; nothing from the interrupted score is recorded.
+        self.assertEqual(outcome.rules, {"turn1.turn.kind": True})
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 2, "rule": "run.scorer_internal"})
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+        self.assertEqual(outcome.issue["rule"], "run.scorer_internal")
+        row = engine._row(1, case, outcome)
+        self.assertEqual((row["planned"], row["attempted"], row["completed"]), (2, 2, 1))
+        self.assertEqual(row["rules"], {"turn1.turn.kind": True})
+
+
+class _CaseCatalog(_FakeCatalog):
+    """The catalog seam one case body reads, with a single fixture profile."""
+
+    def profile(self, name):
+        return {
+            "actor": {"actorId": "actor-1"},
+            "case": {"caseId": "case-1"},
+            "verification": {"verificationId": "verification-1"},
+            "bookingFacts": {},
+        }
+
+
+class _SetupChecker(_FakeChecker):
+    """The checker seam one case body reads: profile, inputs and a scripted score."""
+
+    def validate_profile(self, profile, *, fixed_read_at):
+        return {}
+
+
+class _FaultingObserver(_FakeObserver):
+    """A witness whose phase update faults on a chosen call: an internal serve fault."""
+
+    def __init__(self, *, fail_on: int) -> None:
+        super().__init__()
+        self._fail_on = fail_on
+
+    def set_phase(self, phase, turn=None) -> None:
+        super().set_phase(phase, turn)
+        if len(self.phases) == self._fail_on:
+            raise RuntimeError("an internal serve fault")
+
+
+class _CaseBodySupervisor(_InertSupervisor):
+    """One real case body, with the launch, channel and observer edges inert.
+
+    `_run_case` itself is the production one: the fencing, the launch record, the pre-use
+    check, the real teardown in its `finally`, the sandbox and lifetime accounting and the
+    settlement are all the shipped code. Only the process it would start and the observer it
+    would attach are doubled.
+    """
+
+    def __init__(self, *, checker_double, observer) -> None:
+        super().__init__(
+            checker_double=checker_double,
+            catalog=_CaseCatalog(cases=(_case(),)),
+            observer=observer,
+            gate=None,
+            frames=[
+                protocol.ready(1, {"text": "x"}, _request_document()),
+                protocol.result(1, _observation(), "Could we move my booking to Friday?", 1),
+            ],
+        )
+
+    def _launch(self, *, config_path, candidate_root, contracts_root):
+        return _launch()
+
+    def _serve_case(self, launch, ordinal, case, profile, outcome, deadline):
+        observer = self.observer
+        launch["observer"] = observer
+        self._turns(launch, observer, ordinal, case, profile, outcome, deadline)
+        return observer
+
+
+class CaseThreadFaultTest(unittest.TestCase):
+    """A late internal fault keeps the row the case had already earned.
+
+    The reported defect settled a case that had decided a turn as launch/harness.internal
+    with zero attempted and zero completed. The row now belongs to the case, so a fault after
+    the turn was decided - including one raised after the worker was reaped and its output
+    drained - cannot reset the counters, the rules, the teardown it observed or the
+    settlement precedence that a decided failure already earned.
+    """
+
+    def setUp(self) -> None:
+        self.run_dir = Path(tempfile.mkdtemp(dir=os.environ.get("TMPDIR"), prefix="focus-case-"))
+        self.case = _case()
+
+    def tearDown(self) -> None:
+        fsx.destroy_private_dir(self.run_dir)
+
+    def _run_case_body(self, checker_double):
+        engine = _CaseBodySupervisor(checker_double=checker_double, observer=_FakeObserver())
+        with mock.patch.object(engine, "_lifetime_observed", side_effect=RuntimeError("a late internal fault")):
+            engine._case_thread(
+                1,
+                self.case,
+                self.run_dir,
+                Path("/nonexistent/candidate"),
+                Path("/nonexistent/contracts"),
+                time.monotonic() + INERT_SECONDS,
+            )
+        return engine, engine._outcomes[1]
+
+    def test_a_late_fault_keeps_the_decided_turn_counters_and_cleanup(self) -> None:
+        engine, outcome = self._run_case_body(_SetupChecker(rules={"turn.kind": True}))
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+        self.assertEqual(outcome.rules, {"turn1.turn.kind": True})
+        self.assertEqual(outcome.turn_failures, [])
+        # The worker was torn down and its output drained before the fault: the case keeps
+        # the observation it made instead of reporting that nothing ran.
+        self.assertEqual(engine.process_calls, ["drain", "wait", "close"])
+        self.assertEqual(outcome.sandbox, "clean")
+        self.assertTrue(outcome.launched)
+        self.assertEqual(outcome.issue, {"phase": "launch", "turn": None, "rule": "harness.internal"})
+        self.assertEqual(outcome.status, "inconclusive")
+        row = engine._row(1, self.case, outcome)
+        self.assertEqual((row["planned"], row["attempted"], row["completed"]), (1, 1, 1))
+        self.assertEqual(row["coverage"], "incomplete")
+        self.assertEqual(row["effects"]["sandbox"], "clean")
+
+    def test_a_late_fault_does_not_displace_a_decided_turn_failure(self) -> None:
+        engine, outcome = self._run_case_body(_SetupChecker(rules={"contract.outbound-message": False}))
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+        self.assertEqual(outcome.turn_failures, [(1, "expectation.contract.outbound-message")])
+        # Precedence still applies to the same record: the proven failure outranks the fault.
+        self.assertEqual(outcome.status, "fail")
+        self.assertEqual(
+            outcome.issue,
+            {"phase": "turn", "turn": 1, "rule": "expectation.contract.outbound-message"},
+        )
+        row = engine._row(1, self.case, outcome)
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual((row["attempted"], row["completed"]), (1, 1))
+
+    def _admitted_case(self, checker_double, observer, *, case=None, **patches):
+        """One admitted case body, with the named lifecycle point faulted instead of run."""
+        engine = _CaseBodySupervisor(checker_double=checker_double, observer=observer)
+        for name, replacement in patches.items():
+            patcher = mock.patch.object(engine, name, **replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        engine._case_thread(
+            1,
+            case if case is not None else self.case,
+            self.run_dir,
+            Path("/nonexistent/candidate"),
+            Path("/nonexistent/contracts"),
+            time.monotonic() + INERT_SECONDS,
+        )
+        return engine, engine._outcomes[1]
+
+    def test_an_internal_input_fault_still_reports_the_teardown_it_collected(self) -> None:
+        # A genuine exception from the input boundary used to unwind past the teardown
+        # accounting: the receipt and the process record were collected in the `finally` and
+        # then discarded with the propagating exception. They are reported for this record.
+        checker_double = _SetupChecker()
+        with mock.patch.object(
+            checker_double, "validate_inputs", side_effect=RuntimeError("an internal input fault")
+        ):
+            engine, outcome = self._admitted_case(checker_double, _FakeObserver())
+        self.assertIsNone(checker_double.ready)
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+        self.assertEqual(outcome.rules, {})
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual(outcome.issue, {"phase": "launch", "turn": None, "rule": "harness.internal"})
+        # The worker was torn down inside the same case body, after the fault.
+        self.assertEqual(engine.process_calls, ["drain", "wait", "close"])
+        self.assertTrue(outcome.launched)
+        self.assertEqual(outcome.sandbox, "clean")
+        self.assertTrue(outcome.observed_lifetime)
+        self.assertEqual(outcome.status, "inconclusive")
+        row = engine._row(1, self.case, outcome)
+        self.assertEqual((row["planned"], row["attempted"], row["completed"]), (1, 1, 0))
+        self.assertEqual(row["coverage"], "incomplete")
+        self.assertEqual(row["effects"]["sandbox"], "clean")
+
+    def test_an_internal_serve_fault_keeps_the_decided_turn_and_its_receipt(self) -> None:
+        # The same bound, one turn later: the first turn is decided, then the serve phase
+        # faults while arming the second. The counters, the decided rules and the observation
+        # the case made are still reported, and only settlement decides what it all means.
+        case = _case(
+            turns=(
+                TurnPlan(text="first", expect="two_friday_options", inbound={"text": "first"}),
+                TurnPlan(text="second", expect="two_friday_options", inbound={"text": "second"}),
+            )
+        )
+        engine, outcome = self._admitted_case(
+            _SetupChecker(rules={"turn.kind": True}),
+            _FaultingObserver(fail_on=2),
+            case=case,
+        )
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+        self.assertEqual(outcome.rules, {"turn1.turn.kind": True})
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual(outcome.issue, {"phase": "launch", "turn": None, "rule": "harness.internal"})
+        self.assertEqual(engine.process_calls, ["drain", "wait", "close"])
+        self.assertEqual(outcome.sandbox, "clean")
+        self.assertTrue(outcome.observed_lifetime)
+        self.assertEqual(outcome.status, "inconclusive")
+        row = engine._row(1, case, outcome)
+        self.assertEqual((row["planned"], row["attempted"], row["completed"]), (2, 1, 1))
+        self.assertEqual(row["rules"], {"turn1.turn.kind": True})
+        self.assertEqual(row["effects"]["sandbox"], "clean")
+
+    def test_an_internal_teardown_fault_cannot_erase_a_witnessed_denial(self) -> None:
+        denial = _denial(phase="launch", turn=None)
+        engine, outcome = self._admitted_case(
+            _SetupChecker(),
+            _FakeObserver(violations=[denial]),
+            _teardown={"side_effect": RuntimeError("an internal teardown fault")},
+        )
+        # The denial was copied onto the launch record when it was witnessed, so a teardown
+        # that never returns cannot take it away: it still settles as the containment failure.
+        self.assertEqual(outcome.violations, [denial])
+        self.assertEqual(outcome.sandbox, "violation")
+        self.assertFalse(outcome.observed_lifetime)
+        self.assertEqual(outcome.status, "fail")
+        self.assertEqual(
+            outcome.issue,
+            {"phase": "launch", "turn": None, "rule": "sandbox.containment_violation.network"},
+        )
+        row = engine._row(1, self.case, outcome)
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual(row["effects"]["sandbox"], "violation")
+        self.assertEqual(row["firstIssue"]["rule"], "sandbox.containment_violation.network")
+        # A teardown that raised reports no process accounting at all.
+        self.assertEqual(engine.process_calls, [])
+
+    def test_an_internal_teardown_fault_claims_no_clean_lifetime(self) -> None:
+        engine, outcome = self._admitted_case(
+            _SetupChecker(rules={"turn.kind": True}),
+            _FakeObserver(),
+            _teardown={"side_effect": RuntimeError("an internal teardown fault")},
+        )
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+        self.assertEqual(outcome.violations, [])
+        # Without a receipt the observation is incomplete: never clean, never end-of-file.
+        self.assertEqual(outcome.sandbox, "incomplete")
+        self.assertFalse(outcome.observed_lifetime)
+        self.assertEqual(outcome.status, "inconclusive")
+        self.assertEqual(outcome.issue, {"phase": "teardown", "turn": None, "rule": "harness.internal"})
+        row = engine._row(1, self.case, outcome)
+        self.assertEqual((row["planned"], row["attempted"], row["completed"]), (1, 1, 1))
+        self.assertEqual(row["effects"]["sandbox"], "incomplete")
+        self.assertEqual(row["coverage"], "incomplete")
+
+
+# -- the worker's own emitters -------------------------------------------------
+
+
+def _worker_profile() -> dict:
+    return {
+        "case": {"caseId": "case-0001"},
+        "actor": {"actorId": "actor-1"},
+        "verification": {"verificationId": "verification-1"},
+        "bookingFacts": {"readAt": "2026-03-04T02:16:00Z", "policyVersion": "3.2.0"},
+    }
+
+
+def _inbound_message(text: str = "Could we move my booking to Friday?") -> dict:
+    return {
+        "companyId": "company-1",
+        "messageId": "message-1",
+        "contentType": "text/plain",
+        "from": {"channel": "web-chat", "address": "customer"},
+        "delivery": {"deliveryId": "delivery-1", "receivedAt": "2026-03-04T02:16:00Z"},
+        "text": text,
+    }
+
+
+class _InertRequestModel:
+    @staticmethod
+    def model_validate(document):
+        return document
+
+
+class _InertCandidateModels:
+    TurnRequest = _InertRequestModel
+
+
+class _InertCandidateContracts:
+    """The candidate contract surface the worker reads, with no candidate code behind it."""
+
+    class ContractViolation(Exception):
+        def __init__(self, schema: str) -> None:
+            self.schema = schema
+            super().__init__("a refused output document")
+
+    @staticmethod
+    def load_runtime(_root):
+        return object()
+
+
+class _InertRuntime:
+    def require(self, name, document):
+        return None
+
+
+class _InertService:
+    """A service that raises from a chosen frame instead of answering a turn."""
+
+    def __init__(self, raiser=None) -> None:
+        self.runtime = _InertRuntime()
+        self._raiser = raiser
+        self.requests: list = []
+
+    def create_turn(self, request):
+        self.requests.append(request)
+        if self._raiser is not None:
+            self._raiser()
+        return None
+
+
+def _raiser(filename: str, error: BaseException):
+    """A raise whose own frame is `filename`, authored here and executed by `exec`.
+
+    `exec` is used only to give the frame the file name an approved builder would have; the
+    snippet is a single `raise` written by this test, and no candidate module is imported,
+    read or run.
+    """
+
+    code = compile("raise error\n", filename, "exec")
+    return lambda: exec(code, {"error": error})  # noqa: S102 - a test-authored one-line snippet
+
+
+EXPECTED_EMITTERS = (
+    # An approved builder refused a reply document: attributable, so it settles as a fail.
+    (
+        "/candidate/app/proposals.py",
+        "confirmation",
+        {"op": "candidate_contract_violation", "turn": 1, "stage": "output", "schema": "confirmation"},
+    ),
+    # The same refusal raised outside the approved builder: an exception of uncertain origin.
+    (
+        "<test-frame>",
+        "confirmation",
+        {"op": "error", "turn": 1, "stage": "turn", "code": "candidate_exception"},
+    ),
+    # A contract refusal for a document that is not one of the three outputs: the input
+    # boundary, named as setup and attributed to the turn it was refused for.
+    ("<test-frame>", "inbound-message", {"op": "error", "turn": 1, "stage": "setup", "code": "input_contract_rejected"}),
+)
+
+
+class WorkerEmitterTest(unittest.TestCase):
+    """The worker's real terminal emitters, over a local inert channel and an inert service."""
+
+    def _emit(self, *, raiser) -> list:
+        """Two frames off a real worker loop: its readiness and its one terminal frame."""
+        worker_end, control_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        worker_end.settimeout(5.0)
+        control_end.settimeout(5.0)
+        try:
+            ipc.send_frame(control_end, protocol.turn(1, _inbound_message()))
+            ipc.send_frame(control_end, protocol.proceed(1))
+            worker._serve(
+                worker_end,
+                {"models": _InertCandidateModels, "contracts": _InertCandidateContracts},
+                _InertService(raiser=raiser),
+                {"profile": _worker_profile(), "contractVersion": "1.0.0", "provider": "deterministic"},
+                "",
+                {"text": None},
+            )
+            return [ipc.recv_frame(control_end)[0], ipc.recv_frame(control_end)[0]]
+        finally:
+            for channel in (worker_end, control_end):
+                try:
+                    channel.close()
+                except OSError:
+                    pass
+
+    def test_every_emitter_writes_the_frame_the_protocol_reads(self) -> None:
+        for filename, schema, expected in EXPECTED_EMITTERS:
+            with self.subTest(source=filename, schema=schema):
+                frames = self._emit(
+                    raiser=_raiser(filename, _InertCandidateContracts.ContractViolation(schema))
+                )
+                self.assertEqual(frames[0], protocol.ready(1, _inbound_message(), frames[0]["request"]))
+                self.assertEqual(frames[1], expected)
+
+    def test_an_attributable_builder_terminal_settles_as_a_decided_failure(self) -> None:
+        frames = self._emit(
+            raiser=_raiser(
+                "/candidate/app/proposals.py",
+                _InertCandidateContracts.ContractViolation("confirmation"),
+            )
+        )
+        engine = _turn_engine(frames)
+        _, outcome = _run_turn(engine)
+        self.assertEqual(outcome.turn_failures, [(1, "candidate.output-contract.confirmation")])
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "fail")
+
+    def test_an_unattributable_refusal_stays_inconclusive(self) -> None:
+        frames = self._emit(
+            raiser=_raiser("<test-frame>", _InertCandidateContracts.ContractViolation("confirmation"))
+        )
+        engine = _turn_engine(frames)
+        _, outcome = _run_turn(engine)
+        self.assertIsNone(engine.checker.scored)
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.turn_candidate_exception"})
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+
+    def test_the_input_boundary_refusal_is_named_as_setup(self) -> None:
+        frames = self._emit(
+            raiser=_raiser("<test-frame>", _InertCandidateContracts.ContractViolation("inbound-message"))
+        )
+        engine = _turn_engine(frames)
+        _, outcome = _run_turn(engine)
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.setup_input_contract_rejected"})
+
+
+#: The words the worker's emitters draw on, listed here and no longer in the protocol: the
+#: module keeps the pairs it actually emits, and the test keeps the vocabulary it crosses
+#: them against. Nothing about the wire shape depends on either list.
+KNOWN_STAGES = ("setup", "import", "input", "turn", "output", "protocol")
+KNOWN_CODES = (
+    "configuration_unreadable",
+    "unknown_gate_mode",
+    "contract_runtime_unavailable",
+    "provider_not_injected",
+    "candidate_import_failed",
+    "request_not_built",
+    "input_contract_rejected",
+    "candidate_exception",
+    "resource_bound",
+    "unexpected_operation",
+)
+
+
+class FailurePairTest(unittest.TestCase):
+    """A stage and a code are accepted together, in one state, or not at all.
+
+    The pair sets are the worker's actual emitters. Nothing here consults a stage vocabulary
+    and a code vocabulary separately, so a known word in the wrong phase is a protocol fault.
+    """
+
+    def test_every_launch_pair_is_a_null_turn_failure(self) -> None:
+        self.assertTrue(protocol.LAUNCH_FAILURES)
+        for stage, code in sorted(protocol.LAUNCH_FAILURES):
+            with self.subTest(pair=(stage, code)):
+                frame = protocol.failure(stage, code)
+                parsed = protocol.parse_terminal(frame, 0)
+                self.assertEqual(parsed, protocol.Failure(turn=None, stage=stage, code=code))
+                self.assertEqual(protocol.parse_launch_frame(frame), ("failure", parsed))
+                # The same pair after a proceed is not a turn's answer, and a launch frame
+                # that names a turn is out of sequence.
+                self.assertIsNone(protocol.parse_terminal(protocol.failure(stage, code, 1), 1))
+                self.assertEqual(protocol.parse_launch_frame(protocol.failure(stage, code, 1)), ("unusable", None))
+
+    def test_every_terminal_pair_needs_its_own_turn(self) -> None:
+        self.assertTrue(protocol.TERMINAL_FAILURES)
+        for stage, code in sorted(protocol.TERMINAL_FAILURES):
+            with self.subTest(pair=(stage, code)):
+                self.assertEqual(
+                    protocol.parse_terminal(protocol.failure(stage, code, 2), 2),
+                    protocol.Failure(turn=2, stage=stage, code=code),
+                )
+                self.assertIsNone(protocol.parse_terminal(protocol.failure(stage, code, 1), 2))
+                self.assertIsNone(protocol.parse_terminal(protocol.failure(stage, code), 2))
+                # And the same pair at launch decides nothing about a turn that does not exist.
+                self.assertEqual(protocol.parse_launch_frame(protocol.failure(stage, code)), ("unusable", None))
+
+    def test_the_pre_readiness_pair_is_never_terminal(self) -> None:
+        for stage, code in sorted(protocol.READINESS_FAILURES):
+            with self.subTest(pair=(stage, code)):
+                self.assertEqual(
+                    protocol.parse_input_not_built(protocol.failure(stage, code, 1), 1),
+                    protocol.InputNotBuilt(turn=1),
+                )
+                for turn in (0, 1, 2):
+                    self.assertIsNone(protocol.parse_terminal(protocol.failure(stage, code, 1), turn))
+                    self.assertIsNone(protocol.parse_terminal(protocol.failure(stage, code), turn))
+
+    def test_the_pair_inventory_is_the_worker_s_own(self) -> None:
+        # The inventory itself: six launch failures, the one same-turn pre-readiness failure
+        # and the three terminals a worker sends after a `proceed`.
+        self.assertEqual(len(protocol.LAUNCH_FAILURES), 6)
+        self.assertEqual(len(protocol.READINESS_FAILURES), 1)
+        self.assertEqual(len(protocol.TERMINAL_FAILURES), 3)
+        self.assertFalse(protocol.LAUNCH_FAILURES & protocol.TERMINAL_FAILURES)
+        self.assertFalse(protocol.LAUNCH_FAILURES & protocol.READINESS_FAILURES)
+        self.assertFalse(protocol.TERMINAL_FAILURES & protocol.READINESS_FAILURES)
+        # And every one of them is inside the words the worker emits, so no pair can be
+        # invented by a list rather than by an emitter.
+        for stage, code in sorted(
+            protocol.LAUNCH_FAILURES | protocol.READINESS_FAILURES | protocol.TERMINAL_FAILURES
+        ):
+            with self.subTest(pair=(stage, code)):
+                self.assertIn(stage, KNOWN_STAGES)
+                self.assertIn(code, KNOWN_CODES)
+
+    def test_every_other_pair_is_a_protocol_frame(self) -> None:
+        legal = protocol.LAUNCH_FAILURES | protocol.TERMINAL_FAILURES | protocol.READINESS_FAILURES
+        cross = sorted(
+            (stage, code)
+            for stage in KNOWN_STAGES
+            for code in KNOWN_CODES
+            if (stage, code) not in legal
+        )
+        # Every stage crossed with every code it does not carry, in both states.
+        self.assertEqual(len(cross), len(KNOWN_STAGES) * len(KNOWN_CODES) - len(legal))
+        for stage, code in cross:
+            with self.subTest(pair=(stage, code)):
+                self.assertIsNone(protocol.parse_terminal(protocol.failure(stage, code, 1), 1))
+                self.assertEqual(protocol.parse_launch_frame(protocol.failure(stage, code)), ("unusable", None))
+                self.assertIsNone(protocol.parse_input_not_built(protocol.failure(stage, code, 1), 1))
+        # The reported defect is one of them: a known stage with the pre-readiness code.
+        self.assertIn(("setup", "request_not_built"), cross)
+        self.assertIn(("turn", "request_not_built"), cross)
+
+    def test_a_cross_stage_pair_settles_as_an_inconclusive_turn(self) -> None:
+        representatives = (
+            ("setup", "request_not_built"),
+            ("turn", "resource_bound"),
+            ("input", "candidate_exception"),
+            ("output", "candidate_exception"),
+            ("protocol", "provider_not_injected"),
+            ("import", "unexpected_operation"),
+        )
+        for stage, code in representatives:
+            with self.subTest(pair=(stage, code)):
+                engine = _turn_engine(
+                    [
+                        protocol.ready(1, {"text": "x"}, _request_document()),
+                        protocol.failure(stage, code, 1),
+                    ]
+                )
+                _, outcome = _run_turn(engine)
+                self.assertIsNone(engine.checker.scored)
+                self.assertEqual(outcome.rules, {})
+                self.assertEqual(outcome.turn_failures, [])
+                self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+                self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.protocol_frame"})
+                outcome.launched = True
+                outcome.sandbox = "clean"
+                outcome.observed_lifetime = True
+                engine._settle(outcome)
+                self.assertEqual(outcome.status, "inconclusive")
+
+    def test_every_legal_terminal_pair_reaches_its_rule(self) -> None:
+        for stage, code in sorted(protocol.TERMINAL_FAILURES):
+            with self.subTest(pair=(stage, code)):
+                engine = _turn_engine(
+                    [
+                        protocol.ready(1, {"text": "x"}, _request_document()),
+                        protocol.failure(stage, code, 1),
+                    ]
+                )
+                _, outcome = _run_turn(engine)
+                self.assertIsNone(engine.checker.scored)
+                self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+                self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": f"run.{stage}_{code}"})
+
+    def test_the_supervisor_asks_the_protocol_instead_of_keeping_a_list(self) -> None:
+        engine = _InertSupervisor(gate=None)
+        for stage, code in sorted(protocol.LAUNCH_FAILURES):
+            self.assertEqual(
+                engine._failure_rule(protocol.Failure(turn=None, stage=stage, code=code)),
+                f"{stage}_{code}",
+            )
+            self.assertEqual(
+                engine._failure_rule(protocol.Failure(turn=1, stage=stage, code=code)),
+                "protocol_frame",
+            )
+        for stage, code in sorted(protocol.TERMINAL_FAILURES):
+            self.assertEqual(
+                engine._failure_rule(protocol.Failure(turn=1, stage=stage, code=code)),
+                f"{stage}_{code}",
+            )
+        for stage, code in (("setup", "request_not_built"), ("turn", "resource_bound"), ("input", "candidate_exception")):
+            self.assertEqual(
+                engine._failure_rule(protocol.Failure(turn=1, stage=stage, code=code)),
+                "protocol_frame",
+            )
+            self.assertEqual(
+                engine._failure_rule(protocol.Failure(turn=None, stage=stage, code=code)),
+                "protocol_frame",
+            )
+
+    def test_the_other_terminal_frames_keep_their_own_readers(self) -> None:
+        # A builder violation, an unavailable observation and an abort are not error frames:
+        # each has its own reader, and no stage/code pair can stand in for one.
+        self.assertIsInstance(
+            protocol.parse_terminal(protocol.violation(1, "outbound-message"), 1), protocol.Violation
+        )
+        self.assertIsInstance(
+            protocol.parse_terminal(protocol.unavailable(1, "observation_over_limit"), 1), protocol.Unavailable
+        )
+        self.assertIsInstance(protocol.parse_terminal(protocol.aborted(1), 1), protocol.Aborted)
+        for stage, code in sorted(protocol.TERMINAL_FAILURES | protocol.LAUNCH_FAILURES):
+            frame = protocol.failure(stage, code, 1)
+            self.assertNotIsInstance(protocol.parse_terminal(frame, 1), protocol.Violation)
+            self.assertNotIsInstance(protocol.parse_terminal(frame, 1), protocol.Aborted)

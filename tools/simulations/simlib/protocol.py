@@ -57,28 +57,66 @@ OP_ABORTED = "aborted"
 OP_PROTOCOL_ERROR = "protocol_error"
 OP_DONE = "done"
 
-#: The closed vocabularies a frame may draw on. Nothing else is attributable.
+#: The closed vocabulary a builder violation may name: the three documents an output
+#: contract covers. Nothing else is attributable.
 OUTPUT_SCHEMAS = frozenset({"outbound-message", "action-proposal", "confirmation"})
-STAGES = frozenset({"setup", "import", "input", "turn", "output", "protocol"})
-CODES = frozenset(
-    {
-        "configuration_unreadable",
-        "unknown_gate_mode",
-        "contract_runtime_unavailable",
-        "provider_not_injected",
-        "candidate_import_failed",
-        "request_not_built",
-        "input_contract_rejected",
-        "candidate_exception",
-        "resource_bound",
-        "unexpected_operation",
-    }
-)
 UNAVAILABLE_REASONS = frozenset({"observation_over_limit"})
+
 #: The one bounded failure a worker may send instead of readiness. It is the documented
 #: `error` frame with this stage and this code, and it is never a terminal frame.
 INPUT_STAGE = "input"
 REQUEST_NOT_BUILT = "request_not_built"
+
+#: Which stage and code may travel together, in which state, taken from the worker's actual
+#: emitters rather than from a vocabulary each half happens to belong to. There is no
+#: independent stage set or code set here on purpose: a word alone decides nothing, because
+#: a known word in the wrong phase is still not that phase's answer - `setup` and
+#: `request_not_built` are both documented values, but no worker emits that pair anywhere,
+#: so a frame carrying it is a protocol fault in every state rather than a bounded failure.
+#:
+#: Before a turn exists, at launch: the configuration, the contract runtime, the injected
+#: provider, the candidate import and the address-space bound. Each is emitted with a null
+#: turn, and none of them can be attributed to a turn that has not been released.
+LAUNCH_FAILURES = frozenset(
+    {
+        ("setup", "configuration_unreadable"),
+        ("setup", "unknown_gate_mode"),
+        ("setup", "contract_runtime_unavailable"),
+        ("setup", "provider_not_injected"),
+        ("setup", "resource_bound"),
+        ("import", "candidate_import_failed"),
+    }
+)
+#: Before readiness, for this turn only: the request the worker could not build. It is the
+#: input boundary, it never decides a turn, and it is refused as a terminal frame.
+READINESS_FAILURES = frozenset({(INPUT_STAGE, REQUEST_NOT_BUILT)})
+#: After `proceed`, for this turn: an exception of uncertain origin raised by the candidate,
+#: a request document the contracts refuse, and the harness's own projection fault. Each is
+#: the one terminal the worker emits for that state; a builder violation, an unavailable
+#: observation and an abort are different frames with their own readers.
+TERMINAL_FAILURES = frozenset(
+    {
+        ("turn", "candidate_exception"),
+        ("setup", "input_contract_rejected"),
+        ("protocol", "unexpected_operation"),
+    }
+)
+
+
+def failure_pair_allowed(stage: Any, code: Any, turn_number: int | None) -> bool:
+    """Whether this stage/code pair belongs to the state the reader is in.
+
+    The verdict is membership of the pair, never of each half on its own: a known stage
+    with a known code from another phase is exactly the malformed frame that used to be
+    read as a bounded failure. `turn_number` is `None` at launch and the released turn
+    after a `proceed`.
+    """
+
+    if not isinstance(stage, str) or not isinstance(code, str):
+        return False
+    pairs = LAUNCH_FAILURES if turn_number is None else TERMINAL_FAILURES
+    return (stage, code) in pairs
+
 
 #: The documented `TurnRequest` body. Readiness is complete only when the worker hands back
 #: exactly this surface, so the checker never scores a request the worker only half built.
@@ -498,7 +536,11 @@ def parse_input_not_built(frame: Any, turn_number: int) -> InputNotBuilt | None:
 
     if not _exact(frame, ERROR_KEYS) or frame.get("op") != OP_ERROR:
         return None
-    if frame.get("stage") != INPUT_STAGE or frame.get("code") != REQUEST_NOT_BUILT:
+    stage = frame.get("stage")
+    code = frame.get("code")
+    if not isinstance(stage, str) or not isinstance(code, str):
+        return None
+    if (stage, code) not in READINESS_FAILURES:
         return None
     if turn_number <= 0 or _turn_of(frame) != turn_number:
         return None
@@ -572,24 +614,25 @@ def parse_terminal(frame: Any, turn_number: int) -> Result | Unavailable | Viola
             return None
         stage = frame.get("stage")
         code = frame.get("code")
-        if not isinstance(stage, str) or stage not in STAGES:
+        if not isinstance(stage, str) or not isinstance(code, str):
             return None
-        if not isinstance(code, str) or code not in CODES:
-            return None
-        if stage == INPUT_STAGE and code == REQUEST_NOT_BUILT:
-            # The pre-readiness input answer is never terminal: at launch, and after a
-            # `proceed` alike, it cannot decide anything about the candidate. Reading it here
-            # would let a frame that was never proceeded settle a turn as if it had been.
-            return None
-        observed = _turn_of(frame)
         if turn_number <= 0:
             # The launch phase has no turn yet, so the turn must be explicitly null: a frame
             # that names one - or leaves a value the reader cannot type - is out of sequence.
             if frame.get("turn") is not None:
                 return None
-        elif observed != turn_number:
+            if not failure_pair_allowed(stage, code, None):
+                return None
+            return Failure(turn=None, stage=stage, code=code)
+        if _turn_of(frame) != turn_number:
             return None
-        return Failure(turn=observed, stage=stage, code=code)
+        if not failure_pair_allowed(stage, code, turn_number):
+            # The pair is not one this state emits - the pre-readiness input answer, a launch
+            # code after a `proceed`, a turn code at launch - so the frame decides nothing and
+            # the turn stays undecided. Reading either half on its own would settle a turn
+            # from a frame no worker can send.
+            return None
+        return Failure(turn=turn_number, stage=stage, code=code)
     if operation == OP_ABORTED:
         if not _exact(frame, ABORTED_KEYS) or _turn_of(frame) != turn_number:
             return None
