@@ -64,6 +64,7 @@ import type {
   FeeQuoteFact,
 } from './domain/fee-disclosure.js';
 import { reduceFeeDisclosure } from './domain/fee-disclosure.js';
+import { draftCoachingProposals, type CoachCaseFact, type CoachDraft } from './domain/coaching.js';
 import { visibleFeeInOfferText } from './fee-proof-fixture.js';
 import type { PgAnalyticsContext, ProvenanceFactRow } from './pg-operator-context.js';
 import {
@@ -130,6 +131,7 @@ interface FeeCorroborationRow {
 
 export interface PgOverviewReaders {
   readiness(input: { readonly companyId: string }): Promise<AnalyticsReadinessRecord>;
+  coachingDrafts(companyId: string): Promise<readonly CoachDraft[]>;
   overview(input: {
     readonly companyId: string;
     readonly interval: AnalyticsInterval;
@@ -203,6 +205,66 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     });
   }
 
+  async function coachingDrafts(companyId: string): Promise<readonly CoachDraft[]> {
+    const asOf = clock().toISOString();
+    const day = 86_400_000;
+    const until = Math.floor(Date.parse(asOf) / day) * day;
+    const interval = { from: new Date(until - 7 * day).toISOString(), to: new Date(until).toISOString() };
+    return withCompany(companyId, async ({ tx }) => {
+      await tx.$executeRaw`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+      const ready = await context.backfillComplete(tx, companyId);
+      if (!ready) return [];
+      const pins = await context.readDefinitionPins(tx, companyId);
+      if (pins.taxonomy === null) return [];
+      const currentTicketRows = await tx.$queryRaw<{
+        caseId: string; channel: string; workflow: Workflow;
+      }[]>`
+        SELECT "caseId", "primaryChannel"::text AS "channel", "workflow"::text AS "workflow"
+        FROM "ServiceCase"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "createdAt" >= ${new Date(interval.from)}::timestamptz
+          AND "createdAt" < ${new Date(interval.to)}::timestamptz
+        ORDER BY "createdAt", "caseId" LIMIT 101
+      `;
+      const [prior] = await tx.$queryRaw<{ total: number }[]>`
+        SELECT count(*)::int AS "total" FROM (
+          SELECT 1 FROM "ServiceCase"
+          WHERE "companyId" = ${companyId}::uuid
+            AND "createdAt" >= ${new Date(until - 14 * day)}::timestamptz
+            AND "createdAt" < ${new Date(interval.from)}::timestamptz
+          LIMIT 101
+        ) cases
+      `;
+      if (currentTicketRows.length > 100 || (prior?.total ?? 0) > 100) return [];
+      const comparison = await buildTrend(tx, companyId, interval, asOf, pins.taxonomy, true);
+      if (!comparison.rankingAllowed) return [];
+      const feeDriver = comparison.drivers.find((driver) =>
+        driver.flagged && FEE_QUESTION_TOPIC_IDS.some((topicId) => topicId === driver.topicId));
+      if (feeDriver === undefined) return [];
+
+      const disclosures: FeeDisclosureReduction[] = [];
+      const cases: CoachCaseFact[] = [];
+      for (const ticket of currentTicketRows) {
+        const channel = asChannel(ticket.channel);
+        if (channel === null) return [];
+        const scope = await context.scopeOfCase(tx, companyId, ticket.caseId, asOf);
+        if (scope === null) return [];
+        const disclosure = await feeReduction(tx, companyId, ticket.caseId, scope, asOf);
+        if (disclosure !== null) disclosures.push(disclosure);
+        cases.push({ caseId: ticket.caseId, channel, workflow: ticket.workflow });
+      }
+      const anchor = disclosures.find((entry) =>
+        entry.findings.length > 0 && feeDriver.supportingCaseIds.includes(entry.caseId));
+      if (anchor === undefined) return [];
+      return draftCoachingProposals({
+        companyId, comparison, disclosure: anchor, cohort: disclosures, cases,
+        definitions: { taxonomyId: pins.taxonomy.id, taxonomyVersion: pins.taxonomy.version, taxonomyDigest: pins.taxonomy.digest },
+        pattern: FEE_PATTERN,
+        feeDriverTopicId: feeDriver.topicId,
+      }).drafts;
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Coverage
   // -------------------------------------------------------------------------
@@ -234,7 +296,10 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
    * a pass: it is reported as insufficient evidence rather than as a score of zero.
    */
   function classifyTicket(ticket: CoveredTicket): QaTicketState {
-    if (ticket.assessmentState === 'published') {
+    if (ticket.workState === 'pending' || ticket.workState === 'claimed' || ticket.workState === 'retrying') {
+      return { kind: 'pending' };
+    }
+    if (ticket.assessmentState === 'published' && ticket.workState !== 'unscored' && ticket.workState !== 'exhausted') {
       if (ticket.totalState === 'scored' && ticket.totalTenths !== null) {
         return {
           kind: 'scored',
@@ -245,10 +310,6 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       return { kind: 'unscored', reason: unscoredOf(ticket.unscoredReason) };
     }
     switch (ticket.workState) {
-      case 'pending':
-      case 'claimed':
-      case 'retrying':
-        return { kind: 'pending' };
       case 'exhausted':
         return { kind: 'unscored', reason: 'exhausted_retries' };
       case 'unscored':
@@ -369,6 +430,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
         FROM "AnalyticsAssessment" x
         WHERE x."companyId" = c."companyId" AND x."subjectId" = s."subjectId"
           AND x."state" = 'published'
+          AND x."generation" = s."sourceGeneration"
         ORDER BY x."revision" DESC
         LIMIT 1
       ) a ON true
@@ -401,6 +463,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
         FROM "AnalyticsAssessment" x
         WHERE x."companyId" = s."companyId" AND x."subjectId" = s."subjectId"
           AND x."state" = 'published'
+          AND x."generation" = s."sourceGeneration"
         ORDER BY x."revision" DESC
         LIMIT 1
       ) a ON true
@@ -413,7 +476,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     `;
     const provenance = await tx.$queryRaw<ProvenanceFactRow[]>`
       SELECT p."caseId", p."messageId", p."direction"::text AS "direction",
-             p."authorKind"::text AS "authorKind", p."handling"::text AS "handling",
+             p."authorKind"::text AS "authorKind", p."authorActorId", p."handling"::text AS "handling",
              p."authenticated", p."recordedAt", p."sourceGeneration"
       FROM "AnalyticsTurnProvenance" p
       JOIN "ServiceCase" c ON c."companyId" = p."companyId" AND c."caseId" = p."caseId"
@@ -701,10 +764,10 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
         priorCount: driver.priorCount,
         currentCount: driver.currentCount,
         countChange: driver.countChange,
-        ...(driver.priorSharePp === undefined ? {} : { priorSharePp: driver.priorSharePp }),
-        ...(driver.currentSharePp === undefined ? {} : { currentSharePp: driver.currentSharePp }),
-        ...(driver.shareGainPp === undefined ? {} : { shareGainPp: driver.shareGainPp }),
-        isNew: driver.isNew,
+        ...(driver.priorSharePp === undefined || !trend.readiness.prior.ready ? {} : { priorSharePp: driver.priorSharePp }),
+        ...(driver.currentSharePp === undefined || !trend.readiness.current.ready ? {} : { currentSharePp: driver.currentSharePp }),
+        ...(driver.shareGainPp === undefined || !trend.ready ? {} : { shareGainPp: driver.shareGainPp }),
+        isNew: trend.ready && driver.isNew,
         flagged: driver.flagged,
         examples,
         controls,
@@ -714,6 +777,9 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
   }
 
   function observationOf(driver: TrendComparison['drivers'][number], trend: TrendComparison): string {
+    if (!trend.ready) {
+      return `${driver.topicId} appears on ${driver.priorCount} prior-window tickets and ${driver.currentCount} current-window tickets. Shares are unavailable until both windows are ready.`;
+    }
     const priorShare = driver.priorSharePp === undefined ? 'undefined' : `${driver.priorSharePp}%`;
     const currentShare =
       driver.currentSharePp === undefined ? 'undefined' : `${driver.currentSharePp}%`;
@@ -771,20 +837,20 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       return {
         example: null,
         controls: [],
-        detail: `Case ${caseId} has a primary channel outside the contract.`,
+        detail: 'A cited case has a primary channel outside the contract.',
       };
     }
     const scope = await context.scopeOfCase(tx, companyId, caseId, asOf);
     const subjectRow = await context.subjectOfCase(tx, companyId, caseId);
     if (scope === null || subjectRow === null) {
-      return { example: null, controls: [], detail: `Case ${caseId} has no inventory ticket yet.` };
+      return { example: null, controls: [], detail: 'A cited case has no inventory ticket yet.' };
     }
     const proof = await context.retainedPointers(tx, companyId, subjectRow.subjectId, scope, 3);
     if (proof.length === 0) {
       return {
         example: null,
         controls: [],
-        detail: `Case ${caseId} cites no evidence that is still retained, so the example is withheld.`,
+        detail: 'A cited case has no retained example.',
       };
     }
     const fee = await feeReduction(tx, companyId, caseId, scope, asOf);
@@ -802,11 +868,13 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       });
     }
     for (const offer of fee?.comparables ?? []) {
-      if (offer.followUp === 'fee_question') continue;
+      if (offer.followUp === 'fee_question' && !offer.feePresent) continue;
       controls.push({
         kind: 'comparable_without_finding',
         caseId,
-        detail: `offer ${offer.offerId} was comparable with no fee question inside ${FEE_PATTERN.followUpHours}h`,
+        detail: offer.feePresent
+          ? `offer ${offer.offerId} showed the quoted fee before delivery`
+          : `offer ${offer.offerId} was comparable with no fee question inside ${FEE_PATTERN.followUpHours}h`,
       });
     }
     return {
@@ -993,11 +1061,16 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
              p."parametersDigest" AS "proposalParametersDigest",
              p."parameters" AS "proposalParameters"
       FROM "AnalyticsReplyBasis" b
-      LEFT JOIN "Operation" o
-        ON o."companyId" = b."companyId" AND o."operationId" = b."operationId"
-      LEFT JOIN "ActionProposalRecord" p
-        ON p."companyId" = o."companyId" AND p."proposalId" = o."proposalId"
+      JOIN "CaseMessage" m
+        ON m."companyId" = b."companyId" AND m."caseId" = b."caseId"
+        AND m."messageId" = b."replyMessageId" AND m."direction" = 'outbound'
+      JOIN "Operation" o
+        ON o."companyId" = b."companyId" AND o."caseId" = b."caseId"
+        AND o."operationId" = b."operationId" AND o."operationKey" = b."operationKey"
+      JOIN "ActionProposalRecord" p
+        ON p."companyId" = o."companyId" AND p."caseId" = o."caseId" AND p."proposalId" = o."proposalId"
       WHERE b."companyId" = ${companyId}::uuid AND b."caseId" = ${caseId}::uuid
+        AND b."observedAt" <= m."createdAt" AND b."recordedAt" <= m."createdAt"
         AND b."replyMessageId" = ANY(${pinned.map((offer) => offer.offerMessageId)}::uuid[])
     `;
     const bases = new Map(rows.map((row) => [row.replyMessageId, row]));
@@ -1370,6 +1443,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
   return {
     readiness,
     overview,
+    coachingDrafts,
     trend: async (tx, companyId, interval, asOf) => {
       const pins = await context.readDefinitionPins(tx, companyId);
       return buildTrend(

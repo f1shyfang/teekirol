@@ -79,6 +79,15 @@ export interface RecordScope {
   readonly companyId: string;
   readonly subject: AnalyticsSubject;
   readonly retain: RetainEvidence;
+  /**
+   * True when the turn detail a record copied out of a message may still be shown.
+   *
+   * A topic assignment stores the phrase it matched and the span of it. The topic id is an
+   * aggregate; the phrase is the customer's own words, and the span points at where in their
+   * message they are. Absent means the caller has not shown the message is still held, so the
+   * copied detail is dropped and the ids and counts stay.
+   */
+  readonly retainsDetail?: boolean;
 }
 
 export interface MappedEvidence<T> {
@@ -197,7 +206,10 @@ function toFindings(raw: unknown, retain: RetainEvidence): MappedFindings {
       findings.push(parsed);
       continue;
     }
-    if (parsed.state === 'scored' && evidence.length === 0) {
+    // A score is a claim about the turn it cites. When part of that basis is gone, the score is not
+    // one any more: the criterion becomes unknown and the result's total follows it to unscored, so
+    // the console shows no number instead of a number computed from a source nobody holds.
+    if (parsed.state === 'scored') {
       unscoredByExpiry = true;
       findings.push({
         state: 'unknown',
@@ -325,7 +337,7 @@ export function toAssessmentReview(
     revision: row.revision,
     disposition: row.disposition,
     reviewerActorId: row.reviewerActorId,
-    reason: evidence.length === 0 ? EVIDENCE_RESTRICTED : row.reason,
+    reason: rationaleOf(row.reason, evidence.length, pointers.length),
     evidenceGeneration: row.evidenceGeneration,
     evidence: evidence.length === 0 ? [restrictionPointer(row.reviewId, scope)] : evidence,
     requestKey: row.requestKey,
@@ -349,6 +361,19 @@ function restrictionPointer(recordId: string, scope: RecordScope): AnalyticsEvid
     structured: { evidence_withheld: true },
     ...(scope.subject.kind === 'case' ? { caseId: scope.subject.caseId } : {}),
   };
+}
+
+/**
+ * The rationale a record may still show.
+ *
+ * The words and the citations are one statement. Once any of the evidence a reviewer reasoned from
+ * is no longer held, the reasoning cannot be shown in part: it is replaced by the restriction
+ * sentence, while the decision, its actor and its instant stay as the operational record. A record
+ * that cites nothing at all is treated the same way, because there is nothing left to check it
+ * against.
+ */
+function rationaleOf(reason: string, retained: number, total: number): string {
+  return total > 0 && retained === total ? reason : EVIDENCE_RESTRICTED;
 }
 
 export function readPointers(raw: unknown): AnalyticsEvidencePointer[] {
@@ -384,12 +409,25 @@ export interface AssignmentRow {
   readonly primaryTopicId: string | null;
   readonly unknownReason: string | null;
   readonly candidates: unknown;
+  readonly secondaryTopicIds: readonly string[];
   readonly assignedAt: Date;
   readonly createdAt: Date;
 }
 
+/**
+ * One topic assignment.
+ *
+ * The candidates keep their topic ids and their order either way: which topics a turn matched, and
+ * how many, is an aggregate the report is built from. The phrase and the span are copied text out
+ * of one message, so they are only shown while that message is still held — an out-of-retention
+ * read keeps the ids and drops the detail instead of returning a span into text nobody may read.
+ */
 export function toAssignment(row: AssignmentRow, scope: RecordScope): TopicAssignment {
-  const candidates = Array.isArray(row.candidates) ? (row.candidates as TopicCandidate[]) : [];
+  const stored = Array.isArray(row.candidates) ? (row.candidates as TopicCandidate[]) : [];
+  const candidates =
+    scope.retainsDetail === true
+      ? stored
+      : stored.map((candidate) => ({ topicId: candidate.topicId }));
   return topicAssignmentSchema.parse({
     companyId: row.companyId,
     assignmentId: row.assignmentId,
@@ -404,6 +442,7 @@ export function toAssignment(row: AssignmentRow, scope: RecordScope): TopicAssig
     ...(row.primaryTopicId === null ? {} : { primaryTopicId: row.primaryTopicId }),
     ...(row.unknownReason === null ? {} : { unknownReason: row.unknownReason }),
     candidates,
+    secondaryTopicIds: row.secondaryTopicIds,
     assignedAt: row.assignedAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
   });
@@ -435,7 +474,7 @@ export function toOverride(row: OverrideRow, scope: RecordScope): MappedEvidence
     state: row.state,
     ...(row.topicId === null ? {} : { topicId: row.topicId }),
     authorActorId: row.authorActorId,
-    reason: evidence.length === 0 ? EVIDENCE_RESTRICTED : row.reason,
+    reason: rationaleOf(row.reason, evidence.length, pointers.length),
     evidence: evidence.length === 0 ? [restrictionPointer(row.overrideId, scope)] : evidence,
     ...(row.priorAssignmentId === null ? {} : { priorAssignmentId: row.priorAssignmentId }),
     createdAt: row.createdAt.toISOString(),
@@ -509,7 +548,7 @@ export function toDisposition(row: DispositionRow, scope: RecordScope): MappedEv
     revision: row.revision,
     kind: row.kind,
     reviewerActorId: row.reviewerActorId,
-    reason: evidence.length === 0 ? EVIDENCE_RESTRICTED : row.reason,
+    reason: rationaleOf(row.reason, evidence.length, pointers.length),
     evidence: evidence.length === 0 ? [restrictionPointer(row.dispositionId, scope)] : evidence,
     requestKey: row.requestKey,
     decidedAt: row.decidedAt.toISOString(),
@@ -679,7 +718,7 @@ export function toProposalRevision(
   const uncited = row.supportingCases.filter(
     (caseId) => !evidence.some((pointer) => pointer.caseId === caseId),
   );
-  if (evidence.length === 0 || uncited.length > 0) {
+  if (withheld || evidence.length === 0 || uncited.length > 0) {
     const caseIds = [...new Set(row.supportingCases)];
     return {
       record: coachingProposalRevisionSchema.parse({

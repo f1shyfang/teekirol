@@ -12,6 +12,7 @@ import {
   readAssessmentDisposition,
   readEvidenceGeneration,
   readHoldDispositionKind,
+  readHoldRevision,
   readObject,
   readProposalDecision,
   readPublication,
@@ -147,7 +148,7 @@ export class AnalyticsController {
   ): Promise<ApiEnvelope<ReviewReceiptRecord>> {
     const request = readObject(body);
     const command = {
-      revision: readRevision(request),
+      revision: readHoldRevision(request),
       evidenceGeneration: readEvidenceGeneration(request),
       requestKey: readRequestKey(request),
       kind: readHoldDispositionKind(request),

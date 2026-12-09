@@ -49,6 +49,7 @@
  *    reported stale instead of being created on the fly.
  */
 import type { AnalyticsInterval, AnalyticsSubject } from '@teekirol/shared-types';
+import type { CoachDraft } from './domain/coaching.js';
 
 import type { FeeProofPort } from './fee-proof-fixture.js';
 import type { AnalyticsCapabilities, AnalyticsFixtureGrantMap } from './http/capabilities.js';
@@ -128,6 +129,7 @@ export interface PgAnalyticsOperatorPortOptions {
  * the service layer checks before it reaches this interface.
  */
 export interface PgAnalyticsOperatorPort extends AnalyticsOperatorPort {
+  coachingDrafts(companyId: string): Promise<readonly CoachDraft[]>;
   saveDefinitionDraft(command: DefinitionDraftCommand): Promise<ReviewReceiptRecord>;
   requestCoachingDraftMaintenance(
     command: CoachingMaintenanceCommand,
@@ -192,6 +194,7 @@ export function createPgAnalyticsOperatorPort(
     capabilities,
     readiness,
     overview: readOverview,
+    coachingDrafts: overview.coachingDrafts,
     subject,
     proposal,
     reviewAssessment: (command: AssessmentReviewCommand) => commands.reviewAssessment(command),

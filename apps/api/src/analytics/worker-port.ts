@@ -61,6 +61,7 @@ export interface WorkerClaim {
 
 export interface WorkerTurn {
   readonly messageId: string;
+  readonly inReplyToMessageId?: string;
   readonly direction: 'inbound' | 'outbound';
   readonly channel: string;
   readonly contentKind: string;
@@ -169,6 +170,8 @@ export interface WorkerApproval {
 
 export type WorkerSnapshotIncomplete =
   | 'transcript_truncated'
+  | 'lifecycle_over_limit'
+  | 'source_expired'
   | 'merchant_history_unreadable'
   | 'retention_unscheduled'
   | 'subject_retired'
@@ -239,6 +242,7 @@ export interface WorkerTopicPublication {
   readonly primaryTopicId?: string;
   readonly unknownReason?: TopicAssignment['unknownReason'];
   readonly candidates: TopicAssignment['candidates'];
+  readonly secondaryTopicIds?: readonly string[];
   readonly assignedAt: string;
   readonly citations: readonly AnalyticsEvidencePointer[];
   readonly audit: WorkerPublicationAudit;

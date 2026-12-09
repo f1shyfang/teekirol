@@ -392,6 +392,9 @@ export function buildRubricInput(input: {
   const { snapshot, rubric, workflow } = input;
   const subject = snapshot.subject;
   const window = transcriptWindowCitation(snapshot, subject);
+  const incompleteByMessage = new Set(snapshot.turns
+    .filter((turn) => turn.direction === 'inbound' && !turn.contentComplete)
+    .map((turn) => turn.messageId));
 
   const turns: RubricTurnFacts[] = snapshot.turns
     .filter((turn) => turn.direction === 'outbound')
@@ -413,6 +416,13 @@ export function buildRubricInput(input: {
           ? turn.resolutionClaimKind
           : null;
       const asserted = assertedReferenceOf(turn);
+      const omittedReference = claimKind === 'action_confirmed' &&
+        basis?.observedStatus === 'confirmed' && basis.observedReference !== undefined &&
+        turn.contentComplete && turn.provenance?.authenticated === true &&
+        !turn.text.includes(basis.observedReference);
+      const step = nextStepFacts(turn);
+      const missingContext = step !== undefined && turn.inReplyToMessageId !== undefined &&
+        incompleteByMessage.has(turn.inReplyToMessageId) && (!step.namesActor || !step.namesTiming);
       return {
         messageId: turn.messageId,
         sequence: turn.sequence,
@@ -426,10 +436,13 @@ export function buildRubricInput(input: {
               claim: {
                 claimKind,
                 ...(asserted === undefined ? {} : { assertedReference: asserted }),
+                ...(omittedReference ? { detailOmitted: true } : {}),
                 ...(basis === null ? {} : { basis }),
               },
             }),
-        ...(nextStepFacts(turn) === undefined ? {} : { nextStep: nextStepFacts(turn) as NextStepFacts }),
+        ...(step === undefined
+          ? {}
+          : { nextStep: { ...step, omissionDependsOnMissingContent: step.omissionDependsOnMissingContent || missingContext } }),
         evidence: {
           reply: messageCitation(turn, subject),
           ...(basis === null ? {} : { basis: basisCitation(turn, subject) }),
@@ -643,6 +656,18 @@ export function buildShadowFacts(input: ShadowFactInput): {
         };
   const dispatchPointer = operation === null ? null : dispatchCitation(operation, subject);
   if (dispatchPointer !== null) citations.push(dispatchPointer);
+  if (authorization !== null) {
+    citations.push({
+      source: 'confirmation',
+      sourceId: authorization.confirmation.confirmationId,
+      sourceVersion: authorization.confirmation.digest,
+      caseId: subject.caseId,
+      structured: {
+        confirmedAt: authorization.confirmation.confirmedAt,
+        dispatchAt: authorization.dispatchAt,
+      },
+    });
+  }
 
   const caseFacts: ShadowCaseFacts = {
     status: observe.status as CaseStatus,
@@ -659,13 +684,15 @@ export function buildShadowFacts(input: ShadowFactInput): {
         : lifecycleOf(snapshot, 'manual_outcome_recorded').length > 0
           ? 'manual_outcome_only'
           : 'missing',
-    sourceExpired: lifecycleOf(snapshot, 'source_expired').length > 0,
+    sourceExpired: authorization !== null &&
+      snapshot.retention !== null &&
+      Date.parse(input.clock) >= Date.parse(authorization.dispatchAt) + snapshot.retention.derivedDays * 86_400_000,
     correctionRecorded: lifecycleOf(snapshot, 'correction_recorded').length > 0,
   };
 
   const history: ShadowHistoryFacts = {
     continuity:
-      snapshot.incomplete.length > 0
+      snapshot.incomplete.some((reason) => reason !== 'source_expired')
         ? 'incomplete'
         : snapshot.provenanceTurns === 0 && snapshot.lifecycle.length === 0
           ? 'legacy_gap'

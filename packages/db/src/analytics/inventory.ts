@@ -167,6 +167,8 @@ export function createInventory(context: RepositoryContext): AnalyticsInventory 
     async runBackfill(options: BackfillOptions = {}): Promise<BackfillSummary> {
       const pageSize = Math.min(Math.max(options.pageSize ?? DEFAULT_PAGE_SIZE, 1), 1_000);
       const maxPages = Math.min(Math.max(options.maxPages ?? 4, 1), 50);
+      // Resume one durable checkpoint even if two maintenance processes wake together.
+      await context.tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`analytics_inventory:${companyId}`}, 0))`;
       let run = await ensureRun(options.runId);
       if (run.state === 'completed') return toSummary(run);
 
@@ -200,7 +202,7 @@ export function createInventory(context: RepositoryContext): AnalyticsInventory 
               SELECT gen_random_uuid(), c."companyId", 'case', c."caseId", NULL, c."primaryChannel",
                      c."createdAt", ${now}::timestamptz, 'backfill', 1,
                      coalesce((
-                       SELECT max(d."epoch") FROM "AnalyticsDeletionEpoch" d
+                       SELECT max(d."epoch") FROM "AnalyticsDeletionFence" d
                        WHERE d."companyId" = c."companyId"
                          AND (d."scope" = 'company'
                            OR (d."scope" = 'case' AND d."scopeId" = c."caseId"::text))
@@ -211,7 +213,7 @@ export function createInventory(context: RepositoryContext): AnalyticsInventory 
                 AND (${run.cursorCaseId ?? null}::uuid IS NULL OR c."caseId" > ${run.cursorCaseId ?? null}::uuid)
                 AND c."caseId" <= ${cursor}::uuid
                 AND NOT EXISTS (
-                  SELECT 1 FROM "AnalyticsDeletionEpoch" d
+                  SELECT 1 FROM "AnalyticsDeletionFence" d
                   WHERE d."companyId" = c."companyId"
                     AND (d."scope" = 'company'
                       OR (d."scope" = 'case' AND d."scopeId" = c."caseId"::text))
@@ -247,7 +249,7 @@ export function createInventory(context: RepositoryContext): AnalyticsInventory 
               SELECT gen_random_uuid(), m."companyId", 'provisional', NULL, m."messageId", m."channel",
                      NULL, ${now}::timestamptz, 'provisional', 1,
                      coalesce((
-                       SELECT max(d."epoch") FROM "AnalyticsDeletionEpoch" d
+                       SELECT max(d."epoch") FROM "AnalyticsDeletionFence" d
                        WHERE d."companyId" = m."companyId"
                          AND (d."scope" = 'company'
                            OR (d."scope" = 'subject' AND d."scopeId" = m."messageId"::text))
@@ -260,7 +262,7 @@ export function createInventory(context: RepositoryContext): AnalyticsInventory 
                 AND (${run.cursorMessageId ?? null}::uuid IS NULL OR m."messageId" > ${run.cursorMessageId ?? null}::uuid)
                 AND m."messageId" <= ${cursor}::uuid
                 AND NOT EXISTS (
-                  SELECT 1 FROM "AnalyticsDeletionEpoch" d
+                  SELECT 1 FROM "AnalyticsDeletionFence" d
                   WHERE d."companyId" = m."companyId"
                     AND (d."scope" = 'company'
                       OR (d."scope" = 'subject' AND d."scopeId" = m."messageId"::text))

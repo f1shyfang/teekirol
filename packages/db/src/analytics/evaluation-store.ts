@@ -140,6 +140,7 @@ export interface ClaimWorkInput {
 /** One message of the ticket, in canonical `(createdAt, messageId)` order. */
 export interface SnapshotTurn {
   readonly messageId: string;
+  readonly inReplyToMessageId?: string;
   readonly direction: 'inbound' | 'outbound';
   readonly channel: string;
   readonly contentKind: string;
@@ -264,6 +265,8 @@ export interface SnapshotApproval {
 /** Why a snapshot cannot support a decision, in the vocabulary the report prints. */
 export type SnapshotIncomplete =
   | 'transcript_truncated'
+  | 'lifecycle_over_limit'
+  | 'source_expired'
   | 'merchant_history_unreadable'
   | 'retention_unscheduled'
   | 'subject_retired'
@@ -356,6 +359,7 @@ export interface TopicPublicationInput {
   readonly primaryTopicId?: string;
   readonly unknownReason?: TopicAssignment['unknownReason'];
   readonly candidates: TopicAssignment['candidates'];
+  readonly secondaryTopicIds?: readonly string[];
   readonly assignedAt: string;
   readonly citations: readonly AnalyticsEvidencePointer[];
   readonly audit: PublicationAudit;
@@ -525,6 +529,7 @@ interface SubjectRow {
 
 interface MessageRow {
   readonly messageId: string;
+  readonly inReplyToMessageId: string | null;
   readonly direction: 'inbound' | 'outbound';
   readonly channel: string;
   readonly contentKind: string;
@@ -719,6 +724,7 @@ export function createAnalyticsEvaluationStore(
       WHERE w."companyId" = ${companyId}::uuid
         AND w."workItemId" = ${input.claim.workItemId}::uuid
         AND w."leaseToken" = ${input.claim.leaseToken}::uuid
+        AND w."leaseExpiresAt" > ${context.clock()}::timestamptz
         AND w."generation" = ${input.claim.generation}
         AND w."state" = 'claimed'
         AND s."companyId" = w."companyId"
@@ -727,7 +733,7 @@ export function createAnalyticsEvaluationStore(
         AND s."deletionEpoch" = ${input.claim.deletionEpoch}
         AND s."retiredAt" IS NULL
         AND NOT EXISTS (
-          SELECT 1 FROM "AnalyticsDeletionEpoch" d
+          SELECT 1 FROM "AnalyticsDeletionFence" d
           WHERE d."companyId" = s."companyId"
             AND d."scope" <> 'expired_sources'
             AND (
@@ -793,11 +799,35 @@ export function createAnalyticsEvaluationStore(
     }
     const at = new Date(input.at);
     let stored = 0;
+    // One source cited by several findings is one link: the second citation names the same row, and
+    // writing it twice would give one loss two lifetimes to expire on.
+    const seen = new Set<string>();
     for (const candidate of input.citations) {
       const pointer = analyticsEvidencePointerSchema.parse(candidate);
+      const key = `${pointer.source}:${pointer.sourceId.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       const days =
         pointer.source === 'case_message' ? input.schedule.sourceDays : input.schedule.derivedDays;
-      const expiresAt = new Date(at.getTime() + days * 24 * 60 * 60 * 1000);
+      const retentionMs = days * 24 * 60 * 60 * 1000;
+      /*
+       * A lifetime is counted from the source's own instant, never from when this publication
+       * happened to run. A message is dated by the version it cites; a dispatch is dated by the
+       * immutable `dispatchAt` the guard proved, so replaying the same proof cannot extend it. Any
+       * other derived source is dated by this run, which is the only instant it carries.
+       */
+      const dispatchAt = (pointer.structured as { dispatchAt?: unknown } | undefined)?.dispatchAt;
+      const sourceDate =
+        pointer.source === 'case_message'
+          ? Date.parse(pointer.sourceVersion)
+          : (pointer.source === 'dispatch_authorization' || pointer.source === 'confirmation') && typeof dispatchAt === 'string'
+            ? Date.parse(dispatchAt)
+            : Number.NaN;
+      const expiresAt = new Date((Number.isFinite(sourceDate) ? Math.min(sourceDate, at.getTime()) : at.getTime()) + retentionMs);
+      if (expiresAt <= context.clock() && input.onDeleted === 'skip') continue;
+      if (expiresAt <= context.clock()) {
+        throw stale('the source expired before publication', { subjectId: input.subjectId, sourceId: pointer.sourceId });
+      }
       // The two predicates are the fence, evaluated by the statement that writes the row: the
       // source this pointer names has no deletion, and the subject it belongs to is not under an
       // explicit tombstone. Either one makes the insert a no-op.
@@ -817,12 +847,12 @@ export function createAnalyticsEvaluationStore(
           SELECT 1 FROM "AnalyticsEvidenceLink" d
           WHERE d."companyId" = ${companyId}::uuid
             AND d."subjectId" = ${input.subjectId}::uuid
-            AND d."deletedAt" IS NOT NULL
+            AND (d."deletedAt" IS NOT NULL OR d."expiresAt" <= ${context.clock()}::timestamptz)
             AND d."source" = ${pointer.source}
             AND lower(d."sourceId") = lower(${pointer.sourceId})
         )
           AND NOT EXISTS (
-            SELECT 1 FROM "AnalyticsDeletionEpoch" t
+            SELECT 1 FROM "AnalyticsDeletionFence" t
             WHERE t."companyId" = ${companyId}::uuid
               AND t."scope" <> 'expired_sources'
               AND (
@@ -881,7 +911,7 @@ export function createAnalyticsEvaluationStore(
     const rows = await context.tx.$queryRaw<MessageRow[]>`
       SELECT "messageId", "direction"::text AS "direction", "channel"::text AS "channel",
              "contentKind", "createdAt", "resolutionClaimKind"::text AS "resolutionClaimKind",
-             "resolutionClaim", "text"
+             "resolutionClaim", "text", "inReplyToMessageId"
       FROM "CaseMessage"
       WHERE "companyId" = ${companyId}::uuid AND "messageId" = ${messageId}::uuid
     `;
@@ -914,31 +944,33 @@ export function createAnalyticsEvaluationStore(
     let pages = 0;
     for (;;) {
       if (pages >= limits.maxPages) return { turns, truncated: true };
+      const pageLimit = Math.min(limits.pageSize, limits.maxMessages + 1 - turns.length);
       const rows =
         after === undefined
           ? await context.tx.$queryRaw<MessageRow[]>`
               SELECT "messageId", "direction"::text AS "direction", "channel"::text AS "channel",
                      "contentKind", "createdAt", "resolutionClaimKind"::text AS "resolutionClaimKind",
-                     "resolutionClaim", "text"
+                     "resolutionClaim", "text", "inReplyToMessageId"
               FROM "CaseMessage"
               WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
               ORDER BY "createdAt", "messageId"
-              LIMIT ${limits.pageSize}
+              LIMIT ${pageLimit}
             `
           : await context.tx.$queryRaw<MessageRow[]>`
               SELECT "messageId", "direction"::text AS "direction", "channel"::text AS "channel",
                      "contentKind", "createdAt", "resolutionClaimKind"::text AS "resolutionClaimKind",
-                     "resolutionClaim", "text"
+                     "resolutionClaim", "text", "inReplyToMessageId"
               FROM "CaseMessage"
               WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
                 AND ("createdAt", "messageId") > (${new Date(after.createdAt)}::timestamptz, ${after.messageId}::uuid)
               ORDER BY "createdAt", "messageId"
-              LIMIT ${limits.pageSize}
+              LIMIT ${pageLimit}
             `;
       pages += 1;
       for (const row of rows) {
         turns.push({
           messageId: row.messageId,
+          ...(row.inReplyToMessageId === null ? {} : { inReplyToMessageId: row.inReplyToMessageId }),
           direction: row.direction,
           channel: row.channel,
           contentKind: row.contentKind,
@@ -953,8 +985,8 @@ export function createAnalyticsEvaluationStore(
           replyBasis: null,
         });
       }
-      if (turns.length >= limits.maxMessages) return { turns, truncated: true };
-      if (rows.length < limits.pageSize) return { turns, truncated: false };
+      if (turns.length > limits.maxMessages) return { turns: turns.slice(0, limits.maxMessages), truncated: true };
+      if (rows.length < pageLimit) return { turns, truncated: false };
       const last = rows[rows.length - 1];
       after = last === undefined ? undefined : { createdAt: toIso(last.createdAt), messageId: last.messageId };
       if (after === undefined) return { turns, truncated: false };
@@ -1440,7 +1472,11 @@ export function createAnalyticsEvaluationStore(
         openHolds = await listOpenHolds(context, caseId);
         holds = await readHolds(caseId);
         provenanceTurns = provenance.length;
-        lifecycle = await listLifecycleEvents(context, caseId, 200);
+        lifecycle = await listLifecycleEvents(context, caseId, 201);
+        if (lifecycle.length > 200) {
+          lifecycle = lifecycle.slice(0, 200);
+          incomplete.push('lifecycle_over_limit');
+        }
         policyDecisions = await readPolicyDecisions(caseId);
         approvals = await readApprovals(caseId);
         entitlement = await readEntitlement(caseId);
@@ -1449,9 +1485,14 @@ export function createAnalyticsEvaluationStore(
       // A source that is already deleted is not read again, whether it expired on the tenant's
       // schedule or was deleted. Its turn is dropped here, and a finding that still tried to cite
       // it would be refused when the citation is written.
-      if (deletedSources.size > 0) {
-        turns = turns.filter((turn) => !deletedSources.has(turn.messageId.toLowerCase()));
-      }
+      const minimumSourceTime = schedule === null
+        ? Number.POSITIVE_INFINITY
+        : Date.parse(asOf) - schedule.sourceDays * 24 * 60 * 60 * 1000;
+      const retainedTurns = turns.filter((turn) =>
+        !deletedSources.has(turn.messageId.toLowerCase()) && Date.parse(turn.createdAt) > minimumSourceTime,
+      );
+      if (schedule !== null && retainedTurns.length !== turns.length) incomplete.push('source_expired');
+      turns = retainedTurns;
 
       const rubricRows = await context.tx.$queryRaw<RubricRow[]>`
         SELECT "companyId", "rubricId", "version", "status"::text AS "status", "ownerActorId",
@@ -1623,22 +1664,8 @@ export function createAnalyticsEvaluationStore(
         )
       `;
 
-      if (input.claim.subject.kind === 'case') {
-        await appendLifecycle({
-          eventId: lifecycleEventId('assessment_published', { assessmentId }),
-          caseId: input.claim.subject.caseId,
-          kind: 'regrade_requested',
-          authority: input.audit.authority,
-          ...(input.audit.actorId === undefined ? {} : { actorId: input.audit.actorId }),
-          reasonCode: publicationReason(input.audit.reasonCode),
-          ...(input.audit.reason === undefined ? {} : { reason: input.audit.reason }),
-          effectiveAt: toIso(evaluatedAt),
-          recordedAt: toIso(now),
-          citations: input.citations.slice(0, 20),
-          generation: input.claim.generation,
-        });
-      }
-
+      // The assessment revision is the publication record. A new source event here would
+      // invalidate this very claim and would relabel a normal publication as a regrade request.
       await settleClaim({
         claim: input.claim,
         outcome: total.kind === 'scored' ? 'done' : 'unscored',
@@ -1684,6 +1711,7 @@ export function createAnalyticsEvaluationStore(
         ...(input.primaryTopicId === undefined ? {} : { primaryTopicId: input.primaryTopicId }),
         ...(input.unknownReason === undefined ? {} : { unknownReason: input.unknownReason }),
         candidates: [...input.candidates],
+        secondaryTopicIds: [...(input.secondaryTopicIds ?? [])],
         assignedAt: toIso(assignedAt),
         createdAt: toIso(now),
       });
@@ -1701,7 +1729,7 @@ export function createAnalyticsEvaluationStore(
           "assignmentId", "companyId", "subjectId", "generation", "revision",
           "supersedesAssignmentId", "definitions", "taxonomyId", "taxonomyVersion",
           "taxonomyDigest", "rulesVersion", "inputDigest", "state", "primaryTopicId",
-          "unknownReason", "candidates", "assignedAt"
+          "unknownReason", "candidates", "secondaryTopicIds", "assignedAt"
         ) VALUES (
           ${assignment.assignmentId}::uuid, ${companyId}::uuid, ${input.claim.subjectId}::uuid,
           ${assignment.generation}, ${assignment.revision},
@@ -1712,7 +1740,7 @@ export function createAnalyticsEvaluationStore(
           ${assignment.inputDigest}, ${assignment.state}::"AnalyticsTopicState",
           ${assignment.primaryTopicId ?? null},
           ${assignment.unknownReason ?? null}::"AnalyticsTopicUnknownReason",
-          ${JSON.stringify(assignment.candidates)}::jsonb, ${assignedAt}::timestamptz
+          ${JSON.stringify(assignment.candidates)}::jsonb, ${assignment.secondaryTopicIds ?? []}, ${assignedAt}::timestamptz
         )
       `;
 
@@ -1807,22 +1835,11 @@ export function createAnalyticsEvaluationStore(
         citations: input.citations,
         at: input.evaluatedAt,
         schedule: await retention.getSchedule(),
-        onDeleted: 'refuse',
+        onDeleted: input.unitCount === 1 ? 'refuse' : 'skip',
       });
 
-      // A withdrawn unit keeps its own row and its own reason: the projection moves on, the
-      // history does not.
-      if (row !== undefined && row.unitCount === 1 && input.unitCount === 0 && row.currentDecisionId !== null) {
-        await context.tx.$queryRaw`
-          UPDATE "AnalyticsShadowDecision"
-          SET "state" = 'retracted',
-              "retractedAt" = ${evaluatedAt}::timestamptz,
-              "retractionReason" = ${decision.reasons[0]}
-          WHERE "companyId" = ${companyId}::uuid AND "decisionId" = ${row.currentDecisionId}::uuid
-            AND "retractedAt" IS NULL
-        `;
-      }
-
+      // The new decision records the reason and which revision it supersedes. Leave the historical
+      // positive revision untouched, and avoid capturing our own projection as a new input.
       await context.tx.$queryRaw`
         INSERT INTO "AnalyticsShadowDecision" (
           "decisionId", "companyId", "caseId", "entitlementKey", "agreementId",
@@ -1867,22 +1884,6 @@ export function createAnalyticsEvaluationStore(
               "updatedAt" = EXCLUDED."updatedAt"
       `;
 
-      if (row !== undefined && row.unitCount === 1 && input.unitCount === 0) {
-        await appendLifecycle({
-          eventId: lifecycleEventId('eligibility_retracted', { decisionId }),
-          caseId,
-          kind: 'eligibility_retracted',
-          authority: input.audit.authority,
-          ...(input.audit.actorId === undefined ? {} : { actorId: input.audit.actorId }),
-          reasonCode: publicationReason(input.audit.reasonCode),
-          ...(input.audit.reason === undefined ? {} : { reason: input.audit.reason }),
-          effectiveAt: input.evaluatedAt,
-          recordedAt: input.recordedAt,
-          citations: input.citations.slice(0, 20),
-          generation: input.claim.generation,
-        });
-      }
-
       await settleClaim({
         claim: input.claim,
         outcome: 'done',
@@ -1903,17 +1904,41 @@ export function createAnalyticsEvaluationStore(
       await context.tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${companyId}:${requestKey}`}, 0))`;
       const now = context.clock();
       const existing = await context.tx.$queryRaw<
-        { proposalId: string; revision: number }[]
+        { proposalId: string; revision: number; state: string }[]
       >`
-        SELECT "proposalId", "revision" FROM "AnalyticsCoachingProposal"
+        SELECT "proposalId", "revision", "state"::text AS "state" FROM "AnalyticsCoachingProposal"
         WHERE "companyId" = ${companyId}::uuid
           AND "patternId" = ${input.patternId}
           AND "patternVersion" = ${input.patternVersion}
           AND "windowFrom" = ${new Date(input.window.from)}::timestamptz
           AND "windowTo" = ${new Date(input.window.to)}::timestamptz
+        ORDER BY "createdAt", "proposalId" LIMIT 1 FOR UPDATE
       `;
       const proposalId = existing[0]?.proposalId ?? randomUUID();
       const created = existing[0] === undefined;
+
+      if (existing[0] !== undefined && existing[0].state !== 'edits_requested') {
+        return { proposalId, revision: existing[0].revision, created: false };
+      }
+      if (existing[0] !== undefined) {
+        const [prior] = await context.tx.$queryRaw<{ unchanged: boolean; revision: number }[]>`
+          SELECT "revision", (
+            "observedPattern" = ${input.revision.observedPattern}
+            AND "baseline" = ${input.revision.baseline}
+            AND "recommendation" = ${input.revision.recommendation}
+            AND "trialMetric" = ${input.revision.trialMetric}
+            AND "limitations" = ${input.revision.limitations}
+            AND "supportingCases" = ${input.revision.supportingCases}
+            AND "evidence" = ${JSON.stringify(input.revision.evidence)}::jsonb
+          ) AS "unchanged"
+          FROM "AnalyticsProposalRevision"
+          WHERE "companyId" = ${companyId}::uuid AND "proposalId" = ${proposalId}::uuid
+          ORDER BY "revision" DESC LIMIT 1
+        `;
+        if (prior?.unchanged === true) {
+          return { proposalId, revision: prior.revision, created: false };
+        }
+      }
 
       if (created) {
         await context.tx.$queryRaw`
@@ -1962,7 +1987,7 @@ export function createAnalyticsEvaluationStore(
       `;
       await context.tx.$queryRaw`
         UPDATE "AnalyticsCoachingProposal"
-        SET "revision" = GREATEST("revision", ${nextRevision}), "updatedAt" = ${toIso(now)}::timestamptz
+        SET "revision" = GREATEST("revision", ${nextRevision}), "state" = 'draft', "updatedAt" = ${toIso(now)}::timestamptz
         WHERE "companyId" = ${companyId}::uuid AND "proposalId" = ${proposalId}::uuid
       `;
 
@@ -1975,15 +2000,16 @@ export function createAnalyticsEvaluationStore(
           WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
         `;
         const subjectId = subjects[0]?.subjectId;
-        if (subjectId === undefined) continue;
-        // A draft is not a per-source claim. A pointer whose source is gone stores no link, and
-        // the read withholds the text until the draft is recomputed without it.
+        if (subjectId === undefined) {
+          throw stale('a proposal evidence case is no longer present', { caseId });
+        }
+        // A draft is indivisible. A missing cited source leaves no actionable proposal.
         await persistCitations({
           subjectId,
           citations: revision.evidence.filter((pointer) => pointer.caseId === caseId),
           at: toIso(now),
           schedule,
-          onDeleted: 'skip',
+          onDeleted: 'refuse',
         });
       }
       return { proposalId, revision: nextRevision, created };
@@ -2210,7 +2236,10 @@ export function createAnalyticsEvaluationStore(
         UPDATE "AnalyticsWorkItem"
         SET "state" = 'pending',
             "attemptCount" = 0,
-            "generation" = ${subject.sourceGeneration},
+            "generation" = (
+              SELECT "sourceGeneration" FROM "AnalyticsSubject"
+              WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${row.subjectId}::uuid
+            ),
             "leaseToken" = NULL,
             "leaseExpiresAt" = NULL,
             "claimedBy" = NULL,

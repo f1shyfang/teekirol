@@ -31,7 +31,49 @@ export interface EvidenceSweep {
   readonly expired: number;
   readonly retracted: number;
   readonly subjects: number;
+  readonly snapshots: number;
 }
+
+/**
+ * What one scrubbing pass rewrote.
+ *
+ * The counts are of rows a reader can no longer take detail out of, not of rows deleted: the
+ * record stays where it is so an operator can see that a result existed.
+ */
+export interface ProjectionScrub {
+  /** Published QA results whose total is withheld and whose findings lost their citations. */
+  readonly assessments: number;
+  /** Topic assignments whose copied phrase and span were dropped, keeping their topic ids. */
+  readonly assignments: number;
+  /** Draft revisions whose indivisible text and evidence were replaced by the restriction. */
+  readonly revisions: number;
+  /** Proposal reviews whose rationale went with the draft they decided. */
+  readonly reviews: number;
+  /** Proposals moved to `superseded` because the draft they carry can no longer be shown. */
+  readonly proposals: number;
+}
+
+/**
+ * The sentence a scrubbed projection carries instead of text it can no longer support.
+ *
+ * It states the restriction and nothing else. Every scrubbed field gets the same sentence, so a
+ * reader cannot tell from the text which case or turn the draft was about.
+ */
+const EVIDENCE_WITHHELD = 'The evidence this record reviewed is no longer retained.';
+
+/**
+ * The citation sources that carry a positive eligibility decision's own proof.
+ *
+ * A unit rests on the dispatch that authorised the write, the operation that applied it, the
+ * confirmation that bound the parameters and the resolution it matched. QA and Topics cite the
+ * same case for their own reasons, so their expiry is not this decision's loss.
+ */
+const PROOF_SOURCES: ReadonlySet<string> = new Set([
+  'dispatch_authorization',
+  'operation',
+  'confirmation',
+  'lifecycle_event',
+]);
 
 /** A deletion epoch recorded for a scope that a subject falls inside. */
 export type ExplicitDeletionScope = 'company' | 'case' | 'subject';
@@ -93,6 +135,19 @@ export interface AnalyticsRetentionStore {
   /** Mark expired citations as deleted and withdraw the units that rested on them. */
   sweepExpiredEvidence(input?: { readonly at?: string; readonly limit?: number }): Promise<EvidenceSweep>;
   /**
+   * Rewrite the persisted projections that still describe a source this tenant no longer holds.
+   *
+   * The sweep and an explicit deletion both call it, so a deletion reaches the same scrubbing even
+   * when no sweep runs first. It is idempotent: a scrubbed row no longer cites the lost source, so
+   * a second run over the same subjects changes nothing. Nothing here reads or writes a raw
+   * business row: the case and the citation a projection already carries are the whole scope.
+   */
+  scrubLostProjections(input?: {
+    readonly at?: string;
+    readonly subjectIds?: readonly string[];
+    readonly limit?: number;
+  }): Promise<ProjectionScrub>;
+  /**
    * The fail-closed fence for one subject, or null when this company has no such subject.
    *
    * A reader asks this before it reads a source or publishes a finding: a subject under an
@@ -100,6 +155,7 @@ export interface AnalyticsRetentionStore {
    * carries.
    */
   readSubjectFence(input: { readonly subjectId: string }): Promise<SubjectDeletionFence | null>;
+  sweepExpiredAudit(input?: { readonly at?: string; readonly limit?: number }): Promise<number>;
 }
 
 export function createRetention(context: RepositoryContext): AnalyticsRetentionStore {
@@ -117,25 +173,295 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
   }): Promise<{
     readonly epoch: number;
     readonly scope: ExplicitDeletionScope;
-    readonly reason: string;
-    readonly effectiveAt: Date;
+    readonly reason: string | null;
+    readonly effectiveAt: Date | null;
   } | null> {
     const rows = await context.tx.$queryRaw<
-      { epoch: number; scope: ExplicitDeletionScope; reason: string; effectiveAt: Date }[]
+      { epoch: number; scope: ExplicitDeletionScope; reason: string | null; effectiveAt: Date | null }[]
     >`
-      SELECT "epoch", "scope"::text AS "scope", "reason", "effectiveAt"
-      FROM "AnalyticsDeletionEpoch"
-      WHERE "companyId" = ${companyId}::uuid
-        AND "scope" <> 'expired_sources'
+      SELECT f."epoch", f."scope"::text AS "scope", d."reason", d."effectiveAt"
+      FROM "AnalyticsDeletionFence" f
+      LEFT JOIN "AnalyticsDeletionEpoch" d USING ("companyId", "epoch")
+      WHERE f."companyId" = ${companyId}::uuid
         AND (
-          "scope" = 'company'
-          OR ("scope" = 'case' AND lower("scopeId") = lower(${subject.caseId}::text))
-          OR ("scope" = 'subject' AND lower("scopeId") = lower(${subject.subjectId}::text))
+          f."scope" = 'company'
+          OR (f."scope" = 'case' AND f."scopeId" = lower(${subject.caseId}::text))
+          OR (f."scope" = 'subject' AND f."scopeId" = lower(${subject.subjectId}::text))
         )
-      ORDER BY "epoch" DESC
+      ORDER BY f."epoch" DESC
       LIMIT 1
     `;
     return rows[0] ?? null;
+  }
+
+  /**
+   * The independent proof one current positive decision rests on, or null when it has no unit.
+   *
+   * Read from the decision the entitlement points at, so it is the proof of *this* revision and not
+   * of whatever the case looked like later. A decision that cites no dispatch or confirmation names
+   * no proof, and an unexplained positive unit is treated as unprovable by its caller.
+   */
+  async function currentProofOf(caseId: string): Promise<ReadonlySet<string> | null> {
+    const rows = await context.tx.$queryRaw<{ authority: unknown }[]>`
+      SELECT d."authority"
+      FROM "AnalyticsEntitlement" e
+      JOIN "AnalyticsShadowDecision" d
+        ON d."companyId" = e."companyId" AND d."decisionId" = e."currentDecisionId"
+      WHERE e."companyId" = ${companyId}::uuid AND e."caseId" = ${caseId}::uuid
+        AND e."state" = 'eligible' AND e."unitCount" = 1
+      LIMIT 1
+    `;
+    const authority = rows[0]?.authority;
+    if (authority === null || typeof authority !== 'object') return null;
+    const proof = new Set<string>();
+    for (const key of ['dispatchAuthorizationId', 'confirmationId', 'operationId']) {
+      const value = (authority as Record<string, unknown>)[key];
+      if (typeof value === 'string' && value.length > 0) proof.add(value.toLowerCase());
+    }
+    return proof;
+  }
+
+  /**
+   * Whether an expiry took away the proof the case's current unit rests on.
+   *
+   * QA and Topics cite the same case messages and operations for their own reasons. When only those
+   * citations expired, the unit is untouched: the derived detail shrank and the raw proof is still
+   * held, so withdrawing the unit would report a loss that did not happen. A citation of the
+   * dispatch, the operation, the confirmation or a resolution event is the unit's own proof, and
+   * losing one withdraws it.
+   */
+  async function lostProofFor(
+    caseId: string,
+    lost: readonly { readonly source: string; readonly sourceId: string }[],
+  ): Promise<boolean> {
+    const relevant = lost.filter((row) => PROOF_SOURCES.has(row.source));
+    if (relevant.length === 0) return false;
+    // A resolution event is the case's own transition, cited by an id the decision does not carry,
+    // so any lost lifecycle citation of this case is proof the unit can no longer show.
+    if (relevant.some((row) => row.source === 'lifecycle_event')) return true;
+    const proof = await currentProofOf(caseId);
+    if (proof === null || proof.size === 0) return true;
+    return relevant.some((row) => proof.has(row.sourceId.toLowerCase()));
+  }
+
+  /**
+   * Rewrite the stored projections that still carry detail from evidence this tenant no longer holds.
+   *
+   * Each step is one bounded, tenant-scoped statement over a small CTE, and each is idempotent: it
+   * targets rows that still cite a lost source, so a scrubbed row is never matched again. Nothing
+   * here reads a message, an operation, a provider row or a raw business table — a projection is
+   * matched against the citations it already stored, and rewritten in place.
+   */
+  async function scrubProjections(input: {
+    readonly at?: string;
+    readonly subjectIds?: readonly string[];
+    readonly limit?: number;
+  }): Promise<ProjectionScrub> {
+    const at = input.at === undefined ? context.clock() : new Date(input.at);
+    const limit = Math.min(Math.max(input.limit ?? 200, 1), 1_000);
+    const subjects: string[] | null =
+      input.subjectIds === undefined ? null : [...new Set(input.subjectIds)].slice(0, limit);
+    // Limit the updated projections rather than the candidate tombstones: an old tombstone
+    // may be the first key forever, but it cannot starve newer affected projections.
+
+    // 1. A published QA result that rested on a lost citation has no total to publish: the number
+    //    was computed from a source that is gone, so it is withheld rather than shown as current.
+    //    Every citation that is gone leaves its finding, and a scored finding with nothing left to
+    //    cite becomes `unknown` with `source_expired` instead of keeping a score nobody can check.
+    const assessments = await context.tx.$executeRaw`
+      WITH lost AS (
+        SELECT DISTINCT l."subjectId" AS "subjectId", lower(l."sourceId") AS "sourceId"
+        FROM "AnalyticsEvidenceLink" l
+        WHERE l."companyId" = ${companyId}::uuid
+          AND (l."deletedAt" IS NOT NULL OR (l."expiresAt" IS NOT NULL AND l."expiresAt" <= ${at}::timestamptz))
+          AND (${subjects}::uuid[] IS NULL OR l."subjectId" = ANY(${subjects}::uuid[]))
+      ),
+      due AS (
+        SELECT a."assessmentId", a."subjectId"
+        FROM "AnalyticsAssessment" a
+        WHERE a."companyId" = ${companyId}::uuid
+          AND a."state" = 'published'
+          AND (${subjects}::uuid[] IS NULL OR a."subjectId" = ANY(${subjects}::uuid[]))
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(a."findings") AS f("finding")
+            CROSS JOIN LATERAL jsonb_array_elements(coalesce(f."finding"->'evidence', '[]'::jsonb)) AS c("pointer")
+            JOIN lost ON lost."subjectId" = a."subjectId"
+                     AND lost."sourceId" = lower(c."pointer"->>'sourceId')
+          )
+        ORDER BY a."evaluatedAt", a."assessmentId"
+        LIMIT ${limit}
+        FOR UPDATE OF a
+      )
+      UPDATE "AnalyticsAssessment" a
+      SET "totalState" = 'unscored'::"AnalyticsTotalState",
+          "totalTenths" = NULL,
+          "unscoredReason" = 'source_expired',
+          "findings" = (
+            SELECT jsonb_agg(
+              CASE
+                WHEN f."finding"->>'state' <> 'scored' THEN f."finding" || jsonb_build_object('evidence', kept."evidence")
+                WHEN jsonb_array_length(kept."evidence") = 0 THEN
+                  (f."finding" - 'score' - 'evidence')
+                    || jsonb_build_object('state', 'unknown', 'reason', 'source_expired', 'evidence', '[]'::jsonb)
+                ELSE f."finding" || jsonb_build_object('evidence', kept."evidence")
+              END
+              ORDER BY f."ordinality"
+            )
+            FROM jsonb_array_elements(a."findings") WITH ORDINALITY AS f("finding", "ordinality")
+            CROSS JOIN LATERAL (
+              SELECT coalesce(jsonb_agg(c."pointer" ORDER BY c."ordinality"), '[]'::jsonb) AS "evidence"
+              FROM jsonb_array_elements(coalesce(f."finding"->'evidence', '[]'::jsonb))
+                   WITH ORDINALITY AS c("pointer", "ordinality")
+              WHERE NOT EXISTS (
+                SELECT 1 FROM lost
+                WHERE lost."subjectId" = due."subjectId"
+                  AND lost."sourceId" = lower(c."pointer"->>'sourceId')
+              )
+            ) AS kept
+          )
+      FROM due
+      WHERE a."companyId" = ${companyId}::uuid AND a."assessmentId" = due."assessmentId"
+    `;
+
+    // 2. A topic assignment copies the phrase it matched and its span out of one message. The topic
+    //    ids and the candidate count are aggregates; the phrase is the customer's own words, so it
+    //    goes when the message behind it does.
+    const assignments = await context.tx.$executeRaw`
+      WITH lost AS (
+        SELECT DISTINCT l."subjectId" AS "subjectId"
+        FROM "AnalyticsEvidenceLink" l
+        WHERE l."companyId" = ${companyId}::uuid
+          AND l."source" = 'case_message'
+          AND (l."deletedAt" IS NOT NULL OR (l."expiresAt" IS NOT NULL AND l."expiresAt" <= ${at}::timestamptz))
+          AND (${subjects}::uuid[] IS NULL OR l."subjectId" = ANY(${subjects}::uuid[]))
+      ),
+      due AS (
+        SELECT a."assignmentId"
+        FROM "AnalyticsTopicAssignment" a
+        JOIN lost ON lost."subjectId" = a."subjectId"
+        WHERE a."companyId" = ${companyId}::uuid
+          AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(a."candidates") AS c("candidate")
+            WHERE c."candidate" ? 'phrase' OR c."candidate" ? 'span'
+          )
+        ORDER BY a."assignedAt", a."assignmentId"
+        LIMIT ${limit}
+        FOR UPDATE OF a
+      )
+      UPDATE "AnalyticsTopicAssignment" a
+      SET "candidates" = (
+        SELECT jsonb_agg(jsonb_build_object('topicId', c."candidate"->'topicId') ORDER BY c."ordinality")
+        FROM jsonb_array_elements(a."candidates") WITH ORDINALITY AS c("candidate", "ordinality")
+      )
+      FROM due
+      WHERE a."companyId" = ${companyId}::uuid AND a."assignmentId" = due."assignmentId"
+    `;
+
+    // 3. A draft is indivisible: it argues one pattern across several cases, so it cannot be shown
+    //    in part. When one of the cases it cites lost a source, the editorial text goes whole and
+    //    the evidence becomes one restriction marker per cited case — the case boundary it already
+    //    carries, so no case is lent another's support.
+    const revisions = await context.tx.$executeRaw`
+      WITH lost AS (
+        SELECT DISTINCT lower(l."sourceId") AS "sourceId", s."caseId" AS "caseId"
+        FROM "AnalyticsEvidenceLink" l
+        JOIN "AnalyticsSubject" s ON s."companyId" = l."companyId" AND s."subjectId" = l."subjectId"
+        WHERE l."companyId" = ${companyId}::uuid
+          AND (l."deletedAt" IS NOT NULL OR (l."expiresAt" IS NOT NULL AND l."expiresAt" <= ${at}::timestamptz))
+          AND (${subjects}::uuid[] IS NULL OR l."subjectId" = ANY(${subjects}::uuid[]))
+      ),
+      due AS (
+        SELECT r."proposalId", r."revision", r."supportingCases"
+        FROM "AnalyticsProposalRevision" r
+        WHERE r."companyId" = ${companyId}::uuid
+          AND NOT (r."evidence" @> '[{"sourceVersion": "restricted"}]'::jsonb)
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(r."evidence") AS c("pointer")
+            JOIN lost ON lost."sourceId" = lower(c."pointer"->>'sourceId')
+                     AND lost."caseId" IS NOT NULL
+                     AND lower(lost."caseId"::text) = lower(c."pointer"->>'caseId')
+          )
+        ORDER BY r."createdAt", r."proposalId", r."revision"
+        LIMIT ${limit}
+        FOR UPDATE OF r
+      )
+      UPDATE "AnalyticsProposalRevision" r
+      SET "observedPattern" = ${EVIDENCE_WITHHELD},
+          "baseline" = ${EVIDENCE_WITHHELD},
+          "recommendation" = ${EVIDENCE_WITHHELD},
+          "trialMetric" = ${EVIDENCE_WITHHELD},
+          "limitations" = ${EVIDENCE_WITHHELD},
+          "evidence" = (
+            SELECT jsonb_agg(
+              jsonb_build_object(
+                'source', 'audit_event',
+                'sourceId', r."proposalId",
+                'sourceVersion', 'restricted',
+                'caseId', c."caseId",
+                'structured', jsonb_build_object('evidence_withheld', true)
+              )
+              ORDER BY c."ordinality"
+            )
+            FROM jsonb_array_elements_text(to_jsonb(r."supportingCases"))
+                 WITH ORDINALITY AS c("caseId", "ordinality")
+          )
+      FROM due
+      WHERE r."companyId" = ${companyId}::uuid
+        AND r."proposalId" = due."proposalId"
+        AND r."revision" = due."revision"
+    `;
+
+    // 4. The review that accepted or rejected that draft argued from the same text, so its rationale
+    //    goes too. The decision, the reviewer, the request key and the instant stay: they are the
+    //    operational record, and it is still retained.
+    const reviews = await context.tx.$executeRaw`
+      WITH unsupported AS (
+        SELECT DISTINCT r."proposalId" AS "proposalId", r."revision" AS "revision"
+        FROM "AnalyticsProposalRevision" r
+        WHERE r."companyId" = ${companyId}::uuid
+          AND r."evidence" @> '[{"sourceVersion": "restricted"}]'::jsonb
+      )
+      UPDATE "AnalyticsProposalReview" v
+      SET "reason" = ${EVIDENCE_WITHHELD}
+      FROM unsupported u
+      WHERE v."companyId" = ${companyId}::uuid
+        AND v."proposalId" = u."proposalId"
+        AND v."revision" = u."revision"
+        AND v."reason" <> ${EVIDENCE_WITHHELD}
+    `;
+
+    // 5. A draft whose basis is gone is not a draft anyone can act on: it is superseded, so no
+    //    reviewer is asked to accept text that no longer rests on a retained source.
+    const proposals = await context.tx.$executeRaw`
+      WITH unsupported AS (
+        SELECT p."proposalId"
+        FROM "AnalyticsCoachingProposal" p
+        WHERE p."companyId" = ${companyId}::uuid
+          AND p."state" IN ('draft', 'submitted', 'edits_requested', 'accepted')
+          AND EXISTS (
+            SELECT 1 FROM "AnalyticsProposalRevision" r
+            WHERE r."companyId" = p."companyId" AND r."proposalId" = p."proposalId"
+              AND r."revision" = (
+                SELECT max(v."revision") FROM "AnalyticsProposalRevision" v
+                WHERE v."companyId" = p."companyId" AND v."proposalId" = p."proposalId"
+              )
+              AND r."evidence" @> '[{"sourceVersion": "restricted"}]'::jsonb
+          )
+        ORDER BY p."updatedAt", p."proposalId"
+        LIMIT ${limit}
+        FOR UPDATE OF p SKIP LOCKED
+      )
+      UPDATE "AnalyticsCoachingProposal" p
+      SET "state" = 'superseded'::"AnalyticsProposalState", "updatedAt" = ${at}::timestamptz
+      FROM unsupported u
+      WHERE p."companyId" = ${companyId}::uuid
+        AND p."proposalId" = u."proposalId"
+        AND p."state" IN ('draft', 'submitted', 'edits_requested', 'accepted')
+    `;
+
+    return { assessments, assignments, revisions, reviews, proposals };
   }
 
   return {
@@ -188,9 +514,9 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
       // the transaction-scoped lock before the allocator reads the current maximum.
       await context.tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${companyId}, 0))`;
       const rows = await context.tx.$queryRaw<{ next: number }[]>`
-        SELECT (coalesce(max("epoch"), 0) + 1)::int AS "next"
-        FROM "AnalyticsDeletionEpoch"
-        WHERE "companyId" = ${companyId}::uuid
+        SELECT coalesce((
+          SELECT "lastEpoch" FROM "AnalyticsDeletionClock" WHERE "companyId" = ${companyId}::uuid
+        ), 0) + 1 AS "next"
       `;
       const epoch = rows[0]?.next ?? 1;
       const event = analyticsDeletionEpochSchema.parse({
@@ -334,6 +660,14 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
               sourceGeneration: row.sourceGeneration,
             });
           }
+          // An explicit deletion reaches the same projections a sweep would have: the links it just
+          // deleted are already marked, so the scrubbing reads the same loss, whether or not a
+          // sweep runs first.
+          await scrubProjections({
+            at: new Date(event.effectiveAt).toISOString(),
+            subjectIds,
+            limit: 1_000,
+          });
         }
       }
 
@@ -343,7 +677,9 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
     async sweepExpiredEvidence(input = {}): Promise<EvidenceSweep> {
       const at = input.at === undefined ? context.clock() : new Date(input.at);
       const limit = Math.min(Math.max(input.limit ?? 500, 1), 5_000);
-      const expired = await context.tx.$queryRaw<{ evidenceId: string; subjectId: string }[]>`
+      const expired = await context.tx.$queryRaw<
+        { evidenceId: string; subjectId: string; source: string; sourceId: string }[]
+      >`
         WITH due AS (
           SELECT "evidenceId"
           FROM "AnalyticsEvidenceLink"
@@ -351,9 +687,9 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
             AND "deletedAt" IS NULL
             AND "expiresAt" IS NOT NULL
             AND "expiresAt" <= ${at}::timestamptz
-          ORDER BY "expiresAt"
+          ORDER BY "expiresAt", "evidenceId"
           LIMIT ${limit}
-          FOR UPDATE
+          FOR UPDATE SKIP LOCKED
         )
         UPDATE "AnalyticsEvidenceLink" l
         SET "deletedAt" = ${at}::timestamptz,
@@ -362,13 +698,20 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
             "structured" = NULL
         FROM due
         WHERE l."evidenceId" = due."evidenceId"
-        RETURNING l."evidenceId", l."subjectId"
+        RETURNING l."evidenceId", l."subjectId", l."source", l."sourceId"
       `;
-      if (expired.length === 0) {
-        return { expired: 0, retracted: 0, subjects: 0 };
-      }
-
       const subjects = [...new Set(expired.map((row) => row.subjectId))];
+      // One source can be cited by several findings of one subject, so the loss is collected per
+      // subject and de-duplicated: a repeated citation is the same loss, not a second one.
+      const lostBySubject = new Map<string, { source: string; sourceId: string }[]>();
+      for (const row of expired) {
+        const entries = lostBySubject.get(row.subjectId) ?? [];
+        const key = `${row.source}:${row.sourceId.toLowerCase()}`;
+        if (!entries.some((entry) => `${entry.source}:${entry.sourceId.toLowerCase()}` === key)) {
+          entries.push({ source: row.source, sourceId: row.sourceId });
+        }
+        lostBySubject.set(row.subjectId, entries);
+      }
       let retracted = 0;
       for (const subjectId of subjects) {
         const rows = await context.tx.$queryRaw<{ caseId: string | null; messageId: string | null }[]>`
@@ -385,6 +728,12 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
             statusOld: 'retained',
             statusNew: 'expired',
           });
+          // An expired QA or Topic citation is not the unit's own proof. Withdrawing the unit here
+          // would report a loss that did not happen, so the retraction is decided from what the
+          // current positive decision itself cites: its dispatch, its operation, the confirmation
+          // that bound the parameters, or the resolution it matched.
+          const lost = lostBySubject.get(subjectId) ?? [];
+          if (!(await lostProofFor(subject.caseId, lost))) continue;
           // The change advanced the subject's generation, so the retraction is a new
           // decision revision rather than a collision with the unit it withdraws.
           const generations = await context.tx.$queryRaw<{ sourceGeneration: number }[]>`
@@ -415,20 +764,53 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
         }
       }
 
-      // A snapshot is an evidence copy: it expires with the sources it covers, and its
-      // manifest goes with it so a later read cannot recover the deleted material.
-      await context.tx.$queryRaw`
-        UPDATE "AnalyticsSnapshot"
-        SET "deletedAt" = ${at}::timestamptz,
-            "manifest" = NULL,
-            "lastMessageId" = NULL
-        WHERE "companyId" = ${companyId}::uuid
-          AND "deletedAt" IS NULL
-          AND "expiresAt" IS NOT NULL
-          AND "expiresAt" <= ${at}::timestamptz
-      `;
+      // What the expiry left behind in stored projections is rewritten here, in the same
+      // transaction: a QA total that rested on a link this pass removed is withheld now rather
+      // than read as current until some later pass notices.
+      await scrubProjections({ at: toIso(at), subjectIds: subjects, limit });
 
-      return { expired: expired.length, retracted, subjects: subjects.length };
+      // Snapshots can reach their deadline on a tick with no due evidence links.
+      const snapshots = await context.tx.$executeRaw`
+        WITH due AS (
+          SELECT "snapshotId"
+          FROM "AnalyticsSnapshot"
+          WHERE "companyId" = ${companyId}::uuid
+            AND "deletedAt" IS NULL
+            AND "expiresAt" <= ${at}::timestamptz
+          ORDER BY "expiresAt", "snapshotId"
+          LIMIT ${limit}
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE "AnalyticsSnapshot" s
+        SET "deletedAt" = ${at}::timestamptz, "manifest" = NULL, "lastMessageId" = NULL
+        FROM due
+        WHERE s."companyId" = ${companyId}::uuid AND s."snapshotId" = due."snapshotId"
+      `;
+      return { expired: expired.length, retracted, subjects: subjects.length, snapshots };
+    },
+
+    async scrubLostProjections(input = {}) {
+      return scrubProjections(input);
+    },
+
+    async sweepExpiredAudit(input = {}) {
+      const at = input.at === undefined ? context.clock() : new Date(input.at);
+      const limit = Math.min(Math.max(input.limit ?? 500, 1), 5_000);
+      return context.tx.$executeRaw`
+        WITH due AS (
+          SELECT a."epoch"
+          FROM "AnalyticsDeletionEpoch" a
+          JOIN "AnalyticsRetentionSchedule" s USING ("companyId")
+          WHERE a."companyId" = ${companyId}::uuid
+            AND a."recordedAt" <= ${at}::timestamptz - s."auditDays" * interval '1 day'
+          ORDER BY a."recordedAt", a."epoch"
+          LIMIT ${limit}
+          FOR UPDATE OF a SKIP LOCKED
+        )
+        DELETE FROM "AnalyticsDeletionEpoch" a
+        USING due
+        WHERE a."companyId" = ${companyId}::uuid AND a."epoch" = due."epoch"
+      `;
     },
 
     async readSubjectFence(input): Promise<SubjectDeletionFence | null> {
@@ -462,7 +844,7 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
         tombstoneEpoch: tombstone === null ? null : tombstone.epoch,
         tombstoneScope: tombstone === null ? null : tombstone.scope,
         tombstoneReason: tombstone === null ? null : tombstone.reason,
-        tombstoneAt: tombstone === null ? null : toIso(tombstone.effectiveAt),
+        tombstoneAt: tombstone?.effectiveAt == null ? null : toIso(tombstone.effectiveAt),
         deletedSourceIds: deleted.map((row) => row.sourceId),
       };
     },

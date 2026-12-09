@@ -1,3 +1,4 @@
+import { readPointers } from './pg-operator-rows.js';
 /**
  * The write side of the PostgreSQL analytics operator port.
  *
@@ -376,25 +377,23 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           detail: 'The submitter cannot decide their own proposal; a different reviewer has to.',
         };
       }
-      if (proposal.revision !== command.revision) {
-        return staleOutcome(proposal.revision, 'The draft changed after you read it.');
-      }
-      if (proposal.state === 'accepted' || proposal.state === 'rejected') {
-        return {
-          kind: 'conflict',
-          detail: `That revision already has a terminal decision (${proposal.state}).`,
-        };
-      }
+      const reason = boundedReason(command.reason);
+      const requestDigest = parametersDigest({
+        proposalId: command.proposalId, actorId: command.actorId, revision: command.revision,
+        evidenceGeneration: command.evidenceGeneration, decision: command.decision, reason,
+      });
       const decided = await tx.$queryRaw<
-        { reviewId: string; revision: number; decision: string; reviewerActorId: string; decidedAt: Date }[]
+        { reviewId: string; proposalId: string; revision: number; decision: string; reviewerActorId: string; decidedAt: Date; reason: string; requestDigest: string | null }[]
       >`
-        SELECT "reviewId", "revision", "decision"::text AS "decision", "reviewerActorId", "decidedAt"
+        SELECT "reviewId", "proposalId", "revision", "decision"::text AS "decision", "reviewerActorId", "decidedAt", "reason", "requestDigest"
         FROM "AnalyticsProposalReview"
         WHERE "companyId" = ${command.companyId}::uuid AND "requestKey" = ${command.requestKey}
       `;
       const existing = decided[0];
       if (existing !== undefined) {
         if (
+          existing.proposalId !== command.proposalId ||
+          (existing.requestDigest === null ? existing.reason !== reason : existing.requestDigest !== requestDigest) ||
           existing.revision !== command.revision ||
           existing.decision !== command.decision ||
           existing.reviewerActorId !== command.actorId
@@ -417,17 +416,48 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           },
         };
       }
+      if (proposal.revision !== command.revision) {
+        return staleOutcome(proposal.revision, 'The draft changed after you read it.');
+      }
+      if (proposal.state === 'accepted' || proposal.state === 'rejected' || proposal.state === 'superseded') {
+        return {
+          kind: 'conflict',
+          detail: `That revision already has a terminal decision (${proposal.state}).`,
+        };
+      }
+      const [draft] = await tx.$queryRaw<{ supportingCases: string[]; evidence: unknown }[]>`
+        SELECT "supportingCases", "evidence" FROM "AnalyticsProposalRevision"
+        WHERE "companyId" = ${command.companyId}::uuid AND "proposalId" = ${command.proposalId}::uuid
+          AND "revision" = ${command.revision}
+      `;
+      if (draft === undefined) return staleOutcome(proposal.revision, 'The requested draft no longer exists.');
+      const [generation] = await tx.$queryRaw<{ generation: number }[]>`
+        SELECT coalesce(min("sourceGeneration"), 1)::int AS "generation"
+        FROM (
+          SELECT "sourceGeneration" FROM "AnalyticsSubject"
+          WHERE "companyId" = ${command.companyId}::uuid AND "caseId" = ANY(${draft.supportingCases}::uuid[])
+          FOR SHARE
+        ) scoped
+      `;
+      if (generation?.generation !== command.evidenceGeneration) {
+        return staleOutcome(proposal.revision, 'The supporting evidence changed before the review.');
+      }
+      const pointers = readPointers(draft.evidence);
+      const retain = await context.proposalRetainer(tx, command.companyId, draft.supportingCases, clock().toISOString());
+      if (pointers.length === 0 || pointers.some((pointer) => pointer.sourceVersion === 'restricted' || !retain(pointer))) {
+        return staleOutcome(proposal.revision, 'The supporting evidence is no longer retained.');
+      }
       const reviewId = randomId();
       const decidedAt = clock();
       const inserted = await tx.$queryRaw<{ reviewId: string }[]>`
         INSERT INTO "AnalyticsProposalReview" (
           "reviewId", "companyId", "proposalId", "revision", "decision", "reviewerActorId",
-          "submitterActorId", "reason", "requestKey", "decidedAt"
+          "submitterActorId", "reason", "requestKey", "requestDigest", "decidedAt"
         ) VALUES (
           ${reviewId}::uuid, ${command.companyId}::uuid, ${command.proposalId}::uuid,
           ${command.revision}, ${command.decision}::"AnalyticsReviewDecision",
           ${command.actorId}::uuid, ${proposal.submitterActorId}::uuid,
-          ${boundedReason(command.reason)}, ${command.requestKey}, ${decidedAt}::timestamptz
+          ${reason}, ${command.requestKey}, ${requestDigest}, ${decidedAt}::timestamptz
         )
         ON CONFLICT ("companyId", "requestKey") DO NOTHING
         RETURNING "reviewId"
@@ -478,6 +508,8 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
       // ownership change or a fresh customer turn arriving on this case.
       const gate = await coordination.cases.lock(command.companyId, command.caseId);
       if (gate === null) return staleOutcome(command.revision, 'That case does not exist in this company.');
+      const replay = await replayHoldDisposition(tx, command);
+      if (replay !== null) return replay;
 
       const subjectRow = await context.subjectOfCase(tx, command.companyId, command.caseId);
       const scope = await context.scopeOfCase(tx, command.companyId, command.caseId, clock().toISOString());
@@ -493,18 +525,7 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           AND "caseId" = ${command.caseId}::uuid
       `;
       const hold = holdRows[0];
-      if (hold === undefined) {
-        // A retry of a decision that already committed finds its receipt by request key. A hold
-        // that never existed in this case is not reported as decided.
-        const replay = await existingDisposition(
-          tx,
-          command.companyId,
-          command.requestKey,
-          command.caseId,
-        );
-        if (replay !== null) return { kind: 'committed', record: replay };
-        return staleOutcome(0, 'That hold does not exist in this case.');
-      }
+      if (hold === undefined) return staleOutcome(0, 'That hold does not exist in this case.');
       if (subjectRow.sourceGeneration !== command.evidenceGeneration) {
         return staleOutcome(
           hold.dispositionRevision,
@@ -521,9 +542,10 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
       const holdPointer = heldTurnPointer(hold);
       // The message under review cannot corroborate itself: a clearance needs something else that
       // is still retained, or it is the reviewer's own reading of the disputed turn.
-      const corroborating = evidence.filter(
-        (pointer) => !(pointer.source === 'case_message' && pointer.sourceId === hold.messageId),
-      );
+      const corroborating = evidence.filter((pointer) =>
+        pointer.source === 'operation' || pointer.source === 'operation_attempt' ||
+        pointer.source === 'dispatch_authorization' || pointer.source === 'confirmation');
+
       const clears = command.kind === 'clear_harmless' || command.kind === 'clear_corroborated';
       if (clears && corroborating.length === 0) {
         return {
@@ -552,11 +574,12 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           requestKey: command.requestKey,
           requestDigest: parametersDigest({
             holdId: command.holdId,
+            caseId: command.caseId,
+            actorId: command.actorId,
             revision: command.revision,
             evidenceGeneration: command.evidenceGeneration,
             kind: command.kind,
-            reason: command.reason,
-            evidence: pointers.map((pointer) => `${pointer.source}:${pointer.sourceId}`),
+            reason: boundedReason(command.reason),
           }),
           decidedAt: clock().toISOString(),
         })
@@ -586,14 +609,11 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           recordedAt: decidedAt.toISOString(),
           sourceGeneration: subjectRow.sourceGeneration,
         });
-        // The unit itself is the evaluator's answer, so the decision only makes it due again.
-        await context.enqueueComponent(
-          tx,
-          command.companyId,
-          subjectRow.subjectId,
-          'eligibility',
-          subjectRow.sourceGeneration,
-        );
+        // The lifecycle write advances the generation. Re-evaluate only that current revision.
+        const latest = await context.subjectOfCase(tx, command.companyId, command.caseId);
+        if (latest !== null) {
+          await context.enqueueComponent(tx, command.companyId, latest.subjectId, 'eligibility', latest.sourceGeneration);
+        }
       }
       return {
         kind: 'committed',
@@ -1039,36 +1059,47 @@ async function existingReview(
   };
 }
 
-async function existingDisposition(
+async function replayHoldDisposition(
   tx: TransactionClient,
-  companyId: string,
-  requestKey: string,
-  caseId: string,
-): Promise<ReviewReceiptRecord | null> {
-  const rows = await tx.$queryRaw<
-    {
-      dispositionId: string;
-      revision: number;
-      kind: string;
-      decidedAt: Date;
-      reviewerActorId: string;
-    }[]
-  >`
-    SELECT "dispositionId", "revision", "kind"::text AS "kind", "decidedAt", "reviewerActorId"
+  command: HoldDispositionCommand,
+): Promise<ReviewOutcome<ReviewReceiptRecord> | null> {
+  const [row] = await tx.$queryRaw<{
+    dispositionId: string;
+    caseId: string;
+    holdId: string;
+    revision: number;
+    evidenceGeneration: number;
+    kind: string;
+    reason: string;
+    decidedAt: Date;
+    reviewerActorId: string;
+  }[]>`
+    SELECT "dispositionId", "caseId", "holdId", "revision", "evidenceGeneration",
+           "kind"::text AS "kind", "reason", "decidedAt", "reviewerActorId"
     FROM "AnalyticsHoldDisposition"
-    WHERE "companyId" = ${companyId}::uuid AND "requestKey" = ${requestKey}
-      AND "caseId" = ${caseId}::uuid
+    WHERE "companyId" = ${command.companyId}::uuid AND "requestKey" = ${command.requestKey}
   `;
-  const row = rows[0];
   if (row === undefined) return null;
+  if (row.caseId !== command.caseId || row.holdId !== command.holdId ||
+      row.reviewerActorId !== command.actorId || row.revision !== command.revision + 1 ||
+      row.evidenceGeneration !== command.evidenceGeneration || row.kind !== command.kind ||
+      row.reason !== boundedReason(command.reason)) {
+    return { kind: 'conflict', detail: 'That request key was already used for a different disposition.' };
+  }
+  const state = row.kind === 'remain_disputed'
+    ? 'open'
+    : row.kind === 'clear_harmless' || row.kind === 'clear_corroborated' ? 'cleared' : 'excluded';
   return {
-    kind: 'hold_disposition',
-    recordId: row.dispositionId,
-    revision: row.revision,
-    state: row.kind,
-    decidedAt: row.decidedAt.toISOString(),
-    actorId: row.reviewerActorId,
-    replayed: true,
+    kind: 'committed',
+    record: {
+      kind: 'hold_disposition',
+      recordId: row.dispositionId,
+      revision: row.revision,
+      state,
+      decidedAt: row.decidedAt.toISOString(),
+      actorId: row.reviewerActorId,
+      replayed: true,
+    },
   };
 }
 

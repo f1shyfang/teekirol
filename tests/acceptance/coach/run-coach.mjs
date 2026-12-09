@@ -28,6 +28,7 @@ import { join } from 'node:path';
 import {
   ALL_SECTIONS,
   HOST_ENTRY,
+  PERSISTED_SECTION,
   ROOT,
   TSX_LOADER,
   apiBuildPresent,
@@ -39,10 +40,26 @@ import {
   reportDir,
   webBuildPresent,
 } from './lib/env.mjs';
-import { businessCounts, analyticsTableReport, migrate, prismaClient, schemaFor, schemaUrl } from './lib/db.mjs';
+import {
+  ANALYTICS_TABLES,
+  analyticsTableReport,
+  businessCounts,
+  migrate,
+  prismaClient,
+  schemaFor,
+  schemaUrl,
+} from './lib/db.mjs';
+import {
+  mergeMeasuredChecks,
+  pendingPersistedSection,
+  runCoverageCohort,
+  runPersistedSections,
+} from './lib/persisted.mjs';
+import { runPersistedReviews } from './lib/persisted-reviews.mjs';
+import { runPersistedShadow } from './lib/persisted-shadow.mjs';
 import { simulatorDigest } from './lib/simulator.mjs';
 import { check, exitCode, markdown, pending, printSummary, section, totals } from './lib/report.mjs';
-import { start, stop } from '../team/lib/harness.mjs';
+import { start } from '../team/lib/harness.mjs';
 import { existsSync } from 'node:fs';
 
 function parseArgs(argv) {
@@ -140,7 +157,17 @@ function simulatorSection({ before, after, provided, pilotRan }) {
   });
 }
 
-async function databaseSection({ url, urlProblem, run, countsBefore, countsAfter, tables, migration }) {
+async function databaseSection({
+  url,
+  urlProblem,
+  run,
+  countsBefore,
+  countsFixtures,
+  countsAfter,
+  tables,
+  migration,
+  persisted,
+}) {
   const checks = [];
   if (urlProblem !== null) {
     checks.push(
@@ -174,9 +201,9 @@ async function databaseSection({ url, urlProblem, run, countsBefore, countsAfter
   checks.push(
     check(
       'coach.db.migration',
-      { applied: true, analyticsTables: 30 },
+      { applied: true, analyticsTables: ANALYTICS_TABLES.length },
       { applied: migration.ok, analyticsTables: tables.present },
-      'The committed migrations apply to a schema of this run’s own, and the analytics tables arrive with them.',
+      `The committed migrations apply to a schema of this run’s own, and all ${ANALYTICS_TABLES.length} analytics tables arrive with them. The expectation is the table list itself, so adding a table cannot leave the count behind.`,
       [schemaFor(run), ...(migration.ok ? [] : [migration.log.slice(-800)])],
     ),
   );
@@ -191,19 +218,78 @@ async function databaseSection({ url, urlProblem, run, countsBefore, countsAfter
   );
   checks.push(
     check(
-      'coach.db.zero-writes',
-      { before: countsBefore, after: countsAfter },
-      { before: countsBefore, after: countsBefore },
-      'Business rows are identical before and after the analytics pass; analytics altered no case, message, operation, delivery or publication.',
+      'coach.db.pure-stage',
+      { businessRowsBeforeFixtures: 0 },
+      { businessRowsBeforeFixtures: sumCounts(countsBefore) },
+      'The business counts were taken on the freshly migrated schema, before any fixture wrote a row, so the comparison below starts from the pure stage rather than from a database another step already filled.',
       [`${schemaFor(run)}:${JSON.stringify(countsBefore)}`],
     ),
   );
+  // The comparison is around the analytics-only stage: the fixture cohort (the cases and the
+  // one late customer turn) is written first, then measured, then every analytics pass runs.
+  // Setting `after` to the earlier reading is what this replaces: an observation that cannot
+  // fail is not an observation.
+  const zeroWriteFrom = countsFixtures ?? countsBefore;
+  if (persisted.requested && persisted.ran && countsFixtures === null) {
+    checks.push(
+      pending(
+        'coach.db.zero-writes',
+        `The persisted section did not reach its fixture snapshot (${persisted.error ?? 'no reason recorded'}), so the analytics-only before and after counts do not exist for this run.`,
+        { before: null, after: countsAfter },
+        [`${schemaFor(run)}`],
+      ),
+    );
+  } else {
+    checks.push(
+      check(
+        'coach.db.zero-writes',
+        { before: zeroWriteFrom, after: zeroWriteFrom },
+        { before: zeroWriteFrom, after: countsAfter ?? zeroWriteFrom },
+        'Business rows are identical across the analytics-only stage: the inventory, the claim/publish passes, the refused settlements, the retry ladder and the redrive altered no case, message, operation, delivery or publication. The fixture cohort, including one late customer turn, was written before this snapshot.',
+        [`${schemaFor(run)}:${JSON.stringify(zeroWriteFrom)}`],
+      ),
+    );
+  }
   return section('database', 'Disposable PostgreSQL and migration', checks, {
     configured: true,
     schema: schemaFor(run),
     tables,
     counts: countsBefore,
+    analyticsStage: { before: zeroWriteFrom, after: countsAfter },
   });
+}
+
+/** The number of business rows a snapshot holds, so the empty stage is one number. */
+function sumCounts(counts) {
+  return Object.values(counts ?? {}).reduce((total, value) => total + Number(value), 0);
+}
+
+/**
+ * The client this run opened, and the schema it is bound to.
+ *
+ * Kept at module scope so the release happens on the normal path and on the error path: a
+ * run that stops early must not leave a connection or a schema behind.
+ */
+let activeClient = null;
+let activeSchema = null;
+
+async function releaseDatabase() {
+  if (activeClient === null) return;
+  const client = activeClient;
+  const schema = activeSchema;
+  activeClient = null;
+  if (schema !== null && process.env.COACH_DROP_SCHEMA === '1') {
+    try {
+      await client.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    } catch {
+      // The schema stays for inspection; a failed drop is not a failed assertion.
+    }
+  }
+  try {
+    await client.$disconnect();
+  } catch {
+    // A pool that cannot close must not replace the report with a crash.
+  }
 }
 
 async function main() {
@@ -249,6 +335,7 @@ async function main() {
   }
   let client = null;
   let countsBefore = null;
+  let countsAfter = null;
   let migration = { ok: false, log: urlProblem ?? 'not attempted' };
   let tables = { expected: 0, present: 0, missing: [] };
   if (url !== null) {
@@ -256,6 +343,8 @@ async function main() {
     migration = await migrate(scoped, 'coach-prisma-migrate');
     try {
       client = prismaClient(scoped);
+      activeClient = client;
+      activeSchema = schemaFor(run);
       tables = await analyticsTableReport(client, schemaFor(run));
       countsBefore = await businessCounts(client, schemaFor(run));
     } catch (error) {
@@ -286,14 +375,83 @@ async function main() {
   const ledger = simulatorDigest(ledgerBefore === null && pilotRan ? join(outDir, 'pilot-fixture') : process.env.COACH_SIMULATOR_LEDGER);
 
   // -- the domain pass ---------------------------------------------------------------------
-  const host = await runHost(options.sections, calibration, requestPath);
+  // The host runs the pure scenarios only: `persisted` is executed in this process, against
+  // the migrated schema, and its measured checks are merged back by id afterwards.
+  const hostSections = options.sections.filter((id) => id !== PERSISTED_SECTION);
+  const host = await runHost(hostSections, calibration, requestPath);
   sections.push(...host.sections);
+
+  // -- the persisted pass, on the schema this run migrated --------------------------------
+  const persisted = { requested: options.sections.includes(PERSISTED_SECTION), ran: false, error: null };
+  let persistedResult = { sections: [], countsAfterFixtures: null, countsAfterAnalytics: null };
+  if (persisted.requested) {
+    if (client === null || url === null) {
+      persisted.error =
+        urlProblem ?? 'no loopback database was configured, so the persisted section did not run';
+    } else {
+      try {
+        persistedResult = await runPersistedSections({
+          client,
+          url,
+          schema: schemaFor(run),
+          sections: options.sections,
+          outDir,
+          clock: { now: () => new Date().toISOString() },
+        });
+        const [reviewSections, coverageSection, shadowSection, retentionSection] = await Promise.all([
+          runPersistedReviews({ databaseUrl: url, outDir: join(outDir, 'review'), run }),
+          runCoverageCohort({ url, run }),
+          runPersistedShadow({ url, outDir, run }),
+          runPersistedShadow({ url, outDir: join(outDir, 'retention'), run, mode: 'retention' }),
+        ]);
+        persistedResult.sections.push(...reviewSections, coverageSection, shadowSection, retentionSection);
+        persisted.ran = true;
+      } catch (error) {
+        // The section turns its own errors into checks; this is the last resort, so a failure
+        // in the harness itself is still a reported check rather than a crash.
+        persisted.error = error instanceof Error ? error.message : String(error);
+      }
+    }
+  }
+  if (!persisted.ran && persisted.requested) {
+    persistedResult = { sections: [pendingPersistedSection(persisted.error)], countsAfterFixtures: null, countsAfterAnalytics: null };
+  }
+
+  // Measured checks replace the pending check with the same id wherever it was declared, and
+  // any pending requirement they do not measure stays pending.
+  if (persisted.ran) {
+    const measured = persistedResult.sections.flatMap((entry) => entry.checks);
+    const byId = new Map(measured.map((row) => [row.id, row.status]));
+    const group = (id, detail, ids) => check(id, ids.map(() => 'pass'),
+      ids.map((foreignId) => byId.get(foreignId) ?? 'unexecuted'), detail, ids);
+    const clockGroup = (kind, size) =>
+      Array.from({ length: size }, (_value, index) => `coach.${kind}.persisted-clock.${index + 1}`);
+    persistedResult.sections.push(section('persisted-entry-points', 'Measured entry-point requirements', [
+      group('coach.review.service-rules', 'Nest and PostgreSQL enforce exact coaching review authorization, generations, races and idempotency.', [
+        'coach.reviews.self-review', 'coach.reviews.stale-revision', 'coach.reviews.stale-evidence',
+        'coach.reviews.racing-decisions', 'coach.reviews.replay-receipt', 'coach.reviews.same-key-different-content',
+      ]),
+      group('coach.scope.partial-source', 'Built Nest and Remix withhold the missing denominator and protect the two inaccessible sources.', [
+        'coach.topics.unindexed-hides-ranking', 'coach.topics.reconciled', 'coach.scope.reader-counts',
+        'coach.scope.overview-no-forbidden', 'coach.scope.forbidden-case-detail', 'coach.scope.proposal-shell',
+        'coach.scope.loader', 'coach.scope.rendered', 'coach.scope.provisional-ungranted',
+      ]),
+      group('coach.shadow.worker-entry-point', 'The persisted claimant checks historical authority and outstanding delivery proof across all case runs, publishes one unit and retracts it at intake.',
+        clockGroup('shadow', 24)),
+      group('coach.retention.sweep', 'Independent rolling proof and audit clocks, deletion, stale publication and fresh scan preserve the removal of evidence.',
+        [...clockGroup('retention', 15), 'coach.retention.persisted-deletion']),
+    ]));
+  }
+  const calculated = mergeMeasuredChecks(sections, persistedResult.sections);
+  sections.push(...calculated);
+
+  const executed = new Set([...host.sections.map((entry) => entry.id), ...(persisted.ran ? [PERSISTED_SECTION] : [])]);
   sections[0].checks.push(
     check(
       'coach.run.sections',
       { allRequestedExecuted: true, requested: options.sections },
       {
-        allRequestedExecuted: options.sections.every((id) => host.sections.some((entry) => entry.id === id)),
+        allRequestedExecuted: options.sections.every((id) => executed.has(id)),
         requested: options.sections,
       },
       'Every section this run was asked for produced a result, so a partial run names exactly what it covered.',
@@ -304,16 +462,36 @@ async function main() {
   // -- after the pass ----------------------------------------------------------------------
   const ledgerAfter = ledger === null ? null : simulatorDigest(ledger.file);
   if (client !== null && countsBefore !== null) {
-    const countsAfter = await businessCounts(client, schemaFor(run));
+    // The final reading is taken after every analytics pass, so the comparison around the
+    // analytics-only stage is a real observation rather than the earlier reading echoed back.
+    countsAfter = await businessCounts(client, schemaFor(run));
     sections.push(
-      await databaseSection({ url, urlProblem, run, countsBefore, countsAfter, tables, migration }),
+      await databaseSection({
+        url,
+        urlProblem,
+        run,
+        countsBefore,
+        countsFixtures: persistedResult.countsAfterFixtures,
+        countsAfter,
+        tables,
+        migration,
+        persisted,
+      }),
     );
-    if (process.env.COACH_DROP_SCHEMA === '1') {
-      await client.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaFor(run)}" CASCADE`);
-    }
-    await client.$disconnect();
   } else {
-    sections.push(await databaseSection({ url, urlProblem, run, countsBefore: null, countsAfter: null, tables, migration }));
+    sections.push(
+      await databaseSection({
+        url,
+        urlProblem,
+        run,
+        countsBefore: null,
+        countsFixtures: null,
+        countsAfter: null,
+        tables,
+        migration,
+        persisted,
+      }),
+    );
   }
   sections.push(simulatorSection({ before: ledger, after: ledgerAfter, provided: ledger !== null, pilotRan }));
 
@@ -353,10 +531,13 @@ async function main() {
   }
 
   process.exitCode = exitCode(sections);
+  await releaseDatabase();
 }
 
 main().catch(async (error) => {
+  // A crash in the runner itself is reported as one, and the report files it managed to write
+  // stay as they are: nothing is deleted because a later step failed.
   console.error(`coach rehearsal failed: ${error instanceof Error ? error.message : String(error)}`);
-  await stop(null);
+  await releaseDatabase();
   process.exitCode = 1;
 });

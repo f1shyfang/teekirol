@@ -20,7 +20,16 @@ export const AI_DIR = join(ROOT, 'apps/ai-service');
 export const TSX_LOADER = join(API_DIR, 'node_modules/tsx/dist/loader.mjs');
 export const HOST_ENTRY = join(COACH_DIR, 'lib/host.mts');
 
-export const ALL_SECTIONS = ['calibration', 'qa', 'trends', 'reviews', 'shadow', 'scope'];
+/**
+ * The section that drives the persisted store.
+ *
+ * It is selected like any other section, but it is not a pure scenario: the runner executes
+ * it in this process against the migrated loopback schema, so the domain host never hears
+ * about it and `run-coach.mjs` merges its measured checks back by id.
+ */
+export const PERSISTED_SECTION = 'persisted';
+
+export const ALL_SECTIONS = ['calibration', 'qa', 'trends', 'reviews', 'shadow', 'scope', PERSISTED_SECTION];
 
 /**
  * The read-only frozen corpus, outside the working tree.

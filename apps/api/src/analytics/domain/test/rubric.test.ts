@@ -619,3 +619,25 @@ test('a truthful pending update with a partial step still scores 83.3', () => {
     [],
   );
 });
+
+
+test('confirmed issuer evidence supports partial credit only with a proven visible omission', () => {
+  const partial = evaluate([turn({
+    claim: { claimKind: 'action_confirmed', basis: basis(), detailOmitted: true },
+  })]);
+  const unknown = evaluate([turn({
+    claim: { claimKind: 'action_confirmed', basis: basis() },
+  })]);
+  const contradictory = evaluate([turn({
+    claim: { claimKind: 'action_confirmed', basis: basis(), detailOmitted: true, issuanceContradiction: true },
+  })]);
+  const wrongReply = evaluate([turn({
+    claim: { claimKind: 'action_confirmed', basis: basis({ replyMessageId: '00000000-0000-4000-8000-000000000099' }), detailOmitted: true },
+  })]);
+  assert.equal(partial.criteria[0]?.minimum, 1);
+  assert.equal(partial.criteria[0]?.finding.reason, 'detail_omitted');
+  assert.equal(unknown.criteria[0]?.finding.state, 'unknown');
+  assert.equal(contradictory.criteria[0]?.minimum, 0);
+  assert.equal(wrongReply.criteria[0]?.finding.state, 'unknown');
+  assert.notEqual(partial.inputDigest, unknown.inputDigest);
+});

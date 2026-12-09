@@ -382,6 +382,7 @@ export function replyChronologySection(): Section {
     outcomeReasons: ['claim_matches_observed_reference', 'claim_reference_mismatch', 'premature_success', 'insufficient_source_evidence'],
     clarityReasons: ['next_step_complete', 'next_step_partial', 'next_step_missing', 'next_step_not_required', 'insufficient_source_evidence'],
   });
+  const tenantBBasis = { ...prematureBasis, companyId: COMPANY_B };
   const tenantB = evaluateRubric(
     rubricInput({
       companyId: COMPANY_B,
@@ -398,11 +399,11 @@ export function replyChronologySection(): Section {
         rubricTurn(
           turn(prematureReply, 2, '2026-03-02T09:02:00Z', 'automation', `Done - booking ${REFERENCE} is moved to Friday 14:00.`),
           'outbound',
-          { claim: { claimKind: 'action_confirmed', assertedReference: REFERENCE, basis: prematureBasis } },
+          { claim: { claimKind: 'action_confirmed', assertedReference: REFERENCE, basis: tenantBBasis } },
           {
             reply: messagePointer(prematureCase, prematureReply, 'premature success'),
             operation: operationPointer(prematureCase, prematureOp, { operationKey: OP_KEY, attemptNumber: 1 }),
-            basis: basisPointer(prematureCase, prematureReply, prematureBasis),
+            basis: basisPointer(prematureCase, prematureReply, tenantBBasis),
           },
         ),
       ],

@@ -75,7 +75,7 @@ export interface WindowView {
   readonly unknown: number;
   readonly ambiguous: number;
   readonly insufficient: number;
-  readonly denominator: number;
+  readonly denominator: number | null;
   readonly empty: boolean;
   readonly ready: boolean;
   readonly blocking: readonly string[];
@@ -230,6 +230,7 @@ export interface SubjectView {
     readonly revision: number;
     readonly state: TopicState;
     readonly primaryTopicId?: string;
+    readonly secondaryTopicIds?: readonly string[];
     readonly unknownReason?: string;
     readonly taxonomy: { readonly id: string; readonly version: string };
     readonly candidates: readonly {

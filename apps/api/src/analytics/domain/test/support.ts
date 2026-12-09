@@ -86,6 +86,7 @@ export function rubric(overrides: Partial<RubricVersion> = {}): RubricVersion {
       weight: 2,
       reasonCodes: [
         'claim_matches_observed_reference',
+        'detail_omitted',
         'claim_reference_mismatch',
         'premature_success',
         'pending_update_grounded',

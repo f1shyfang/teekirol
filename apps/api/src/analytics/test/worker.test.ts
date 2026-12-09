@@ -106,7 +106,7 @@ function outboundTurn(overrides: Partial<WorkerTurn> = {}): WorkerTurn {
     text: 'The booking is moved to 20 January at 10:00. We will email the confirmation today.',
     contentComplete: true,
     provenance: null,
-    replyBasis: basis(),
+    replyBasis: basis({ replyMessageId: REPLY }),
     ...overrides,
   };
 }
@@ -541,7 +541,7 @@ test('a tenant with no retention schedule publishes nothing and retries', async 
   });
   const result = await worker.runPass('qa');
 
-  assert.equal(result.outcome, 'unscored');
+  assert.equal(result.outcome, 'retrying');
   assert.equal(scenario.published.assessment.length, 0);
   assert.equal(scenario.published.settled[0]?.reason, 'retention_unscheduled');
 });

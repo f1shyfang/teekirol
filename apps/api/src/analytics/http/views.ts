@@ -214,7 +214,7 @@ export interface WindowView {
   readonly unknown: number;
   readonly ambiguous: number;
   readonly insufficient: number;
-  readonly denominator: number;
+  readonly denominator: number | null;
   readonly empty: boolean;
   readonly ready: boolean;
   readonly blocking: readonly string[];
@@ -237,7 +237,7 @@ function toWindowView(
     unknown: summary.unknown,
     ambiguous: summary.ambiguous,
     insufficient: summary.insufficient,
-    denominator: summary.denominator,
+    denominator: readiness.ready ? summary.denominator : null,
     empty: summary.empty,
     ready: readiness.ready,
     blocking: [...readiness.blocking],
@@ -567,6 +567,7 @@ export interface AssignmentView {
   readonly revision: number;
   readonly state: TopicAssignmentState;
   readonly primaryTopicId?: string;
+  readonly secondaryTopicIds?: readonly string[];
   readonly unknownReason?: string;
   readonly taxonomy: { readonly id: string; readonly version: string };
   readonly candidates: readonly {
@@ -714,6 +715,7 @@ export function toSubjectView(viewer: AnalyticsViewer, record: SubjectAnalyticsR
         ? null
         : {
             assignmentId: record.assignment.assignmentId,
+            secondaryTopicIds: record.assignment.secondaryTopicIds ?? [],
             revision: record.assignment.revision,
             state: record.assignment.state,
             ...(record.assignment.primaryTopicId === undefined
@@ -836,7 +838,9 @@ export interface ProposalView {
 export function toProposalView(viewer: AnalyticsViewer, record: ProposalRecord): ProposalView {
   const supportingCaseIds = readableCaseIds(viewer, record.revision.supportingCases);
   const withheldSupportingCases = record.revision.supportingCases.length - supportingCaseIds.length;
-  const readable = withheldSupportingCases === 0 && supportingCaseIds.length > 0;
+  const readable = withheldSupportingCases === 0 && supportingCaseIds.length > 0 &&
+    record.revision.evidence.length > 0 &&
+    record.revision.evidence.every((pointer) => pointer.sourceVersion !== 'restricted');
   const canReview = hasAnalyticsCapability(viewer.capabilities, 'coaching_review');
 
   return {
@@ -875,6 +879,7 @@ export function toProposalView(viewer: AnalyticsViewer, record: ProposalRecord):
       readable &&
       record.proposal.state !== 'accepted' &&
       record.proposal.state !== 'rejected' &&
+      record.proposal.state !== 'superseded' &&
       record.proposal.revision === record.revision.revision,
     versions: record.versions.map(toVersionView),
   };

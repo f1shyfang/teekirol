@@ -34,6 +34,7 @@
  * no dependency that could: no connector, no transport, no approval or billing client.
  */
 import { timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
 
 import {
   PrismaClient,
@@ -58,6 +59,7 @@ import {
 import type { ConciergeConfig } from '../concierge/config.js';
 import type { OperatorAuthenticator } from '../handoffs/domain/ports.js';
 import { merchantEffectBlocker } from '../coordination/service.js';
+import { bookingProofExpectationSchema, readBookingProof } from './booking-proof.js';
 import { createFeeProofFixtureReader } from './fee-proof-fixture.js';
 import type { AnalyticsFixtureGrantMap } from './http/capabilities.js';
 import type { AnalyticsOperatorPort } from './http/ports.js';
@@ -80,7 +82,7 @@ import {
  * publication with an owner, a reason and reviewers. Keeping the identifiers here, in one
  * place, is what lets the seed be idempotent and the report name what it published.
  */
-export const FIXTURE_RUBRIC = { rubricId: 'booking_quality', version: '1.0.0' } as const;
+export const FIXTURE_RUBRIC = { rubricId: 'booking_quality', version: '1.1.0' } as const;
 export const FIXTURE_TAXONOMY = { taxonomyId: 'support_topics', version: '1.0.0' } as const;
 export const FIXTURE_AGREEMENT = {
   agreementId: 'booking_change_entitlement',
@@ -148,6 +150,7 @@ function fixtureRubric(companyId: string, ownerActorId: string, at: string): Rub
         },
         reasonCodes: [
           'claim_matches_observed_reference',
+          'detail_omitted',
           'claim_reference_mismatch',
           'premature_success',
           'pending_update_grounded',
@@ -301,6 +304,7 @@ export interface AnalyticsTickSummary {
   readonly passes: readonly AnalyticsPassResult[];
   readonly leases: { readonly retrying: number; readonly exhausted: number };
   readonly deadlines: { readonly requeued: number };
+  readonly retention: { readonly expired: number; readonly retracted: number; readonly snapshots: number; readonly auditExpired: number };
   readonly backfill: BackfillSummary | null;
   readonly counts: InventoryCounts | null;
   readonly errors: readonly string[];
@@ -405,11 +409,53 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
     log: (line) => log(`analytics fee proof: ${line}`),
   });
 
+  const fixtureLedger = options.ledger;
   const port = createPgAnalyticsOperatorPort({
     store,
     grants,
     enabled: analytics.enabled,
     feeProof,
+    ...(options.ledger === null ? {} : {
+      effectProof: {
+        async read({ tx, companyId, caseId, operationId, operationKey, parametersDigest, reference }) {
+          const [retained] = await tx.$queryRaw<{
+            parameters: unknown;
+            resolvedAt: Date;
+          }[]>`
+            SELECT p."parameters", e."effectiveAt" AS "resolvedAt"
+            FROM "Operation" o
+            JOIN "ActionProposalRecord" p ON p."companyId" = o."companyId" AND p."caseId" = o."caseId"
+              AND p."proposalId" = o."proposalId" AND p."parametersDigest" = o."parametersDigest"
+            JOIN "AnalyticsLifecycleEvent" e ON e."companyId" = o."companyId" AND e."caseId" = o."caseId"
+            WHERE o."companyId" = ${companyId}::uuid AND o."caseId" = ${caseId}::uuid
+              AND o."operationId" = ${operationId}::uuid AND o."operationKey" = ${operationKey}
+              AND o."parametersDigest" = ${parametersDigest} AND o."externalReference" = ${reference}
+              AND o."status" = 'confirmed' AND o."requiresReconciliation" = false
+              AND e."kind" IN ('case_resolved', 'case_re_resolved')
+              AND e."recordedAt" <= ${at()}::timestamptz
+              AND e."effectiveAt" <= ${at()}::timestamptz
+              AND e."evidence" @> jsonb_build_array(jsonb_build_object(
+                'source', 'operation', 'sourceId', ${operationId}::text, 'sourceVersion', ${parametersDigest}::text
+              ))
+            ORDER BY e."effectiveAt" DESC, e."eventId"
+            LIMIT 1
+          `;
+          const parameters = retained?.parameters;
+          if (parameters === null || typeof parameters !== 'object') return 'unavailable';
+          const terms = parameters as Record<string, unknown>;
+          const expectation = bookingProofExpectationSchema.safeParse({
+            companyId, operationKey, parametersDigest, reference,
+            bookingId: terms.bookingId, targetSlot: terms.toSlot,
+            fee: { amountMinor: terms.feeMinor, currency: terms.currency },
+            resolvedTransitionAt: retained.resolvedAt.toISOString(),
+          });
+          if (!expectation.success || fixtureLedger === null) return 'unavailable';
+          const evidence = readBookingProof({ store: fixtureLedger, expectation: expectation.data, clock: at });
+          return evidence.kind === 'verified' ? 'verified'
+            : evidence.kind === 'excluded' ? 'mismatched' : 'unavailable';
+        },
+      },
+    }),
     clock: at,
   });
 
@@ -473,8 +519,7 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
       if (
         !rubrics.some(
           (summary) =>
-            summary.rubricId === FIXTURE_RUBRIC.rubricId &&
-            summary.version === FIXTURE_RUBRIC.version,
+            summary.rubricId === FIXTURE_RUBRIC.rubricId && summary.status === 'published',
         )
       ) {
         await definitions.publishRubric(fixtureRubric(companyId, config.operator.actorId, now));
@@ -542,6 +587,28 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
       errors.push(`inventory: ${describe(error)}`);
     }
 
+    const retentionAt = clock.now();
+    let retention = { expired: 0, retracted: 0, snapshots: 0, auditExpired: 0 };
+    try {
+      retention = {
+        ...retention,
+        ...await store.transaction(companyId, (scope) => scope.analytics.retention.sweepExpiredEvidence({ at: retentionAt, limit: 100 })),
+      };
+    } catch (error) {
+      errors.push(`source retention: ${describe(error)}`);
+    }
+    try {
+      await store.transaction(companyId, (scope) => scope.analytics.retention.scrubLostProjections({ at: retentionAt, limit: 50 }));
+    } catch (error) {
+      errors.push(`derived retention: ${describe(error)}`);
+    }
+    try {
+      const auditExpired = await store.transaction(companyId, (scope) => scope.analytics.retention.sweepExpiredAudit({ at: retentionAt, limit: 100 }));
+      retention = { ...retention, auditExpired };
+    } catch (error) {
+      errors.push(`audit retention: ${describe(error)}`);
+    }
+
     // The worker's own tick: restart dead leases, wake due deadlines, then one bounded pass
     // per component. A publication that loses its lease is not a failure; the winner's
     // result stands.
@@ -557,7 +624,18 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
       errors.push(`worker: ${describe(error)}`);
     }
 
-    return { state: 'ran', definitions, passes, leases, deadlines, backfill, counts, errors };
+    if (existsSync(config.files.feeProofFixture)) {
+      try {
+        const drafts = await port.coachingDrafts(companyId);
+        for (const draft of drafts) {
+          await worker.recordPatternEvidence({ draft, agreement: null, submitterActorId: config.operator.actorId });
+        }
+      } catch (error) {
+        errors.push(`coaching drafts: ${describe(error)}`);
+      }
+    }
+
+    return { state: 'ran', definitions, passes, leases, deadlines, retention, backfill, counts, errors };
   }
 
   return {
@@ -577,6 +655,7 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
           passes: [],
           leases: { retrying: 0, exhausted: 0 },
           deadlines: { requeued: 0 },
+          retention: { expired: 0, retracted: 0, snapshots: 0, auditExpired: 0 },
           backfill: null,
           counts: null,
           errors: [],

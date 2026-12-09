@@ -130,6 +130,12 @@ export function createPgSubjectReaders(
           tombstone === null
             ? await context.retainerFor(tx, companyId, subjectRow, asOf)
             : denyEverything,
+        // The phrase and span a topic assignment copied out of a message are only shown while that
+        // message is still held, so an expired citation drops the detail and keeps the topic ids.
+        retainsDetail:
+          tombstone === null
+            ? await context.detailRetained(tx, companyId, subjectRow, asOf)
+            : false,
       };
 
       const assessments = await tx.$queryRaw<AssessmentRow[]>`
@@ -168,7 +174,7 @@ export function createPgSubjectReaders(
         SELECT "assignmentId", "companyId", "subjectId", "generation", "revision",
                "supersedesAssignmentId", "definitions", "taxonomyId", "taxonomyVersion",
                "rulesVersion", "inputDigest", "state"::text AS "state", "primaryTopicId",
-               "unknownReason"::text AS "unknownReason", "candidates", "assignedAt", "createdAt"
+               "unknownReason"::text AS "unknownReason", "candidates", "secondaryTopicIds", "assignedAt", "createdAt"
         FROM "AnalyticsTopicAssignment"
         WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${subjectRow.subjectId}::uuid
         ORDER BY "revision" DESC
@@ -530,8 +536,8 @@ export function createPgSubjectReaders(
     subjectRow: SubjectRow,
   ): Promise<{ readonly epoch: number; readonly reason: string } | null> {
     const rows = await tx.$queryRaw<{ epoch: number; reason: string }[]>`
-      SELECT "epoch", "reason"
-      FROM "AnalyticsDeletionEpoch"
+      SELECT "epoch", 'source_deleted'::text AS "reason"
+      FROM "AnalyticsDeletionFence"
       WHERE "companyId" = ${companyId}::uuid
         AND "scope" <> 'expired_sources'
         AND (
@@ -558,7 +564,7 @@ export function createPgSubjectReaders(
       WHERE s."companyId" = ${companyId}::uuid
         AND s."caseId" = ANY(${[...caseIds]}::uuid[])
         AND EXISTS (
-          SELECT 1 FROM "AnalyticsDeletionEpoch" t
+          SELECT 1 FROM "AnalyticsDeletionFence" t
           WHERE t."companyId" = s."companyId"
             AND t."scope" <> 'expired_sources'
             AND (

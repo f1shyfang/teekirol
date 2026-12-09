@@ -155,6 +155,7 @@ export type AnalyticsReasonCode = z.infer<typeof analyticsReasonCodeSchema>;
 /** Why a QA criterion could not be scored, independent of its rubric definition. */
 export const qaCriterionReasonSchema = z.enum([
   'claim_matches_observed_reference',
+  'detail_omitted',
   'claim_reference_mismatch',
   'claim_operation_unresolved',
   'premature_success',
@@ -584,7 +585,9 @@ export const replyBasisSchema = z
         message: 'a claim about the operation cites the operation revision it observed',
       });
     }
-    if (value.claimKind === 'action_confirmed' && value.observedReference === undefined) {
+    // Historical evidence may show that the producer had not confirmed the operation.
+    // The recorded observation must survive so QA can distinguish a premature claim.
+    if (value.claimKind === 'action_confirmed' && value.observedStatus === 'confirmed' && value.observedReference === undefined) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'a success claim cites the reference the producer observed',

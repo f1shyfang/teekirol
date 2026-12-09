@@ -191,14 +191,15 @@ export class AnalyticsOperatorService {
       return unavailable();
     }
     if (record === null) return notFound('Proposal not found.');
-    if (record.revision.revision !== command.revision) {
+    const replay = record.history.some((review) => review.requestKey === command.requestKey);
+    if (!replay && record.revision.revision !== command.revision) {
       return fail({
         code: 'stale_claim',
         message: 'That proposal revision has changed.',
         detail: `The current revision is ${record.revision.revision}.`,
       });
     }
-    if (record.proposal.state === 'accepted' || record.proposal.state === 'rejected') {
+    if (!replay && (record.proposal.state === 'accepted' || record.proposal.state === 'rejected' || record.proposal.state === 'superseded')) {
       return conflict('That proposal already has a decision.', `It is ${record.proposal.state}.`);
     }
     const readable = readableCaseIds(analyticsViewer(principal, scope.value), record.revision.supportingCases);
@@ -210,6 +211,10 @@ export class AnalyticsOperatorService {
     }
     if (record.proposal.submitterActorId === principal.actor.actorId) {
       return forbidden('You cannot review your own proposal.', 'A different reviewer has to decide it.');
+    }
+
+    if (!replay && record.revision.evidence.some((entry) => entry.sourceVersion === 'restricted')) {
+      return conflict('That proposal has lost supporting evidence.');
     }
 
     return this.commit(() =>

@@ -36,6 +36,15 @@ export function readRevision(body: Readonly<Record<string, unknown>>): number {
   return readPositiveInteger(body, 'revision', 'Send the revision you reviewed so a stale decision is refused.');
 }
 
+/** A newly opened hold has revision zero until its first disposition. */
+export function readHoldRevision(body: Readonly<Record<string, unknown>>): number {
+  const revision = body['revision'];
+  if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 0) {
+    badRequest('The revision field is not valid.', 'Send the hold revision you reviewed.');
+  }
+  return revision;
+}
+
 /** The evidence generation the reviewer read; a moved generation means a different decision. */
 export function readEvidenceGeneration(body: Readonly<Record<string, unknown>>): number {
   return readPositiveInteger(

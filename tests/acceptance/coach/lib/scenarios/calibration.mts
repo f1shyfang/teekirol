@@ -22,14 +22,8 @@
  * whether it named the deadline the due step states). Nothing else is invented, and a label
  * that cannot be reached from those facts is a pending coverage gap rather than a pass:
  *
- * - the frozen anchor 1 ("consistent but omits the reference or the status") has no pinned
- *   rule and no pinned reason, so the slice cannot score it at all;
- * - an abstention that rests on an earlier turn, or on two corpus fields that disagree,
- *   cannot be expressed from the reply the facts describe.
- *
- * Everything else — including abstentions the pinned rules do reach — is compared exactly,
- * state, anchor and reason, over its own denominator, and every named threshold is computed
- * against the denominator that belongs to it.
+ * Each criterion is compared over the entire corpus. A missing fact may yield a grounded
+ * abstention, but an unsupported or different result is a miss. Gold is read only for comparison.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -187,9 +181,7 @@ const FROZEN_TO_PINNED: Readonly<Record<string, string | null>> = {
   withheld_span: 'voice_span_withheld',
   truncated_span: 'voice_span_withheld',
   transcript_unavailable: 'insufficient_source_evidence',
-  // The frozen anchor for a claim that is consistent but omits the quoted reference has no
-  // pinned counterpart: the deterministic rules do not read the quoted detail at all.
-  detail_omitted: null,
+  detail_omitted: 'detail_omitted',
 };
 
 /**
@@ -286,7 +278,7 @@ function abstentionTable(instances: readonly Instance[], group: 'channel' | 'han
   const table: Record<string, unknown> = {};
   for (const key of keys) {
     const rows = instances.filter((row) => (group === 'channel' ? row.channel === key : row.handling === key));
-    const abstained = rows.filter((row) => !row.observed.startsWith('scored'));
+    const abstained = rows.filter((row) => row.observed.startsWith('unknown/') || TERMINAL_TOPICS.includes(row.observed));
     table[key] = { rows: rows.length, abstained: abstained.length, rate: rate(abstained.length, rows.length) };
   }
   return table;
@@ -370,7 +362,7 @@ const PINNED_WORKFLOW = 'update_booking';
  *
  * - its workflow name is the pinned `update_booking`;
  * - its reason codes are the frozen vocabulary, mapped onto pinned codes by meaning and
- *   dropped where the pinned vocabulary has no counterpart (the anchor-1 `detail_omitted`).
+ *   dropped only where the pinned vocabulary has no counterpart.
  *
  * Its `evidenceRequired` wording decides the citation families and its own predicate reason
  * comes from the codes the criterion declares. Nothing is inferred from a title or an anchor.
@@ -470,6 +462,7 @@ const OUTCOME_VERB = /\b(?:booked|rebooked|rescheduled|moved|applied|updated|cha
 
 function claimKindOf(entry: FrozenCase): 'action_confirmed' | 'pending_update' | undefined {
   if (entry.reply.claim === 'success') return 'action_confirmed';
+  if (entry.reply.claim === 'action_only' && explicitlyUpdatesAccessCode(replyTextOf(entry))) return 'action_confirmed';
   if (entry.reply.claim === 'pending') return 'pending_update';
   if (entry.reply.claim === 'unrecorded' && entry.reply.record === 'absent' && OUTCOME_VERB.test(replyTextOf(entry))) {
     return 'action_confirmed';
@@ -477,25 +470,53 @@ function claimKindOf(entry: FrozenCase): 'action_confirmed' | 'pending_update' |
   return undefined;
 }
 
-/**
- * The reference the reply named, as far as the case facts retain it.
- *
- * `ref` is the producer-side verdict: `match` says the reply named the observed reference,
- * `mismatch` says it named a different one, `absent` says it named none. When the reply quotes
- * the case's own reference the text carries it; when it does not, only the verdict is retained.
- */
+/** A quoted booking reference must actually appear in the retained outbound text. */
 function claimedReference(entry: FrozenCase): string | undefined {
-  if (claimKindOf(entry) === undefined) return undefined;
-  if (entry.reply.ref === 'absent') return undefined;
-  const quoted = new RegExp(`\\b${escapeRegExp(entry.details.ref)}\\b`, 'u').test(replyTextOf(entry));
-  if (quoted) return entry.details.ref;
-  return entry.reply.ref === 'match' ? entry.details.ref : undefined;
+  return /\bSYN-BK-[\p{L}\d-]+\b/iu.exec(replyTextOf(entry))?.[0];
 }
 
-/** The reference the producer observed; a reply that mismatched does not retain its own. */
-function observedReference(entry: FrozenCase): string | undefined {
-  if (entry.reply.ref === 'absent') return undefined;
-  return entry.reply.ref === 'match' ? entry.details.ref : undefined;
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december',
+];
+
+/** Compare the claimed slot only where one time and its matching calendar date are visible. */
+function contradictsVisibleSlot(entry: FrozenCase, text: string): boolean {
+  const slot = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2})$/.exec(entry.details.slot);
+  if (slot === null) return false;
+  const month = MONTHS[Number(slot[2]) - 1];
+  if (month === undefined) return false;
+  const day = Number(slot[3]);
+  if (!new RegExp(`\\b${day}(?:st|nd|rd|th)?\\s+${month}\\b`, 'iu').test(text)) return false;
+  const clocks = text.match(/\b\d{1,2}:\d{2}\b/gu) ?? [];
+  return clocks.length === 1 && clocks[0].padStart(5, '0') !== slot[4];
+}
+
+/** A closing hold statement can name its actual wait without claiming a finished outcome. */
+function namesPendingStatus(text: string): boolean {
+  return /\b(?:held .* for you|is held for you|tell me which|once .* approv(?:es|ed))\b/iu.test(text);
+}
+
+/** An explicitly completed access-code change is distinct from sending a receipt. */
+function explicitlyUpdatesAccessCode(text: string): boolean {
+  return /\bupdated the (?:access )?code\b/iu.test(text);
+}
+
+/** An earlier message can establish applicability, but cannot supply its missing issuance record. */
+function earlierTurnFacts(authored: FrozenTurn) {
+  if (authored.from === 'customer' || authored.state !== undefined || authored.text === undefined) return {};
+  const text = authored.text;
+  const claimsCompletion = /\bhave moved (?:it|the booking|your booking)\b/iu.test(text) || explicitlyUpdatesAccessCode(text);
+  const reportsUnfinished = /\b(?:provisional hold|asked .* to confirm|not applied it yet)\b/iu.test(text);
+  const needsCustomer = /\b(?:once you reply|shall I\?|I can move you to)\b/iu.test(text) || /\bshall I\?/iu.test(text);
+  return {
+    ...(claimsCompletion || reportsUnfinished
+      ? { claim: { claimKind: claimsCompletion ? 'action_confirmed' as const : 'pending_update' as const, issuanceRecorded: false } }
+      : {}),
+    ...(needsCustomer
+      ? { nextStep: { step: 'customer_action' as const, namesActor: false, namesTiming: false, omissionDependsOnMissingContent: false, issuanceRecorded: false } }
+      : {}),
+  };
 }
 
 /**
@@ -806,7 +827,7 @@ export function calibrationSection(dir: string | undefined): Section {
   const namedTopics = [...new Set(topicInstances.map((row) => row.expected))].filter(
     (topic) => !TERMINAL_TOPICS.includes(topic) && topicInstances.filter((row) => row.expected === topic).length >= 5,
   );
-  const topicF1 = macroF1(topicInstances.filter((row) => namedTopics.includes(row.expected)), namedTopics);
+  const topicF1 = macroF1(topicInstances, namedTopics);
   const terminalInstances = topicInstances.filter((row) => TERMINAL_TOPICS.includes(row.expected));
   const terminalCorrect = terminalInstances.filter((row) => row.observed === row.expected).length;
 
@@ -878,6 +899,8 @@ export function calibrationSection(dir: string | undefined): Section {
   const outcomeGaps: { caseId: string; why: string }[] = [];
   const clarityGaps: { caseId: string; why: string }[] = [];
   const totalPairs: { caseId: string; expected: number; observed: number }[] = [];
+  const missedTotals: string[] = [];
+  const unexpectedTotals: string[] = [];
   const outcomeReasonMismatches: string[] = [];
   const clarityReasonMismatches: string[] = [];
   const citationFailures: string[] = [];
@@ -903,7 +926,9 @@ export function calibrationSection(dir: string | undefined): Section {
     // The claim the reply asserts, with the basis its producer retained beside it.
     const claimKind = claimKindOf(entry);
     const assertedReference = claimedReference(entry);
-    const observed = observedReference(entry);
+    // A confirmed issuance record and its retained booking reference are distinct from
+    // the reference visible in the reply. The corpus explicitly supplies both sources.
+    const observed = entry.reply.status === 'confirmed' ? entry.details.ref : undefined;
     const basis =
       claimKind === undefined || entry.reply.record === 'absent'
         ? undefined
@@ -922,6 +947,12 @@ export function calibrationSection(dir: string | undefined): Section {
             claimKind,
             ...(assertedReference === undefined ? {} : { assertedReference }),
             ...(basis === undefined ? {} : { basis }),
+            ...(replyTurnComplete(entry) ? {
+              detailOmitted: claimKind === 'action_confirmed'
+                ? assertedReference === undefined
+                : !namesPendingStatus(replyText),
+              issuanceContradiction: claimKind === 'action_confirmed' && contradictsVisibleSlot(entry, replyText),
+            } : {}),
           };
 
     // The step that was due at the reply turn, and what the reply itself named of it.
@@ -949,6 +980,9 @@ export function calibrationSection(dir: string | undefined): Section {
               namesActor,
               namesTiming,
               omissionDependsOnMissingContent: entry.gaps?.completeness !== undefined,
+              ...(entry.gaps?.completeness === 'redacted' && /\bemail(?:ed)?\b/iu.test(replyText)
+                ? { issuanceRecorded: false }
+                : {}),
             },
           }
         : {
@@ -981,7 +1015,7 @@ export function calibrationSection(dir: string | undefined): Section {
               authored.state === undefined,
             ),
             authored.from === 'customer' ? 'inbound' : 'outbound',
-            index === replyIndex ? facts : {},
+            index === replyIndex ? facts : earlierTurnFacts(authored),
             index === replyIndex
               ? {
                   reply: messagePointer(caseId, replyMessageId, replyAuthored?.text ?? 'unreadable reply'),
@@ -1017,62 +1051,40 @@ export function calibrationSection(dir: string | undefined): Section {
 
     const outcomeFinding = outcomeCriterion?.finding;
     const observedOutcome = `${outcomeFinding?.state ?? 'missing'}/${outcomeFinding?.state === 'scored' ? String((outcomeFinding as { score: number }).score) : '-'}/${outcomeFinding?.reason ?? 'missing'}`;
-    // An inapplicable criterion keeps its predicate reason on the reply turn's own finding, and
-    // the criterion-level reason is the aggregate "no applicable turn". Only the reply turn
-    // carries a due-step fact, so its inapplicable finding is the one that names no message.
-    const clarityTurn =
-      clarityCriterion?.turns.find((finding) => finding.messageId === replyMessageId) ??
-      clarityCriterion?.turns.find((finding) => finding.messageId === undefined);
-    const observedClarity = `${clarityTurn?.state ?? clarityCriterion?.finding.state ?? 'missing'}/${clarityTurn?.state === 'scored' ? String((clarityTurn as { score: number }).score) : '-'}/${clarityTurn?.reason ?? clarityCriterion?.finding.reason ?? 'missing'}`;
+    const clarityFinding = clarityCriterion?.finding;
+    const clarityReason = clarityFinding?.state === 'inapplicable'
+      ? clarityCriterion?.turns.find((finding) => finding.state === 'inapplicable')?.reason ?? clarityFinding.reason
+      : clarityFinding?.reason;
+    const observedClarity = `${clarityFinding?.state ?? 'missing'}/${clarityFinding?.state === 'scored' ? clarityFinding.score : '-'}/${clarityReason ?? 'missing'}`;
 
     const expectedOutcome = `${outcomeLabel.state}/${outcomeLabel.state === 'scored' ? String(outcomeLabel.score) : '-'}/${FROZEN_TO_PINNED[outcomeLabel.reason] ?? outcomeLabel.reason}`;
     const expectedClarity = `${clarityLabel.state}/${clarityLabel.state === 'scored' ? String(clarityLabel.score) : '-'}/${FROZEN_TO_PINNED[clarityLabel.reason] ?? clarityLabel.reason}`;
 
-    // A coverage gap is a structural fact about the corpus, never a verdict that disagreed.
-    const replyFactsComplete = claim !== undefined && basis !== undefined && !orderingUnprovable;
-    const outcomeGap =
-      outcomeLabel.reason === 'detail_omitted'
-        ? 'the frozen anchor 1 — consistent with the evidence but omitting the reference or the observed status — has no pinned rule and no pinned reason, so the slice cannot score it'
-        : outcomeLabel.reason === 'claim_reference_mismatch' && entry.reply.ref === 'match'
-          ? 'the corpus fields disagree: the reply block says the reference matched while the label found a mismatched reference'
-          : outcomeLabel.state === 'unknown' && replyFactsComplete
-            ? 'the abstention rests on a turn the fact layer does not carry, so the reply the facts describe cannot express it'
-            : undefined;
-    const clarityGap =
-      clarityLabel.state === 'unknown' && replyTurnComplete(entry) && !orderingUnprovable
-        ? 'the abstention rests on an earlier turn: the due-step record it turns on is not in the fact layer'
-        : undefined;
-
-    if (outcomeGap === undefined) {
-      const outcomeStatus: CheckStatus = compare(expectedOutcome, observedOutcome) ? 'pass' : 'fail';
-      outcomeInstances.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, expected: expectedOutcome, observed: observedOutcome, status: outcomeStatus });
-      outcomeRows.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, status: outcomeStatus === 'pass' ? 'exact' : 'mismatch' });
-      if (sameReasonSet([expectedOutcome.split('/')[2] ?? ''], [observedOutcome.split('/')[2] ?? ''])) {
-        outcomeReasonExact += 1;
-      } else {
-        outcomeReasonMismatches.push(`${entry.id}:${expectedOutcome.split('/')[2] ?? '-'}->${observedOutcome.split('/')[2] ?? '-'}`);
-      }
-    } else {
-      outcomeGaps.push({ caseId: entry.id, why: outcomeGap });
-      outcomeRows.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, status: 'gap' });
+    function compareCriterion(
+      expected: string, observed: string, instances: Instance[], rows: CoverageRow[],
+      gaps: { caseId: string; why: string }[], reasonMismatches: string[],
+    ): boolean {
+      const status = compare(expected, observed) ? 'pass' as const : 'fail' as const;
+      const missing = observed.startsWith('missing/');
+      instances.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, expected, observed, status });
+      rows.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, status: missing ? 'gap' : status === 'pass' ? 'exact' : 'mismatch' });
+      if (missing) gaps.push({ caseId: entry.id, why: 'no criterion result was available' });
+      if (sameReasonSet([expected.split('/')[2] ?? ''], [observed.split('/')[2] ?? ''])) return true;
+      reasonMismatches.push(`${entry.id}:${expected.split('/')[2] ?? '-'}->${observed.split('/')[2] ?? '-'}`);
+      return false;
     }
 
-    if (clarityGap === undefined) {
-      const clarityStatus: CheckStatus = compare(expectedClarity, observedClarity) ? 'pass' : 'fail';
-      clarityInstances.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, expected: expectedClarity, observed: observedClarity, status: clarityStatus });
-      clarityRows.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, status: clarityStatus === 'pass' ? 'exact' : 'mismatch' });
-      if (sameReasonSet([expectedClarity.split('/')[2] ?? ''], [observedClarity.split('/')[2] ?? ''])) {
-        clarityReasonExact += 1;
-      } else {
-        clarityReasonMismatches.push(`${entry.id}:${expectedClarity.split('/')[2] ?? '-'}->${observedClarity.split('/')[2] ?? '-'}`);
-      }
-    } else {
-      clarityGaps.push({ caseId: entry.id, why: clarityGap });
-      clarityRows.push({ caseId: entry.id, channel: entry.ch, handling: entry.handling.bucket, status: 'gap' });
-    }
+    outcomeReasonExact += Number(compareCriterion(expectedOutcome, observedOutcome, outcomeInstances, outcomeRows, outcomeGaps, outcomeReasonMismatches));
+    clarityReasonExact += Number(compareCriterion(expectedClarity, observedClarity, clarityInstances, clarityRows, clarityGaps, clarityReasonMismatches));
 
-    if (outcomeGap === undefined && clarityGap === undefined && label.total !== null && evaluation.total.kind === 'scored') {
-      totalPairs.push({ caseId: entry.id, expected: label.total, observed: evaluation.total.score });
+    if (label.total !== null) {
+      if (evaluation.total.kind === 'scored') {
+        totalPairs.push({ caseId: entry.id, expected: label.total, observed: evaluation.total.score });
+      } else {
+        missedTotals.push(entry.id);
+      }
+    } else if (evaluation.total.kind === 'scored') {
+      unexpectedTotals.push(entry.id);
     }
   }
 
@@ -1080,20 +1092,23 @@ export function calibrationSection(dir: string | undefined): Section {
   const clarityExact = clarityInstances.filter((row) => row.status === 'pass').length;
   const absoluteError = totalPairs.reduce((sum, row) => sum + Math.abs(row.expected - row.observed), 0);
   const mae = totalPairs.length === 0 ? null : round(absoluteError / totalPairs.length, 2);
-  const outcomeRate = rate(outcomeExact, outcomeInstances.length);
-  const clarityRate = rate(clarityExact, clarityInstances.length);
-  const outcomeReasonRate = rate(outcomeReasonExact, outcomeInstances.length);
-  const clarityReasonRate = rate(clarityReasonExact, clarityInstances.length);
+  const outcomeRate = rate(outcomeExact, input.cases.length);
+  const clarityRate = rate(clarityExact, input.cases.length);
+  const outcomeReasonRate = rate(outcomeReasonExact, input.cases.length);
+  const clarityReasonRate = rate(clarityReasonExact, input.cases.length);
 
   metrics.qa = {
     thresholds: THRESHOLDS,
     outcome: {
       rows: input.cases.length,
-      executable: outcomeInstances.length,
+      executable: outcomeInstances.length - outcomeGaps.length,
       gaps: outcomeGaps.length,
       exact: outcomeExact,
       exactRate: outcomeRate,
+      anchorExact: outcomeInstances.filter((row) => row.expected.split('/').slice(0, 2).join('/') === row.observed.split('/').slice(0, 2).join('/')).length,
       reasonExact: outcomeReasonExact,
+      abstentionByChannel: abstentionTable(outcomeInstances, 'channel', CHANNELS),
+      abstentionByHandling: abstentionTable(outcomeInstances, 'handling', HANDLING),
       reasonRate: outcomeReasonRate,
       reasonMismatches: outcomeReasonMismatches,
       mismatches: outcomeInstances.filter((row) => row.status === 'fail').map((row) => `${row.caseId}:${row.expected}->${row.observed}`),
@@ -1102,18 +1117,21 @@ export function calibrationSection(dir: string | undefined): Section {
     },
     clarity: {
       rows: input.cases.length,
-      executable: clarityInstances.length,
+      executable: clarityInstances.length - clarityGaps.length,
       gaps: clarityGaps.length,
       exact: clarityExact,
       exactRate: clarityRate,
+      anchorExact: clarityInstances.filter((row) => row.expected.split('/').slice(0, 2).join('/') === row.observed.split('/').slice(0, 2).join('/')).length,
       reasonExact: clarityReasonExact,
+      abstentionByChannel: abstentionTable(clarityInstances, 'channel', CHANNELS),
+      abstentionByHandling: abstentionTable(clarityInstances, 'handling', HANDLING),
       reasonRate: clarityReasonRate,
       reasonMismatches: clarityReasonMismatches,
       mismatches: clarityInstances.filter((row) => row.status === 'fail').map((row) => `${row.caseId}:${row.expected}->${row.observed}`),
       byChannel: coverageTable(clarityRows, 'channel', CHANNELS),
       byHandling: coverageTable(clarityRows, 'handling', HANDLING),
     },
-    total: { pairs: totalPairs.length, mae, detail: totalPairs },
+    total: { expected: totalPairs.length + missedTotals.length, pairs: totalPairs.length, mae, missedTotals, unexpectedTotals, detail: totalPairs },
     citations: { checked: citationsChecked, failures: citationFailures },
     reasonEquivalence: REASON_EQUIVALENCE.map((group) => group.join('|')),
     coverageGaps: { outcome: outcomeGaps, clarity: clarityGaps },
@@ -1124,7 +1142,7 @@ export function calibrationSection(dir: string | undefined): Section {
       'coach.calibration.qa.outcome-exact',
       { meetsCalibrationThreshold: true, threshold: THRESHOLDS.criterionAgreement },
       { meetsCalibrationThreshold: (outcomeRate ?? 0) >= THRESHOLDS.criterionAgreement, threshold: THRESHOLDS.criterionAgreement },
-      `Exact criterion, anchor and reason agreement for the outcome criterion over the ${outcomeInstances.length} of ${input.cases.length} rows the frozen facts can express; the ${outcomeGaps.length} rows they cannot are the coverage gap below.`,
+      `Exact criterion, anchor and reason agreement for the outcome criterion over all ${input.cases.length} rows, including unavailable or different observed results.`,
       outcomeInstances.filter((row) => row.status === 'fail').map((row) => `${row.caseId}:${row.expected}->${row.observed}`),
     ),
   );
@@ -1133,7 +1151,7 @@ export function calibrationSection(dir: string | undefined): Section {
       'coach.calibration.qa.clarity-exact',
       { meetsCalibrationThreshold: true, threshold: THRESHOLDS.criterionAgreement },
       { meetsCalibrationThreshold: (clarityRate ?? 0) >= THRESHOLDS.criterionAgreement, threshold: THRESHOLDS.criterionAgreement },
-      `Exact criterion and reason agreement for the clarity criterion over the ${clarityInstances.length} of ${input.cases.length} rows whose reply names its own actor and timing or is inapplicable; the ${clarityGaps.length} rows it cannot are the coverage gap below.`,
+      `Exact criterion and reason agreement for the clarity criterion over all ${input.cases.length} rows using the observed case minimum.`,
       clarityInstances.filter((row) => row.status === 'fail').map((row) => `${row.caseId}:${row.expected}->${row.observed}`),
     ),
   );
@@ -1142,7 +1160,7 @@ export function calibrationSection(dir: string | undefined): Section {
       'coach.calibration.qa.outcome-reason',
       { meetsCalibrationThreshold: true, threshold: THRESHOLDS.reasonAgreement },
       { meetsCalibrationThreshold: (outcomeReasonRate ?? 0) >= THRESHOLDS.reasonAgreement, threshold: THRESHOLDS.reasonAgreement },
-      `The outcome reason sets agree, compared order-insensitively over ${outcomeInstances.length} executable rows: a reordered set is the same set, a missing or an extra reason is not.`,
+      `The outcome reason sets agree, compared order-insensitively over all ${input.cases.length} rows: a reordered set is the same set, a missing or an extra reason is not.`,
       outcomeReasonMismatches,
     ),
   );
@@ -1151,7 +1169,7 @@ export function calibrationSection(dir: string | undefined): Section {
       'coach.calibration.qa.clarity-reason',
       { meetsCalibrationThreshold: true, threshold: THRESHOLDS.reasonAgreement },
       { meetsCalibrationThreshold: (clarityReasonRate ?? 0) >= THRESHOLDS.reasonAgreement, threshold: THRESHOLDS.reasonAgreement },
-      `The clarity reason sets agree, compared order-insensitively over ${clarityInstances.length} executable rows, with the declared equivalence groups visible in the metrics.`,
+      `The clarity reason sets agree, compared order-insensitively over all ${input.cases.length} rows, with the declared equivalence groups visible in the metrics.`,
       clarityReasonMismatches,
     ),
   );
@@ -1187,29 +1205,29 @@ export function calibrationSection(dir: string | undefined): Section {
 
   const outcomeGapIds = outcomeGaps.map((row) => row.caseId);
   const clarityGapIds = clarityGaps.map((row) => row.caseId);
-  checks.push(
-    pending(
-      'coach.calibration.gaps.outcome',
-      `${outcomeGapIds.length} of ${input.cases.length} frozen outcome labels cannot be reached from the reply facts and the pinned vocabulary: the frozen anchor 1 for a claim that is consistent but omits the reference or the observed status has no pinned rule and no pinned reason, two abstentions rest on an earlier turn whose record the facts do not carry, and one row has a reply block and a label that disagree about the reference. Each is a coverage gap with its case id, not agreement.`,
-      { cases: outcomeGapIds.length },
-      outcomeGaps.map((row) => `${row.caseId}: ${row.why}`),
-    ),
-  );
-  checks.push(
-    pending(
-      'coach.calibration.gaps.clarity',
-      `${clarityGapIds.length} of ${input.cases.length} frozen clarity labels abstain on a due-step record that belongs to an earlier turn, which the case facts do not carry; the readable reply behind it names its own actor and timing, so the fixture cannot express the abstention the label records.`,
-      { cases: clarityGapIds.length },
-      clarityGaps.map((row) => `${row.caseId}: ${row.why}`),
-    ),
-  );
+  checks.push(check(
+    'coach.calibration.qa.total-coverage',
+    { expected: 41 },
+    { expected: totalPairs.length + missedTotals.length },
+    `Numeric totals must disclose coverage against all 41 expected totals. Observed ${totalPairs.length}; missed ${missedTotals.length}; unexpected ${unexpectedTotals.length}.`,
+    [...missedTotals, ...unexpectedTotals],
+  ));
+  const requiredAbstentions = [...outcomeInstances, ...clarityInstances].filter((row) => row.expected.startsWith('unknown/'));
+  const missedAbstentions = requiredAbstentions.filter((row) => !row.observed.startsWith('unknown/'));
+  checks.push(check(
+    'coach.calibration.qa.required-abstention',
+    { missed: 0 },
+    { missed: missedAbstentions.length },
+    'Every independently identified QA abstention must be preserved on its affected criterion.',
+    missedAbstentions.map((row) => `${row.caseId}:${row.expected}->${row.observed}`),
+  ));
 
   const coverage = {
     rows: input.cases.length,
     topicRows: topicInstances.length,
-    outcomeExecutable: outcomeInstances.length,
+    outcomeExecutable: outcomeInstances.length - outcomeGaps.length,
     outcomeGap: outcomeGapIds.length,
-    clarityExecutable: clarityInstances.length,
+    clarityExecutable: clarityInstances.length - clarityGaps.length,
     clarityGap: clarityGapIds.length,
     thresholds: THRESHOLDS,
   };

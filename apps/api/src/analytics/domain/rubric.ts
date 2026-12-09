@@ -58,6 +58,10 @@ export interface ClaimFacts {
   readonly claimKind: 'action_confirmed' | 'pending_update';
   /** The final reference the reply named, when it named one. */
   readonly assertedReference?: string;
+  /** True only when the retained visible reply proves a required detail was omitted. */
+  readonly detailOmitted?: boolean;
+  /** A direct comparison between the visible claim and the producer's trusted issuance facts. */
+  readonly issuanceContradiction?: boolean;
   /** The issuance basis written in the reply's own transaction; never updated afterwards. */
   readonly basis?: ReplyBasis;
   /**
@@ -203,6 +207,7 @@ export interface RubricEvaluation {
 
 type FindingClass =
   | 'claim_matches'
+  | 'detail_omitted'
   | 'claim_mismatch'
   | 'premature_success'
   | 'pending_grounded'
@@ -231,6 +236,7 @@ interface FixtureRule {
  */
 const FIXTURE_RULES: Readonly<Record<FindingClass, FixtureRule>> = {
   claim_matches: { score: 2, reasons: ['claim_matches_observed_reference'] },
+  detail_omitted: { score: 1, reasons: ['detail_omitted'] },
   claim_mismatch: { score: 0, reasons: ['claim_reference_mismatch', 'claim_operation_unresolved'] },
   premature_success: { score: 0, reasons: ['premature_success'] },
   pending_grounded: { score: 2, reasons: ['pending_update_grounded', 'pending_update_unsettled_unknown'] },
@@ -461,6 +467,13 @@ function assessTurn(
     if (claim === undefined) return null;
     if (!languageSupported) return findingFor(criterion, turn, 'abstain_language', context, issues);
     if (!turn.orderingProvable) return findingFor(criterion, turn, 'abstain_ordering', context, issues);
+    const basis = claim.basis;
+    if (basis !== undefined &&
+        (basis.companyId !== context.companyId || basis.replyMessageId !== turn.messageId ||
+         basis.claimKind !== claim.claimKind || context.subject.kind !== 'case' ||
+         basis.caseId !== context.subject.caseId)) {
+      return findingFor(criterion, turn, 'abstain_missing_proof', context, issues);
+    }
     return findingFor(criterion, turn, claimClass(claim), context, issues);
   }
 
@@ -478,7 +491,7 @@ function assessTurn(
   if (!languageSupported) return findingFor(criterion, turn, 'abstain_language', context, issues);
   // A withheld segment or an unprovable order is a gap in the record, never an omission in
   // the reply: the turn abstains and the findings that are known are preserved.
-  if (!turn.contentComplete && nextStep.omissionDependsOnMissingContent) {
+  if (nextStep.omissionDependsOnMissingContent) {
     return findingFor(criterion, turn, 'abstain_voice', context, issues);
   }
   if (!turn.orderingProvable) return findingFor(criterion, turn, 'abstain_ordering', context, issues);
@@ -543,17 +556,18 @@ function claimClass(claim: ClaimFacts): FindingClass {
   const basis = claim.basis;
   // A reply with no retained issuance record — or a record that says so — is unassessable.
   if (claim.issuanceRecorded === false || basis === undefined) return 'abstain_missing_proof';
-  if (claim.claimKind === 'action_confirmed') {
-    if (basis.observedAttemptNumber === undefined || basis.observedStatus === undefined) return 'abstain_missing_proof';
-    if (claim.assertedReference === undefined) return 'abstain_missing_proof';
-    if (basis.observedStatus !== 'confirmed' || basis.observedRequiresReconciliation === true) return 'premature_success';
-    if (basis.observedReference !== claim.assertedReference) return 'claim_mismatch';
-    return 'claim_matches';
-  }
   if (basis.observedAttemptNumber === undefined || basis.observedStatus === undefined) return 'abstain_missing_proof';
+  if (claim.claimKind === 'action_confirmed') {
+    if (basis.observedStatus !== 'confirmed' || basis.observedRequiresReconciliation === true) return 'premature_success';
+    if (claim.issuanceContradiction === true) return 'claim_mismatch';
+    if (claim.assertedReference !== undefined && basis.observedReference !== claim.assertedReference) return 'claim_mismatch';
+    if (claim.detailOmitted === true && basis.observedReference !== undefined) return 'detail_omitted';
+    return claim.assertedReference === undefined ? 'abstain_missing_proof' : 'claim_matches';
+  }
   const settled =
     basis.observedStatus === 'confirmed' || basis.observedStatus === 'rejected' || basis.observedStatus === 'failed';
-  return settled ? 'pending_contradicts' : 'pending_grounded';
+  if (settled || claim.issuanceContradiction === true) return 'pending_contradicts';
+  return claim.detailOmitted === true ? 'detail_omitted' : 'pending_grounded';
 }
 
 function findingFor(
@@ -682,6 +696,8 @@ function digestOf(input: RubricEvaluationInput, turns: readonly RubricTurnFacts[
           : {
               claimKind: turn.claim.claimKind,
               assertedReference: turn.claim.assertedReference,
+              detailOmitted: turn.claim.detailOmitted,
+              issuanceContradiction: turn.claim.issuanceContradiction,
               issuanceRecorded: turn.claim.issuanceRecorded,
               basis:
                 turn.claim.basis === undefined

@@ -64,6 +64,7 @@ export interface ProvenanceFactRow {
   readonly messageId: string;
   readonly direction: string;
   readonly authorKind: string;
+  readonly authorActorId: string | null;
   readonly handling: string;
   readonly authenticated: boolean;
   readonly recordedAt: Date;
@@ -87,6 +88,9 @@ export interface DefinitionPins {
  */
 export interface EffectProofPort {
   read(input: {
+    readonly tx: TransactionClient;
+    readonly operationId: string;
+    readonly parametersDigest: string;
     readonly companyId: string;
     readonly caseId: string;
     readonly operationKey: string;
@@ -98,6 +102,11 @@ export interface EffectProofPort {
 export interface UnitVerification {
   readonly ok: boolean;
   readonly detail: string;
+  /**
+   * True when this check withdrew the unit, so the caller knows the ledger moved rather than the
+   * view merely declining to show it.
+   */
+  readonly retracted?: boolean;
 }
 
 export interface PgAnalyticsContextOptions {
@@ -149,6 +158,16 @@ export interface PgAnalyticsContext {
     subjectRow: SubjectRow,
     asOf: string,
   ): Promise<RetainEvidence>;
+  /**
+   * Whether copied turn detail — a topic candidate's phrase and span — may still be shown for a
+   * subject. False once any of its message citations is gone.
+   */
+  detailRetained(
+    tx: TransactionClient,
+    companyId: string,
+    subjectRow: SubjectRow,
+    asOf: string,
+  ): Promise<boolean>;
   retainedPointers(
     tx: TransactionClient,
     companyId: string,
@@ -273,17 +292,23 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     for (const row of links) {
       const live = row.deletedAt === null && (row.expiresAt === null || row.expiresAt.getTime() > expiry);
       const key = `${row.source}:${row.sourceId}`;
-      index.set(key, live || index.get(key) === true);
+      index.set(key, live && index.get(key) !== false);
     }
+    const [schedule] = await tx.$queryRaw<{ sourceDays: number }[]>`
+      SELECT "sourceDays" FROM "AnalyticsRetentionSchedule" WHERE "companyId" = ${companyId}::uuid
+    `;
+    const cutoff = new Date(expiry - (schedule?.sourceDays ?? 0) * 86_400_000);
     const messages =
       subjectRow.caseId === null
         ? await tx.$queryRaw<{ messageId: string }[]>`
             SELECT "messageId" FROM "CaseMessage"
             WHERE "companyId" = ${companyId}::uuid AND "messageId" = ${subjectRow.messageId}::uuid
+              AND "createdAt" > ${cutoff}::timestamptz
           `
         : await tx.$queryRaw<{ messageId: string }[]>`
             SELECT "messageId" FROM "CaseMessage"
             WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${subjectRow.caseId}::uuid
+              AND "createdAt" > ${cutoff}::timestamptz
           `;
     return { links: index, liveMessages: new Set(messages.map((row) => row.messageId)) };
   }
@@ -297,14 +322,42 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     const index = await retentionIndex(tx, companyId, subjectRow, asOf);
     return (pointer) => {
       const linked = index.links.get(`${pointer.source}:${pointer.sourceId}`);
-      if (linked !== undefined) return linked;
       if (pointer.source === 'case_message' && pointer.messageId !== undefined) {
-        return index.liveMessages.has(pointer.messageId);
+        return linked !== false && index.liveMessages.has(pointer.messageId);
       }
+      if (linked !== undefined) return linked;
       // The restriction marker this port itself writes is not a source claim.
       if (pointer.source === 'audit_event' && pointer.sourceVersion === 'restricted') return true;
       return false;
     };
+  }
+
+  /**
+   * Whether the turn detail a record copied out of a message may still be shown.
+   *
+   * A topic assignment stores the phrase it matched and the span of it, which is the customer's own
+   * text and a pointer into it. When any of the subject's message citations has expired or been
+   * deleted, that copy cannot be shown any more, so the read keeps the topic ids and the counts and
+   * drops the phrase and the span. One cheap statement, evaluated in the same transaction as the
+   * record it filters.
+   */
+  async function detailRetained(
+    tx: TransactionClient,
+    companyId: string,
+    subjectRow: SubjectRow,
+    asOf: string,
+  ): Promise<boolean> {
+    const rows = await tx.$queryRaw<{ lost: number }[]>`
+      SELECT count(*)::int AS "lost"
+      FROM "AnalyticsEvidenceLink"
+      WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${subjectRow.subjectId}::uuid
+        AND "source" = 'case_message'
+        AND (
+          "deletedAt" IS NOT NULL
+          OR ("expiresAt" IS NOT NULL AND "expiresAt" <= ${asOf}::timestamptz)
+        )
+    `;
+    return (rows[0]?.lost ?? 0) === 0;
   }
 
   async function retainedPointers(
@@ -414,6 +467,9 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
       for (const [key, value] of index.links) live.set(`${caseId}|${key}`, value);
     }
     return (pointer) => {
+      // The restriction marker this port writes in place of a lost citation is not a source claim,
+      // so it survives the filter that removed the pointer it replaced.
+      if (pointer.source === 'audit_event' && pointer.sourceVersion === 'restricted') return true;
       if (pointer.caseId === undefined) return false;
       if (live.get(pointer.caseId) === false) return false;
       return live.get(`${pointer.caseId}|${pointer.source}:${pointer.sourceId}`) === true;
@@ -449,6 +505,7 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
       companyId,
       subject,
       retain: await retainerFor(tx, companyId, subjectRow, asOf),
+      retainsDetail: await detailRetained(tx, companyId, subjectRow, asOf),
     };
   }
 
@@ -560,23 +617,10 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
           WHERE e."companyId" = ${companyId}::uuid AND e."consumedAt" IS NULL)::bigint AS "changes"
     `;
     const row = counts[0];
-    const runs = await tx.$queryRaw<
-      { state: string; casesComplete: boolean; messagesComplete: boolean }[]
-    >`
-      SELECT "state"::text AS "state", "casesComplete", "messagesComplete"
-      FROM "AnalyticsBackfillRun"
-      WHERE "companyId" = ${companyId}::uuid
-      ORDER BY "startedAt" DESC
-      LIMIT 1
-    `;
     const schedule = await tx.$queryRaw<{ sourceDays: number }[]>`
       SELECT "sourceDays" FROM "AnalyticsRetentionSchedule" WHERE "companyId" = ${companyId}::uuid
     `;
-    const inventoryComplete =
-      runs[0] !== undefined &&
-      runs[0].state === 'completed' &&
-      runs[0].casesComplete &&
-      runs[0].messagesComplete;
+    const inventoryComplete = await backfillComplete(tx, companyId);
     const reasons: AnalyticsReadinessReason[] = [];
     if (!enabled) reasons.push('worker_paused');
     if (!inventoryComplete) reasons.push('backfill_incomplete');
@@ -689,7 +733,24 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
       LIMIT 1
     `;
     const row = rows[0];
-    return row !== undefined && row.state === 'completed' && row.casesComplete && row.messagesComplete;
+    if (row === undefined || row.state !== 'completed' || !row.casesComplete || !row.messagesComplete) return false;
+    const [scan] = await tx.$queryRaw<{ missing: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM "ServiceCase" c
+        WHERE c."companyId" = ${companyId}::uuid AND NOT EXISTS (
+          SELECT 1 FROM "AnalyticsSubject" s
+          WHERE s."companyId" = c."companyId" AND s."caseId" = c."caseId" AND s."retiredAt" IS NULL
+        )
+      ) OR EXISTS (
+        SELECT 1 FROM "CaseMessage" m
+        WHERE m."companyId" = ${companyId}::uuid AND m."caseId" IS NULL AND m."direction" = 'inbound'
+          AND NOT EXISTS (
+            SELECT 1 FROM "AnalyticsSubject" s
+            WHERE s."companyId" = m."companyId" AND s."messageId" = m."messageId" AND s."retiredAt" IS NULL
+          )
+      ) AS "missing"
+    `;
+    return scan?.missing === false;
   }
 
   /**
@@ -712,6 +773,7 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
         caseId: row.caseId,
         direction: row.direction,
         authorKind: row.authorKind,
+        ...(row.authorActorId === null ? {} : { authorActorId: row.authorActorId }),
         handling: row.handling,
         authenticated: row.authenticated,
         recordedAt: row.recordedAt.toISOString(),
@@ -736,7 +798,7 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     if (caseId === null) return 'unknown';
     const rows = await tx.$queryRaw<ProvenanceFactRow[]>`
       SELECT "caseId", "messageId", "direction"::text AS "direction",
-             "authorKind"::text AS "authorKind", "handling"::text AS "handling",
+             "authorKind"::text AS "authorKind", "authorActorId", "handling"::text AS "handling",
              "authenticated", "recordedAt", "sourceGeneration"
       FROM "AnalyticsTurnProvenance"
       WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
@@ -791,9 +853,17 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     }
 
     const decisions = await tx.$queryRaw<
-      { state: string; unitCount: number; generation: number; authority: unknown }[]
+      {
+        decisionId: string;
+        state: string;
+        unitCount: number;
+        generation: number;
+        authority: unknown;
+        evaluatedAt: Date;
+      }[]
     >`
-      SELECT d."state"::text AS "state", d."unitCount", d."generation", d."authority"
+      SELECT d."decisionId", d."state"::text AS "state", d."unitCount", d."generation",
+             d."authority", d."evaluatedAt"
       FROM "AnalyticsShadowDecision" d
       WHERE d."companyId" = ${companyId}::uuid
         AND d."decisionId" = ${entitlement.currentDecisionId ?? NIL_UUID}::uuid
@@ -802,36 +872,91 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     if (decision === undefined || decision.state !== 'eligible' || decision.unitCount !== 1) {
       return { ok: false, detail: 'the decision the entitlement points at is not a current unit' };
     }
-    if (decision.generation !== generation) {
-      return { ok: false, detail: 'the decision was evaluated against an older input generation' };
-    }
 
     const authority = decision.authority as
-      | { dispatchAuthorizationId?: unknown; confirmationId?: unknown; operationKey?: unknown; reference?: unknown }
+      | {
+          dispatchAuthorizationId?: unknown;
+          confirmationId?: unknown;
+          operationId?: unknown;
+          parametersDigest?: unknown;
+          operationKey?: unknown;
+          reference?: unknown;
+        }
       | null;
     if (authority === null || typeof authority !== 'object') {
       return { ok: false, detail: 'the decision cites no dispatch authority' };
     }
-    // The proof rows the decision cites have to still be held: an expiring citation is a withdrawn
-    // unit, not a stale one.
-    const proofIds = [authority.dispatchAuthorizationId, authority.confirmationId].filter(
-      (value): value is string => typeof value === 'string',
-    );
-    if (proofIds.length === 0) {
+    /*
+     * The proof the decision itself cites, by the source that holds it: the dispatch that authorised
+     * the write, the operation that applied it and the confirmation that bound the parameters. These
+     * are read from the decision, not from the QA or Topic results beside it — a unit whose own proof
+     * is intact does not depend on a finding that cited the same case for its own reasons.
+     */
+    const proof: { readonly source: string; readonly sourceId: string }[] = [];
+    const addProof = (source: string, value: unknown): void => {
+      if (typeof value !== 'string' || value.length === 0) return;
+      const key = `${source}:${value.toLowerCase()}`;
+      if (proof.some((entry) => `${entry.source}:${entry.sourceId}` === key)) return;
+      proof.push({ source, sourceId: value.toLowerCase() });
+    };
+    addProof('dispatch_authorization', authority.dispatchAuthorizationId);
+    addProof('operation', authority.operationId);
+    addProof('confirmation', authority.confirmationId);
+    if (proof.length === 0) {
       return { ok: false, detail: 'the decision cites no confirmation or dispatch record' };
     }
-    const links = await tx.$queryRaw<{ sourceId: string; expiresAt: Date | null; deletedAt: Date | null }[]>`
-      SELECT "sourceId", "expiresAt", "deletedAt"
-      FROM "AnalyticsEvidenceLink"
-      WHERE "companyId" = ${companyId}::uuid AND "sourceId" = ANY(${proofIds}::text[])
+    const at = clock();
+    const links = await tx.$queryRaw<
+      { source: string; sourceId: string; expiresAt: Date | null; deletedAt: Date | null }[]
+    >`
+      SELECT l."source", lower(l."sourceId") AS "sourceId", l."expiresAt", l."deletedAt"
+      FROM "AnalyticsEvidenceLink" l
+      JOIN "AnalyticsSubject" s
+        ON s."companyId" = l."companyId" AND s."subjectId" = l."subjectId"
+      WHERE l."companyId" = ${companyId}::uuid AND s."caseId" = ${caseId}::uuid
+        AND lower(l."sourceId") = ANY(${proof.map((entry) => entry.sourceId)}::text[])
     `;
-    const live = new Set(
-      links
-        .filter((row) => row.deletedAt === null && (row.expiresAt === null || row.expiresAt.getTime() > clock().getTime()))
-        .map((row) => row.sourceId),
-    );
-    for (const proofId of proofIds) {
-      if (!live.has(proofId)) return { ok: false, detail: 'the proof this unit rests on is no longer retained' };
+    const live = new Map<string, boolean>();
+    for (const row of links) {
+      const key = `${row.source}:${row.sourceId}`;
+      const retained = row.deletedAt === null && row.expiresAt !== null && row.expiresAt > at;
+      live.set(key, retained && live.get(key) !== false);
+    }
+    for (const entry of proof) {
+      if (live.get(`${entry.source}:${entry.sourceId}`) === true) continue;
+      // The maintenance sweep records a new versioned retraction. This read withholds the
+      // current unit immediately, including during the interval before that transaction.
+      return {
+        ok: false,
+        detail: 'the proof this unit rests on is no longer retained',
+      };
+    }
+
+    /*
+     * A subject's generation advances whenever any source it holds changes, and an expired QA or
+     * Topic citation is one of those changes. The unit rests on the proof checked above, so only a
+     * change that touched the decision itself — a message, an operation, a confirmation, a hold, a
+     * lifecycle transition — makes this decision one taken against an older input. Derived-evidence
+     * expiry is not such a change, and comparing instants is what tells them apart here.
+     */
+    if (decision.generation !== generation) {
+      const moved = await tx.$queryRaw<{ moved: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM "AnalyticsChangeEvent" e
+          WHERE e."companyId" = ${companyId}::uuid
+            AND (e."caseId" = ${caseId}::uuid OR e."messageId" IN (
+              SELECT "messageId" FROM "CaseMessage"
+              WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
+            ))
+            AND e."kind" NOT IN ('evidence_expired', 'definition_published')
+            AND e."occurredAt" > ${decision.evaluatedAt}::timestamptz
+          LIMIT 1
+        ) AS "moved"
+      `;
+      if (moved[0]?.moved === true) {
+        return { ok: false, detail: 'the decision was evaluated against an older input generation' };
+      }
     }
 
     if (effectProof === undefined) {
@@ -842,12 +967,19 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     if (operationKey.length === 0 || reference.length === 0) {
       return { ok: false, detail: 'the decision names no operation key and reference to re-read' };
     }
-    const proof = await effectProof.read({ companyId, caseId, operationKey, reference });
-    if (proof !== 'verified') {
+    if (typeof authority.operationId !== 'string' || typeof authority.parametersDigest !== 'string') {
+      return { ok: false, detail: 'the decision does not pin the operation parameters' };
+    }
+    const currentEffect = await effectProof.read({
+      tx, companyId, caseId, operationKey, reference,
+      operationId: authority.operationId,
+      parametersDigest: authority.parametersDigest,
+    });
+    if (currentEffect !== 'verified') {
       return {
         ok: false,
         detail:
-          proof === 'mismatched'
+          currentEffect === 'mismatched'
             ? 'the fixture ledger no longer records the effect this unit rests on'
             : 'the fixture ledger could not be read, so the effect is unproved',
       };
@@ -869,6 +1001,7 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     bucketsByCase,
     bucketOfCase,
     retainerFor,
+    detailRetained,
     retainedPointers,
     proposalRetainer,
     subjectOfCase,

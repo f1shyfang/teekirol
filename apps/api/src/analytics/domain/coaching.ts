@@ -35,6 +35,8 @@ export interface CoachingDraftInput {
   readonly comparison: TrendComparison;
   /** The disclosure reduction for a case that belongs to the flagged driver. */
   readonly disclosure: FeeDisclosureReduction;
+  /** All current-window reductions, including the control cases. */
+  readonly cohort?: readonly FeeDisclosureReduction[];
   /** Channel and workflow mix for the cases a draft cites. */
   readonly cases: readonly CoachCaseFact[];
   readonly definitions: AnalyticsDefinitionPin;
@@ -93,6 +95,10 @@ export interface CoachingDraftSet {
 
 export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraftSet {
   const { comparison, disclosure, pattern } = input;
+  const cohort = input.cohort ?? [disclosure];
+  if (cohort.some((entry) => entry.companyId !== input.companyId)) {
+    throw new TypeError('fee cohort evidence must belong to the drafting company');
+  }
   if (comparison.companyId !== input.companyId || disclosure.companyId !== input.companyId) {
     throw new TypeError('the comparison and the disclosure must belong to the drafting company');
   }
@@ -107,7 +113,7 @@ export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraft
     inputDigest: domainInputDigest({
       companyId: input.companyId,
       comparisonDigest: comparison.inputDigest,
-      disclosureDigest: disclosure.inputDigest,
+      disclosureDigests: cohort.map((entry) => entry.inputDigest).sort(),
       pattern: { ...pattern },
       feeDriverTopicId: input.feeDriverTopicId,
       definitions: input.definitions,
@@ -185,23 +191,41 @@ export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraft
     };
   }
 
-  // The disclosure is scoped to one case, and that case is one of the driver's tickets.
-  const supportingCases = [disclosure.caseId];
+  const findingsInCohort = cohort.flatMap((entry) => entry.findings);
+  const sources = [...new Set(cohort.filter((entry) => entry.findings.length > 0).map((entry) => entry.caseId))];
+  if (
+    new Set(cohort.map((entry) => entry.caseId)).size !== cohort.length ||
+    cohort.some((entry) =>
+      entry.reviewRequired || entry.reasonCode !== pattern.reasonCode ||
+      entry.patternVersion !== pattern.patternVersion ||
+      Date.parse(entry.asOf) < Date.parse(comparison.current.window.to),
+    ) ||
+    sources.some((caseId) => !driver.supportingCaseIds.includes(caseId)) ||
+    findingsInCohort.length * 3 > 40
+  ) {
+    return {
+      ...base, drafts: [],
+      skipped: [{ reason: 'evidence_outside_driver', detail: 'The bounded cohort cannot publish a complete cited draft.' }],
+    };
+  }
+  const supportingCases = sources.sort(compareCodepoints);
   const citedCases = input.cases.filter((fact) => supportingCases.includes(fact.caseId));
-  const evidence = disclosure.findings
-    .flatMap((finding) => [finding.offerEvidence, finding.deliveryEvidence, finding.followUpEvidence])
-    .slice(0, 40);
+  const evidence = findingsInCohort
+    .flatMap((finding) => [finding.offerEvidence, finding.deliveryEvidence, finding.followUpEvidence]);
 
   const priorCount = driver.priorCount;
   const priorDenominator = comparison.prior.denominator;
   const currentCount = driver.currentCount;
   const currentDenominator = comparison.current.denominator;
-  const comparables = disclosure.metric.comparableOffers;
-  const findings = disclosure.metric.omissionFindings;
+  const comparables = cohort.reduce((count, entry) => count + entry.metric.comparableOffers, 0);
+  const feeQuestions = cohort.reduce((count, entry) => count + entry.metric.feeQuestionOffers, 0);
+  const findings = findingsInCohort.length;
+  const offers = cohort.flatMap((entry) => entry.comparables);
+  const excludedOffers = cohort.flatMap((entry) => entry.excluded);
 
   const controls: CoachControl[] = [
-    ...disclosure.comparables
-      .filter((offer) => !disclosure.findings.some((finding) => finding.offerId === offer.offerId))
+    ...offers
+      .filter((offer) => !findingsInCohort.some((finding) => finding.offerId === offer.offerId))
       .map((offer) => ({
         offerId: offer.offerId,
         kind: 'comparable_without_finding' as const,
@@ -209,7 +233,7 @@ export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraft
           ? 'the delivered offer showed the quoted fee'
           : `the ${offer.followUp === 'none' ? 'observed interval closed with no customer turn' : 'first customer turn did not ask about the fee'}`,
       })),
-    ...disclosure.excluded.map((offer) => ({
+    ...excludedOffers.map((offer) => ({
       offerId: offer.offerId,
       kind: 'excluded' as const,
       detail: `${offer.reason}: ${offer.detail}`,
@@ -217,11 +241,11 @@ export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraft
   ].slice(0, 20);
 
   const uncertainty: string[] = ['association_not_causation'];
-  if (disclosure.excluded.length > 0) uncertainty.push('offers_without_complete_proof_excluded');
+  if (excludedOffers.length > 0) uncertainty.push('offers_without_complete_proof_excluded');
   if (comparison.current.denominator < comparison.thresholds.minCurrentCount * 4) {
     uncertainty.push('small_current_cohort');
   }
-  if (disclosure.metric.feeQuestionOffers < disclosure.metric.comparableOffers) {
+  if (feeQuestions < comparables) {
     uncertainty.push('not_every_comparable_offer_asked');
   }
 
@@ -234,11 +258,11 @@ export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraft
     window: comparison.current.window,
     taxonomyId: comparison.mapping.taxonomyId,
     taxonomyVersion: comparison.mapping.version,
-    observedPattern: `${currentCount} of ${currentDenominator} tickets in ${comparison.current.window.from} to ${comparison.current.window.to} carried the ${input.feeDriverTopicId} driver, against ${priorCount} of ${priorDenominator} in the prior week. ${findings} of ${comparables} comparable offers of case ${disclosure.caseId} omitted the quoted fee before the customer asked about it.`,
-    baseline: `Prior week ${priorCount}/${priorDenominator}, current week ${currentCount}/${currentDenominator}; comparable offers ${comparables}, omissions ${findings}.`,
+    observedPattern: `${currentCount} of ${currentDenominator} tickets in ${comparison.current.window.from} to ${comparison.current.window.to} carried the ${input.feeDriverTopicId} driver, against ${priorCount} of ${priorDenominator} in the prior week. ${findings} of ${comparables} comparable offers omitted the quoted fee before the customer asked about it.`,
+    baseline: `Prior week ${priorCount}/${priorDenominator}, current week ${currentCount}/${currentDenominator}; comparable offers ${comparables}, fee questions ${feeQuestions}, omissions ${findings}.`,
     recommendation:
       'State the quoted fee, with its amount and currency, in the booking offer before asking the customer to confirm the change.',
-    trialMetric: `Comparable offers followed by a fee question divided by all comparable offers, measured over two adjacent seven-day windows with the omitted-fee subset reported separately. Baseline ${findings}/${comparables}.`,
+    trialMetric: `Comparable offers followed by a fee question divided by all comparable offers, measured over two adjacent seven-day windows with the omitted-fee subset reported separately. Baseline ${feeQuestions}/${comparables}.`,
     limitations:
       'Counts describe association, not cause. Offers without a trusted delivery receipt, with incomplete visible terms, without an in-force quote or with an unfinished follow-up interval are excluded. No employee-level finding follows from this pattern, and a volume change alone warrants investigation.',
     supportingCases,

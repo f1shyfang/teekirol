@@ -216,7 +216,7 @@ function WindowSummaryPanel({ view }: { view: WindowView }) {
         </div>
         <div className="operator-data-row">
           <dt>Share denominator</dt>
-          <dd>{view.denominator}</dd>
+          <dd>{view.denominator ?? 'Unavailable until the window is ready'}</dd>
         </div>
       </dl>
       {view.empty ? <p className="operator-field-help">No tickets were created in this window, so its share is undefined.</p> : null}
@@ -695,6 +695,9 @@ export function TopicPanel({ subject }: { subject: SubjectView }) {
               ? ''
               : ` · ${TOPIC_UNKNOWN_REASON_LABELS[assignment.unknownReason] ?? titleCase(assignment.unknownReason)}`}
           </p>
+          {(assignment.secondaryTopicIds?.length ?? 0) === 0 ? null : (
+            <p className="operator-field-help">Secondary topics: {assignment.secondaryTopicIds?.map(titleCase).join(', ')}</p>
+          )}
           {assignment.candidates.length === 0 ? null : (
             <ul className="operator-list">
               {assignment.candidates.map((candidate) => (

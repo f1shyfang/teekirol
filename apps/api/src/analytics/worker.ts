@@ -121,7 +121,7 @@ export interface AnalyticsWorkerTick {
 
 const DEFAULT_LEASE_MS = 60_000;
 const DEFAULT_LANGUAGE = 'en';
-const DEFAULT_EVALUATOR = { build: 'fixture-rubric', rulesVersion: '1.0.0' } as const;
+const DEFAULT_EVALUATOR = { build: 'fixture-rubric', rulesVersion: '1.1.0' } as const;
 const DEFAULT_TOPIC_RULES = '1.0.0';
 const DEFAULT_ELIGIBILITY_RULE = '1.0.0';
 const DEFAULT_ELIGIBILITY_CONFIG = '1.0.0';
@@ -154,7 +154,7 @@ export interface AnalyticsWorker {
   recordPatternEvidence(input: {
     readonly draft: CoachDraft;
     readonly agreement: BookingAgreementVersion | null;
-    readonly taxonomy: TaxonomyVersion;
+    readonly taxonomy?: TaxonomyVersion;
     readonly submitterActorId: string;
   }): Promise<{ proposalId: string; revision: number; created: boolean }>;
 }
@@ -201,6 +201,9 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
       return { kind: 'retry', reason: 'transcript_truncated' };
     }
 
+    if (snapshot.incomplete.includes('source_expired') && component !== 'eligibility') {
+      return { kind: 'unscored', reason: 'source_expired' };
+    }
     if (component === 'qa') return evaluateQa(claim, snapshot);
     if (component === 'topic') return evaluateTopic(claim, snapshot);
     return evaluateEligibility(claim, snapshot);
@@ -281,6 +284,7 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
           ? {}
           : { unknownReason: classification.unknownReason }),
         candidates: [...classification.candidates],
+        secondaryTopicIds: classification.secondaryTopicIds.slice(0, 20),
         assignedAt: snapshot.asOf,
         citations: [...classification.evidence],
         audit: {
@@ -444,6 +448,7 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
         };
       });
     }
+    if (plan.kind === 'retry') return fail(claim, new Error(plan.reason));
     return options.runtime.transaction(async (store) => {
       await store.settleWithoutResult({ claim, outcome: 'unscored', reason: plan.reason });
       return {

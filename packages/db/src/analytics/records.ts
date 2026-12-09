@@ -179,7 +179,11 @@ export function replyBasisFromReply(input: ReplyBasisSource): ReplyBasis | null 
       });
     }
   }
-  if (claim.kind === 'action_confirmed' && observation !== null && observation.reference !== claim.externalReference) {
+  if (
+    claim.kind === 'action_confirmed' &&
+    observation !== null &&
+    (observation.status !== 'confirmed' || observation.requiresReconciliation || observation.reference !== claim.externalReference)
+  ) {
     throw contractViolation('the reply confirms a reference its producer did not observe', {
       messageId: input.reply.messageId,
       reference: claim.externalReference,

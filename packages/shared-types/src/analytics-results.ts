@@ -257,6 +257,7 @@ export const topicAssignmentSchema = z
     inputDigest: digestSchema,
     state: topicAssignmentStateSchema,
     primaryTopicId: z.string().min(1).max(64).optional(),
+    secondaryTopicIds: z.array(z.string().min(1).max(64)).max(20).optional(),
     unknownReason: topicUnknownReasonSchema.optional(),
     candidates: z.array(topicCandidateSchema).max(20),
     assignedAt: timestampSchema,
@@ -282,6 +283,11 @@ export const topicAssignmentSchema = z
       }
     } else if (value.primaryTopicId !== undefined) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: `a ${value.state} ticket has no primary topic` });
+    }
+    if (value.secondaryTopicIds !== undefined &&
+      (new Set(value.secondaryTopicIds).size !== value.secondaryTopicIds.length ||
+        (value.primaryTopicId !== undefined && value.secondaryTopicIds.includes(value.primaryTopicId)))) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'secondary topics are distinct and exclude the primary topic' });
     }
     if (value.state === 'ambiguous' && new Set(value.candidates.map((candidate) => candidate.topicId)).size < 2) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: 'ambiguity cites at least two topics' });

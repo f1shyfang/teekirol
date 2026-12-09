@@ -92,6 +92,8 @@ model Company {
   analyticsRetention     AnalyticsRetentionSchedule?
   analyticsCheckpoint    AnalyticsCaptureCheckpoint?
   analyticsDeletionEpochs AnalyticsDeletionEpoch[]
+  analyticsDeletionClock  AnalyticsDeletionClock?
+  analyticsDeletionFences AnalyticsDeletionFence[]
 }
 
 enum Channel {
@@ -1627,6 +1629,7 @@ model AnalyticsTopicAssignment {
   inputDigest             String                    @db.VarChar(71)
   state                   AnalyticsTopicState
   primaryTopicId          String?                   @db.VarChar(64)
+  secondaryTopicIds       String[]                  @default([])
   unknownReason           AnalyticsTopicUnknownReason?
   candidates              Json
   assignedAt              DateTime                  @db.Timestamptz(3)
@@ -1717,6 +1720,7 @@ model AnalyticsProposalReview {
   submitterActorId String                    @db.Uuid
   reason           String                    @db.VarChar(500)
   requestKey       String                    @db.VarChar(120)
+  requestDigest    String?                    @db.VarChar(71)
   decidedAt        DateTime                  @db.Timestamptz(3)
 
   proposal AnalyticsCoachingProposal @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
@@ -2008,6 +2012,26 @@ model AnalyticsDeletionEpoch {
 
   @@id([companyId, epoch])
   @@index([companyId, effectiveAt])
+  @@index([companyId, recordedAt, epoch], map: "AnalyticsDeletionEpoch_company_recorded_idx")
+}
+
+
+/// Minimal tenant high-water. Audit expiry never reuses an epoch.
+model AnalyticsDeletionClock {
+  companyId String @id @db.Uuid
+  lastEpoch Int
+  company   Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+}
+
+/// Scope and revision only. Kept after the identifying audit reason is purged.
+model AnalyticsDeletionFence {
+  companyId String @db.Uuid
+  scope     AnalyticsDeletionScope
+  scopeId   String @db.VarChar(200)
+  epoch     Int
+  company   Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+
+  @@id([companyId, scope, scopeId])
 }
 
 /// A durable maintenance job (inventory, retention, reconciliation) with a lease.
