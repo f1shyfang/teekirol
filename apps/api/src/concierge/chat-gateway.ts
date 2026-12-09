@@ -278,6 +278,23 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       return this.startChatVerification(input.session, serviceCase, 'failed');
     }
 
+    // Settlement and the held turn commit separately. A retry by the same currently
+    // authorized browser can finish the turn without spending another code attempt.
+    if (latest.verification.status === 'succeeded') {
+      if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== input.session.address) {
+        return this.notAvailable();
+      }
+      const now = this.options.clock.now();
+      if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) {
+        return this.verificationFailure('expired', 'Request a new code to continue.', latest.verification);
+      }
+      const authorized = await this.resume(input.session, caseId, now, 'read');
+      if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
+        return this.notAvailable();
+      }
+      return this.finishVerification(input.session, authorized.serviceCase, latest.verification);
+    }
+
     const result = await this.options.identity.submitVerificationResult({
       companyId: this.config.companyId,
       verificationId: latest.verification.verificationId,
@@ -287,33 +304,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     });
 
     switch (result.kind) {
-      case 'verified': {
-        await this.options.sessions.attachCase(input.session.sessionId, caseId);
-        const held = await this.repositories.messages.findHeldInbound(
-          this.config.companyId,
-          input.session.address,
-          result.verification.verificationId,
-        );
-        if (held?.caseId === caseId) {
-          await this.processInbound(input.session, serviceCase, held);
-        } else if (!this.hasVerifiedParticipant(input.session, serviceCase) &&
-          serviceCase.status !== 'resolved' && serviceCase.status !== 'closed') {
-          await this.processHeldTurn(input.session, caseId, result.verification.completedAt ?? input.now);
-        }
-        return {
-          outcome: 'verified',
-          detail: 'Thanks. You can see your conversation now.',
-          verification: {
-            ...latest.verification,
-            status: 'succeeded',
-            completedAt: result.verification.completedAt,
-            attempts: { ...latest.verification.attempts, used: result.verification.attemptsUsed },
-          },
-          attemptsUsed: result.verification.attemptsUsed,
-          attemptsLimit: this.config.verification.attemptLimit,
-          expiresAt: result.verification.expiresAt,
-        };
-      }
+      case 'verified':
+        return this.finishVerification(input.session, serviceCase, {
+          ...latest.verification,
+          status: 'succeeded',
+          completedAt: result.verification.completedAt,
+          attempts: { ...latest.verification.attempts, used: result.verification.attemptsUsed },
+        });
       case 'incorrect_response':
         return {
           outcome: result.attemptsRemaining <= 0 ? 'locked' : 'failed',
@@ -335,6 +332,37 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       case 'denied':
         return this.verificationFailure(result.reason, result.recovery, latest.verification);
     }
+  }
+
+  private async finishVerification(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    verification: Verification,
+  ): Promise<ChatVerificationResult> {
+    const { companyId, caseId } = serviceCase;
+    await this.options.sessions.attachCase(session.sessionId, caseId);
+    const held = await this.repositories.messages.findHeldInbound(companyId, session.address, verification.verificationId);
+    if (held?.caseId === caseId) {
+      await this.processInbound(session, serviceCase, held);
+    } else if (serviceCase.status !== 'resolved' && serviceCase.status !== 'closed' && verification.completedAt) {
+      // The original channel link keeps the first challenge ID across renewals. It
+      // identifies first-verification retries even after the participant was linked.
+      const firstLink = serviceCase.linkedChannels.find((link) =>
+        link.channelAddress.channel === 'web_chat' && link.channelAddress.address === session.address,
+      );
+      if (firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase)) {
+        const legacy = await this.repositories.messages.findLegacyHeldInbound(companyId, caseId, session.address, verification.completedAt);
+        if (legacy !== null) await this.processInbound(session, serviceCase, legacy);
+      }
+    }
+    return {
+      outcome: 'verified',
+      detail: 'Thanks. You can see your conversation now.',
+      verification,
+      attemptsUsed: verification.attempts.used,
+      attemptsLimit: verification.attempts.limit,
+      expiresAt: verification.expiresAt,
+    };
   }
 
   private hasVerifiedParticipant(session: ChatSession, serviceCase: ServiceCase): boolean {
@@ -538,37 +566,6 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       return { kind: 'denied' };
     }
     return { kind: 'resumed', serviceCase, actor, verification };
-  }
-
-  // -------------------------------------------------------------------- held turn
-
-  /**
-   * Older chats have no delivery link to the verification challenge. Resume their latest
-   * inbound message only when the conversation has no reply since verification succeeded.
-   */
-  private async processHeldTurn(
-    session: ChatSession,
-    caseId: string,
-    verifiedAt: string,
-  ): Promise<void> {
-    const message = await this.repositories.messages.findLegacyHeldInbound(
-      this.config.companyId,
-      caseId,
-      session.address,
-      verifiedAt,
-    );
-    if (message === null) return;
-
-    // Resume at the current instant, not at the message's arrival: the message predates the
-    // verification, so the challenge it presented was not valid yet at that timestamp.
-    const resumed = await this.resume(session, caseId, this.options.clock.now(), 'write');
-    if (resumed.kind !== 'resumed') {
-      this.log(
-        `concierge chat: the held request was not resumed (${resumed.kind}) for case ${caseId}`,
-      );
-      return;
-    }
-    await this.runTurn(session, resumed, message);
   }
 
   // ------------------------------------------------------------------------ the turn

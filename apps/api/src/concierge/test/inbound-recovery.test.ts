@@ -86,6 +86,8 @@ test('browser chat keeps legacy history isolated and refuses ambiguous sessions 
   now = '2026-03-01T00:16:00.000Z';
   const expired = (await (await load(owner.sessionId)).json()) as ChatSessionResponse;
   assert.equal(expired.lockedCase?.canRequestNewCode, true);
+  const expiredRetry = await post(running.url, 'verification', verify, owner.sessionId);
+  assert.equal(((await expiredRetry.json()) as VerificationResponse).outcome, 'expired');
   const outsiderRenewal = await post(running.url, 'verification', renew, outsiderId);
   assert.equal(((await outsiderRenewal.json()) as VerificationResponse).outcome, 'not_available');
 
@@ -122,7 +124,8 @@ test('long chats resume the latest legacy held request and return the newest 200
   const directory = mkdtempSync(join(tmpdir(), 'concierge-long-chat-'));
   const companyId = randomUUID();
   let now = initialTime;
-  const running = await startPilot(testOptions(companyId, directory, () => now, 'http://127.0.0.1:1'));
+  const options = testOptions(companyId, directory, () => now, 'http://127.0.0.1:1');
+  let running = await startPilot(options);
   t.after(async () => {
     await running.close();
     rmSync(directory, { recursive: true, force: true });
@@ -186,11 +189,29 @@ test('long chats resume the latest legacy held request and return the newest 200
       createdAt: new Date('2026-03-01T00:00:02.500Z'),
     },
   ] });
-  const verification = await post(running.url, 'verification', { caseId, action: 'booking.update', code: verificationCode }, sessionId);
-  assert.equal(verification.status, 200);
-  assert.equal(((await verification.json()) as VerificationResponse).outcome, 'verified');
+  const verify = () => post(running.url, 'verification', { caseId, action: 'booking.update', code: verificationCode }, sessionId);
+  running.composition.repositories.messages.findLegacyHeldInbound = async () => {
+    throw new Error('interrupted after committing successful verification');
+  };
+  assert.equal((await verify()).status, 500);
+  const settled = await prisma.verificationRecord.findFirstOrThrow({ where: { companyId, caseId } });
+  assert.equal(settled.status, 'succeeded');
+  assert.equal(settled.attemptsUsed, 1);
+  assert.equal(await prisma.caseMessage.count({
+    where: { companyId, caseId, inReplyToMessageId: request.messageId, direction: 'outbound' },
+  }), 1, 'only the original prompt exists at interruption');
 
-  const replies = await prisma.caseMessage.findMany({
+  await running.close();
+  running = await startPilot(options);
+  const retries = await Promise.all([verify(), verify()]);
+  for (const response of retries) {
+    assert.equal(response.status, 200);
+    const result = (await response.json()) as VerificationResponse;
+    assert.equal(result.outcome, 'verified');
+    assert.equal(result.attemptsUsed, 1);
+  }
+
+  const replies = await running.composition.store.prisma.caseMessage.findMany({
     where: { companyId, caseId, direction: 'outbound', inReplyToMessageId: request.messageId },
     orderBy: { createdAt: 'asc' },
   });
