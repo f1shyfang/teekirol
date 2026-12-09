@@ -77,6 +77,16 @@ SEND_SECONDS = 1.0
 REAP_SECONDS = 1.0
 #: The final read of a stopped worker's output, once the stop contract no longer applies.
 CLEANUP_DRAIN_SECONDS = 1.0
+#: How one case accounts for its worker's output pipe. The state is set once and is sticky:
+#: a confirmed end-of-file, a hard read or select fault, and a descriptor that was disposed
+#: without either are three different things, and only the first is a settled account of
+#: what the worker wrote. A quiet poll or a bounded timeout is none of them - the pipe stays
+#: open and a later read may still reach a confirmed end-of-file.
+OUTPUT_OPEN = "open"
+OUTPUT_EOF = "eof"
+OUTPUT_FAULT = "fault"
+OUTPUT_CLOSED = "closed"
+OUTPUT_STATES = frozenset({OUTPUT_OPEN, OUTPUT_EOF, OUTPUT_FAULT, OUTPUT_CLOSED})
 #: How the stop contract names what it saw. A denial settles the case as a failure; a loss of
 #: observation settles it inconclusive unless a denial was already witnessed; a signal or an
 #: expired deadline ends the release of any further work.
@@ -688,6 +698,18 @@ class Supervisor:
                 return
             ready = protocol.parse_ready(frame, turn)
             if ready is None:
+                # Before readiness there is exactly one alternative a worker may report: this
+                # turn's request could not be built. That is the input boundary, not the
+                # transport, so it is named as the input phase - and the turn stays attempted,
+                # undecided and unscored, with no input rule, result or verdict derived from
+                # it. Any other frame here is still a protocol fault.
+                if protocol.parse_input_not_built(frame, turn) is not None:
+                    outcome.issue = outcome.issue or {
+                        "phase": "input",
+                        "turn": turn,
+                        "rule": "run.input_request_not_built",
+                    }
+                    return
                 # A missing, stale or half-built handshake decides nothing about the
                 # candidate: no input rule, no result and no contract verdict from it.
                 outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": "run.protocol_frame"}
@@ -931,6 +953,7 @@ class Supervisor:
             "pid": pid,
             "control": control_parent,
             "output": read_fd,
+            "outputState": OUTPUT_OPEN,
             "outputBytes": 0,
             "cap": self.bounds.output_cap_bytes,
             "capped": False,
@@ -1029,12 +1052,23 @@ class Supervisor:
             # drain still collects whatever the dying worker wrote.
             launch["cleanup"] = True
             drained = self._drain_output_until(launch, time.monotonic() + CLEANUP_DRAIN_SECONDS)
+        if self._output_state(launch) == OUTPUT_FAULT:
+            # A latched read or select fault is a hard fault, not a quiet pipe: no later
+            # bounded read may report this case's output as settled, and repeating the cleanup
+            # cannot erase the fault or invent an end-of-file. Only a confirmed end-of-file -
+            # including one a late cleanup drain finally reached - settles the accounting. The
+            # descriptor is still disposed below: a fault settles the drain, not the teardown.
+            drained = False
+        # Two separate facts, reported separately: what the drain established about the pipe,
+        # and what this supervisor did with the descriptor it owned. A fault is therefore a
+        # disposed descriptor with an unsettled drain, not one verdict standing in for both.
         closed = self._close_output(launch)
         process = {
             "killed": killed,
             "status": status,
             "drained": drained,
             "closed": closed,
+            "accounting": self._output_state(launch),
             "capped": bool(launch.get("capped")),
             "halt": launch.get("halt"),
         }
@@ -1239,19 +1273,34 @@ class Supervisor:
                 # the caller kills, reaps and drains in its bounded cleanup phase.
                 return None
             at_end = self._drain_output_until(launch, min(deadline, time.monotonic() + EXIT_POLL_SECONDS))
-            if at_end:
+            if at_end or self._output_state(launch) != OUTPUT_OPEN:
+                # A settled or faulted pipe is not polled again, so this waits for the worker
+                # to finish exiting instead of spinning on a descriptor it can no longer read.
                 time.sleep(EXIT_POLL_SECONDS)
 
     def _drain_output_until(self, launch: dict[str, Any], deadline: float) -> bool:
-        """Read worker output until end-of-file, the deadline, or a stop. True means EOF.
+        """Read worker output until a confirmed end-of-file, the deadline, or a stop.
+
+        True means end-of-file was confirmed for this case's pipe; that answer is recorded on
+        the launch record, so a later cleanup read answers it without touching a descriptor
+        that has already been closed. A hard read or select fault is latched instead: it is
+        never an end-of-file, and neither is a descriptor that is already gone. A quiet poll,
+        a bounded timeout or a stop predicate ends one read without deciding anything about
+        the pipe, so a late read can still settle it cleanly.
 
         A stop ends the live read so the case can be killed, reaped and drained promptly. The
         bounded cleanup phase sets `cleanup` on the launch record and is not cut short by it,
         which is what keeps a dying worker's last bytes from being dropped.
         """
+        state = self._output_state(launch)
+        if state != OUTPUT_OPEN:
+            # A confirmed end-of-file stays settled; a latched fault stays a fault.
+            return state == OUTPUT_EOF
         output = launch.get("output", -1)
         if not isinstance(output, int) or output < 0:
-            return True
+            # A descriptor that is gone without a confirmed end-of-file is an incomplete
+            # account of the worker's output, never an end-of-file.
+            return False
         cleanup = bool(launch.get("cleanup"))
         while True:
             if not cleanup and self._stop_state(launch, None) is not None:
@@ -1261,40 +1310,82 @@ class Supervisor:
             except (BlockingIOError, InterruptedError):
                 chunk = None
             except OSError:
-                launch["output"] = -1
-                return True
+                # A read fault is a hard fault: latch it and dispose the descriptor once, so
+                # no later read can report this pipe as drained.
+                self._fault_output(launch)
+                return False
             if chunk is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    # A quiet poll that ran out of time decides nothing: the pipe stays open
+                    # for a later read.
                     return False
                 if not cleanup and self._stop_state(launch, None) is not None:
                     return False
                 try:
                     select.select([output], [], [], min(remaining, 0.05))
                 except OSError:
-                    launch["output"] = -1
-                    return True
+                    self._fault_output(launch)
+                    return False
                 # A short slice that went unreadable is not the end of the drain: the loop
                 # keeps polling until the real deadline, EOF, the cap or a stop predicate.
                 continue
             if not chunk:
-                self._close_output(launch)
+                self._confirm_output_eof(launch)
                 return True
             launch["outputBytes"] += len(chunk)
             if self._output_capped(launch):
                 launch["capped"] = True
                 return False
 
+    def _output_state(self, launch: dict[str, Any]) -> str:
+        """The recorded accounting state, or an open pipe when nothing was recorded yet."""
+
+        state = launch.get("outputState")
+        return state if state in OUTPUT_STATES else OUTPUT_OPEN
+
+    def _confirm_output_eof(self, launch: dict[str, Any]) -> None:
+        """Record a confirmed end-of-file and dispose the owned descriptor once."""
+
+        if self._output_state(launch) != OUTPUT_FAULT:
+            launch["outputState"] = OUTPUT_EOF
+        self._close_output(launch)
+
+    def _fault_output(self, launch: dict[str, Any]) -> None:
+        """Latch a hard read or select fault and dispose the owned descriptor once.
+
+        The latch outranks everything a later cleanup read could say, so a fault can never be
+        turned into an end-of-file and a repeated cleanup finds nothing left to poll.
+        """
+
+        launch["outputState"] = OUTPUT_FAULT
+        self._close_output(launch)
+
     def _close_output(self, launch: dict[str, Any]) -> bool:
+        """Dispose the owned descriptor at most once. True means disposed, never drained.
+
+        Disposal is bookkeeping, never evidence: whether this pipe reached a confirmed
+        end-of-file is recorded by the drain alone, in the launch record's output state, so a
+        descriptor closed without one still leaves the row output_unsettled. The handle is
+        cleared before the close, so a refused close cannot be retried against a number another
+        owner may already hold, and a repeated call disposes nothing a second time.
+        """
+
         output = launch.get("output", -1)
-        if not isinstance(output, int) or output < 0:
+        if isinstance(output, int) and output >= 0:
+            launch["output"] = -1
+            if self._output_state(launch) == OUTPUT_OPEN:
+                # Gone without a confirmed end-of-file: an incomplete account of the output,
+                # never an end-of-file.
+                launch["outputState"] = OUTPUT_CLOSED
+            try:
+                os.close(output)
+            except OSError:
+                pass
             return True
-        try:
-            os.close(output)
-        except OSError:
-            pass
-        launch["output"] = -1
-        return True
+        # Already disposed by an earlier drain, fault or cleanup call. Ownership is what this
+        # answers, so a settled or faulted pipe is reported as disposed and closed no further.
+        return self._output_state(launch) in {OUTPUT_EOF, OUTPUT_FAULT, OUTPUT_CLOSED}
 
     # -- framing and bounds ------------------------------------------------
 
@@ -1304,15 +1395,16 @@ class Supervisor:
         control = launch.get("control")
         if control is None:
             return None, []
-        watch: list[int] = [control.fileno()]
-        output = launch.get("output", -1)
-        if isinstance(output, int) and output >= 0:
-            watch.append(output)
         end = time.monotonic() + max(0.0, timeout)
         while True:
             # Every wait is also a stop check: a denial, a lost observer, a signal or the
             # exhausted bound ends the wait here instead of after the next frame arrives.
             if self._stop_state(launch, end) is not None:
+                return None, []
+            # The watch set is rebuilt from what this case still owns on every pass, so a
+            # descriptor a drain has just closed is never polled again.
+            watch = self._watch(launch)
+            if not watch:
                 return None, []
             remaining = end - time.monotonic()
             if remaining <= 0:
@@ -1323,9 +1415,13 @@ class Supervisor:
                 return None, []
             if not readable:
                 continue
-            if len(watch) == 2 and watch[1] in readable:
-                if self._drain_output_until(launch, time.monotonic() + 0.01):
-                    watch = [control.fileno()]
+            output = launch.get("output", -1)
+            if isinstance(output, int) and output >= 0 and output != watch[0] and output in readable:
+                # Output is drained before the channel is read, so nothing a worker wrote is
+                # dropped. The loop then rebuilds its watch set: a pipe this drain confirmed
+                # ended, or faulted, is gone from the next select - which cannot turn into a
+                # spurious error and cannot swallow a frame already waiting on the channel.
+                self._drain_output_until(launch, time.monotonic() + 0.01)
                 if self._output_capped(launch):
                     launch["capped"] = True
                     return None, []
@@ -1352,6 +1448,21 @@ class Supervisor:
                         pass
                 return None, []
             return frame, descriptors
+
+    def _watch(self, launch: dict[str, Any]) -> list[int]:
+        """The descriptors this case may still poll: the channel, and an open output pipe."""
+
+        control = launch.get("control")
+        if control is None:
+            return []
+        try:
+            watch = [control.fileno()]
+        except OSError:
+            return []
+        output = launch.get("output", -1)
+        if self._output_state(launch) == OUTPUT_OPEN and isinstance(output, int) and output >= 0:
+            watch.append(output)
+        return watch
 
     def _await_frame(self, launch: dict[str, Any], deadline: float) -> dict[str, Any] | None:
         """One frame, or nothing: the protocol parser decides whether it means anything."""

@@ -10,6 +10,12 @@ definition of what a turn handshake is. A turn is a fixed sequence and nothing e
    a typed `observation_unavailable`, a `candidate_contract_violation`, an `error`, or
    `aborted`.
 
+A worker that cannot build the documented request says so instead of `turn_ready`, with the
+documented wire frame: a bounded `error` whose stage is `input` and whose code is
+`request_not_built`. It is sent only while the supervisor is waiting for readiness - nothing was
+proceeded, nothing is scored, and the turn stays attempted and undecided - and it is never a
+terminal frame: the pair is refused at launch and after a `proceed` alike.
+
 Every frame that belongs to a turn carries that turn's number, and every reader checks it
 against the turn it is waiting for. A frame whose shape is not exactly the documented one,
 whose turn is missing or different, or which arrives out of sequence cannot decide anything
@@ -29,7 +35,7 @@ one, and a launch-phase failure must say `null` rather than leaving the reader t
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict, cast
 
 PROTOCOL_VERSION = 1
 
@@ -69,6 +75,10 @@ CODES = frozenset(
     }
 )
 UNAVAILABLE_REASONS = frozenset({"observation_over_limit"})
+#: The one bounded failure a worker may send instead of readiness. It is the documented
+#: `error` frame with this stage and this code, and it is never a terminal frame.
+INPUT_STAGE = "input"
+REQUEST_NOT_BUILT = "request_not_built"
 
 #: The documented `TurnRequest` body. Readiness is complete only when the worker hands back
 #: exactly this surface, so the checker never scores a request the worker only half built.
@@ -96,17 +106,65 @@ REQUEST_KEYS = frozenset(
 #: or `null` when it returned none - so the checker validates a document instead of a key set
 #: that silently changes between turns.
 OBSERVATION_DOCUMENTS = ("customerMessage", "proposal", "confirmation")
-OBSERVATION_KEYS = frozenset(
-    {
-        "kind",
-        "claimKind",
-        "intentKind",
-        "offers",
-        "reasonCode",
-        "evaluatedAt",
-        *OBSERVATION_DOCUMENTS,
-    }
-)
+#: The closed fallback one projected metadata string carries when the candidate returned
+#: something that is not one of its recognised strings.
+UNRECOGNISED = "unrecognised"
+
+
+class Slot(TypedDict):
+    """One offer's slot: `null`, or exactly both of these exact strings."""
+
+    date: str
+    startTime: str
+
+
+class Offer(TypedDict):
+    """One projected offer. Every field is present; an absent amount is `null`, not missing."""
+
+    slot: Slot | None
+    feeMinor: int | None
+    feeCurrency: str | None
+    priceDifferenceMinor: int | None
+    totalMinor: int | None
+    totalCurrency: str | None
+
+
+class UnrecognisedOffer(TypedDict):
+    """The only alternative shape: the candidate value was not an offer, so none is projected."""
+
+    shape: str
+
+
+class Observation(TypedDict):
+    """The one projection of a turn's result: built by the adapter, read before any scoring.
+
+    Every field is adapter-owned. The recognised metadata is a string, with the closed
+    `unrecognised` fallback; `offers` is always an actual list of the two shapes above; and
+    the three contract-covered documents carry exactly what the candidate returned - present
+    or invalid - so the checker still attributes an invalid document as a candidate failure
+    instead of reading it as a missing one. Their inner types are deliberately not checked
+    here: that is the approved contract validation's job.
+    """
+
+    kind: str
+    claimKind: str
+    intentKind: str
+    offers: list[Offer | UnrecognisedOffer]
+    reasonCode: str | None
+    evaluatedAt: str | None
+    customerMessage: Any
+    proposal: Any
+    confirmation: Any
+
+
+#: The exact key sets the readers below require. Each one is the required-key set of the
+#: projection type it belongs to, so every shape is declared once: a field cannot be added to
+#: a typed projection and forgotten in the reader that parses it, and no second definition of
+#: the same envelope can drift from the first.
+SLOT_KEYS = frozenset(Slot.__required_keys__)
+OFFER_KEYS = frozenset(Offer.__required_keys__)
+UNRECOGNISED_OFFER_KEYS = frozenset(UnrecognisedOffer.__required_keys__)
+OBSERVATION_KEYS = frozenset(Observation.__required_keys__)
 
 
 # -- typed frames ----------------------------------------------------------
@@ -126,7 +184,7 @@ class Result:
     """One turn's observed result, attributed to that turn."""
 
     turn: int
-    observation: dict[str, Any]
+    observation: Observation
     interpreted: str | None
     interpret_calls: int
 
@@ -159,6 +217,17 @@ class Failure:
 @dataclass(frozen=True)
 class Aborted:
     """The worker refused a proceeded turn instead of reporting one."""
+
+    turn: int
+
+
+@dataclass(frozen=True)
+class InputNotBuilt:
+    """A same-turn request the worker could not build, sent before any readiness.
+
+    It says the input boundary was not crossed: nothing was proceeded, nothing was built and
+    nothing was scored. The supervisor keeps the turn attempted and undecided.
+    """
 
     turn: int
 
@@ -260,6 +329,17 @@ def aborted(turn_number: int) -> dict[str, Any]:
     return {"op": OP_ABORTED, "turn": turn_number}
 
 
+def input_not_built(turn_number: int) -> dict[str, Any]:
+    """The one way a worker reports a request it could not build, before any `proceed`.
+
+    It is the existing wire frame - a bounded `error` naming the input boundary - and not a new
+    operation, so the channel keeps exactly the frames it already documented. Sent instead of
+    readiness, it lets the supervisor keep the turn attempted, undecided and unscored.
+    """
+
+    return failure(INPUT_STAGE, REQUEST_NOT_BUILT, turn_number)
+
+
 def protocol_error(code: str = "unexpected_operation") -> dict[str, Any]:
     return {"op": OP_PROTOCOL_ERROR, "code": code}
 
@@ -318,6 +398,113 @@ def parse_finish(frame: Any) -> bool:
     return _exact(frame, SINGLE_OP_KEYS) and frame.get("op") == OP_FINISH
 
 
+def parse_slot(value: Any) -> Slot | None:
+    """One projected slot: `null`, or exactly both exact strings."""
+
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != SLOT_KEYS:
+        return None
+    date = value.get("date")
+    start_time = value.get("startTime")
+    if not isinstance(date, str) or not isinstance(start_time, str):
+        return None
+    return {"date": date, "startTime": start_time}
+
+
+def parse_offer(value: Any) -> Offer | UnrecognisedOffer | None:
+    """One projected offer, an unrecognised-offer sentinel, or nothing attributable.
+
+    Only the two documented shapes are offers. An amount is an exact integer, never a
+    boolean and never a string, so a frame cannot smuggle a typed field through the
+    projection and be scored on a value the adapter would not have produced.
+    """
+
+    if not isinstance(value, dict):
+        return None
+    keys = set(value)
+    if keys == UNRECOGNISED_OFFER_KEYS:
+        return {"shape": UNRECOGNISED} if value.get("shape") == UNRECOGNISED else None
+    if keys != OFFER_KEYS:
+        return None
+    slot = parse_slot(value.get("slot"))
+    if value.get("slot") is not None and slot is None:
+        return None
+    for name in ("feeMinor", "priceDifferenceMinor", "totalMinor"):
+        item = value.get(name)
+        if item is None:
+            continue
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+    for name in ("feeCurrency", "totalCurrency"):
+        item = value.get(name)
+        if item is not None and not isinstance(item, str):
+            return None
+    return {
+        "slot": slot,
+        "feeMinor": value.get("feeMinor"),
+        "feeCurrency": value.get("feeCurrency"),
+        "priceDifferenceMinor": value.get("priceDifferenceMinor"),
+        "totalMinor": value.get("totalMinor"),
+        "totalCurrency": value.get("totalCurrency"),
+    }
+
+
+def parse_observation(value: Any) -> Observation | None:
+    """The one projection of a result, or nothing when the envelope is not exactly it.
+
+    The adapter-owned fields are typed here, before anything is scored: a frame that says
+    `null` where the adapter always emits a list, or a boolean where it emits an integer, is
+    not an observation at all, so the turn stays attempted and undecided instead of being
+    scored as a candidate mismatch. The three raw documents are carried as returned.
+    """
+
+    if not isinstance(value, dict) or set(value) != OBSERVATION_KEYS:
+        return None
+    projection: dict[str, Any] = {}
+    for name in ("kind", "claimKind", "intentKind"):
+        item = value.get(name)
+        if not isinstance(item, str):
+            return None
+        projection[name] = item
+    for name in ("reasonCode", "evaluatedAt"):
+        item = value.get(name)
+        if item is not None and not isinstance(item, str):
+            return None
+        projection[name] = item
+    offers = value.get("offers")
+    if not isinstance(offers, list):
+        return None
+    projected: list[Offer | UnrecognisedOffer] = []
+    for item in offers:
+        offer = parse_offer(item)
+        if offer is None:
+            return None
+        projected.append(offer)
+    projection["offers"] = projected
+    for name in OBSERVATION_DOCUMENTS:
+        projection[name] = value.get(name)
+    return cast(Observation, projection)
+
+
+def parse_input_not_built(frame: Any, turn_number: int) -> InputNotBuilt | None:
+    """The same-turn input-boundary failure a worker may send instead of readiness.
+
+    Only this state accepts it, and only as the exact documented envelope: an `error` frame with
+    stage `input`, code `request_not_built` and this turn - so a frame that also carries a
+    message, another stage, another code or any other field is a protocol fault, not an input
+    verdict. A turn that is not an exact integer is not this turn either.
+    """
+
+    if not _exact(frame, ERROR_KEYS) or frame.get("op") != OP_ERROR:
+        return None
+    if frame.get("stage") != INPUT_STAGE or frame.get("code") != REQUEST_NOT_BUILT:
+        return None
+    if turn_number <= 0 or _turn_of(frame) != turn_number:
+        return None
+    return InputNotBuilt(turn=turn_number)
+
+
 def parse_ready(frame: Any, turn_number: int) -> Ready | None:
     """Complete, same-turn readiness, or nothing at all."""
 
@@ -343,11 +530,11 @@ def parse_terminal(frame: Any, turn_number: int) -> Result | Unavailable | Viola
     if operation == OP_RESULT:
         if not _exact(frame, RESULT_KEYS) or _turn_of(frame) != turn_number:
             return None
-        observation = frame.get("observation")
-        if not isinstance(observation, dict) or set(observation) != OBSERVATION_KEYS:
-            # A partial or extended envelope is not the documented observation, so nothing
-            # is scored from it. What the documents themselves hold is left to the
-            # independent contract validation.
+        observation = parse_observation(frame.get("observation"))
+        if observation is None:
+            # A partial, extended or wrongly typed envelope is not the documented
+            # observation, so nothing is scored from it and the turn stays undecided. What
+            # the documents themselves hold is left to the independent contract validation.
             return None
         interpreted = frame.get("interpreted")
         if interpreted is not None and not isinstance(interpreted, str):
@@ -357,7 +544,7 @@ def parse_terminal(frame: Any, turn_number: int) -> Result | Unavailable | Viola
             return None
         return Result(
             turn=turn_number,
-            observation=dict(observation),
+            observation=observation,
             interpreted=interpreted,
             interpret_calls=calls,
         )
@@ -388,6 +575,11 @@ def parse_terminal(frame: Any, turn_number: int) -> Result | Unavailable | Viola
         if not isinstance(stage, str) or stage not in STAGES:
             return None
         if not isinstance(code, str) or code not in CODES:
+            return None
+        if stage == INPUT_STAGE and code == REQUEST_NOT_BUILT:
+            # The pre-readiness input answer is never terminal: at launch, and after a
+            # `proceed` alike, it cannot decide anything about the candidate. Reading it here
+            # would let a frame that was never proceeded settle a turn as if it had been.
             return None
         observed = _turn_of(frame)
         if turn_number <= 0:

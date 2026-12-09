@@ -22,6 +22,7 @@ import os
 import signal
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -1421,6 +1422,506 @@ class _ScriptedGit(gitstage.TrustedGit):
 
     def _run(self, arguments, *, stdin=None, limit=gitstage.MAX_TREE_BYTES):
         return self.stream
+
+
+# ------------------------------------------------- re-review corrections
+
+
+def _turn_engine(frames, *, rules=None) -> _InertSupervisor:
+    """An inert supervisor holding the frames this case reads, in order."""
+    return _InertSupervisor(
+        gate=None,
+        observer=_FakeObserver(),
+        checker_double=_FakeChecker(rules=rules if rules is not None else {"turn.kind": True}),
+        catalog=_FakeCatalog(cases=(_case(),)),
+        frames=frames,
+    )
+
+
+#: A bound measured from now, so an inert test never depends on one absolute clock value.
+INERT_SECONDS = 60.0
+
+
+def _run_turn(engine, outcome=None):
+    """Run turn 1 through the real handshake, as an ordinary case would."""
+    outcome = outcome if outcome is not None else _outcome()
+    launch = _launch(observer=engine.observer)
+    engine._turns(
+        launch,
+        engine.observer,
+        1,
+        _case(),
+        {"actor": {"actorId": "actor-1"}},
+        outcome,
+        time.monotonic() + INERT_SECONDS,
+    )
+    return launch, outcome
+
+
+class _AccountingSupervisor(_InertSupervisor):
+    """The real output accounting and descriptor ownership, with the process edges still inert."""
+
+    _drain_output_until = supervisor.Supervisor._drain_output_until
+    _close_output = supervisor.Supervisor._close_output
+
+
+def _pipe_launch(**overrides) -> tuple[dict, int, int]:
+    """A launch record whose output pipe is a real nonblocking descriptor, never written."""
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(read_fd, False)
+    launch = _launch(output=read_fd, outputState=supervisor.OUTPUT_OPEN, **overrides)
+    return launch, read_fd, write_fd
+
+
+def _close_quietly(*descriptors: int) -> None:
+    for descriptor in descriptors:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+class ObservationProjectionTest(unittest.TestCase):
+    """One typed projection, parsed before scoring, with the raw documents intact."""
+
+    def test_the_producer_and_the_parser_agree_on_one_projection(self) -> None:
+        full = {
+            "slot": {"date": "2026-03-06", "startTime": "10:00"},
+            "fee": {"amountMinor": 1500, "currency": "AUD"},
+            "priceDifference": {"amountMinor": 0, "currency": "AUD"},
+            "totalDelta": {"amountMinor": 1500, "currency": "AUD"},
+        }
+        malformed = {"slot": {"date": 1}, "fee": {"amountMinor": True, "currency": "AUD"}}
+        document = _document("")
+        document["offers"] = [full, malformed, "not-an-offer"]
+        observation = adapter.observe(_FakeResult(document))
+
+        self.assertEqual(set(observation), protocol.OBSERVATION_KEYS)
+        self.assertEqual(set(observation["offers"][0]), protocol.OFFER_KEYS)
+        self.assertEqual(observation["offers"][0]["slot"], {"date": "2026-03-06", "startTime": "10:00"})
+        self.assertEqual(observation["offers"][0]["feeMinor"], 1500)
+        self.assertEqual(observation["offers"][0]["totalCurrency"], "AUD")
+        # A malformed slot is `null`, and a boolean never becomes an integer amount.
+        self.assertIsNone(observation["offers"][1]["slot"])
+        self.assertIsNone(observation["offers"][1]["feeMinor"])
+        # A value that is not an offer is carried as the protocol's one alternative shape.
+        self.assertEqual(observation["offers"][2], {"shape": "unrecognised"})
+        # The projection the producer built is exactly the one the reader parses.
+        self.assertEqual(protocol.parse_observation(observation), observation)
+        parsed = protocol.parse_terminal(protocol.result(1, observation, "Could we move my booking?", 1), 1)
+        self.assertIsInstance(parsed, protocol.Result)
+
+    def test_untyped_metadata_is_rejected_before_scoring(self) -> None:
+        valid = _observation()
+        broken = (
+            {**valid, "offers": None},
+            {**valid, "offers": "offers"},
+            {
+                **valid,
+                "offers": [
+                    {
+                        "slot": None,
+                        "feeMinor": True,
+                        "feeCurrency": None,
+                        "priceDifferenceMinor": None,
+                        "totalMinor": None,
+                        "totalCurrency": None,
+                    }
+                ],
+            },
+            {**valid, "offers": [{"slot": {"date": "2026-03-06"}}]},
+            {**valid, "evaluatedAt": 5},
+            {**valid, "kind": None},
+            {**valid, "reasonCode": ["blocked"]},
+        )
+        reaches = {name for name in protocol.OBSERVATION_KEYS if name not in valid}
+        self.assertEqual(reaches, set())
+        for index, observation in enumerate(broken):
+            with self.subTest(case=index):
+                self.assertIsNone(protocol.parse_observation(observation))
+                self.assertIsNone(protocol.parse_terminal(protocol.result(1, observation, "x", 1), 1))
+
+    def test_a_null_adapter_field_is_not_scored_as_an_empty_list(self) -> None:
+        # The reported case: every key present, `null` in the adapter-owned offers field.
+        frame = protocol.result(1, {**_observation(), "offers": None}, "x", 1)
+        engine = _turn_engine([protocol.ready(1, {"text": "x"}, _request_document()), frame])
+        _, outcome = _run_turn(engine)
+
+        self.assertIsNone(engine.checker.scored)
+        self.assertEqual(outcome.rules, {})
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.protocol_frame"})
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+
+    def test_a_sentinel_offer_is_valid_and_an_invalid_document_is_attributable(self) -> None:
+        self.assertEqual(protocol.parse_offer({"shape": "unrecognised"}), {"shape": "unrecognised"})
+        self.assertIsNone(protocol.parse_offer({"shape": "unrecognised", "extra": 1}))
+        self.assertIsNone(protocol.parse_offer({"shape": "other"}))
+        self.assertIsNone(protocol.parse_offer({"slot": None}))
+
+        observation = {**_observation(), "offers": [{"shape": "unrecognised"}], "customerMessage": {"invalid": True}}
+        self.assertIsNotNone(protocol.parse_observation(observation))
+        engine = _turn_engine(
+            [protocol.ready(1, {"text": "x"}, _request_document()), protocol.result(1, observation, "x", 1)],
+            rules={"contract.outbound-message": False},
+        )
+        _, outcome = _run_turn(engine)
+        # The raw document is what the checker attributes, not a document read here.
+        self.assertEqual(engine.checker.scored["observation"]["customerMessage"], {"invalid": True})
+        self.assertEqual(outcome.turn_failures, [(1, "expectation.contract.outbound-message")])
+        self.assertEqual(outcome.completed, 1)
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "fail")
+
+    def test_an_unavailable_observation_is_never_a_scoreable_result(self) -> None:
+        unavailable = adapter.unavailable_observation()
+        self.assertIsNone(protocol.parse_observation(unavailable))
+        self.assertIsNone(protocol.parse_terminal(protocol.result(1, unavailable, "x", 1), 1))
+        self.assertIsInstance(
+            protocol.parse_terminal(protocol.unavailable(1, "observation_over_limit"), 1), protocol.Unavailable
+        )
+
+
+#: The literal pre-readiness input frame, exactly as the channel already documented it.
+LEGACY_INPUT_NOT_BUILT = {
+    "op": "error",
+    "turn": 1,
+    "stage": "input",
+    "code": "request_not_built",
+}
+
+
+class InputNotBuiltTest(unittest.TestCase):
+    """A request the worker could not build is the input boundary, not the transport."""
+
+    def test_the_constructor_produces_the_existing_wire_envelope(self) -> None:
+        # The scoped assignment preserves the existing frame: a bounded `error` naming the
+        # input boundary, not a new operation on the channel.
+        self.assertEqual(
+            protocol.input_not_built(1),
+            {"op": "error", "turn": 1, "stage": "input", "code": "request_not_built"},
+        )
+        self.assertEqual(protocol.input_not_built(1), LEGACY_INPUT_NOT_BUILT)
+        self.assertEqual(protocol.input_not_built(1), protocol.failure("input", "request_not_built", 1))
+        self.assertEqual(protocol.parse_input_not_built(LEGACY_INPUT_NOT_BUILT, 1), protocol.InputNotBuilt(turn=1))
+
+    def test_a_request_that_could_not_be_built_leaves_the_turn_undecided(self) -> None:
+        engine = _turn_engine([LEGACY_INPUT_NOT_BUILT])
+        _, outcome = _run_turn(engine)
+
+        self.assertEqual([frame["op"] for frame in engine.sent], ["turn"])
+        self.assertIsNone(engine.checker.ready)
+        self.assertIsNone(engine.checker.scored)
+        self.assertEqual(outcome.rules, {})
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+        self.assertEqual(outcome.issue, {"phase": "input", "turn": 1, "rule": "run.input_request_not_built"})
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+
+    def test_only_that_literal_frame_is_read_at_readiness(self) -> None:
+        self.assertEqual(protocol.parse_input_not_built(LEGACY_INPUT_NOT_BUILT, 1), protocol.InputNotBuilt(turn=1))
+        # This turn, as an exact integer: another turn, a boolean, a string, an out-of-range
+        # number or the launch phase is not this turn's answer.
+        for turn in (2, True, "1", 0, 256, None):
+            with self.subTest(turn=turn):
+                self.assertIsNone(protocol.parse_input_not_built({**LEGACY_INPUT_NOT_BUILT, "turn": turn}, 1))
+        self.assertIsNone(protocol.parse_input_not_built(LEGACY_INPUT_NOT_BUILT, 0))
+        self.assertIsNone(protocol.parse_input_not_built(LEGACY_INPUT_NOT_BUILT, 2))
+        # Any other field, operation, stage or code is a protocol fault, not an input verdict.
+        for altered in (
+            {**LEGACY_INPUT_NOT_BUILT, "message": "nope"},
+            {**LEGACY_INPUT_NOT_BUILT, "op": "input_not_built"},
+            {**LEGACY_INPUT_NOT_BUILT, "stage": "setup"},
+            {**LEGACY_INPUT_NOT_BUILT, "code": "input_contract_rejected"},
+            {key: value for key, value in LEGACY_INPUT_NOT_BUILT.items() if key != "turn"},
+        ):
+            with self.subTest(frame=sorted(altered)):
+                self.assertIsNone(protocol.parse_input_not_built(altered, 1))
+
+    def test_the_input_frame_is_refused_as_terminal_at_every_phase(self) -> None:
+        # Waiting for readiness, and after a proceed, the same pair decides nothing: it is
+        # refused at every phase instead of being accepted in the wrong state.
+        for turn in (0, 1, 2, 255):
+            with self.subTest(turn=turn):
+                self.assertIsNone(protocol.parse_terminal(LEGACY_INPUT_NOT_BUILT, turn))
+        self.assertIsNone(protocol.parse_terminal({**LEGACY_INPUT_NOT_BUILT, "turn": None}, 0))
+        self.assertEqual(protocol.parse_launch_frame(LEGACY_INPUT_NOT_BUILT), ("unusable", None))
+        # The other bounded failures stay terminal frames, before and after a proceed.
+        self.assertEqual(
+            protocol.parse_terminal(protocol.failure("setup", "input_contract_rejected", 1), 1),
+            protocol.Failure(turn=1, stage="setup", code="input_contract_rejected"),
+        )
+        self.assertEqual(
+            protocol.parse_terminal(protocol.failure("setup", "resource_bound", 1), 1),
+            protocol.Failure(turn=1, stage="setup", code="resource_bound"),
+        )
+        self.assertEqual(
+            protocol.parse_launch_frame(protocol.failure("import", "candidate_import_failed"))[0], "failure"
+        )
+
+    def test_a_wrong_turn_or_an_extra_field_stays_a_protocol_frame(self) -> None:
+        frames = (
+            protocol.input_not_built(2),
+            {**LEGACY_INPUT_NOT_BUILT, "message": "nope"},
+            {**LEGACY_INPUT_NOT_BUILT, "op": "input_not_built"},
+        )
+        for frame in frames:
+            with self.subTest(frame=sorted(frame)):
+                engine = _turn_engine([frame])
+                _, outcome = _run_turn(engine)
+                self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.protocol_frame"})
+                self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+                self.assertEqual(engine.sent, [protocol.turn(1, {"text": "Could we move my booking to Friday?"})])
+
+    def test_the_input_frame_after_proceed_is_a_protocol_fault(self) -> None:
+        # The interim repository accepted this after a proceed. A turn that was proceeded is
+        # not settled by the frame that was never allowed to decide it.
+        engine = _turn_engine(
+            [
+                protocol.ready(1, {"text": "x"}, _request_document()),
+                protocol.input_not_built(1),
+            ]
+        )
+        _, outcome = _run_turn(engine)
+        self.assertIsNone(engine.checker.scored)
+        self.assertEqual((outcome.attempted, outcome.completed), (1, 0))
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertEqual(outcome.issue, {"phase": "turn", "turn": 1, "rule": "run.protocol_frame"})
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+
+
+class _StepClock:
+    """A monotonic clock that advances on every read: no inert test waits on real time."""
+
+    def __init__(self, start: float = 1_000.0, step: float = 0.01) -> None:
+        self.now = start
+        self.step = step
+
+    def monotonic(self) -> float:
+        value = self.now
+        self.now += self.step
+        return value
+
+
+class OutputAccountingTest(unittest.TestCase):
+    """A confirmed EOF, a hard fault and a disposed descriptor are three different things."""
+
+    def _engine(self) -> _AccountingSupervisor:
+        return _AccountingSupervisor(gate=None, observer=None)
+
+    def test_a_quiet_poll_is_not_a_fault_and_a_later_eof_settles_it(self) -> None:
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        try:
+            with mock.patch.object(supervisor.os, "read", side_effect=BlockingIOError(11, "try again")):
+                self.assertFalse(engine._drain_output_until(launch, time.monotonic()))
+            # A quiet poll that ran out of time leaves the pipe open and unread.
+            self.assertEqual(launch["outputState"], supervisor.OUTPUT_OPEN)
+            self.assertEqual(launch["output"], read_fd)
+
+            reads = mock.Mock(return_value=b"")
+            with mock.patch.object(supervisor.os, "read", reads):
+                self.assertTrue(engine._drain_output_until(launch, time.monotonic() + 1))
+                # The confirmed end-of-file is sticky, so it is not read from again.
+                self.assertTrue(engine._drain_output_until(launch, time.monotonic() + 1))
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual(launch["outputState"], supervisor.OUTPUT_EOF)
+            self.assertEqual(launch["output"], -1)
+        finally:
+            _close_quietly(read_fd, write_fd)
+
+    def test_bytes_still_count_and_the_existing_cap_still_bounds_the_drain(self) -> None:
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        try:
+            with mock.patch.object(supervisor.os, "read", side_effect=[b"0123456789", b""]):
+                self.assertTrue(engine._drain_output_until(launch, time.monotonic() + 1))
+            self.assertEqual(launch["outputBytes"], 10)
+
+            capped, capped_read, capped_write = _pipe_launch(cap=4)
+            try:
+                with mock.patch.object(supervisor.os, "read", return_value=b"0123456789"):
+                    self.assertFalse(engine._drain_output_until(capped, time.monotonic() + 1))
+                self.assertTrue(capped["capped"])
+                # The cap is a bound on the case, not on the pipe's own accounting.
+                self.assertEqual(capped["outputState"], supervisor.OUTPUT_OPEN)
+            finally:
+                _close_quietly(capped_read, capped_write)
+        finally:
+            _close_quietly(read_fd, write_fd)
+
+    def test_a_read_fault_is_latched_with_the_descriptor_disposed_once(self) -> None:
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        reads = mock.Mock(side_effect=OSError(5, "input/output error"))
+        closer = mock.Mock(wraps=os.close)
+        try:
+            with mock.patch.object(supervisor.os, "read", reads), mock.patch.object(supervisor.os, "close", closer):
+                self.assertFalse(engine._drain_output_until(launch, time.monotonic() + 1))
+                self.assertEqual(launch["outputState"], supervisor.OUTPUT_FAULT)
+                self.assertEqual(launch["output"], -1)
+                # Repeated cleanup neither reads again nor invents an end-of-file.
+                self.assertFalse(engine._drain_output_until(launch, time.monotonic() + 1))
+                self.assertFalse(engine._drain_output_until(launch, time.monotonic() + 1))
+                # Disposal is reported on its own, and it is idempotent: the descriptor the
+                # fault disposed is closed no second time and never read as drained.
+                self.assertTrue(engine._close_output(launch))
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual([call.args[0] for call in closer.call_args_list], [read_fd])
+            self.assertEqual(launch["outputState"], supervisor.OUTPUT_FAULT)
+        finally:
+            _close_quietly(read_fd, write_fd)
+
+    def test_a_select_fault_is_a_hard_fault_not_a_quiet_timeout(self) -> None:
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        closer = mock.Mock(wraps=os.close)
+        try:
+            with mock.patch.object(
+                supervisor.os, "read", side_effect=BlockingIOError(11, "try again")
+            ), mock.patch.object(
+                supervisor.select, "select", side_effect=OSError(5, "input/output error")
+            ), mock.patch.object(
+                supervisor.os, "close", closer
+            ):
+                self.assertFalse(engine._drain_output_until(launch, time.monotonic() + 1))
+            self.assertEqual(launch["outputState"], supervisor.OUTPUT_FAULT)
+            self.assertEqual(launch["output"], -1)
+            self.assertEqual([call.args[0] for call in closer.call_args_list], [read_fd])
+        finally:
+            _close_quietly(read_fd, write_fd)
+
+    def _teardown_under_fault(self, *, read_fault: bool):
+        """Run the real teardown with one latched fault, and hand back what it settled."""
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        outcome = _passing_outcome()
+        closer = mock.Mock(wraps=os.close)
+        reads = mock.Mock(
+            side_effect=OSError(5, "input/output error")
+            if read_fault
+            else BlockingIOError(11, "try again")
+        )
+        try:
+            with mock.patch.object(supervisor.os, "read", reads), mock.patch.object(
+                supervisor.os, "close", closer
+            ), mock.patch.object(
+                supervisor.select,
+                "select",
+                side_effect=None if read_fault else OSError(5, "input/output error"),
+            ):
+                _, process = engine._teardown(launch, None, outcome, time.monotonic() + INERT_SECONDS)
+        finally:
+            _close_quietly(read_fd, write_fd)
+        return engine, launch, outcome, process, closer, read_fd
+
+    def _assert_fault_settles_inconclusive(self, engine, launch, outcome, process, closer, read_fd) -> None:
+        self.assertEqual(process["accounting"], supervisor.OUTPUT_FAULT)
+        # The fault settles the drain, not the teardown: the descriptor is disposed while no
+        # end-of-file was ever confirmed.
+        self.assertFalse(process["drained"])
+        self.assertTrue(process["closed"])
+        # The worker still exited by itself: the fault changes the accounting, not the exit.
+        self.assertFalse(process["killed"])
+        self.assertEqual(process["status"], 0)
+        self.assertEqual([call.args[0] for call in closer.call_args_list], [read_fd])
+        # Repeating the cleanup after the fact closes nothing twice and invents no end-of-file.
+        self.assertTrue(engine._close_output(launch))
+        self.assertFalse(engine._drain_output_until(launch, time.monotonic() + INERT_SECONDS))
+        self.assertEqual([call.args[0] for call in closer.call_args_list], [read_fd])
+        self.assertEqual(launch["outputState"], supervisor.OUTPUT_FAULT)
+        engine._process_issue(outcome, process)
+        self.assertEqual(outcome.issue, {"phase": "teardown", "turn": None, "rule": "run.output_unsettled"})
+        outcome.sandbox = "clean"
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+
+    def test_a_read_fault_survives_teardown_and_never_settles_as_a_pass(self) -> None:
+        self._assert_fault_settles_inconclusive(*self._teardown_under_fault(read_fault=True))
+
+    def test_a_select_fault_survives_teardown_and_never_settles_as_a_pass(self) -> None:
+        self._assert_fault_settles_inconclusive(*self._teardown_under_fault(read_fault=False))
+
+    def test_a_descriptor_disposed_without_an_end_of_file_stays_unsettled(self) -> None:
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        outcome = _passing_outcome()
+        clock = _StepClock()
+        closer = mock.Mock(wraps=os.close)
+        try:
+            with mock.patch.object(
+                supervisor.os, "read", side_effect=BlockingIOError(11, "try again")
+            ), mock.patch.object(
+                supervisor.select, "select", return_value=([], [], [])
+            ), mock.patch.object(
+                supervisor.os, "close", closer
+            ), mock.patch.object(
+                supervisor.time, "monotonic", clock.monotonic
+            ):
+                _, process = engine._teardown(launch, None, outcome, clock.now + 0.5)
+        finally:
+            _close_quietly(read_fd, write_fd)
+
+        # Nothing confirmed an end-of-file, so the drain is unsettled ...
+        self.assertEqual(process["accounting"], supervisor.OUTPUT_CLOSED)
+        self.assertFalse(process["drained"])
+        # ... while the descriptor this case owned was disposed exactly once.
+        self.assertTrue(process["closed"])
+        self.assertFalse(process["killed"])
+        self.assertEqual([call.args[0] for call in closer.call_args_list], [read_fd])
+        engine._process_issue(outcome, process)
+        self.assertEqual(outcome.issue, {"phase": "teardown", "turn": None, "rule": "run.output_unsettled"})
+        outcome.sandbox = "clean"
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "inconclusive")
+
+    def test_a_late_clean_drain_settles_a_naturally_exiting_case(self) -> None:
+        engine = self._engine()
+        launch, read_fd, write_fd = _pipe_launch()
+        outcome = _passing_outcome()
+        clock = _StepClock()
+        deadline = clock.now + 0.02
+        eof_at = clock.now + 0.05
+
+        def read(fd, size):
+            if clock.now < eof_at:
+                raise BlockingIOError(11, "try again")
+            return b""
+
+        try:
+            with mock.patch.object(supervisor.os, "read", read), mock.patch.object(
+                supervisor.select, "select", return_value=([], [], [])
+            ), mock.patch.object(supervisor.time, "monotonic", clock.monotonic):
+                _, process = engine._teardown(launch, None, outcome, deadline)
+        finally:
+            _close_quietly(read_fd, write_fd)
+
+        # The live read ran out of its bound without a fault; the bounded cleanup read then
+        # reached a confirmed end-of-file, so the case settles clean instead of unsettled.
+        self.assertEqual(engine.process_calls, ["wait"])
+        self.assertEqual(process["accounting"], supervisor.OUTPUT_EOF)
+        self.assertTrue(process["drained"])
+        self.assertTrue(process["closed"])
+        self.assertFalse(process["killed"])
+        self.assertEqual(process["status"], 0)
+        self.assertIsNone(process["halt"])
+        engine._process_issue(outcome, process)
+        self.assertIsNone(outcome.issue)
+        engine._settle(outcome)
+        self.assertEqual(outcome.status, "pass")
 
 
 if __name__ == "__main__":

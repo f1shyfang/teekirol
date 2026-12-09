@@ -20,6 +20,10 @@ An observation that cannot fit the transfer bound is reported as unavailable rat
 replaced by a stand-in document: the checker can then leave the turn undecided instead of
 reading a manufactured reply as a contract failure.
 
+The envelope itself is the protocol's typed projection. It is built to that one contract and
+parsed against it here before it is sent, so the producer and the reader cannot drift apart and
+a value of the wrong type is never scored as a candidate mismatch.
+
 Nothing else may cross the channel: every other observed value is a scalar or a short
 closed list. Customer-reply text does cross, because the rendered rules must be scored
 against it, but it is never logged and never leaves the supervisor's memory.
@@ -106,72 +110,110 @@ def build_request(
     }
 
 
-def _slot(slot: Any) -> dict[str, str] | None:
-    if not isinstance(slot, dict):
-        return None
-    return {"date": str(slot.get("date", "")), "startTime": str(slot.get("startTime", ""))}
+def _word(value: Any) -> str:
+    """A projected metadata string, or the protocol's closed fallback when it is not one."""
+
+    return value if isinstance(value, str) else protocol.UNRECOGNISED
+
+
+def _text(value: Any) -> str | None:
+    """A projected optional string: an exact string, or `null` - never a coerced value."""
+
+    return value if isinstance(value, str) else None
+
+
+def _amount(value: Any) -> int | None:
+    """A projected integer amount. `True` is not `1`, so a boolean never becomes an amount."""
+
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _slot(slot: Any) -> dict[str, Any] | None:
+    """The slot the protocol projects: `null`, or exactly both of its exact strings."""
+
+    projected = protocol.parse_slot(slot)
+    return None if projected is None else dict(projected)
+
+
+def _offer(offer: Any) -> dict[str, Any]:
+    """One offer, reduced to the protocol's exact offer shape.
+
+    A value that is not an offer document at all is carried as the protocol's one alternative
+    shape, so the checker reads "not an offer" rather than an offer invented here.
+    """
+    if not isinstance(offer, dict):
+        return {"shape": protocol.UNRECOGNISED}
+    fee = offer.get("fee") if isinstance(offer.get("fee"), dict) else {}
+    difference = offer.get("priceDifference") if isinstance(offer.get("priceDifference"), dict) else {}
+    total = offer.get("totalDelta") if isinstance(offer.get("totalDelta"), dict) else {}
+    projected = protocol.parse_offer(
+        {
+            "slot": _slot(offer.get("slot")),
+            "feeMinor": _amount(fee.get("amountMinor")),
+            "feeCurrency": _text(fee.get("currency")),
+            "priceDifferenceMinor": _amount(difference.get("amountMinor")),
+            "totalMinor": _amount(total.get("amountMinor")),
+            "totalCurrency": _text(total.get("currency")),
+        }
+    )
+    if projected is None:
+        # Unreachable while this normalization and the protocol's contract agree. The closed
+        # sentinel belongs to a raw entry that is not an offer at all - it is never a stand-in
+        # for a malformed projection built here, because scoring that would compare the
+        # candidate against a value this seam invented. A genuine bad projection is a harness
+        # fault, so it is refused here and stays protocol-inconclusive instead.
+        raise AdapterError("the offer is not the documented projection")
+    return dict(projected)
 
 
 def observe(result: Any) -> dict[str, Any]:
-    """Reduce one `TurnResult` to the recognised fields the checker scores.
+    """Reduce one `TurnResult` to the projection the checker scores.
 
-    Contract-covered documents are passed through unchanged; every other value is a scalar
-    or a bounded closed list, so a candidate cannot smuggle arbitrary content into the
-    observation through them.
+    Contract-covered documents are passed through unchanged; every other value is a scalar,
+    an amount or a bounded closed list, so a candidate cannot smuggle arbitrary content into
+    the observation through them. The result is parsed against the protocol's projection
+    before it is sent, so a typed field is exactly what both sides document.
     """
     if hasattr(result, "model_dump"):
         document = result.model_dump(mode="json")
     elif isinstance(result, dict):
         document = dict(result)
     else:
-        document = {"kind": "unrecognised"}
-    offers: list[dict[str, Any]] = []
-    for offer in document.get("offers") or []:
-        if not isinstance(offer, dict):
-            offers.append({"shape": "unrecognised"})
-            continue
-        fee = offer.get("fee") if isinstance(offer.get("fee"), dict) else {}
-        difference = offer.get("priceDifference") if isinstance(offer.get("priceDifference"), dict) else {}
-        total = offer.get("totalDelta") if isinstance(offer.get("totalDelta"), dict) else {}
-        offers.append(
-            {
-                "slot": _slot(offer.get("slot")),
-                "feeMinor": fee.get("amountMinor") if isinstance(fee.get("amountMinor"), int) else None,
-                "feeCurrency": fee.get("currency") if isinstance(fee.get("currency"), str) else None,
-                "priceDifferenceMinor": (
-                    difference.get("amountMinor") if isinstance(difference.get("amountMinor"), int) else None
-                ),
-                "totalMinor": total.get("amountMinor") if isinstance(total.get("amountMinor"), int) else None,
-                "totalCurrency": total.get("currency") if isinstance(total.get("currency"), str) else None,
-            }
-        )
-    reason = document.get("reason")
+        document = {"kind": protocol.UNRECOGNISED}
+    returned = document.get("offers")
+    if isinstance(returned, list):
+        entries = returned
+    elif returned is None:
+        entries = []
+    else:
+        # Not a list at all, so there is one value the checker can read as "not an offer".
+        entries = [returned]
     intent = document.get("intent")
+    reason = document.get("reason")
     observation: dict[str, Any] = {
-        "kind": document.get("kind") if isinstance(document.get("kind"), str) else "unrecognised",
-        "claimKind": (
-            document.get("resolutionClaimKind") if isinstance(document.get("resolutionClaimKind"), str) else "unrecognised"
-        ),
-        "intentKind": intent.get("kind") if isinstance(intent, dict) and isinstance(intent.get("kind"), str) else "unrecognised",
-        "offers": offers,
-        "reasonCode": reason.get("code") if isinstance(reason, dict) and isinstance(reason.get("code"), str) else None,
-        "evaluatedAt": document.get("evaluatedAt") if isinstance(document.get("evaluatedAt"), str) else None,
+        "kind": _word(document.get("kind")),
+        "claimKind": _word(document.get("resolutionClaimKind")),
+        "intentKind": _word(intent.get("kind")) if isinstance(intent, dict) else protocol.UNRECOGNISED,
+        "offers": [_offer(entry) for entry in entries],
+        "reasonCode": _text(reason.get("code")) if isinstance(reason, dict) else None,
+        "evaluatedAt": _text(document.get("evaluatedAt")),
     }
     for name in RAW_DOCUMENTS:
         # Present whether or not the candidate returned it: a wrong document is carried as the
         # wrong document and a missing one as `null`, so the checker's contract validation
         # sees what actually came back rather than a shape invented here.
         observation[name] = document.get(name)
-    if set(observation) != protocol.OBSERVATION_KEYS:
-        # Built here and nowhere else, so a different key set is a harness fault, not
+    projected = protocol.parse_observation(observation)
+    if projected is None:
+        # Built here and nowhere else, so a different projection is a harness fault, not
         # something a candidate can cause. Refuse rather than send an untyped envelope.
-        raise AdapterError("the observation envelope is not the documented one")
-    if encoded_size(observation) > OBSERVATION_BYTES:
+        raise AdapterError("the observation is not the documented projection")
+    if encoded_size(projected) > OBSERVATION_BYTES:
         # Nothing about the reply is knowable from here, so the transfer says so instead of
         # substituting a document missing the very fields the checker scores. The supervisor
         # records the turn as attempted and leaves it undecided.
         return unavailable_observation()
-    return observation
+    return dict(projected)
 
 
 def unavailable_observation() -> dict[str, str]:

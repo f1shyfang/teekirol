@@ -367,7 +367,11 @@ def _serve(
             )
             request = models.TurnRequest.model_validate(request_document)
         except Exception:  # noqa: BLE001 - a bounded code, never candidate text
-            _report_error(control, "input", "request_not_built", turn_number)
+            # The one pre-readiness answer for a request that could not be built: the same
+            # turn, nothing built and nothing proceeded, so the supervisor names the input
+            # boundary and keeps the turn attempted and undecided instead of reading this as
+            # a transport fault.
+            _try_send(control, protocol.input_not_built(turn_number))
             return 74
         try:
             # The supervisor decides from the message it sent and the request it gets back,
