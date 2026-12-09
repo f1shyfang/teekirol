@@ -64,7 +64,7 @@ test('a reply reports the thread it answers without linking a case', async () =>
 
   assert.equal(result.threading.inReplyTo, '<out-0001@fixture.email.test>');
   assert.deepEqual(result.threading.references, ['<out-0001@fixture.email.test>']);
-  assert.deepEqual(result.threading.rejected, []);
+  assert.equal(result.threading.rejectedCount, 0);
   assert.equal(result.message.caseId, undefined);
 });
 

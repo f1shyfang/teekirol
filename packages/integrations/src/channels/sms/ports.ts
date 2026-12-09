@@ -121,6 +121,12 @@ export interface SmsDeliveryLedger {
 
 export interface SmsDeliveryRecordInput {
   readonly companyId: string;
+  /**
+   * The provisioned endpoint the provider id was issued for. A provider id is only unique per
+   * endpoint, so it is part of the delivery identity: the same id from the same sender to two of
+   * our numbers is two deliveries.
+   */
+  readonly endpointRef: string;
   readonly messageId: string;
   readonly channelAddress: { readonly channel: 'sms'; readonly address: string };
   readonly deliveryId: string;

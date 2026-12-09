@@ -8,6 +8,7 @@ import {
   type CheckedProjection,
   type GuardDecision,
   type GuardDirection,
+  type GuardInboundDeliveryFacts,
   type GuardReasonCode,
   type GuardSanitizedFields,
   type GuardStage,
@@ -181,6 +182,16 @@ export interface ContentRecordRequest {
    * the value the decision took instead of resolving the field again.
    */
   readonly projectionFields?: readonly ContentProjectionField[];
+  /**
+   * The stable delivery facts of an authenticated inbound item: its trusted sender, declared
+   * route, declared attachments, asserted consent and carried references.
+   *
+   * They take part in the keyed candidate and are stored in the restricted checkpoint, so a
+   * retry that presents the same event and text under a different sender or route is a
+   * conflicting reuse rather than a fresh delivery, and the retry resumes the routing the first
+   * attempt was admitted for. They never enter the decision, the projection or an audit event.
+   */
+  readonly deliveryFacts?: GuardInboundDeliveryFacts;
   readonly effects?: ContentEffects;
 }
 
@@ -199,6 +210,24 @@ export interface GuardEvaluation {
    * the evaluation wrote no checkpoint at all.
    */
   readonly intakeStatus?: GuardIntakeStatus;
+  /**
+   * The downstream message identity the admitted checkpoint recorded, when the channel named
+   * one.
+   *
+   * It is the durable handoff's identity: a retry builds the same downstream message from the
+   * checkpoint and hands that same identity to whatever consumes it, so a repeated attempt
+   * cannot fork the item into a second message. Absent when the candidate wrote no checkpoint,
+   * or when the checkpoint predates the recorded identity.
+   */
+  readonly messageId?: string;
+  /**
+   * The stable delivery facts the admitted checkpoint holds: the routing an inbound retry
+   * resumes instead of building it from its own copy of the callback.
+   *
+   * They come from the restricted checkpoint, never from the decision, and are absent when the
+   * candidate wrote no checkpoint or when the checkpoint predates the binding.
+   */
+  readonly deliveryFacts?: GuardInboundDeliveryFacts;
 }
 
 /**
@@ -793,13 +822,28 @@ export class GuardDecisionService {
    * cannot answer is therefore a retryable service fault, and no trusted recording is handed on.
    */
   async readActiveRevision(companyId: string): Promise<number> {
+    return (await this.readActiveSettings(companyId)).revision;
+  }
+
+  /**
+   * The policy in force for one company, and nothing written.
+   *
+   * A channel that has to settle an immutable bound before it can decide any content — the
+   * accepted callback envelope, measured on the signed original bytes, before a recording is
+   * handed to speech-to-text — reads the active settings here. An absent revision is the code
+   * default; a malformed or unreadable one is a fault, never the default.
+   *
+   * The read is also the proof that the ledger the resulting admission would append to answers.
+   * `latest` is a bounded read for one opaque probe scope: it writes nothing and names no
+   * candidate. Reading the policy alone is not enough, because a readable revision with an
+   * unreachable ledger would permit I/O the platform could never record.
+   */
+  async readActiveSettings(companyId: string): Promise<ResolvedGuardSettings> {
     try {
       return await this.deps.store.transaction(companyId, async (scope) => {
-        const revision = resolveGuardSettings(await scope.settings.readActive(companyId)).revision;
-        // The ledger the admission will append to must answer. `latest` is a bounded read for one
-        // opaque probe scope: it writes nothing and names no candidate.
+        const settings = resolveGuardSettings(await scope.settings.readActive(companyId));
         await scope.decisions.latest(companyId, probeScope(companyId), 'intake');
-        return revision;
+        return settings;
       });
     } catch {
       // An unreadable or malformed revision, or an unreachable ledger, is unavailable, never an
@@ -1028,6 +1072,7 @@ export class GuardDecisionService {
       ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
       text: request.text,
       ...(request.subject === undefined ? {} : { subject: request.subject }),
+      ...(request.deliveryFacts === undefined ? {} : { delivery: request.deliveryFacts }),
       ...(request.attachments === undefined ? {} : { attachments: request.attachments }),
       ...(request.structuredNames === undefined
         ? {}
@@ -1329,6 +1374,9 @@ export class GuardDecisionService {
           decisionId: decision.decisionId,
           fields: admittedFields,
           bindingDigest,
+          // The routing this admission was taken for, kept in the restricted checkpoint so a
+          // retry resumes it rather than rebuilding it from its own copy of the callback.
+          ...(request.deliveryFacts === undefined ? {} : { deliveryFacts: request.deliveryFacts }),
           createdAt: now,
         });
         if (stored.kind === 'conflict') throw new GuardConflictError('effect_conflict');
@@ -1371,6 +1419,12 @@ export class GuardDecisionService {
         // The checkpoint this evaluation just committed is pending by construction: nothing
         // has been recorded about the downstream work yet.
         ...(checkpointId === undefined ? {} : { intakeStatus: 'pending' as const }),
+        ...(checkpointId === undefined || effects.inbox?.messageId === undefined
+          ? {}
+          : { messageId: effects.inbox.messageId }),
+        ...(checkpointId === undefined || request.deliveryFacts === undefined
+          ? {}
+          : { deliveryFacts: request.deliveryFacts }),
         ...(intentId === undefined ? {} : { intentId }),
       };
   }
@@ -2231,6 +2285,11 @@ export class GuardDecisionService {
    *
    * Only a checkpoint written by *this* admitted decision is returned. A blocked decision
    * never carries fields, so a block cannot be resumed as if its content had been admitted.
+   *
+   * The checkpoint also supplies the delivery facts the admission was taken for. A retry that
+   * reached this point proved its own candidate equal to the recorded one, so it resumes the
+   * originally admitted routing — sender, route, attachments, consent and references — instead
+   * of building the downstream message from its own copy of the callback.
    */
   private async replayEvaluation(scope: GuardScope, decision: GuardDecision): Promise<GuardEvaluation> {
     if (decision.outcome === 'block') return { decision, replayed: true };
@@ -2247,6 +2306,12 @@ export class GuardDecisionService {
       ...(fields === undefined ? {} : { fields }),
       ...(linkedCheckpoint === null ? {} : { checkpointId: linkedCheckpoint.checkpointId }),
       ...(linkedCheckpoint === null ? {} : { intakeStatus: linkedCheckpoint.status }),
+      ...(linkedCheckpoint?.messageId === undefined
+        ? {}
+        : { messageId: linkedCheckpoint.messageId }),
+      ...(linkedCheckpoint?.deliveryFacts === undefined
+        ? {}
+        : { deliveryFacts: linkedCheckpoint.deliveryFacts }),
       ...(linkedIntent === null ? {} : { intentId: linkedIntent.intentId }),
     };
   }

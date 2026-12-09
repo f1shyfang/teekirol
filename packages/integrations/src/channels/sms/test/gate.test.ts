@@ -523,6 +523,76 @@ test('a free-text handoff summary is decided, and a refused one is withheld', as
   assert.equal(JSON.stringify(channel.guard.decisions()).includes(EMAIL_SENTINEL), false);
 });
 
+test('the complete handoff summary is measured before trimming, and a refused one is withheld', async () => {
+  // Padding is part of what would be handed over, so it is the measured candidate: a summary
+  // reviewed only after a trim would hide everything the trim removed.
+  const padded = `${' '.repeat(20)}Customer asked to be called back on ${EMAIL_SENTINEL}`;
+  const { channel } = channelWith({ kind: 'handoff', reason: 'customer_request', summary: padded });
+  const result = await channel.workflow.handleCallback(
+    await envelopeFor(channel, inbound('Please call me', 'sms-in-h1'), { nonce: 'nonce-h1' }),
+  );
+
+  assert.equal(result.kind, 'handoff');
+  if (result.kind !== 'handoff') return;
+  // The address is withheld by the review, and the handed-over summary carries nothing of it.
+  assert.equal(result.summary.includes(EMAIL_SENTINEL), false);
+  assert.equal(JSON.stringify(channel.guard.decisions()).includes(EMAIL_SENTINEL), false);
+
+  // A summary past the body ceiling is refused on the raw text rather than accepted trimmed.
+  const oversize = `Call back ${'now '.repeat(2_100)}`;
+  const blocked = channelWith({ kind: 'handoff', reason: 'customer_request', summary: oversize });
+  const refused = await blocked.channel.workflow.handleCallback(
+    await envelopeFor(blocked.channel, inbound('Please call me', 'sms-in-h2'), { nonce: 'nonce-h2' }),
+  );
+  assert.equal(refused.kind, 'handoff');
+  if (refused.kind !== 'handoff') return;
+  assert.equal(refused.summary.includes('now now now'), false);
+  const handoffDecision = blocked.channel.guard
+    .decisions()
+    .find((decision) => decision.direction === 'outbound');
+  assert.equal(handoffDecision?.outcome, 'block');
+  assert.equal(handoffDecision?.winningRule, 'body_too_large');
+  // The handoff itself still happens: the operator needs to know the customer needs a person.
+  assert.equal(blocked.channel.guard.checkpoints()[0]?.status, 'completed');
+});
+
+test('a handoff summary review that cannot be taken is retried instead of acknowledged', async () => {
+  const guard = createFixtureChannelGuard();
+  const handoff: SmsReplyInstruction = {
+    kind: 'handoff',
+    reason: 'customer_request',
+    summary: `Customer asked to be called back on ${EMAIL_SENTINEL}`,
+  };
+  const channel = createFixtureSmsChannel({
+    conversation: conversation(handoff),
+    hmac: standInMac,
+    guard,
+  });
+
+  // The intake decision succeeds, then the summary review cannot be written: the delivery is
+  // not acknowledged and the intake is left pending, so the retry finishes the same handoff.
+  guard.faults.failAfter(1, new Error('the decision ledger is down'));
+  const first = await channel.workflow.handleCallback(
+    await envelopeFor(channel, inbound('Please call me', 'sms-in-h3'), { nonce: 'nonce-h3' }),
+  );
+  assert.equal(first.kind, 'retry');
+  if (first.kind !== 'retry') return;
+  assert.equal(first.reason, 'handoff_unavailable');
+  assert.equal(toSmsCallbackAck(first).status, 503);
+  assert.equal(guard.checkpoints()[0]?.status, 'pending');
+  assert.equal(guard.decisions().filter((decision) => decision.direction === 'outbound').length, 0);
+
+  guard.faults.clear();
+  const retried = await channel.workflow.handleCallback(
+    await envelopeFor(channel, inbound('Please call me', 'sms-in-h3'), { nonce: 'nonce-h4' }),
+  );
+  assert.equal(retried.kind, 'handoff');
+  if (retried.kind !== 'handoff') return;
+  assert.equal(retried.summary.includes(EMAIL_SENTINEL), false);
+  assert.equal(guard.checkpoints()[0]?.status, 'completed');
+  assert.equal(guard.decisions().filter((decision) => decision.direction === 'outbound').length, 1);
+});
+
 test('a receipt is a typed delivery state and its provider detail is dropped', async () => {
   const { channel } = channelWith(replyWith('Moved.'));
   const payload = {
@@ -633,4 +703,46 @@ test('an oversize callback is refused before authentication or parsing', async (
   if (result.kind !== 'rejected') return;
   assert.equal(result.reason, 'oversized_callback');
   assert.equal(toSmsCallbackAck(result).status, 400);
+});
+
+test('the consent a text declares is bound with the delivery and resumed, not re-read', async () => {
+  // A STOP is a consent declaration carried by the text itself. It is read from the complete
+  // body the decision covers and bound with the delivery, so the retry that finishes this
+  // delivery acts on the declaration that was admitted.
+  const instruction = replyWith('We moved your booking.');
+  const turns: SmsInboundTurn[] = [];
+  let failing = true;
+  const conversationPort: SmsConversationPort = {
+    async respond(turn) {
+      turns.push(turn);
+      if (failing) throw new Error('the case store is down');
+      return instruction;
+    },
+  };
+  const channel = createFixtureSmsChannel({ conversation: conversationPort, hmac: standInMac });
+
+  const first = await channel.workflow.handleCallback(
+    await envelopeFor(channel, inbound('STOP', 'sms-in-9101'), { nonce: 'nonce-s1' }),
+  );
+  assert.equal(first.kind, 'retry');
+  const [checkpoint] = channel.guard.checkpoints();
+  assert.equal(checkpoint?.status, 'pending');
+  // The declaration is bound as its status only: the capture instant a keyword carries is this
+  // callback's own arrival time, so it is not part of the delivery's identity.
+  assert.deepEqual(checkpoint?.deliveryFacts?.consent, { status: 'withheld' });
+
+  // The retry resumes the same pending intake and reaches the consent rules with the admitted
+  // declaration: a withheld consent stops every purpose, including a plain reply.
+  failing = false;
+  const retried = await channel.workflow.handleCallback(
+    await envelopeFor(channel, inbound('STOP', 'sms-in-9101'), { nonce: 'nonce-s2' }),
+  );
+  assert.equal(retried.kind, 'blocked');
+  if (retried.kind !== 'blocked') return;
+  assert.equal(retried.block.reason, 'consent_withheld');
+  assert.equal(retried.inbound.consent?.status, 'withheld');
+  assert.equal(turns.length, 2, 'the retry resumes the same delivery rather than a second one');
+  assert.deepEqual(turns[1]?.message.consent, turns[0]?.message.consent);
+  assert.equal(channel.ledger.records.length, 1);
+  assert.equal(channel.transport.sent.length, 0);
 });

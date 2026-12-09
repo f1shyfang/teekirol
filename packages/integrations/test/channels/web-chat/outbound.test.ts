@@ -328,3 +328,91 @@ test('the transport receives the template identity and body the claim stored', a
   assert.equal(transport.sent[0].content.text, 'Booking BK-88213 is confirmed.');
   assert.deepEqual(fixture.intents()[0].fields.template, { templateId: 'chat.readback' });
 });
+
+test('a resumed pending send cannot change the operation fact it recorded, and nothing is re-sent', async () => {
+  const fixture = createFixtureChannelGuard();
+  // The provider answer is unknown, so the one dispatch attempt stays claimed and parked.
+  const transport = new RecordingChatTransport([{ kind: 'unknown', detail: 'connection reset' }]);
+  const message = reply({ claim: resolutionClaimForOperation(unknownOperation) });
+
+  const first = await sendChatReply({
+    message,
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(first.kind, 'unknown');
+  const [recorded] = fixture.intents();
+  assert.ok(recorded !== undefined);
+  const stored = { ...recorded, fields: { ...recorded.fields } };
+
+  // A different but individually legitimate pending reason on the same effect is not the
+  // candidate the recorded decision read: it is a linked refusal, not a resumed send.
+  const changed = await sendChatReply({
+    message: reply({
+      claim: { kind: 'pending_update', operationId: unknownOperation.operationId, reason: 'awaiting_approval' },
+    }),
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(changed.kind, 'refused');
+  if (changed.kind !== 'refused') return;
+  assert.equal(changed.code, 'replay_conflict');
+
+  // One transport call, one recorded intent, and the recorded operation facts are unchanged.
+  assert.equal(transport.sent.length, 1);
+  assert.equal(fixture.intents().length, 1);
+  assert.deepEqual(fixture.intents()[0], stored);
+  assert.equal(stored.fields.values?.['resolutionClaim.reason'], 'outcome_unknown');
+});
+
+test('a settled duplicate is answered as one, and a different operation fact is not that duplicate', async () => {
+  const fixture = createFixtureChannelGuard();
+  const transport = new RecordingChatTransport();
+  const ledger = new InMemoryOutboundReplyLedger();
+  const message = reply({ claim: resolutionClaimForOperation(unknownOperation) });
+
+  const first = await sendChatReply({
+    message,
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(first.kind, 'sent');
+  const [settled] = fixture.intents();
+  assert.ok(settled !== undefined);
+  assert.equal(settled.status, 'sent');
+  const stored = { ...settled, fields: { ...settled.fields } };
+
+  const retry = await sendChatReply({
+    message,
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(retry.kind, 'duplicate_reply', 'the ledger and the settled claim agree it is a duplicate');
+
+  const changed = await sendChatReply({
+    message: reply({
+      claim: { kind: 'pending_update', operationId: unknownOperation.operationId, reason: 'backend_pending' },
+    }),
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(changed.kind, 'refused');
+  if (changed.kind !== 'refused') return;
+  assert.equal(changed.code, 'replay_conflict');
+
+  assert.equal(transport.sent.length, 1);
+  assert.deepEqual(fixture.intents()[0], stored);
+});

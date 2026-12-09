@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import type {
   Channel,
   ChannelAddress,
+  GuardInboundDeliveryFacts,
   GuardProjectedField,
   GuardReasonCode,
   GuardSanitizedFields,
@@ -76,8 +77,26 @@ export interface ChannelGuardScope {
 export interface ChannelInboundGuardInput extends ChannelGuardScope {
   /** Provider event or message identity: the stable delivery identity for this endpoint. */
   readonly eventId: string;
+  /**
+   * The downstream message identity this delivery produces, when the channel derives one.
+   *
+   * It is written into the restricted checkpoint with the admission, which is what makes the
+   * checkpoint a *consumable* handoff: a retry resumes the same identity instead of deriving a
+   * message id of its own, and whatever consumes the item addresses exactly one message.
+   */
+  readonly messageId?: string;
   /** The complete decoded candidate, before any trimming or truncation. */
   readonly text: string;
+  /**
+   * The stable delivery facts the authenticated callback establishes: the trusted sender, the
+   * declared route, the declared attachments, the asserted consent and the references it
+   * carries.
+   *
+   * They are bound with the decision and kept in the restricted checkpoint, never in the
+   * decision, the audit event, an operator page or a model context, so a retry answers with the
+   * routing this admission was taken for instead of the copy of the callback it arrived with.
+   */
+  readonly delivery?: GuardInboundDeliveryFacts;
   readonly subject?: string;
   /**
    * Size of the complete subject candidate before the channel's own header cap. The decision
@@ -118,6 +137,11 @@ export type ChannelInboundVerdict =
       readonly decisionId: string;
       readonly checkpointId?: string;
       /**
+       * The downstream message identity the checkpoint recorded, when the channel named one.
+       * A retry hands this identity on rather than deriving a second one.
+       */
+      readonly messageId?: string;
+      /**
        * True when the checkpoint exists but the downstream work it authorised is not yet
        * recorded as finished, so an ordinary retry has to resume it. False means a previous
        * attempt already completed the intake and the retry answers from that outcome.
@@ -125,6 +149,12 @@ export type ChannelInboundVerdict =
       readonly pending: boolean;
       readonly redacted: boolean;
       readonly replayed: boolean;
+      /**
+       * The stable delivery facts the admitted checkpoint holds. A channel builds the
+       * downstream message, the delivery ledger entry and the route from these, so a retry acts
+       * on the routing the decision and the checkpoint already cover.
+       */
+      readonly delivery?: GuardInboundDeliveryFacts;
     }
   /** A durable, scoped refusal: the provider may be acknowledged, the item is not processed. */
   | { readonly kind: 'refuse'; readonly code: GuardReasonCode; readonly decisionId?: string }
@@ -229,6 +259,12 @@ export interface ChannelRefusalInput extends ChannelGuardScope {
   readonly reason: GuardReasonCode;
   readonly direction: 'inbound' | 'outbound';
   readonly caseId?: string;
+  /**
+   * Uncompressed bytes of the signed original callback body, when the refusal is decided on a
+   * callback that was measured. A body past the effective envelope cap is recorded under that
+   * cap's own code, because the immutable bound is decided before any content rule.
+   */
+  readonly envelopeBytes?: number;
   readonly at: string;
 }
 
@@ -248,6 +284,18 @@ export interface ChannelInboundDeliveryInput extends ChannelGuardScope {
   readonly eventId: string;
   /** The authenticated provider call the event belongs to. */
   readonly callId: string;
+  /**
+   * The caller the authenticated event presents and the route it was addressed to, as the
+   * deployment resolved them. They are part of the witness because the resumed turn is applied
+   * under them: the same recording presented for another caller or another number is a
+   * different original, not a retry.
+   */
+  readonly callerNumber?: string;
+  readonly route?: readonly string[];
+  /** The consent the event asserts, as a status only. */
+  readonly consent?: { readonly status: 'granted' | 'withheld' | 'not_requested' };
+  /** The provider's own ordering value for this event. */
+  readonly sequence?: number;
   /**
    * The registered original: the asset id that matched the deployment's allowlist, with the
    * duration and format the deployment holds for it and the speech offset it is read from.
@@ -276,6 +324,8 @@ export type ChannelInboundDeliveryVerdict =
       readonly subject?: string;
       readonly decisionId: string;
       readonly checkpointId: string;
+      /** The stable delivery facts the checkpoint holds, as the admission recorded them. */
+      readonly delivery?: GuardInboundDeliveryFacts;
     }
   /** The same delivery identity presented a different original: never resume, never re-read. */
   | { readonly kind: 'changed' }
@@ -325,8 +375,28 @@ export type ChannelOutboundSettlement =
   | { readonly kind: 'not_found' }
   | { readonly kind: 'unavailable' };
 
+/**
+ * A content-free envelope check on one authenticated callback.
+ *
+ * It carries the size measured on the signed original bytes and the stable reference the
+ * refusal would be recorded against, so a tenant envelope cap that the code ceiling allows can
+ * actually stop a delivery before any downstream work reads it.
+ */
+export type ChannelEnvelopeCheck = ChannelGuardScope & {
+  /** Uncompressed bytes of the signed original body, measured while reading. */
+  readonly envelopeBytes: number;
+  /** Stable reference the cap refusal is recorded against, e.g. the provider event. */
+  readonly subjectRef: string;
+  readonly at: string;
+};
+
 export type ChannelPermitVerdict =
   | { readonly kind: 'permitted'; readonly settingsRevision: number }
+  /**
+   * The measured envelope is past the cap in force. The refusal is durable and scoped, so the
+   * caller may answer the provider terminally; nothing downstream was read.
+   */
+  | { readonly kind: 'refused'; readonly code: GuardReasonCode; readonly decisionId?: string }
   | { readonly kind: 'unavailable' };
 
 export type ChannelParkedDispatchesVerdict =
@@ -390,10 +460,16 @@ export interface ChannelContentGuard {
    * A content-free check that the guard is reachable under the active policy for this scope.
    *
    * A channel that must perform provider I/O before it can decide content — giving a recording
-   * to speech-to-text, for example — asks this first. Nothing is decided or written; an
-   * unreachable guard is answered with a retryable service failure.
+   * to speech-to-text, for example — asks this first. An unreachable guard, or a revision that
+   * cannot be read, is answered with a retryable service failure.
+   *
+   * With the measured envelope it also settles the immutable size bound, which is a preflight
+   * rule and not content: a body past the smallest of the code ceiling and the tenant's own
+   * limit is refused here, under that rule's typed code, before anything downstream reads a
+   * byte of it. That refusal is durable and scoped, so the caller can answer the provider
+   * instead of retrying forever; only a ledger that cannot record it is a retry.
    */
-  permit(input: ChannelGuardScope): Promise<ChannelPermitVerdict>;
+  permit(input: ChannelGuardScope | ChannelEnvelopeCheck): Promise<ChannelPermitVerdict>;
   /**
    * Tenant-scoped lookup of dispatch attempts whose provider outcome is unknown.
    *
@@ -459,7 +535,9 @@ function admitted(
     readonly decision: { readonly outcome: string; readonly decisionId: string };
     readonly fields: GuardSanitizedFields;
     readonly checkpointId?: string;
+    readonly messageId?: string;
     readonly replayed: boolean;
+    readonly deliveryFacts?: GuardInboundDeliveryFacts;
   },
   pending: boolean,
 ): ChannelInboundVerdict {
@@ -469,6 +547,9 @@ function admitted(
     ...(verdict.fields.subject === undefined ? {} : { subject: verdict.fields.subject }),
     decisionId: verdict.decision.decisionId,
     ...(verdict.checkpointId === undefined ? {} : { checkpointId: verdict.checkpointId }),
+    ...(verdict.messageId === undefined ? {} : { messageId: verdict.messageId }),
+    // The routing the checkpoint holds, never the copy the caller presented on this attempt.
+    ...(verdict.deliveryFacts === undefined ? {} : { delivery: verdict.deliveryFacts }),
     // A checkpoint that no attempt has completed is pending work for the next retry; one that
     // is already completed is a durable outcome the retry must not repeat.
     pending,
@@ -531,6 +612,7 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           channel: input.channel,
           actor: { kind: 'customer' },
           text: input.text,
+          ...(input.delivery === undefined ? {} : { deliveryFacts: input.delivery }),
           ...(input.subject === undefined ? {} : { subject: input.subject }),
           ...(input.subjectCodeUnits === undefined ? {} : { subjectCodeUnits: input.subjectCodeUnits }),
           ...(input.measuredCodeUnits === undefined ? {} : { measuredCodeUnits: input.measuredCodeUnits }),
@@ -556,6 +638,9 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
               channel: input.channel,
               deliveryRef: opaque('evt_', parts),
               endpointRef: input.endpointRef,
+              // The downstream identity is part of the handoff, so the retry that resumes this
+              // checkpoint consumes exactly the message this admission names.
+              ...(input.messageId === undefined ? {} : { messageId: input.messageId }),
             },
           },
         });
@@ -604,6 +689,10 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
                 endpointRef: input.endpointRef,
                 callId: input.callId,
                 eventId: input.eventId,
+                ...(input.callerNumber === undefined ? {} : { callerNumber: input.callerNumber }),
+                ...(input.route === undefined ? {} : { route: input.route }),
+                ...(input.consent === undefined ? {} : { consent: input.consent }),
+                ...(input.sequence === undefined ? {} : { sequence: input.sequence }),
                 ...(input.audio === undefined ? {} : { audio: input.audio }),
               },
               key,
@@ -640,6 +729,9 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           ...(checkpoint.fields.subject === undefined ? {} : { subject: checkpoint.fields.subject }),
           decisionId: checkpoint.decisionId,
           checkpointId: checkpoint.checkpointId,
+          // The routing the admission recorded: the resumed turn is applied under it, so a
+          // retry never rebuilds the message from its own copy of the event.
+          ...(checkpoint.deliveryFacts === undefined ? {} : { delivery: checkpoint.deliveryFacts }),
         };
       } catch (error) {
         return failure(error);
@@ -804,8 +896,19 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
       if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
         return { kind: 'unavailable' };
       }
-      const parts = [...scopeOf(input), input.subjectRef, input.reason];
       try {
+        // A scoped refusal decided on a measured callback is settled against the immutable
+        // envelope bound first: a body past the effective cap is recorded under that rule's own
+        // code, so a tenant cap the code ceiling allows cannot be bypassed by the channel's
+        // own early normalisation refusal.
+        const reason =
+          input.envelopeBytes === undefined
+            ? input.reason
+            : input.envelopeBytes >
+                (await options.service.readActiveSettings(input.companyId)).limits.callbackEnvelopeBytes
+              ? 'callback_envelope_too_large'
+              : input.reason;
+        const parts = [...scopeOf(input), input.subjectRef, reason];
         const evaluation = await options.service.recordRefusal({
           companyId: input.companyId,
           logicalRequestId: deterministicGuardId('channel-refusal', parts),
@@ -813,7 +916,7 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           direction: input.direction,
           channel: input.channel,
           actor: { kind: input.direction === 'inbound' ? 'customer' : 'automation' },
-          reason: input.reason,
+          reason,
           ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
           occurredAt: input.at,
         });
@@ -873,8 +976,36 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
         return { kind: 'unavailable' };
       }
       try {
-        const settingsRevision = await options.service.readActiveRevision(input.companyId);
-        return { kind: 'permitted', settingsRevision };
+        // One read of the policy in force, which is also the proof that the ledger answers: a
+        // readable revision with an unreachable ledger would permit work the platform could never
+        // record, and a second read would let the two answer from different revisions.
+        const settings = await options.service.readActiveSettings(input.companyId);
+        if (!('envelopeBytes' in input)) {
+          return { kind: 'permitted', settingsRevision: settings.revision };
+        }
+        // Inclusive cap, smallest of the code ceiling and the tenant's own limit; the code
+        // ceiling is what a stored revision may never exceed, so this is the effective number.
+        if (input.envelopeBytes <= settings.limits.callbackEnvelopeBytes) {
+          return { kind: 'permitted', settingsRevision: settings.revision };
+        }
+        const recorded = await options.service.recordRefusal({
+          companyId: input.companyId,
+          logicalRequestId: deterministicGuardId('channel-envelope', [
+            ...scopeOf(input),
+            input.subjectRef,
+          ]),
+          stage: 'intake',
+          direction: 'inbound',
+          channel: input.channel,
+          actor: { kind: 'customer' },
+          reason: 'callback_envelope_too_large',
+          occurredAt: input.at,
+        });
+        return {
+          kind: 'refused',
+          code: 'callback_envelope_too_large',
+          decisionId: recorded.decision.decisionId,
+        };
       } catch {
         return { kind: 'unavailable' };
       }

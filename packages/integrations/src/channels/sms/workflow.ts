@@ -13,6 +13,7 @@ import {
   type CallbackBodyFailure,
 } from '../../http/callback-body.js';
 import { measureSmsBody, SMS_MAX_SEGMENTS } from './content.js';
+import { consentFromKeyword, interpretSmsConsentKeyword } from './consent.js';
 import { normalizeSmsInbound, parseSmsBody } from './normalize.js';
 import type { SmsChannelDependencies } from './ports.js';
 import { assessOutboundReply, buildOutboundMessage } from './reply.js';
@@ -144,9 +145,30 @@ export class SmsChannelWorkflow {
 
     const delivery = provider.parseDelivery(body.value);
     if (delivery.kind === 'unsupported') {
+      // An authenticated item this endpoint cannot read is still a measured callback. The
+      // envelope bound is settled first, under its own typed code, so a tenant cap that the code
+      // ceiling allows cannot be bypassed by a payload the adapter refuses for its shape.
+      const refused = await this.enforceEnvelope(
+        endpoint,
+        'unsupported',
+        bodyBytes,
+        envelope.receivedAt,
+      );
+      if (refused !== null) return refused;
       return reject('unsupported_payload', delivery.reason);
     }
     if (delivery.kind === 'receipt') {
+      // A receipt carries no customer content, so no content decision is fabricated for it. It
+      // is still an authenticated callback with a measured envelope, so the tenant cap applies
+      // here too: past it, the receipt is a typed, scoped refusal instead of delivery state the
+      // platform accepted. Under it, the receipt keeps its own semantics.
+      const refused = await this.enforceEnvelope(
+        endpoint,
+        delivery.providerMessageId,
+        bodyBytes,
+        envelope.receivedAt,
+      );
+      if (refused !== null) return refused;
       return this.recordReceipt(endpoint, delivery);
     }
 
@@ -162,12 +184,35 @@ export class SmsChannelWorkflow {
       // asked to retry rather than being told the message was terminally stopped.
       return { kind: 'guard_unavailable' };
     }
+    // The consent this delivery declares is read from the complete provider text, which is the
+    // text the decision covers, so the declaration is bound with the delivery instead of being
+    // interpreted again from whatever a later attempt presents. Only the status is bound: the
+    // capture instant a keyword carries is this callback's own arrival time, which changes
+    // between attempts and is therefore not identity.
+    const declaredConsent = consentFromKeyword(
+      interpretSmsConsentKeyword(delivery.text),
+      envelope.receivedAt,
+    );
     const verdict = await guard.admitInbound({
       companyId: endpoint.companyId,
       channel: 'sms',
       endpointRef: endpoint.endpointId,
       eventId: delivery.providerMessageId,
       text: delivery.text,
+      // The stable delivery facts the callback establishes are decided and checkpointed with the
+      // body: the trusted sender, the number this endpoint was addressed on, any attachment the
+      // provider declared and the consent the text declares. A retry that keeps the event and the
+      // text but changes one of them is a different delivery, not the same one resumed.
+      delivery: {
+        sender: { channel: 'sms', address: delivery.from },
+        route: [delivery.to],
+        ...(delivery.contentType === 'attachment'
+          ? { attachments: [delivery.contentType] }
+          : {}),
+        ...(declaredConsent.status === 'not_requested'
+          ? {}
+          : { consent: { status: declaredConsent.status } }),
+      },
       ...(delivery.contentType === 'attachment' ? { attachments: [delivery.contentType] } : {}),
       envelopeBytes: bodyBytes,
       at: envelope.receivedAt,
@@ -177,8 +222,20 @@ export class SmsChannelWorkflow {
       return blockedByGuard(verdict.code, delivery, envelope.receivedAt, verdict.decisionId);
     }
 
+    // The routing and the consent the checkpoint holds, not this attempt's copy of the callback: a
+    // retry acts on the sender, the addressed number and the declaration the first attempt was
+    // admitted for. An admission that carries no facts is one this build never wrote — the
+    // candidate could not have compared equal — so it is answered as a retry rather than being
+    // built from the callback in hand.
+    const admittedFacts = verdict.delivery;
+    const admittedSender = admittedFacts?.sender?.address;
+    const admittedRoute = admittedFacts?.route?.[0];
+    if (admittedFacts === undefined || admittedSender === undefined || admittedRoute === undefined) {
+      return { kind: 'retry', reason: 'intake_unavailable' };
+    }
+    const admittedConsentStatus = admittedFacts.consent?.status;
     const normalised = normalizeSmsInbound({
-      delivery,
+      delivery: { ...delivery, from: admittedSender, to: admittedRoute },
       endpoint,
       // Derived from the authenticated scope, never generated per attempt: a resumed callback
       // presents the same canonical message identity it saved before, so a downstream handler
@@ -191,6 +248,8 @@ export class SmsChannelWorkflow {
       receivedAt: envelope.receivedAt,
       // Exactly the admitted projection, never the raw body.
       admittedText: verdict.text,
+      // The declaration the admission recorded, never one interpreted from this attempt's copy.
+      ...(admittedConsentStatus === undefined ? {} : { admittedConsentStatus }),
     });
     if (normalised.kind === 'rejected') {
       return normalised.rejection;
@@ -201,6 +260,9 @@ export class SmsChannelWorkflow {
 
     const ledgerOutcome = await this.options.ledger.record({
       companyId: endpoint.companyId,
+      // The same authenticated identity the intake used: the endpoint the provider id was issued
+      // for, so the same id to two of our numbers is two deliveries here as well.
+      endpointRef: endpoint.endpointId,
       messageId: inbound.messageId,
       channelAddress: { channel: 'sms', address: inbound.from.address },
       deliveryId: inbound.delivery.deliveryId,
@@ -240,7 +302,11 @@ export class SmsChannelWorkflow {
       });
     }
     if (instruction.kind === 'handoff') {
-      return this.finish(endpoint, delivery, inbound, now, await this.handoff(turn, instruction, now));
+      const handoff = await this.handoff(turn, instruction, now);
+      // A summary the platform could not decide is not acknowledged: completing the intake here
+      // would turn the retry into a duplicate of a handoff that never carried its details.
+      if (handoff.kind === 'retry') return handoff;
+      return this.finish(endpoint, delivery, inbound, now, handoff);
     }
 
     const segmentLimit = Math.min(
@@ -325,17 +391,26 @@ export class SmsChannelWorkflow {
 
   /**
    * A free-text handoff summary leaves this channel towards an operator or another system, so
-   * it is decided like any other outgoing text. A refused summary is withheld; the handoff
-   * itself still happens, because the operator needs to know the customer needs a person.
+   * it is decided like any other outgoing text.
+   *
+   * The *complete* supplied summary is the candidate: it is handed to the review untrimmed, so
+   * padding is measured as part of what would be handed over and a summary cut to fit nothing
+   * in particular cannot hide the part that was cut. Only an admitted summary leaves. A refused
+   * summary is withheld and the handoff itself still happens, because the operator needs to know
+   * the customer needs a person. A review the platform could not take is different from a
+   * refusal: it answers with the existing safe retry, so the delivery stays pending and the
+   * retry finishes the same handoff instead of acknowledging one whose details were lost.
    */
   private async handoff(
     turn: SmsInboundTurn,
     instruction: Extract<SmsReplyInstruction, { kind: 'handoff' }>,
     now: string,
   ): Promise<SmsCallbackResult> {
-    const summary = instruction.summary.trim();
     const guard = this.options.guard;
-    if (guard === undefined || summary.length === 0) {
+    // Only a summary with no characters at all has no content to decide. A summary that is
+    // nothing but whitespace is measured like any other candidate: it is part of what would be
+    // handed over, so it incurs the ceiling rather than taking the fixed no-content status.
+    if (guard === undefined || instruction.summary.length === 0) {
       return {
         kind: 'handoff',
         inbound: turn.message,
@@ -348,9 +423,10 @@ export class SmsChannelWorkflow {
       channel: 'sms',
       endpointRef: turn.endpoint.endpointId,
       fieldRef: `handoff:${turn.message.messageId}`,
-      text: summary,
+      text: instruction.summary,
       at: now,
     });
+    if (verdict.kind === 'unavailable') return { kind: 'retry', reason: 'handoff_unavailable' };
     if (verdict.kind !== 'admit') {
       return {
         kind: 'handoff',
@@ -359,7 +435,51 @@ export class SmsChannelWorkflow {
         summary: 'Handoff requested; details are withheld.',
       };
     }
-    return { kind: 'handoff', inbound: turn.message, reason: instruction.reason, summary: verdict.text };
+    const admitted = verdict.text.trim();
+    return {
+      kind: 'handoff',
+      inbound: turn.message,
+      reason: instruction.reason,
+      summary: admitted.length === 0 ? 'Handoff requested; details are withheld.' : admitted,
+    };
+  }
+
+  /**
+   * Settle the measured envelope of an authenticated callback that carries no message content.
+   *
+   * A receipt and an unsupported payload are both scoped to the endpoint the callback arrived on,
+   * and both are measured on the signed original bytes like any other callback. The binding sets
+   * the size bound first: past the smallest of the code ceiling and this endpoint's tenant limit,
+   * the item is a durable, typed refusal with the provider's own event id and nothing else. Under
+   * it, the path keeps its ordinary semantics.
+   *
+   * A refusal that cannot be recorded, or an unreachable guard, is not a refusal: it answers with
+   * the retryable fault so the provider resends the same callback.
+   */
+  private async enforceEnvelope(
+    endpoint: SmsEndpoint,
+    subjectRef: string,
+    envelopeBytes: number,
+    at: string,
+  ): Promise<SmsCallbackResult | null> {
+    const guard = this.options.guard;
+    if (guard === undefined) return { kind: 'guard_unavailable' };
+    const verdict = await guard.permit({
+      companyId: endpoint.companyId,
+      channel: 'sms',
+      endpointRef: endpoint.endpointId,
+      envelopeBytes,
+      subjectRef,
+      at,
+    });
+    if (verdict.kind === 'unavailable') return { kind: 'guard_unavailable' };
+    if (verdict.kind === 'permitted') return null;
+    return {
+      kind: 'guard_blocked',
+      delivery: { channel: 'sms', deliveryId: subjectRef, receivedAt: at },
+      code: verdict.code,
+      ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
+    };
   }
 
   private async recordReceipt(endpoint: SmsEndpoint, receipt: SmsProviderReceipt): Promise<SmsCallbackResult> {

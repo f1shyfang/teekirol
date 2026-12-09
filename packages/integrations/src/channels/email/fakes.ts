@@ -25,17 +25,57 @@ import type {
  * and local composition.
  */
 
-/** In-memory implementation of A's `InboundDeliveryRepository` contract. */
+/** One delivery the fixture repo claimed, with the scope it was claimed under. */
+export interface EmailDeliveryRecord {
+  readonly companyId: string;
+  readonly channel: string;
+  readonly endpointRef: string;
+  readonly address: string;
+  readonly deliveryId: string;
+  readonly messageId: string;
+  readonly firstReceivedAt: string;
+}
+
+/**
+ * In-memory implementation of A's `InboundDeliveryRepository` contract.
+ *
+ * A delivery is identified by company, channel, endpoint, address and delivery id, exactly as
+ * the PostgreSQL constraint does. A call that names no endpoint of its own is answered from the
+ * one row that already holds its provider id and sender, and is refused as ambiguous when two
+ * endpoint scopes claim it: it cannot prove it is a third delivery, and it can never be answered
+ * with a second row for work that was already claimed.
+ */
 export class InMemoryDeliveryRepository implements InboundDeliveryRepository {
-  private readonly deliveries = new Map<string, { messageId: string; firstReceivedAt: string }>();
+  private readonly deliveries = new Map<string, EmailDeliveryRecord>();
 
   async recordDelivery(input: RecordInboundDeliveryInput): Promise<DeliveryOutcome> {
+    if (input.endpointRef === undefined) {
+      const matches = [...this.deliveries.values()].filter(
+        (row) =>
+          row.companyId === input.companyId &&
+          row.channel === input.subscription.channel &&
+          row.address === input.subscription.address &&
+          row.deliveryId === input.subscription.deliveryId,
+      );
+      if (matches.length > 1) {
+        throw new Error('the delivery matches more than one endpoint scope');
+      }
+      const only = matches[0];
+      if (only !== undefined) {
+        return { kind: 'duplicate', messageId: only.messageId, firstReceivedAt: only.firstReceivedAt };
+      }
+    }
     const key = InMemoryDeliveryRepository.key(input);
     const existing = this.deliveries.get(key);
     if (existing !== undefined) {
       return { kind: 'duplicate', messageId: existing.messageId, firstReceivedAt: existing.firstReceivedAt };
     }
     this.deliveries.set(key, {
+      companyId: input.companyId,
+      channel: input.subscription.channel,
+      endpointRef: input.endpointRef ?? '',
+      address: input.subscription.address,
+      deliveryId: input.subscription.deliveryId,
       messageId: input.messageId,
       firstReceivedAt: input.subscription.receivedAt,
     });
@@ -47,10 +87,16 @@ export class InMemoryDeliveryRepository implements InboundDeliveryRepository {
     return this.deliveries.size;
   }
 
+  /** The deliveries claimed, in the order they were claimed, for assertions. */
+  get records(): readonly EmailDeliveryRecord[] {
+    return [...this.deliveries.values()];
+  }
+
   private static key(input: RecordInboundDeliveryInput): string {
     return [
       input.companyId,
       input.subscription.channel,
+      input.endpointRef ?? '',
       input.subscription.address,
       input.subscription.deliveryId,
     ].join('|');

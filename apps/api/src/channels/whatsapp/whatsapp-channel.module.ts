@@ -6,6 +6,7 @@ import type {
   CaseContinuityPort,
   Clock,
   InboundDeliveryRepository,
+  InboundIntakeConsumer,
   SentLedger,
   WhatsAppTemplateCatalog,
   WhatsAppTransport,
@@ -54,6 +55,17 @@ export interface WhatsAppChannelModuleOptions {
   readonly deliveries: InboundDeliveryRepository;
   /** C's verified case-continuity lookup. Defaults to "every delivery starts a new request". */
   readonly continuity?: CaseContinuityPort;
+  /**
+   * The durable consumer of an admitted customer message, normally the case store's inbound
+   * message boundary.
+   *
+   * The channel records an intake as finished only after this consumer commits the message, and
+   * the commit is idempotent for the stable message identity, so a batch that fails part-way
+   * resumes without a second downstream effect. Without one, nothing is completed and a provider
+   * retry returns the same admitted message from the checkpoint: correct, but a deployment that
+   * composes this channel normally supplies the consumer.
+   */
+  readonly consumer?: InboundIntakeConsumer;
   /** Defaults to the transport the config mode selects (disabled unless `fixture`). */
   readonly transport?: WhatsAppTransport;
   readonly sentLedger?: SentLedger;
@@ -93,6 +105,7 @@ export class WhatsAppChannelModule {
               appSecret: resolved.config.appSecret,
               verifyToken: resolved.config.verifyToken,
               ...(resolved.guard === undefined ? {} : { guard: resolved.guard }),
+              ...(resolved.consumer === undefined ? {} : { consumer: resolved.consumer }),
             }),
           inject: [WHATSAPP_CHANNEL_OPTIONS],
         },

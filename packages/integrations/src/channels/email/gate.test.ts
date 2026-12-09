@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  FIXTURE_CASE_ID,
   FIXTURE_COMPANY_ID,
   FIXTURE_INBOUND_BOOKING_CHANGE,
   FIXTURE_MAILBOX,
@@ -11,7 +12,8 @@ import {
   outboundReply,
 } from './fixtures.js';
 import type { EmailInboundResult, EmailOutboundResult } from './ports.js';
-import { createFixtureChannelGuard } from '../../testing/guard.js';
+import { FixtureGuardFault, createFixtureChannelGuard } from '../../testing/guard.js';
+import { createInMemoryIntakeConsumer } from '../../testing/intake.js';
 
 /**
  * The platform guard at the email adapter's two public surfaces.
@@ -232,12 +234,14 @@ test('an unavailable guard is a retryable failure, not an acknowledgement', asyn
   assert.equal(bundle.guard.decisions().length, 0);
 });
 
-test('an adapter without a guard refuses rather than delivering unchecked text', async () => {
+test('an adapter without a guard fails closed without acknowledging the delivery', async () => {
   const bundle = createFixtureAdapter({ withoutGuard: true });
   const callback = await bundle.provider.createCallback(FIXTURE_INBOUND_BOOKING_CHANGE);
 
+  // Nothing decided this callback and nothing was checkpointed, so there is no durable refusal
+  // to acknowledge: the intake answers with a retryable failure and the provider resends.
   const received = await bundle.adapter.receive(callback);
-  assert.equal(received.kind, 'guard_refused');
+  assert.equal(received.kind, 'guard_unavailable');
   assert.equal(bundle.deliveryRepository.size, 0);
 
   const dispatched = await bundle.adapter.send({ message: outboundReply(), caseOriginChannel: 'email', from: FIXTURE_MAILBOX });
@@ -301,6 +305,105 @@ test('an outbound reply whose subject carries a secret is withheld before the po
   assert.equal(bundle.deliveries.dispatches.length, 0);
   assert.equal(bundle.guard.intents().length, 0);
   assert.equal(decisionDump(bundle.guard).includes(REFUSAL_SENTINEL), false);
+});
+
+test('a supplied subject is measured as it was written, before the header projection', async () => {
+  const bundle = createFixtureAdapter();
+  // Collapsing the whitespace and trimming would leave fourteen units; the candidate the caller
+  // supplied is far past the ceiling, and the whole reply is refused rather than sent shorter.
+  const padded = `${' '.repeat(400)}Move my booking to Friday`;
+
+  const result = await bundle.adapter.send({
+    message: outboundReply({ content: { kind: 'text', text: 'Your booking is moved.' } }),
+    caseOriginChannel: 'email',
+    from: FIXTURE_MAILBOX,
+    subject: padded,
+  });
+
+  assert.equal(result.kind, 'withheld');
+  if (result.kind !== 'withheld') return;
+  assert.equal(result.code, 'subject_too_large');
+  const [decision] = bundle.guard.decisions();
+  assert.equal(decision?.outcome, 'block');
+  assert.equal(decision?.ruleUnit?.checked, padded.length);
+  // Nothing reached the provider and no dispatch attempt was claimed.
+  assert.equal(bundle.deliveries.dispatches.length, 0);
+  assert.equal(bundle.guard.intents().length, 0);
+});
+
+test('a rendered reply subject is measured with its prefix, so a cut header is never admitted', async () => {
+  const bundle = createFixtureAdapter();
+  // A first message whose own subject just fits: 177 units, no reply prefix yet.
+  const longSubject = 'B'.repeat(177);
+  const first = await bundle.adapter.send({
+    message: outboundReply({ content: { kind: 'text', text: 'Your booking is moved.' } }),
+    caseOriginChannel: 'email',
+    from: FIXTURE_MAILBOX,
+    subject: longSubject,
+  });
+  assert.equal(first.kind, 'sent');
+  const [sentMessage] = bundle.channel.threads.listForCase(FIXTURE_COMPANY_ID, FIXTURE_CASE_ID);
+  assert.ok(sentMessage !== undefined);
+  assert.equal(sentMessage.subject.length, 177);
+
+  // The reply renders `Re: ` in front of the same subject, which is 181 units: over the ceiling
+  // even though the base it is built from fits, so the reply is refused instead of truncated.
+  const reply = await bundle.adapter.send({
+    message: outboundReply({
+      inReplyToMessageId: sentMessage.messageId,
+      content: { kind: 'text', text: 'Friday 6 March at 09:00 is available.' },
+    }),
+    caseOriginChannel: 'email',
+    from: FIXTURE_MAILBOX,
+  });
+  assert.equal(reply.kind, 'withheld');
+  if (reply.kind !== 'withheld') return;
+  assert.equal(reply.code, 'subject_too_large');
+  const refusal = bundle.guard.decisions().find((decision) => decision.outcome === 'block');
+  assert.equal(refusal?.ruleUnit?.checked, 181);
+  // Only the first message reached the provider.
+  assert.equal(bundle.deliveries.dispatches.length, 1);
+});
+
+test('a tighter tenant subject limit refuses an outbound reply before the port', async () => {
+  const guard = createFixtureChannelGuard();
+  guard.store.seedRevision({
+    contractVersion: '1.0',
+    companyId: FIXTURE_COMPANY_ID,
+    revision: 1,
+    publishedAt: FIXTURE_NOW,
+    publishedBy: { kind: 'operator' },
+    previousRevision: null,
+    limits: { emailSubjectCodeUnits: 20 },
+    pii: [
+      { direction: 'inbound', piiClass: 'email', handling: 'redact' },
+      { direction: 'inbound', piiClass: 'phone', handling: 'redact' },
+      { direction: 'inbound', piiClass: 'postal_address', handling: 'redact' },
+      { direction: 'inbound', piiClass: 'person_name', handling: 'redact' },
+      { direction: 'outbound', piiClass: 'email', handling: 'redact' },
+      { direction: 'outbound', piiClass: 'phone', handling: 'redact' },
+      { direction: 'outbound', piiClass: 'postal_address', handling: 'redact' },
+      { direction: 'outbound', piiClass: 'person_name', handling: 'redact' },
+    ],
+    detectorRelease: 'detectors.v1',
+  });
+  const bundle = createFixtureAdapter({ guard });
+
+  const result = await bundle.adapter.send({
+    message: outboundReply({ content: { kind: 'text', text: 'Your booking is moved.' } }),
+    caseOriginChannel: 'email',
+    from: FIXTURE_MAILBOX,
+    subject: 'Re: Move my booking to Friday',
+  });
+
+  assert.equal(result.kind, 'withheld');
+  if (result.kind !== 'withheld') return;
+  assert.equal(result.code, 'subject_too_large');
+  const [decision] = bundle.guard.decisions();
+  assert.equal(decision?.settingsRevision, 1);
+  assert.equal(decision?.ruleUnit?.ceiling, 20);
+  assert.equal(bundle.deliveries.dispatches.length, 0);
+  assert.equal(bundle.guard.intents().length, 0);
 });
 
 test('the port receives the destination and body the claim stored', async () => {
@@ -372,4 +475,184 @@ test('an unchanged retry of a sent message still returns the recorded send', asy
   assert.equal(bundle.deliveries.dispatches.length, 1);
   assert.equal(bundle.guard.intents().length, 1);
   assert.equal(bundle.guard.decisions().filter((decision) => decision.outcome === 'block').length, 0);
+});
+
+test('a downstream fault leaves the intake pending and the retry hands the message on once', async () => {
+  // Recording a delivery is not delivering it. The consumer is down, so nothing downstream holds
+  // the message and the intake must not be recorded as finished; the provider retries and the
+  // second attempt resumes the pending checkpoint instead of answering a bare duplicate.
+  const consumer = createInMemoryIntakeConsumer();
+  consumer.failNext(new Error('the case store is down'), 1);
+  const bundle = createFixtureAdapter({ consumer });
+  const envelope = {
+    ...FIXTURE_INBOUND_BOOKING_CHANGE,
+    providerMessageId: '<CAF1a2b3c4d5e702@mail.example.test>',
+  };
+
+  const first = await bundle.adapter.receive(await bundle.provider.createCallback(envelope));
+  assert.equal(first.kind, 'guard_unavailable');
+  // The delivery and its decision are durable; the message is not, so the checkpoint is pending.
+  assert.equal(bundle.deliveryRepository.size, 1);
+  assert.equal(bundle.guard.decisions().length, 1);
+  assert.deepEqual(
+    bundle.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['pending'],
+  );
+  assert.equal(consumer.messages.length, 0);
+
+  const retry = accepted(
+    await bundle.adapter.receive(
+      await bundle.provider.createCallback(envelope, {
+        signedAtSeconds: Math.floor(Date.parse(FIXTURE_NOW) / 1000) + 1,
+      }),
+    ),
+  );
+  assert.equal(retry.resumed, true);
+  const [record] = bundle.deliveryRepository.records;
+  assert.equal(retry.message.messageId, record?.messageId);
+  assert.deepEqual(consumer.messages.map((message) => message.messageId), [record?.messageId]);
+  assert.deepEqual(
+    bundle.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['completed'],
+  );
+  // The delivery is claimed once and the intake is decided once.
+  assert.equal(bundle.deliveryRepository.size, 1);
+  assert.equal(bundle.guard.decisions().length, 1);
+});
+
+test('a crash between the consumer commit and the completion re-commits the same identity', async () => {
+  // The consumer committed and recording the completion failed, so the retry runs the item again
+  // under the identity the checkpoint recorded. The consumer answers "already committed", so the
+  // downstream message is written once.
+  const faults = new FixtureGuardFault();
+  // The intake decision is the first guard transaction; the completion is the one that fails.
+  faults.failAfter(1, new Error('the decision ledger is down'));
+  const guard = createFixtureChannelGuard({ now: () => FIXTURE_NOW, faults });
+  const consumer = createInMemoryIntakeConsumer();
+  const bundle = createFixtureAdapter({ guard, consumer });
+  const envelope = {
+    ...FIXTURE_INBOUND_BOOKING_CHANGE,
+    providerMessageId: '<CAF1a2b3c4d5e703@mail.example.test>',
+  };
+
+  const first = await bundle.adapter.receive(await bundle.provider.createCallback(envelope));
+  assert.equal(first.kind, 'guard_unavailable');
+  assert.equal(consumer.messages.length, 1);
+  assert.deepEqual(
+    bundle.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['pending'],
+  );
+  faults.clear();
+
+  const retry = accepted(
+    await bundle.adapter.receive(
+      await bundle.provider.createCallback(envelope, {
+        signedAtSeconds: Math.floor(Date.parse(FIXTURE_NOW) / 1000) + 1,
+      }),
+    ),
+  );
+  const [record] = bundle.deliveryRepository.records;
+  assert.equal(retry.message.messageId, record?.messageId);
+  // Two commit calls, one stored message.
+  assert.equal(consumer.commitCount(record?.messageId ?? ''), 2);
+  assert.deepEqual(consumer.messages.map((message) => message.messageId), [record?.messageId]);
+  assert.deepEqual(
+    bundle.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['completed'],
+  );
+});
+
+test('without a consumer the intake stays pending and the retry returns the admitted message', async () => {
+  // Nothing is composed to hand the message on, so nothing is recorded as finished: the checkpoint
+  // keeps the item and the repeat callback returns it rather than a duplicate with no message.
+  const bundle = createFixtureAdapter({ withoutConsumer: true });
+  const envelope = {
+    ...FIXTURE_INBOUND_BOOKING_CHANGE,
+    providerMessageId: '<CAF1a2b3c4d5e704@mail.example.test>',
+  };
+
+  const first = accepted(await bundle.adapter.receive(await bundle.provider.createCallback(envelope)));
+  assert.equal(first.resumed, undefined);
+  assert.deepEqual(
+    bundle.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['pending'],
+  );
+
+  const retry = accepted(
+    await bundle.adapter.receive(
+      await bundle.provider.createCallback(envelope, {
+        signedAtSeconds: Math.floor(Date.parse(FIXTURE_NOW) / 1000) + 1,
+      }),
+    ),
+  );
+  assert.equal(retry.resumed, true);
+  assert.equal(retry.message.messageId, first.message.messageId);
+  assert.equal(bundle.deliveryRepository.size, 1);
+  assert.equal(bundle.guard.decisions().length, 1);
+});
+
+test('a delivery with a reference but no reply target keeps that distinction', async () => {
+  const bundle = createFixtureAdapter();
+  // The ordinary case: the customer's provider names one reference this mailbox threads and no
+  // In-Reply-To at all. Nothing may read that reference back as the message being replied to.
+  const reference = '<out-0002@fixture.email.test>';
+  const envelope = {
+    ...FIXTURE_INBOUND_BOOKING_CHANGE,
+    providerMessageId: '<CAF1a2b3c4d5e700@mail.example.test>',
+    references: [reference],
+    inReplyTo: undefined,
+  };
+
+  const result = accepted(await bundle.adapter.receive(await bundle.provider.createCallback(envelope)));
+
+  assert.equal(result.threading.inReplyTo, undefined);
+  assert.deepEqual(result.threading.references, [reference]);
+  assert.equal(result.threading.rejectedCount, 0);
+  // The restricted record keeps the same two facts apart.
+  const [checkpoint] = bundle.guard.checkpoints();
+  assert.equal(checkpoint?.deliveryFacts?.inReplyTo, undefined);
+  assert.deepEqual(checkpoint?.deliveryFacts?.references, [reference]);
+
+  // A retry of the same callback is a duplicate delivery, and what it reports is still the
+  // admitted distinction rather than a reference promoted into a reply target.
+  const repeat = await bundle.adapter.receive(
+    await bundle.provider.createCallback(envelope, { signedAtSeconds: Math.floor(Date.parse(FIXTURE_NOW) / 1000) }),
+  );
+  assert.equal(repeat.kind, 'duplicate');
+  assert.equal(bundle.deliveryRepository.size, 1);
+  const [only] = bundle.guard.checkpoints();
+  assert.equal(only?.deliveryFacts?.inReplyTo, undefined);
+  assert.deepEqual(only?.deliveryFacts?.references, [reference]);
+});
+
+test('the same provider message id delivered to two mailboxes is two deliveries', async () => {
+  // One company, two configured mailboxes. A provider message id is only unique inside the
+  // mailbox that received it, so the second mailbox's copy is a delivery of its own.
+  const mailboxes = [
+    { ...FIXTURE_MAILBOX, mailboxId: 'mailbox-support-au', address: 'support@acme.example.test' },
+    { ...FIXTURE_MAILBOX, mailboxId: 'mailbox-sales-au', address: 'sales@acme.example.test' },
+  ];
+  const bundle = createFixtureAdapter({ mailboxes });
+  const base = {
+    ...FIXTURE_INBOUND_BOOKING_CHANGE,
+    providerMessageId: '<CAF1a2b3c4d5e701@mail.example.test>',
+  };
+
+  const first = accepted(
+    await bundle.adapter.receive(await bundle.provider.createCallback({ ...base, recipient: mailboxes[0]!.address })),
+  );
+  const second = accepted(
+    await bundle.adapter.receive(await bundle.provider.createCallback({ ...base, recipient: mailboxes[1]!.address })),
+  );
+
+  assert.notEqual(first.message.messageId, second.message.messageId);
+  assert.notEqual(first.message.delivery.deliveryId, second.message.delivery.deliveryId);
+  // The provider's own identifier is preserved separately for provider semantics.
+  assert.equal(first.message.delivery.provider, 'fixture-email');
+  assert.equal(second.message.delivery.provider, 'fixture-email');
+  assert.equal(bundle.deliveryRepository.size, 2);
+  assert.deepEqual(
+    bundle.deliveryRepository.records.map((record) => record.endpointRef).sort(),
+    ['mailbox-sales-au', 'mailbox-support-au'],
+  );
 });

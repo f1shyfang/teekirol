@@ -234,6 +234,7 @@ function checkpointDocument(record: GuardIntakeRecord): GuardInboxCheckpointInpu
     decisionId: record.decisionId,
     fields: record.fields,
     bindingDigest: record.bindingDigest,
+    ...(record.deliveryFacts === undefined ? {} : { deliveryFacts: record.deliveryFacts }),
     createdAt: record.createdAt,
   };
 }

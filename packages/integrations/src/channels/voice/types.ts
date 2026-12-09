@@ -476,6 +476,12 @@ export type VoiceSessionTransition =
   | { readonly kind: 'duplicate'; readonly session: VoiceCallSession }
   | { readonly kind: 'out_of_order'; readonly session: VoiceCallSession }
   | { readonly kind: 'ignored_after_disconnect'; readonly session: VoiceCallSession }
+  /**
+   * The event names another caller or another registered number than the call it belongs to.
+   * The persisted state is returned unchanged: a lifecycle event may not move a call's identity,
+   * and no caller can adopt another call by naming it.
+   */
+  | { readonly kind: 'scope_mismatch'; readonly session: VoiceCallSession }
   | { readonly kind: 'not_found' };
 
 export interface VoiceConsentInput {

@@ -4,6 +4,7 @@ import test from 'node:test';
 import { GUARD_DETECTOR_RELEASE, type GuardSettingsRevision } from '@teekirol/shared-types';
 
 import {
+  FIXTURE_CALLER,
   FIXTURE_COMPANY_ID,
   FIXTURE_KEY_ID,
   FIXTURE_NOW,
@@ -16,7 +17,13 @@ import {
 } from '../fixtures.js';
 import { signCallbackBody } from '../signature.js';
 import type { ProvisionedVoiceNumber, VoiceCallbackRequest, VoiceProviderEvent } from '../types.js';
-import { answeredEvent, loadOutboundFixture, segment, transcriptEvent } from './support/harness.js';
+import {
+  answeredEvent,
+  disconnectedEvent,
+  loadOutboundFixture,
+  segment,
+  transcriptEvent,
+} from './support/harness.js';
 import { createFixtureChannelGuard } from '../../../testing/guard.js';
 
 /**
@@ -333,7 +340,11 @@ test('a deployment with no guard is a retryable fault before any recording reach
     recordings: [{ assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' }],
     withoutGuard: true,
   });
-  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+  // A lifecycle event moves durable call state, so it is measured like any other authenticated
+  // callback: with no guard nothing measured it and nothing is applied.
+  const lifecycle = await channel.adapter.acceptCallback(await callback(answeredEvent()));
+  assert.equal(lifecycle.kind, 'guard_unavailable');
+  assert.equal(await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01'), null);
 
   const audioEvent: VoiceProviderEvent = {
     ...transcriptEvent({ segments: undefined }),
@@ -351,8 +362,8 @@ test('a deployment with no guard is a retryable fault before any recording reach
   // Not even the authorisation is asked for: a deployment without a guard does no speech I/O.
   assert.equal(channel.speechToText.requests.length, 0);
   assert.equal(channel.speechAudio.requests.length, 0);
-  // And the delivery was never claimed, so the retry is decided rather than a duplicate.
-  assert.equal(channel.deliveries.acceptedDeliveries, 1, 'only the lifecycle delivery is accepted');
+  // And no delivery was ever claimed, so the retry is decided rather than a duplicate.
+  assert.equal(channel.deliveries.acceptedDeliveries, 0);
 
   const retry = await channel.adapter.acceptCallback(await callback(audioEvent));
   assert.equal(retry.kind, 'guard_unavailable');
@@ -361,14 +372,15 @@ test('a deployment with no guard is a retryable fault before any recording reach
 
 test('a transcript turn is not persisted and stays retryable when the deployment has no guard', async () => {
   const channel = channelWith({ withoutGuard: true });
-  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+  const lifecycle = await channel.adapter.acceptCallback(await callback(answeredEvent()));
+  assert.equal(lifecycle.kind, 'guard_unavailable');
 
   const outcome = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
 
   assert.equal(outcome.kind, 'guard_unavailable');
-  assert.equal(channel.deliveries.acceptedDeliveries, 1);
+  assert.equal(channel.deliveries.acceptedDeliveries, 0);
   const session = await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01');
-  assert.equal(session?.transcript.length, 0);
+  assert.equal(session, null, 'no call state is written without a decision');
 });
 
 test('an unreachable guard is a retryable fault before authorisation or speech I/O', async () => {
@@ -1000,4 +1012,105 @@ test('two provisioned numbers of two companies keep separate decisions', async (
     [FIXTURE_COMPANY_ID, second.companyId].sort(),
   );
   assert.equal(guard.checkpoints().length, 2);
+});
+
+/** A tenant that accepts far less than the code envelope ceiling. */
+function cappedRevision(callbackEnvelopeBytes: number): GuardSettingsRevision {
+  return {
+    contractVersion: '1.0',
+    companyId: FIXTURE_COMPANY_ID,
+    revision: 9,
+    publishedAt: FIXTURE_NOW,
+    publishedBy: { kind: 'operator' },
+    previousRevision: null,
+    limits: { callbackEnvelopeBytes },
+    pii: [{ piiClass: 'email', direction: 'inbound', handling: 'redact' }],
+    detectorRelease: GUARD_DETECTOR_RELEASE,
+  };
+}
+
+test('a lifecycle event past the tenant envelope cap moves no call state', async () => {
+  const guard = createFixtureChannelGuard({ now: () => FIXTURE_NOW, revision: cappedRevision(64) });
+  const channel = channelWith({ guard });
+
+  const answered = await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The body is a perfectly valid signed callback that is larger than this tenant accepts. The
+  // size bound is decided before the event is parsed into call state, so nothing was applied:
+  // no session, no claimed delivery and one durable, scoped refusal on the real number.
+  assert.equal(answered.kind, 'envelope_refused');
+  if (answered.kind !== 'envelope_refused') return;
+  assert.equal(answered.code, 'callback_envelope_too_large');
+  assert.equal(await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01'), null);
+  assert.equal(channel.deliveries.acceptedDeliveries, 0);
+  const decisions = guard.decisions();
+  assert.equal(decisions.length, 1);
+  assert.deepEqual(decisions[0]?.reasonCodes, ['callback_envelope_too_large']);
+  assert.equal(decisions[0]?.channel, 'voice');
+  // The refusal names the code and the scoped references only: no caller, no body.
+  assert.equal(JSON.stringify(decisions).includes(FIXTURE_CALLER), false);
+
+  // A disconnect for the same call is refused the same way, and still writes nothing.
+  const disconnected = await channel.adapter.acceptCallback(await callback(disconnectedEvent()));
+  assert.equal(disconnected.kind, 'envelope_refused');
+  assert.equal(await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01'), null);
+  assert.equal(channel.deliveries.acceptedDeliveries, 0);
+});
+
+test('a recording past the tenant envelope cap is refused before any speech-to-text', async () => {
+  const guard = createFixtureChannelGuard({ now: () => FIXTURE_NOW, revision: cappedRevision(64) });
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+
+  const outcome = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+
+  assert.equal(outcome.kind, 'envelope_refused');
+  if (outcome.kind !== 'envelope_refused') return;
+  assert.equal(outcome.code, 'callback_envelope_too_large');
+  // Nothing read the recording: the authorizer was not asked and no vendor saw the audio.
+  assert.equal(channel.speechAudio.requests.length, 0);
+  assert.equal(channel.speechToText.requests.length, 0);
+  assert.equal(channel.deliveries.acceptedDeliveries, 0);
+  assert.deepEqual(guard.decisions()[0]?.reasonCodes, ['callback_envelope_too_large']);
+});
+
+test('a resumed turn is applied under the consent evidence the checkpoint holds', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+  const admittedConsent = {
+    status: 'granted' as const,
+    consentId: '33333333-0000-4000-8000-000000000001',
+    capturedAt: '2026-03-04T02:10:00.000Z',
+  };
+
+  const first = { ...spokenAudio(KNOWN_RECORDING), consent: admittedConsent } as VoiceProviderEvent;
+  // The completion cannot be written, so the checkpoint stays pending with the recording
+  // transcribed exactly once.
+  guard.faults.failAfter(3, new Error('the decision ledger is down'));
+  const interrupted = await channel.adapter.acceptCallback(await callback(first));
+  assert.equal(interrupted.kind, 'guard_unavailable');
+  guard.faults.clear();
+
+  // The retry presents the same consent status but different evidence. The witness proves the
+  // same original, so the turn is resumed — under the evidence the checkpoint recorded, not the
+  // evidence this attempt carried. A later SMS authorisation is therefore supported by the
+  // consent the customer actually gave.
+  const retried = await channel.adapter.acceptCallback(
+    await callback({
+      ...first,
+      consent: {
+        status: 'granted',
+        consentId: '33333333-0000-4000-8000-000000000009',
+        capturedAt: '2026-03-04T02:59:00.000Z',
+      },
+    } as VoiceProviderEvent),
+  );
+  assert.equal(retried.kind, 'message_accepted');
+  if (retried.kind !== 'message_accepted') return;
+  assert.deepEqual(retried.inbound.consent, admittedConsent);
+
+  const session = await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01');
+  assert.deepEqual(session?.reportedConsent, admittedConsent);
+  assert.equal(channel.speechToText.requests.length, 1, 'the recording is not transcribed again');
 });

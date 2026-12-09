@@ -11,6 +11,7 @@ import {
   GuardDecisionService,
   GuardKeyRequiredError,
   GuardUnavailableError,
+  type ContentProjectionField,
   type ContentRecordRequest,
   type GuardEvaluation,
   type GuardFingerprintKey,
@@ -65,6 +66,15 @@ export type OutboundVerdict =
       readonly decisionId: string;
       readonly intentId?: string;
       readonly redacted: boolean;
+      /**
+       * The decided value of every field the preparation covered, keyed by its stable name.
+       *
+       * The body alone is not the reply: the claim's discriminator, its members and a template
+       * id reach the customer too, and they were decided with the body in this same evaluation.
+       * They are handed back from the stored projection so the caller reconstructs the claim
+       * from the decided values instead of re-deciding, or re-using, its own copy.
+       */
+      readonly values?: Readonly<Record<string, string>>;
     }
   | { readonly kind: 'withhold'; readonly reason: GateRefusal; readonly decisionId?: string }
   | { readonly kind: 'unavailable' };
@@ -198,6 +208,16 @@ export interface OutboundPublicationInput {
   readonly createdAt: string;
   readonly caseId?: string;
   readonly protectedTerms?: readonly string[];
+  /**
+   * Every other value the reply delivers, from the shared `outboundProjectionFields`.
+   *
+   * A reply says more than its body, so the writer hands the complete field list here and the
+   * body and the claim are decided, keyed and stored as one candidate: the outbox projection
+   * holds the decided value of each of them, and a resubmission that changes one is a linked
+   * refusal instead of a second decision taken behind the recorded one. A caller that delivers
+   * no such field — a plain text reply — omits it and is decided on its body alone.
+   */
+  readonly projectionFields?: readonly ContentProjectionField[];
 }
 
 export interface MaterializedReviewInput {
@@ -234,6 +254,14 @@ export interface InboundRefusalInput {
   readonly sessionId: string;
   /** Absent when the submission did not carry a usable delivery id. */
   readonly clientMessageId?: string;
+  /**
+   * The opaque reference a route that has no delivery id names its own submission by.
+   *
+   * It is routing metadata for the decision's identity only: it is never derived from, compared
+   * with or recorded beside the rejected content, and a route that supplies none still leaves a
+   * durable decision identified by the instant it arrived.
+   */
+  readonly submissionRef?: string;
   readonly reason: GuardReasonCode;
   readonly receivedAt: string;
   readonly caseId?: string;
@@ -431,7 +459,7 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
    * rejected submission travels with it.
    */
   const recordRefusal = async (input: InboundRefusalInput): Promise<RefusalRecordVerdict> => {
-    const scope = input.clientMessageId ?? input.receivedAt;
+    const scope = input.clientMessageId ?? input.submissionRef ?? input.receivedAt;
     try {
       await options.service.recordRefusal({
         companyId: input.companyId,
@@ -837,6 +865,13 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
    *
    * `evaluate` is either a fresh guard transaction or the caller's own, so the transcript
    * writer and the standalone reader path share the exact same rule, ids and refusal copy.
+   *
+   * The body and every other value the reply delivers are one candidate: the field list is
+   * frozen before the decision is taken and handed to the same preparation evaluation that
+   * writes the outbox projection, so the decision, its keyed candidate, its send intent and the
+   * stored field values cover the whole reply together. Nothing is resolved from the caller's
+   * copy afterwards — the body published is the projection the decision stored, and a decision
+   * that stored none authorizes nothing.
    */
   async function decidePublication(
     evaluate: (request: ContentRecordRequest) => Promise<GuardEvaluation>,
@@ -845,6 +880,9 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
       if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
         return { kind: 'withhold', reason: refusalFor('guard_scope_missing') };
       }
+      // The complete projection, bound once: the decision, the keyed candidate, the send intent
+      // and the stored values all describe this one immutable list.
+      const projectionFields = input.projectionFields ?? [];
       const logicalRequestId = stableUuid('web-chat-reply', [input.companyId, input.sessionId, input.messageId]);
       try {
         const evaluation = await evaluate({
@@ -856,6 +894,7 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
           actor: { kind: 'automation' },
           text: input.text,
           ...(input.subject === undefined ? {} : { subject: input.subject }),
+          ...(projectionFields.length === 0 ? {} : { projectionFields }),
           ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
           ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
           ...(input.protectedTerms === undefined ? {} : { protectedTerms: input.protectedTerms }),
@@ -883,14 +922,25 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
             decisionId: evaluation.decision.decisionId,
           };
         }
+        // Only the stored projection may be published, and only as the send intent the decision
+        // committed it to. A replay that stored neither, or only one of them, authorizes no
+        // text at all: publishing the raw input instead would send content this decision never
+        // read — and text with no outbox to carry it — so the reply is withheld.
+        const fields = evaluation.fields;
+        const intentId = evaluation.intentId;
+        if (fields === undefined || intentId === undefined) {
+          return {
+            kind: 'withhold',
+            reason: refusalFor('authority_missing'),
+            decisionId: evaluation.decision.decisionId,
+          };
+        }
         return {
           kind: 'publish',
-          // On an equal replay the fingerprint proved this is the recorded content, so the
-          // admitted projection is the decision's fields or, when a replay pruned them, the
-          // same text the original decision admitted.
-          text: evaluation.fields?.text ?? input.text,
+          text: fields.text,
           decisionId: evaluation.decision.decisionId,
-          ...(evaluation.intentId === undefined ? {} : { intentId: evaluation.intentId }),
+          intentId,
+          ...(fields.values === undefined ? {} : { values: fields.values }),
           redacted: evaluation.decision.outcome === 'redact',
         };
       } catch (error) {

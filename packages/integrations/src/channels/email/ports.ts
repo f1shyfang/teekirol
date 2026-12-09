@@ -8,6 +8,8 @@ import type {
   OutboundMessage,
 } from '@teekirol/shared-types';
 
+import type { InboundIntakeConsumer } from '../intake.js';
+
 /**
  * Ports for the email channel adapter.
  *
@@ -257,8 +259,15 @@ export interface InboundThreadHints {
   /** Provider Message-ID this message replies to. Evidence only, never a case link. */
   readonly inReplyTo?: string;
   readonly references: readonly string[];
-  /** Threading values that were dropped because they are not valid Message-IDs. */
-  readonly rejected: readonly string[];
+  /**
+   * How many threading values were dropped, as a bounded count.
+   *
+   * The dropped values themselves are never returned. They are caller-supplied text — a
+   * malformed header, or a well-formed identifier belonging to a domain this mailbox does not
+   * thread — and carrying them into a handoff would present them as identifiers of this
+   * conversation.
+   */
+  readonly rejectedCount: number;
 }
 
 export type EmailInboundResult =
@@ -269,6 +278,17 @@ export type EmailInboundResult =
       readonly threading: InboundThreadHints;
       /** True when the body exceeded the shared contract limit and was cut. */
       readonly truncated: boolean;
+      /**
+       * True when this callback finished intake work a previous attempt left pending: the delivery
+       * was already recorded, and the message is the one its checkpoint admitted.
+       */
+      readonly resumed?: boolean;
+      /**
+       * True when no durable consumer was wired, so the admitted message was never handed on: the
+       * intake is still pending in the checkpoint and the caller must not acknowledge it as
+       * delivered. The route asks the provider to retry, and the retry reports the same message.
+       */
+      readonly pendingConsumer?: boolean;
     }
   | {
       readonly kind: 'duplicate';
@@ -295,6 +315,15 @@ export interface EmailChannelAdapterDependencies {
   readonly mailboxes: EmailMailboxRegistry;
   /** Inbound deduplication. Backed by the database in production. */
   readonly deliveries: InboundDeliveryRepository;
+  /**
+   * The durable consumer of an admitted message.
+   *
+   * The adapter records a delivery's intake as finished only after this port commits the message,
+   * and the commit is idempotent for the message identity so a crash between the two is resumed
+   * without a second downstream effect. Without one, no intake is completed: the checkpoint stays
+   * pending and a repeat callback returns the same admitted message instead of a bare duplicate.
+   */
+  readonly consumer?: InboundIntakeConsumer;
   readonly threads: EmailThreadStore;
   readonly delivery: EmailDeliveryPort;
   /**
@@ -305,6 +334,14 @@ export interface EmailChannelAdapterDependencies {
   readonly guard?: ChannelContentGuard;
   /** RFC 3339 clock. Injected so tests and replays are deterministic. */
   readonly now?: () => string;
+  /**
+   * Domains this deployment sends its own mail from, besides the receiving mailbox's own.
+   *
+   * A threading Message-ID is retained only when it belongs to one of these domains: anything
+   * else is a caller's reference to someone else's mail system, not evidence about this
+   * conversation, so it is dropped and counted.
+   */
+  readonly threadingDomains?: readonly string[];
   /** Callback bodies larger than this are rejected before parsing. Default 262144. */
   readonly maxBodyBytes?: number;
   /** Subject used when a reply starts a new thread. */

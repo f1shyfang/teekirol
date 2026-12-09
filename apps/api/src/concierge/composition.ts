@@ -166,7 +166,11 @@ export async function createConciergeComposition(
   const clock = options.clock ?? systemClock;
   const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
 
-  const store = createConciergeStore({ prisma, claimLeaseMs: config.claimLeaseMs });
+  const store = createConciergeStore({
+    prisma,
+    claimLeaseMs: config.claimLeaseMs,
+    clock: () => new Date(clock.now()),
+  });
   await store.ensureCompany({ companyId: config.companyId, name: config.companyName });
 
   const policyRepository = createPolicyRepository(store);

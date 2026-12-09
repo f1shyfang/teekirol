@@ -17,7 +17,8 @@ import {
   createContinuitySpy,
   createInboundHarness,
 } from './support/harness.js';
-import { createFixtureChannelGuard } from '../../../testing/guard.js';
+import { FixtureGuardFault, createFixtureChannelGuard } from '../../../testing/guard.js';
+import { createInMemoryIntakeConsumer } from '../../../testing/intake.js';
 import { GUARD_DETECTOR_RELEASE, type GuardSettingsRevision } from '@teekirol/shared-types';
 
 /**
@@ -218,9 +219,10 @@ test('one authenticated item is blocked while the rest of the batch is processed
   assert.equal(JSON.stringify(decisions).includes(CARD_SENTINEL), false);
 });
 
-test('a retried batch keeps what a previous attempt completed and finishes only the pending item', async () => {
-  // The first attempt completes the first item and fails on the second, as a restart or a
-  // downstream exception would. The retry must not run the completed item again.
+test('a mixed batch hands both items to the consumer exactly once across the failure', async () => {
+  // The first attempt delivers the first item and fails on the second, as a restart or a
+  // downstream exception would. The item that was admitted must really be downstream before the
+  // intake is called complete, or the retry that suppresses it drops a message nobody holds.
   let failing = true;
   const continuity = createContinuitySpy((request) => {
     if (failing && request.text === 'Move the second booking to Friday') {
@@ -247,6 +249,9 @@ test('a retried batch keeps what a previous attempt completed and finishes only 
     ['completed', 'pending'],
   );
   const firstMessageId = harness.deliveries.records[0]?.messageId;
+  // The failed batch did not lose the item it had already admitted: the consumer holds it.
+  assert.equal(harness.consumer.messages.length, 1);
+  assert.equal(harness.consumer.messages[0]?.messageId, firstMessageId);
 
   failing = false;
   const retry = await harness.accept(batch);
@@ -258,6 +263,7 @@ test('a retried batch keeps what a previous attempt completed and finishes only 
   assert.equal(retry.accepted.length, 1);
   assert.equal(retry.duplicates.length, 1);
   assert.equal(retry.duplicates[0]?.source, 'delivery_repository');
+  assert.equal(retry.duplicates[0]?.messageId, firstMessageId);
   assert.equal(retry.accepted[0]?.resumed, true);
   assert.equal(retry.accepted[0]?.providerMessageId, 'wamid.MIXED00002');
   assert.equal(retry.accepted[0]?.message.messageId, harness.deliveries.records[1]?.messageId);
@@ -271,6 +277,13 @@ test('a retried batch keeps what a previous attempt completed and finishes only 
   // The canonical message identity of the finished item is stable across attempts.
   assert.equal(harness.deliveries.records[0]?.messageId, firstMessageId);
 
+  // Both original items reached the consumer, each of them once.
+  assert.deepEqual(
+    harness.consumer.messages.map((message) => message.messageId),
+    [firstMessageId, harness.deliveries.records[1]?.messageId],
+  );
+  assert.equal(harness.consumer.commitCount(firstMessageId ?? ''), 1);
+
   // A third delivery of the same callback is fully answered from the durable outcomes.
   const settled = await harness.accept(batch);
   assert.equal(settled.kind, 'processed');
@@ -278,6 +291,109 @@ test('a retried batch keeps what a previous attempt completed and finishes only 
   assert.equal(settled.accepted.length, 0);
   assert.equal(settled.duplicates.length, 2);
   assert.equal(harness.guard.decisions().length, 2);
+  assert.equal(harness.consumer.messages.length, 2);
+  assert.equal(harness.consumer.calls.length, 2);
+});
+
+test('a downstream fault leaves the intake pending and the retry consumes the item once', async () => {
+  // The consumer is down when the item is first handed over, so nothing is durable and the
+  // intake must not be recorded as finished. The retry resumes it and commits the same identity.
+  const consumer = createInMemoryIntakeConsumer();
+  consumer.failNext(new Error('the case store is down'), 1);
+  const harness = createInboundHarness({ consumer });
+
+  const first = await harness.accept(buildCallback({ messages: [{ id: 'wamid.STOREFAIL01' }] }));
+  assert.equal(first.kind, 'storage_unavailable');
+  if (first.kind !== 'storage_unavailable') return;
+  // The delivery and its decision are durable, the item is not: the checkpoint stays pending.
+  assert.equal(harness.deliveries.records.length, 1);
+  assert.equal(harness.guard.decisions().length, 1);
+  assert.deepEqual(
+    harness.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['pending'],
+  );
+  assert.equal(harness.consumer.messages.length, 0);
+
+  const retry = await harness.accept(buildCallback({ messages: [{ id: 'wamid.STOREFAIL01' }] }));
+  assert.equal(retry.kind, 'processed');
+  if (retry.kind !== 'processed') return;
+  assert.equal(retry.accepted.length, 1);
+  assert.equal(retry.accepted[0]?.resumed, true);
+  const messageId = harness.deliveries.records[0]?.messageId;
+  assert.equal(retry.accepted[0]?.message.messageId, messageId);
+  assert.deepEqual(harness.consumer.messages.map((message) => message.messageId), [messageId]);
+  assert.deepEqual(
+    harness.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['completed'],
+  );
+  // The delivery is not appended again by the resumed attempt.
+  assert.equal(harness.deliveries.records.length, 1);
+  assert.equal(harness.guard.decisions().length, 1);
+});
+
+test('a crash between the consumer commit and the completion re-commits the same identity', async () => {
+  // The consumer committed and the completion could not be written, so the retry runs the item
+  // again. The identity is the checkpoint's own, so the consumer answers "already committed" and
+  // the downstream effect is not applied twice.
+  const faults = new FixtureGuardFault();
+  // The first transaction is the intake decision; the completion is the second write to fail.
+  faults.failAfter(1, new Error('the decision ledger is down'));
+  const guard = createFixtureChannelGuard({ now: () => CALLBACK_RECEIVED_AT, faults });
+  const consumer = createInMemoryIntakeConsumer();
+  const harness = createInboundHarness({ guard, consumer });
+
+  const first = await harness.accept(buildCallback({ messages: [{ id: 'wamid.HANDFAIL01' }] }));
+  assert.equal(first.kind, 'storage_unavailable');
+  if (first.kind !== 'storage_unavailable') return;
+  assert.equal(harness.consumer.messages.length, 1);
+  assert.deepEqual(
+    harness.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['pending'],
+  );
+  faults.clear();
+
+  const retry = await harness.accept(buildCallback({ messages: [{ id: 'wamid.HANDFAIL01' }] }));
+  assert.equal(retry.kind, 'processed');
+  if (retry.kind !== 'processed') return;
+  assert.equal(retry.accepted.length, 1);
+  const messageId = harness.deliveries.records[0]?.messageId;
+  assert.equal(retry.accepted[0]?.message.messageId, messageId);
+  // Two calls, one stored message: the commit is idempotent for the stable identity.
+  assert.equal(harness.consumer.commitCount(messageId ?? ''), 2);
+  assert.deepEqual(harness.consumer.messages.map((message) => message.messageId), [messageId]);
+  assert.deepEqual(
+    harness.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['completed'],
+  );
+});
+
+test('without a consumer the intake stays pending and the retry returns the admitted item', async () => {
+  // Nothing is composed to hand the message on, so nothing may be recorded as finished: the
+  // checkpoint keeps the item and every retry returns it instead of answering a bare duplicate.
+  const harness = createInboundHarness({ withoutConsumer: true });
+
+  const first = await harness.accept(buildCallback({ messages: [{ id: 'wamid.NOCONSUMER1' }] }));
+  assert.equal(first.kind, 'processed');
+  if (first.kind !== 'processed') return;
+  assert.equal(first.accepted.length, 1);
+  assert.deepEqual(
+    harness.guard.checkpoints().map((checkpoint) => checkpoint.status),
+    ['pending'],
+  );
+
+  const retry = await harness.accept(buildCallback({ messages: [{ id: 'wamid.NOCONSUMER1' }] }));
+  assert.equal(retry.kind, 'processed');
+  if (retry.kind !== 'processed') return;
+  assert.equal(retry.duplicates.length, 0);
+  assert.equal(retry.accepted.length, 1);
+  assert.equal(retry.accepted[0]?.resumed, true);
+  assert.equal(
+    retry.accepted[0]?.message.messageId,
+    first.accepted[0]?.message.messageId,
+    'the resumed item keeps the identity the checkpoint recorded',
+  );
+  assert.equal(harness.deliveries.records.length, 1);
+  assert.equal(harness.guard.decisions().length, 1);
 });
 
 test('a repeated delivery id carrying different content is a linked refusal, not a duplicate', async () => {
@@ -349,6 +465,135 @@ test('an empty body is a scoped intake refusal, not an aggregate protocol error'
   const decisions = harness.guard.decisions();
   assert.equal(decisions.length, 1);
   assert.deepEqual(decisions[0]?.reasonCodes, ['content_only_placeholders']);
+});
+
+test('a valid callback between the tenant cap and the code ceiling is refused before any downstream work', async () => {
+  // The tenant accepts 1 KiB of callback. This body is well inside the 256 KiB code ceiling and
+  // carries one perfectly ordinary message, so only the tenant's own limit can stop it.
+  const tenantRevision: GuardSettingsRevision = {
+    contractVersion: '1.0',
+    companyId: COMPANY_ID,
+    revision: 7,
+    publishedAt: CALLBACK_RECEIVED_AT,
+    publishedBy: { kind: 'operator' },
+    previousRevision: null,
+    limits: { callbackEnvelopeBytes: 1_024 },
+    pii: [{ piiClass: 'email', direction: 'inbound', handling: 'redact' }],
+    detectorRelease: GUARD_DETECTOR_RELEASE,
+  };
+  const guard = createFixtureChannelGuard({ now: () => CALLBACK_RECEIVED_AT, revision: tenantRevision });
+  const continuity = createContinuitySpy();
+  const harness = createInboundHarness({ guard, continuity });
+  const text = `${'a'.repeat(1_400)}`;
+
+  const outcome = await harness.accept(buildCallback({ messages: [{ id: 'wamid.ENVELOPE01', text }] }));
+
+  assert.equal(outcome.kind, 'processed');
+  if (outcome.kind !== 'processed') return;
+  assert.equal(outcome.accepted.length, 0);
+  assert.equal(outcome.rejected.length, 1);
+  assert.equal(outcome.rejected[0]?.guardCode, 'callback_envelope_too_large');
+
+  // Nothing downstream of the decision ran: no delivery claim, no continuity lookup, and the
+  // tenant's limit is what the ledger records.
+  assert.equal(harness.deliveries.records.length, 0);
+  assert.equal(continuity.requests.length, 0);
+  assert.equal(harness.guard.checkpoints().length, 0);
+  const decisions = harness.guard.decisions();
+  assert.equal(decisions.length, 1);
+  assert.deepEqual(decisions[0]?.reasonCodes, ['callback_envelope_too_large']);
+  assert.equal(decisions[0]?.companyId, COMPANY_ID);
+});
+
+test('a known number refuses an over-limit body on the number the callback authenticated', async () => {
+  // Two registered numbers of one company. The same provider message id and the same
+  // unnormalisable body arrive on both; each refusal belongs to the number it arrived on, so the
+  // two are separate scoped decisions rather than one decision under a placeholder endpoint.
+  const secondNumber = {
+    phoneNumberId: '109876543210988',
+    companyId: COMPANY_ID,
+    displayPhoneNumber: '+61412345670',
+  };
+  const harness = createInboundHarness({
+    numbers: createNumberRegistry([BUSINESS_NUMBER, secondNumber]),
+  });
+  const oversized = 'a'.repeat(8_001);
+
+  const first = await harness.accept(
+    buildCallback({ messages: [{ id: 'wamid.OVERSIZE01', text: oversized }] }),
+  );
+  const second = await harness.accept(
+    buildCallback({
+      phoneNumberId: secondNumber.phoneNumberId,
+      displayPhoneNumber: secondNumber.displayPhoneNumber.replace('+', ''),
+      messages: [{ id: 'wamid.OVERSIZE01', text: oversized }],
+    }),
+  );
+
+  assert.equal(first.kind, 'processed');
+  assert.equal(second.kind, 'processed');
+  const decisions = harness.guard.decisions();
+  assert.equal(decisions.length, 2);
+  assert.deepEqual(
+    decisions.map((decision) => decision.reasonCodes),
+    [['body_too_large'], ['body_too_large']],
+  );
+  assert.deepEqual(
+    [...new Set(decisions.map((decision) => decision.companyId))],
+    [COMPANY_ID],
+  );
+  // Separate scopes: the endpoint is part of the logical request, so the two refusals cannot
+  // collapse into one row the way a shared placeholder would make them.
+  assert.notEqual(decisions[0]?.logicalRequestId, decisions[1]?.logicalRequestId);
+});
+
+test('the same provider id delivered to two numbers of one company is two independent deliveries', async () => {
+  const secondNumber = {
+    phoneNumberId: '109876543210988',
+    companyId: COMPANY_ID,
+    displayPhoneNumber: '+61412345670',
+  };
+  const harness = createInboundHarness({
+    numbers: createNumberRegistry([BUSINESS_NUMBER, secondNumber]),
+  });
+
+  const first = await harness.accept(
+    buildCallback({ messages: [{ id: 'wamid.SCOPED0001', text: 'Move my booking to Friday' }] }),
+  );
+  const second = await harness.accept(
+    buildCallback({
+      phoneNumberId: secondNumber.phoneNumberId,
+      displayPhoneNumber: secondNumber.displayPhoneNumber.replace('+', ''),
+      messages: [{ id: 'wamid.SCOPED0001', text: 'Move my booking to Friday' }],
+    }),
+  );
+
+  assert.equal(first.kind, 'processed');
+  assert.equal(second.kind, 'processed');
+  if (first.kind !== 'processed' || second.kind !== 'processed') return;
+  assert.equal(first.accepted.length, 1);
+  assert.equal(second.accepted.length, 1, 'the second number is a delivery of its own, not a duplicate');
+  assert.notEqual(first.accepted[0]?.message.messageId, second.accepted[0]?.message.messageId);
+  // The same established sender on both, and two delivery rows under their own endpoint scopes.
+  assert.equal(first.accepted[0]?.message.from.address, second.accepted[0]?.message.from.address);
+  assert.equal(harness.deliveries.records.length, 2);
+  assert.deepEqual(
+    harness.deliveries.records.map((record) => record.endpointRef).sort(),
+    [BUSINESS_NUMBER.phoneNumberId, secondNumber.phoneNumberId].sort(),
+  );
+
+  // A retry of either callback is still a duplicate of that endpoint's delivery.
+  const retried = await harness.accept(
+    buildCallback({
+      phoneNumberId: secondNumber.phoneNumberId,
+      displayPhoneNumber: secondNumber.displayPhoneNumber.replace('+', ''),
+      messages: [{ id: 'wamid.SCOPED0001', text: 'Move my booking to Friday' }],
+    }),
+  );
+  assert.equal(retried.kind, 'processed');
+  if (retried.kind !== 'processed') return;
+  assert.equal(retried.duplicates.length, 1);
+  assert.equal(harness.deliveries.records.length, 2);
 });
 
 test('a callback for a number no company owns leaves no tenant decision', async () => {

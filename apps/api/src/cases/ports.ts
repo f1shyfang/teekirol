@@ -187,6 +187,36 @@ export type ReservationBlockReason =
   | 'verification_not_pending'
   | 'challenge_invalid';
 
+/**
+ * One submission offered to a challenge that can no longer take an answer.
+ *
+ * The identity is the tenant, the challenge and the opaque submission reference the server
+ * accepted for this attempt — never the offered answer, the challenge handle or a clock
+ * reading. A retry carrying the same reference is the same submission; a distinct reference is
+ * a different one, even in the same tick.
+ */
+export interface RecordTerminalSubmissionInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionId: string;
+  readonly reason: ReservationBlockReason;
+  /** The server instant the submission arrived. Recorded once and never compared. */
+  readonly at: string;
+}
+
+export type RecordTerminalSubmissionResult =
+  /**
+   * The submission has exactly one recorded disposition. `replayed` means this submission was
+   * already recorded, so `reason` is the disposition on record rather than a fresh decision.
+   */
+  | { readonly kind: 'recorded'; readonly reason: ReservationBlockReason; readonly replayed: boolean }
+  | { readonly kind: 'not_found' }
+  /**
+   * The disposition could not be appended, so the submission is not refused on the record.
+   * The caller answers retryably instead of returning an unaudited refusal.
+   */
+  | { readonly kind: 'unavailable' };
+
 export type ReserveAttemptResult =
   | { readonly kind: 'reserved'; readonly record: VerificationRecord; readonly reservation: AttemptReservation }
   | { readonly kind: 'not_found' }
@@ -206,8 +236,17 @@ export interface CompleteAttemptInput {
   /** The identity the store issued for this call; a forged or stale one is refused. */
   readonly reservation: AttemptReservation;
   readonly outcome: AttemptOutcome;
-  /** The server instant the outcome was known, or the instant it was abandoned. */
+  /**
+   * The server instant the outcome was known, or the instant it was abandoned. This is the
+   * caller's instant; the store decides the grant at its own trusted instant under its locks.
+   */
   readonly completedAt: string;
+  /**
+   * The deployment's challenge bounds. The finish re-derives the effective lifetime from the
+   * tenant revision in force, so a tightening published during the provider call shortens the
+   * deadline the result is applied against.
+   */
+  readonly policy: ChallengePolicyBounds;
 }
 
 export type CompleteAttemptResult =
@@ -224,6 +263,12 @@ export type CompleteAttemptResult =
     }
   /** This reservation is already complete, or is not this verification's: the first result stands. */
   | { readonly kind: 'stale_reservation'; readonly record: VerificationRecord }
+  /**
+   * The tenant's published limits could not be read, so the deadline they may have tightened is
+   * unknown. The slot is consumed as an `unknown` result — nothing is granted — and the caller
+   * is told to retry rather than reading this as a verdict.
+   */
+  | { readonly kind: 'settings_unavailable'; readonly record: VerificationRecord }
   | { readonly kind: 'not_found' };
 
 export interface TransitionVerificationInput {
@@ -264,6 +309,17 @@ export interface VerificationRepository {
   /** A successful attempt also advances a newly opened case to identity verified. */
   completeAttempt(input: CompleteAttemptInput): Promise<CompleteAttemptResult>;
   transition(input: TransitionVerificationInput): Promise<TransitionVerificationResult>;
+  /**
+   * Record the typed refusal of one terminal submission, before the caller reports it.
+   *
+   * A submission to a challenge that can no longer take an answer takes no slot and asks the
+   * provider nothing, but it is still a customer submission the platform decided, so it leaves
+   * proof-free evidence of its own. An equal retry reads the recorded disposition and appends
+   * nothing; two distinct submissions are two records.
+   */
+  recordTerminalSubmission(
+    input: RecordTerminalSubmissionInput,
+  ): Promise<RecordTerminalSubmissionResult>;
   /** Pending records at or past `at`, oldest expiry first, for the expiry sweeper. */
   listDueForExpiry(companyId: string, at: string, limit?: number): Promise<readonly VerificationRecord[]>;
 }
@@ -305,7 +361,7 @@ export interface Clock {
 }
 
 export interface IdGenerator {
-  next(kind: 'verification' | 'audit' | 'correlation'): string;
+  next(kind: 'verification' | 'audit' | 'correlation' | 'submission'): string;
 }
 
 /** A secret-free projection of a verification record for replies, traces and the API. */

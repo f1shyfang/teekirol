@@ -14,7 +14,7 @@ supplied. Nothing here performs a network call and there is no provider client y
 | Rule | Where |
 |---|---|
 | A callback without a valid `X-Hub-Signature-256` creates no delivery, no case event and no reply. | `signature.ts`, `inbound.ts` |
-| The deduplication key is `(company, channel, address, deliveryId)`, decided by `InboundDeliveryRepository.recordDelivery`; a repeat returns `duplicate` and stops. | `inbound.ts`, `delivery.ts` |
+| The deduplication key is `(company, channel, endpoint, address, deliveryId)`, decided by `InboundDeliveryRepository.recordDelivery`; a repeat returns `duplicate` and stops. The endpoint is the provisioned number, so the same provider id issued to two of a company's numbers is two deliveries. | `inbound.ts`, `delivery.ts` |
 | A duplicate inside one callback is dropped before anything is written (contract check `unique_channel_delivery`). | `inbound.ts` |
 | The company comes from the configured business number, never from the payload; an unknown number is rejected. | `numbers.ts`, `webhook.ts` |
 | `caseId` is only set from a continuity answer that cites a completed verification; anything less withholds the link and asks for identity. | `inbound.ts`, `continuity.ts` |
@@ -70,6 +70,7 @@ attached — hand it to that channel's adapter. `consent_required` with
 |---|---|---|
 | `InboundDeliveryRepository` (shared contract) | B | none in the API layer; the module refuses to register without one. An in-memory implementation (`createInMemoryDeliveryRepository`) exists for fixtures and tests only. |
 | `CaseContinuityPort` | C | `createNewRequestContinuity()` — never links a case. |
+| `InboundIntakeConsumer` (shared channel port) | J / case pipeline | `createRepositoryIntakeConsumer(...)` over the store's `recordInbound`, or any consumer that commits idempotently for `messageId`. Without one nothing is completed and every retry returns the admitted message. |
 | `WhatsAppTransport` | J / provider | `createUnconfiguredTransport()` — every send fails closed with `not_configured`. |
 | `Clock` | J or default | `systemClock()`. |
 | `SentLedger` | optional | `createInMemorySentLedger()`; supply a durable ledger to keep replay protection across restarts. |
@@ -78,7 +79,7 @@ attached — hand it to that channel's adapter. `consent_required` with
 
 | Export | Semantics |
 |---|---|
-| `WhatsAppChannelModule.register(options)` | Dynamic module: registers `WhatsAppWebhookController` (`GET`/`POST /channels/whatsapp/webhook`) and the gateways. `options` is `{ config, deliveries, continuity?, transport?, sentLedger?, clock?, replyWindowHours? }`. Throws if `deliveries` is missing. |
+| `WhatsAppChannelModule.register(options)` | Dynamic module: registers `WhatsAppWebhookController` (`GET`/`POST /channels/whatsapp/webhook`) and the gateways. `options` is `{ config, deliveries, continuity?, consumer?, transport?, sentLedger?, clock?, replyWindowHours? }`. Throws if `deliveries` is missing. |
 | `WhatsAppInboundGateway.acceptCallback(request)` | Thin wrapper the case pipeline uses for inbound deliveries. |
 | `WhatsAppInboundGateway.handshake(request)` | Subscription handshake. |
 | `WhatsAppReplyGateway.sendReply(command)` | The customer reply port; call after the execution result is known. |
@@ -101,8 +102,12 @@ attached — hand it to that channel's adapter. `consent_required` with
 6. Environment: `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_COMPANY_ID`,
    `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_DISPLAY_NUMBER`, `WHATSAPP_TRANSPORT`
    (`disabled` or `fixture`). Add them to `.env.example`.
-7. Case pipeline: take `accepted[].message` into the case/identity flow; on
-   `requiresVerification` run C's verification before any disclosure. After execution,
+7. Case pipeline: supply `consumer` so an admitted item is committed durably before its intake
+   is recorded as complete — normally `createRepositoryIntakeConsumer(scope.messages)` inside the
+   store's transaction. Take `accepted[].message` into the case/identity flow; on
+   `requiresVerification` run C's verification before any disclosure. A `duplicate` means the
+   message is already downstream under the `messageId` it reports, and without a consumer the
+   checkpoint stays `pending` so a retry returns the same admitted message. After execution,
    call `WhatsAppReplyGateway.sendReply({ outbound, conversation })` with the conversation
    from the accepted inbound message.
 8. Build order: turbo `typecheck` depends on `^build`, which relies on the dependency

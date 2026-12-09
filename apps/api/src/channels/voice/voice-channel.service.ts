@@ -113,6 +113,14 @@ export class VoiceChannelService {
             statusCode: 200,
             body: { status: 'withheld', eventId: outcome.eventId, callState: outcome.session.state },
           };
+        case 'envelope_refused':
+          // The signed original is past the cap in force for this tenant. The refusal is
+          // durable and scoped, so the provider is answered rather than asked to retry the same
+          // oversized body; nothing was transcribed and no session state moved.
+          return {
+            statusCode: 413,
+            body: { status: 'refused', eventId: outcome.eventId, code: outcome.code },
+          };
         case 'guard_unavailable':
           // No durable decision committed, so the callback is not acknowledged: the provider
           // is asked to retry rather than the content being dropped.

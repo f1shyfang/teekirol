@@ -6,6 +6,7 @@ import {
   type Channel,
   type ChannelAddress,
   type GuardDirection,
+  type GuardInboundDeliveryFacts,
   type GuardProjectedField,
   type GuardSanitizedFields,
   type GuardStage,
@@ -94,6 +95,14 @@ export interface ReplayCandidate {
   readonly text: string;
   readonly subject?: string;
   readonly attachments?: readonly string[];
+  /**
+   * The stable delivery facts of an inbound item: the trusted sender, the declared route, the
+   * declared attachments, the consent it asserts and the references it carries. They are part
+   * of the candidate because they are what the downstream message, the delivery ledger and a
+   * later customer action are built from — a retry that keeps the body but changes one of them
+   * describes a different delivery.
+   */
+  readonly delivery?: GuardInboundDeliveryFacts;
   readonly structuredNames?: readonly string[];
   readonly protectedTerms?: readonly string[];
   readonly endpointLimits?: ContentEndpointLimits;
@@ -137,6 +146,40 @@ function limitsSlot(limits: ContentEndpointLimits | undefined): Record<string, u
 }
 
 /**
+ * The stable delivery facts of one inbound candidate, with absence kept distinct.
+ *
+ * The consent evidence is bound as it authorizes work: the status, the internal reference and
+ * the capture instant, none of which is a callback's own receipt time. The reply target and the
+ * reference chain are separate members, so a delivery that named no reply target cannot be read
+ * back as one that did, and the order the callback listed its references in is preserved.
+ *
+ * The version is part of the tuple: a later change to what the facts cover produces a different
+ * value instead of silently comparing a new shape with an old record.
+ */
+function deliverySlot(facts: GuardInboundDeliveryFacts): Record<string, unknown> {
+  return {
+    version: 'v1',
+    sender:
+      facts.sender === undefined
+        ? { state: 'absent' }
+        : { state: 'present', channel: facts.sender.channel, address: facts.sender.address },
+    route: slot(facts.route === undefined ? undefined : [...facts.route]),
+    attachments: slot(facts.attachments === undefined ? undefined : [...facts.attachments]),
+    consent:
+      facts.consent === undefined
+        ? { state: 'absent' }
+        : {
+            state: 'present',
+            status: facts.consent.status,
+            consentId: slot(facts.consent.consentId),
+            capturedAt: slot(facts.consent.capturedAt),
+          },
+    inReplyTo: slot(facts.inReplyTo),
+    references: slot(facts.references === undefined ? undefined : [...facts.references]),
+  };
+}
+
+/**
  * The canonical complete tuple of one candidate.
  *
  * Everything that is delivered is in it, so two requests cannot differ in a field the decision
@@ -151,6 +194,12 @@ function limitsSlot(limits: ContentEndpointLimits | undefined): Record<string, u
  * being delivered, and the adapter measures the envelope of every attempt against its own cap
  * before this point. Keying the tuple on that number would turn one delivery into a conflict
  * with itself.
+ *
+ * The delivery facts are the one member that is present only when a caller binds them. A surface
+ * that supplies none — web intake, an outbound projection — is therefore compared by exactly the
+ * tuple it was compared by before the facts existed, so a recorded fingerprint still proves an
+ * equal replay. Fencing an unrelated row because a channel it never had is now absent would
+ * invalidate decisions that are still correct.
  */
 function canonicalCandidate(scope: string, candidate: ReplayCandidate): Record<string, unknown> {
   return {
@@ -169,6 +218,9 @@ function canonicalCandidate(scope: string, candidate: ReplayCandidate): Record<s
     caseId: slot(candidate.caseId),
     text: candidate.text,
     subject: slot(candidate.subject),
+    // Only the surfaces that provide the facts carry them, and only then do they change the
+    // tuple; every other candidate keeps the fingerprint it already had.
+    ...(candidate.delivery === undefined ? {} : { delivery: deliverySlot(candidate.delivery) }),
     attachments: slot(candidate.attachments === undefined ? undefined : [...candidate.attachments]),
     structuredNames: slot(
       candidate.structuredNames === undefined ? undefined : [...candidate.structuredNames],
@@ -212,20 +264,24 @@ export function replayFingerprint(
  *
  * It is part of the digest, so a later change to what the witness covers produces a different
  * value instead of silently comparing a new descriptor with an old record. `v2` adds the
- * authenticated call and the speech offset the recording is read from.
+ * authenticated call and the speech offset the recording is read from; `v3` adds the stable
+ * event facts the recovery itself uses — the caller, the registered route, the consent the event
+ * asserts and the provider's ordering value — so a resumed turn cannot be replayed onto another
+ * caller or another number under the same delivery identity.
  */
-export const INBOUND_DELIVERY_WITNESS_VERSION = 'v2';
+export const INBOUND_DELIVERY_WITNESS_VERSION = 'v3';
 
 /**
  * The original delivery one authenticated inbound callback presents.
  *
  * Everything here comes from the authenticated transport and the deployment's own records: the
  * tenant, the endpoint the delivery arrived on, the provider call and event, the authenticated
- * offset the recording is read from, and the authoriser's descriptor of that recording — the
- * asset id that matched its allowlist, with the duration and format it holds for it. The
- * provider body's claimed duration and format are not part of it, and neither is anything the
- * customer said: a transcript, a withheld span and a verification answer are deliberately
- * absent, so this can never become a fingerprint of proof content.
+ * offset the recording is read from, the authoriser's descriptor of that recording — the
+ * asset id that matched its allowlist, with the duration and format it holds for it — and the
+ * stable facts the resumed event is applied under. The provider body's claimed duration and
+ * format are not part of it, and neither is anything the customer said: a transcript, a
+ * withheld span and a verification answer are deliberately absent, so this can never become a
+ * fingerprint of proof content.
  *
  * The instant the deployment accepted the callback is deliberately absent: a provider retry
  * arrives later and must still compare equal to the original it repeats.
@@ -238,6 +294,14 @@ export interface InboundDeliveryWitnessInput {
   /** The authenticated provider call this original belongs to. */
   readonly callId: string;
   readonly eventId: string;
+  /** The caller the authenticated event presents, and the route it dialled. */
+  readonly callerNumber?: string;
+  /** The registered number the delivery was addressed to, as the deployment resolved it. */
+  readonly route?: readonly string[];
+  /** The consent the event asserts, as its status only: the record carries no evidence. */
+  readonly consent?: { readonly status: 'granted' | 'withheld' | 'not_requested' };
+  /** The provider's own ordering value for this event, which the recovery re-applies. */
+  readonly sequence?: number;
   /**
    * The deployment's descriptor of the recording, or absent when the delivery carries no audio
    * of its own (a transcript event).
@@ -256,9 +320,9 @@ export interface InboundDeliveryWitnessInput {
  *
  * It is independent of the content decision: an intake checkpoint records what was said, and
  * this records *which original* was said into. A retry that presents a different recording, a
- * different endpoint or a different event recomputes a different witness, so the platform can
- * tell "the same delivery again" from "another delivery under the same event id" before it
- * resumes a sanitized transcript.
+ * different endpoint, a different event, another caller or another consent instruction
+ * recomputes a different witness, so the platform can tell "the same delivery again" from
+ * "another delivery under the same event id" before it resumes a sanitized transcript.
  */
 export function inboundDeliveryWitness(
   input: InboundDeliveryWitnessInput,
@@ -273,6 +337,13 @@ export function inboundDeliveryWitness(
       endpointRef: input.endpointRef,
       callId: input.callId,
       eventId: input.eventId,
+      callerNumber: slot(input.callerNumber),
+      route: slot(input.route === undefined ? undefined : [...input.route]),
+      consent:
+        input.consent === undefined
+          ? { state: 'absent' }
+          : { state: 'present', status: input.consent.status },
+      sequence: slot(input.sequence),
       audio:
         input.audio === undefined
           ? { state: 'absent' }

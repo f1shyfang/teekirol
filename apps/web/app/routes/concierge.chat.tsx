@@ -178,6 +178,7 @@ export default function ConciergeChat() {
                   description={`Confirming it is you covers ${ACTION_LABELS[lockedCase.scope.actions[0] ?? 'booking.update']} on record ${
                     lockedCase.scope.resourceSuffix
                   }.`}
+                  submissionId={data.submissionId}
                   errors={data.errors}
                   busy={busy}
                   requestNewCode={lockedCase.canRequestNewCode}
@@ -238,6 +239,7 @@ function CasePanel({ data, busy }: { data: ChatRouteData; busy: boolean }) {
           description={`${ACTION_LABELS[view.verificationScope.actions[0] ?? 'booking.update']} on record ${
             view.verificationScope.resourceSuffix
           } needs a fresh check before it is submitted.`}
+          submissionId={data.submissionId}
           errors={data.errors}
           busy={busy}
         />
@@ -347,6 +349,7 @@ function VerificationForm({
   caseId,
   action,
   description,
+  submissionId,
   errors,
   busy,
   requestNewCode = false,
@@ -354,6 +357,7 @@ function VerificationForm({
   caseId: string;
   action: keyof typeof ACTION_LABELS;
   description: string;
+  submissionId: string;
   errors: ChatFieldErrors;
   busy: boolean;
   requestNewCode?: boolean;
@@ -366,6 +370,7 @@ function VerificationForm({
         <input type="hidden" name="intent" value={requestNewCode ? 'renew-verification' : 'verify'} />
         <input type="hidden" name="caseId" value={caseId} />
         <input type="hidden" name="action" value={action} />
+        <input type="hidden" name="submissionId" value={submissionId} />
         {requestNewCode ? null : (
           <div className="chat-field">
             <label htmlFor="chat-code">Code we sent you</label>

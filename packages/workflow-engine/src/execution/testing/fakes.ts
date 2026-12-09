@@ -415,7 +415,7 @@ export class FakeExecutionStore implements ExecutionStorePort {
 
     const deliveries: InboundDeliveryRepository = {
       async recordDelivery(input): Promise<DeliveryOutcome> {
-        const key = `${input.companyId}:${input.subscription.channel}:${input.subscription.address}:${input.subscription.deliveryId}`;
+        const key = `${input.companyId}:${input.subscription.channel}:${input.endpointRef ?? ''}:${input.subscription.address}:${input.subscription.deliveryId}`;
         if (state.deliveries.has(key)) {
           return { kind: 'duplicate', messageId: input.messageId, firstReceivedAt: input.subscription.receivedAt };
         }

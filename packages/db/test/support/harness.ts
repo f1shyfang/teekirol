@@ -36,6 +36,8 @@ export function testDatabaseUrl(): string {
 export interface HarnessOptions {
   /** Short lease lets a test drive claim expiry from timestamps instead of sleeping. */
   readonly claimLeaseMs?: number;
+  /** The trusted clock a fenced finish samples under its locks, so a test can move it mid-wait. */
+  readonly clock?: () => Date;
 }
 
 /** Open a client, clear the concierge tables, and create both companies. */
@@ -44,6 +46,7 @@ export async function freshHarness(options: HarnessOptions = {}): Promise<Harnes
   const store = createConciergeStore({
     prisma,
     ...(options.claimLeaseMs === undefined ? {} : { claimLeaseMs: options.claimLeaseMs }),
+    ...(options.clock === undefined ? {} : { clock: options.clock }),
   });
   await prisma.$executeRawUnsafe('TRUNCATE TABLE "Company" CASCADE');
   await store.ensureCompany({ companyId: COMPANY_A, name: 'Pilot Company' });

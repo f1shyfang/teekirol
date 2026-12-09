@@ -5,8 +5,11 @@ import {
   challengeBlockReason,
   challengeDecisionId,
   challengeRefusalDecision,
+  challengeRefusalOf,
   challengeReserveDecision,
   challengeResultDecision,
+  challengeSubmissionRefusalDecision,
+  challengeSubmissionRequestId,
   effectiveChallengePolicy,
   evaluateChallengeUse,
   resolveChallengePolicy,
@@ -77,10 +80,15 @@ export class FakeClock implements Clock {
 
 export class SequentialIds implements IdGenerator {
   private readonly counters = new Map<string, number>();
-  next(kind: 'verification' | 'audit' | 'correlation'): string {
+  next(kind: 'verification' | 'audit' | 'correlation' | 'submission'): string {
     const next = (this.counters.get(kind) ?? 0) + 1;
     this.counters.set(kind, next);
-    const prefix = { verification: 'c1c1c1c1', audit: 'd1d1d1d1', correlation: 'e1e1e1e1' }[kind];
+    const prefix = {
+      verification: 'c1c1c1c1',
+      audit: 'd1d1d1d1',
+      correlation: 'e1e1e1e1',
+      submission: 'f1f1f1f1',
+    }[kind];
     return `${prefix}-0000-4000-8000-${String(next).padStart(12, '0')}`;
   }
 }
@@ -235,6 +243,25 @@ export class InMemoryVerificationRepository implements VerificationRepository {
   /** Every reservation for one verification, oldest first. Test inspection only. */
   reservationsFor(companyId: string, verificationId: string): readonly InMemoryAttemptReservation[] {
     return (this.reservations.get(key(companyId, verificationId)) ?? []).map((entry) => ({ ...entry }));
+  }
+
+  /**
+   * The recorded disposition of one submission, when it has one. Test inspection only.
+   *
+   * Keyed the way the store keys it — tenant, challenge and the server-accepted submission
+   * reference — so a test can prove that two submissions are two records and that a retry is
+   * the same one.
+   */
+  decisionForSubmission(
+    companyId: string,
+    verificationId: string,
+    submissionId: string,
+  ): GuardDecision | undefined {
+    const logicalRequestId = challengeSubmissionRequestId(companyId, verificationId, submissionId);
+    const found = this.decisions.find(
+      (entry) => entry.companyId === companyId && entry.logicalRequestId === logicalRequestId,
+    );
+    return found === undefined ? undefined : clone(found);
   }
 
   /** Every challenge decision for one verification, in append order. Test inspection only. */
@@ -570,6 +597,9 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       ...current.verification,
       status: 'succeeded',
       completedAt: input.completedAt,
+      // The grant keeps the deadline it was applied against, not the one stored before the
+      // tenant's lifetime narrowed it, so a reader of the stored record sees the real deadline.
+      expiresAt: new Date(effectiveExpiry).toISOString(),
     };
     const updated: VerificationRecord = { ...current, verification: granted };
     this.records.set(key(input.companyId, input.verificationId), updated);
@@ -623,6 +653,52 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       });
     }
     return { kind: 'transitioned' as const, record: clone(updated) };
+  }
+
+  /**
+   * Record the refusal of one terminal submission, once.
+   *
+   * The identity is the tenant, the challenge and the server-accepted submission reference, so
+   * two distinct submissions of the same decided challenge are two records even in one tick,
+   * while an equal retry reads the disposition already stored and appends nothing.
+   */
+  async recordTerminalSubmission(
+    input: Parameters<VerificationRepository['recordTerminalSubmission']>[0],
+  ): ReturnType<VerificationRepository['recordTerminalSubmission']> {
+    const logicalRequestId = challengeSubmissionRequestId(
+      input.companyId,
+      input.verificationId,
+      input.submissionId,
+    );
+    const existing = this.decisions.find(
+      (entry) =>
+        entry.companyId === input.companyId &&
+        entry.logicalRequestId === logicalRequestId &&
+        entry.stage === CHALLENGE_REFUSE_STAGE,
+    );
+    if (existing !== undefined) {
+      const recorded = challengeRefusalOf(existing);
+      if (recorded === null) throw new Error('the recorded submission decision is not a refusal');
+      return { kind: 'recorded', reason: recorded, replayed: true };
+    }
+    const current = this.records.get(key(input.companyId, input.verificationId));
+    if (current === undefined) return { kind: 'not_found' };
+    this.append(
+      challengeSubmissionRefusalDecision(
+        {
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          ...(current.verification.caseId === undefined ? {} : { caseId: current.verification.caseId }),
+          submissionId: input.submissionId,
+          attemptsUsed: current.verification.attempts.used,
+          effectiveLimit: Math.max(1, current.verification.attempts.limit),
+          settingsRevision: GUARD_DEFAULT_SETTINGS_REVISION,
+          occurredAt: input.at,
+        },
+        input.reason,
+      ),
+    );
+    return { kind: 'recorded', reason: input.reason, replayed: false };
   }
 
   async listDueForExpiry(companyId: string, at: string): Promise<readonly VerificationRecord[]> {

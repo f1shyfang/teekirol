@@ -17,6 +17,8 @@ import {
   createWhatsAppInboundService,
   signCallbackBody,
   type ChannelAddress,
+  type InboundIntakeConsumer,
+  type InboundMessage,
   type InMemoryDeliveryRepository,
   type OutboundMessage,
   type WhatsAppBusinessNumber,
@@ -85,6 +87,26 @@ function fixtureGuard(): ReturnType<typeof createChannelContentGuard> {
   });
 }
 
+/**
+ * The durable consumer the callback path hands each admitted message to.
+ *
+ * It behaves like the case store's inbound boundary in the one way that matters: the item is keyed
+ * by its stable message identity, so a repeat is answered `already_committed` and stores nothing
+ * twice. Without a consumer the channel completes no intake, which is also worth exercising — but
+ * a composed route supplies one.
+ */
+function fixtureConsumer(): InboundIntakeConsumer & { messages(): readonly InboundMessage[] } {
+  const stored = new Map<string, InboundMessage>();
+  return {
+    messages: () => [...stored.values()],
+    async commitInbound(message) {
+      if (stored.has(message.messageId)) return { kind: 'already_committed' };
+      stored.set(message.messageId, message);
+      return { kind: 'committed' };
+    },
+  };
+}
+
 function callbackBody(): Record<string, unknown> {
   return {
     object: 'whatsapp_business_account',
@@ -151,15 +173,23 @@ interface InboundHarness {
   readonly controller: WhatsAppWebhookController;
   readonly deliveries: InMemoryDeliveryRepository;
   readonly service: WhatsAppInboundService;
+  readonly consumer: InboundIntakeConsumer & { messages(): readonly InboundMessage[] };
 }
 
 function createInboundHarness(
-  options: { readonly appSecret?: string; readonly continuity?: CaseContinuityPort } = {},
+  options: {
+    readonly appSecret?: string;
+    readonly continuity?: CaseContinuityPort;
+    /** Compose the channel with no durable consumer, so no intake can complete. */
+    readonly withoutConsumer?: boolean;
+  } = {},
 ): InboundHarness {
   const deliveries = createInMemoryDeliveryRepository();
+  const consumer = fixtureConsumer();
   const service = createWhatsAppInboundService({
     numbers: createNumberRegistry([BUSINESS]),
     deliveries,
+    ...(options.withoutConsumer === true ? {} : { consumer }),
     ...(options.continuity === undefined ? {} : { continuity: options.continuity }),
     appSecret: 'appSecret' in options ? options.appSecret : APP_SECRET,
     verifyToken: VERIFY_TOKEN,
@@ -168,7 +198,7 @@ function createInboundHarness(
   const controller = new WhatsAppWebhookController(new WhatsAppInboundGateway(service), {
     now: () => RECEIVED_AT,
   });
-  return { controller, deliveries, service };
+  return { controller, deliveries, service, consumer };
 }
 
 function thrown(work: () => unknown): Error {
@@ -233,6 +263,24 @@ test('a signed callback is accepted and its delivery recorded once', async () =>
   assert.match(response.acceptedMessageIds[0], /^[0-9a-f-]{36}$/);
   assert.equal(deliveries.records.length, 1);
   assert.equal(deliveries.records[0].deliveryId, PROVIDER_MESSAGE_ID);
+});
+
+test('an admitted item no consumer holds is retried, never answered with accepted ids', async () => {
+  // Composed without a durable consumer: the item is admitted and its delivery recorded, but no
+  // intake commitment exists, so acknowledging would publish an id the provider never resends.
+  const { controller, deliveries } = createInboundHarness({ withoutConsumer: true });
+
+  const error = await thrownAsync(async () => controller.receiveCallback(await webhookRequest(callbackBody())));
+
+  assert.equal(error instanceof HttpException, true);
+  assert.equal((error as HttpException).getStatus(), 503);
+  const body = (error as HttpException).getResponse() as Record<string, unknown>;
+  assert.equal(body.status, 'retry');
+  assert.deepEqual(body.acceptedMessageIds, []);
+  assert.equal(body.accepted, 0);
+  // The delivery is claimed, so the provider's retry resumes this checkpoint instead of opening
+  // a second delivery.
+  assert.equal(deliveries.records.length, 1);
 });
 
 test('a callback the host did not bound is refused instead of being re-serialised', async () => {
@@ -304,7 +352,7 @@ test('a deployment with no app secret refuses every callback', async () => {
 });
 
 test('a provider retry is acknowledged without a second case event', async () => {
-  const { controller, deliveries } = createInboundHarness();
+  const { controller, deliveries, consumer } = createInboundHarness();
 
   const first = await controller.receiveCallback(await webhookRequest(callbackBody()));
   const retry = await controller.receiveCallback(await webhookRequest(callbackBody()));
@@ -313,6 +361,12 @@ test('a provider retry is acknowledged without a second case event', async () =>
   assert.equal(retry.accepted, 0);
   assert.equal(retry.duplicates, 1);
   assert.equal(deliveries.records.length, 1);
+  // The item the first callback acknowledged is downstream, once, under the identity the delivery
+  // ledger recorded — a duplicate says "already delivered", not "this message was dropped".
+  assert.deepEqual(
+    consumer.messages().map((message) => message.messageId),
+    [deliveries.records[0]?.messageId],
+  );
 });
 
 test('a body that is not JSON is refused with 400', async () => {

@@ -318,6 +318,10 @@ export type SmsCallbackResult =
        * idempotent for the same delivery key, and the reply keeps its single dispatch attempt.
        */
       readonly kind: 'retry';
-      readonly reason: 'conversation_unavailable' | 'intake_unavailable' | 'refusal_unavailable';
+      readonly reason:
+        | 'conversation_unavailable'
+        | 'intake_unavailable'
+        | 'refusal_unavailable'
+        | 'handoff_unavailable';
     }
   | SmsRejection;

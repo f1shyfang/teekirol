@@ -134,9 +134,23 @@ const verificationScopeSchema = z.object({
   resourceId: uuidSchema.optional(),
 });
 
+/**
+ * The opaque reference a verification submission is identified by, when the caller has one.
+ *
+ * It names one submission, not the conversation: a browser that resends the same reference is
+ * retrying that submission, while a caller that omits it gets a fresh server-side reference.
+ * It is routing metadata only and is never derived from, or compared with, the proof, so the
+ * shape is deliberately loose and bounded.
+ */
+export const verificationSubmissionRefSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/);
+
 export const verificationRequestSchema = z.union([
-  verificationScopeSchema.extend({ code: shortTextSchema }).strict(),
-  verificationScopeSchema.extend({ requestNewCode: z.literal(true) }).strict(),
+  verificationScopeSchema
+    .extend({ code: shortTextSchema, submissionId: verificationSubmissionRefSchema.optional() })
+    .strict(),
+  verificationScopeSchema
+    .extend({ requestNewCode: z.literal(true), submissionId: verificationSubmissionRefSchema.optional() })
+    .strict(),
 ]);
 
 export type VerificationRequest = z.infer<typeof verificationRequestSchema>;

@@ -455,6 +455,11 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       response: input.code,
       presentedAddress: this.address(input.session),
       correlationId: `chat-verify-${caseId}`,
+      // The browser's own opaque reference, when it sent one: it names this submission for the
+      // terminal refusal the identity service may record, so a resend of the same form reads
+      // the disposition already on record instead of appending a second one. A caller without
+      // a reference gets a fresh one from the identity service.
+      ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
     });
 
     switch (result.kind) {
@@ -464,6 +469,10 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           status: 'succeeded',
           completedAt: result.verification.completedAt,
           attempts: { ...latest.verification.attempts, used: result.verification.attemptsUsed },
+          // The stored grant carries the deadline it was actually applied against, which the
+          // tenant's current lifetime may have narrowed. Reading back the pre-settlement instant
+          // would show a deadline this verification no longer has.
+          expiresAt: result.verification.expiresAt,
         });
       case 'incorrect_response':
         return {

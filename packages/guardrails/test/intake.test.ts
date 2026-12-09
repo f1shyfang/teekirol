@@ -523,6 +523,76 @@ test('the store rejects a completion for another company rather than answering i
   assert.equal(store.checkpoints()[0]?.status, 'pending');
 });
 
+test('the admitted verdict carries the message identity the handoff recorded', async () => {
+  const { store, guard } = harness();
+  const messageId = 'aaaaaaaa-0000-4000-8000-000000000021';
+
+  const first = await guard.admitInbound({
+    ...SCOPE,
+    eventId: 'wamid.HANDOFF001',
+    // The identity the channel derived for this delivery: it belongs to the checkpoint, so a
+    // retry consumes the same message instead of forking a second one.
+    messageId,
+    text: 'Move my booking',
+    at: NOW,
+  });
+  assert.equal(first.kind, 'admit');
+  if (first.kind !== 'admit') return;
+  assert.equal(first.messageId, messageId);
+  assert.equal(first.pending, true);
+  assert.equal(store.checkpoints()[0]?.messageId, messageId);
+
+  // The replay of an unchanged delivery answers from the checkpoint, so the resumed attempt has
+  // the same identity and knows the work is still pending.
+  const replay = await guard.admitInbound({
+    ...SCOPE,
+    eventId: 'wamid.HANDOFF001',
+    messageId,
+    text: 'Move my booking',
+    at: '2026-03-04T02:16:00.000Z',
+  });
+  assert.equal(replay.kind, 'admit');
+  if (replay.kind !== 'admit') return;
+  assert.equal(replay.messageId, messageId);
+  assert.equal(replay.pending, true);
+  assert.equal(replay.replayed, true);
+
+  // Once a consumer has committed the item the same delivery is a finished one.
+  await guard.completeInbound({
+    ...SCOPE,
+    eventId: 'wamid.HANDOFF001',
+    completionRef: `message:${messageId}`,
+    at: NOW,
+  });
+  const settled = await guard.admitInbound({
+    ...SCOPE,
+    eventId: 'wamid.HANDOFF001',
+    messageId,
+    text: 'Move my booking',
+    at: '2026-03-04T02:17:00.000Z',
+  });
+  assert.equal(settled.kind, 'admit');
+  if (settled.kind !== 'admit') return;
+  assert.equal(settled.messageId, messageId);
+  assert.equal(settled.pending, false);
+});
+
+test('an admission that names no message identity records none', async () => {
+  const { store, guard } = harness();
+  const admitted = await guard.admitInbound({
+    ...SCOPE,
+    eventId: 'wamid.HANDOFF002',
+    text: 'Move my booking',
+    at: NOW,
+  });
+  assert.equal(admitted.kind, 'admit');
+  if (admitted.kind !== 'admit') return;
+  // A channel that derives no identity leaves it absent rather than inventing one: the adapter
+  // then falls back to its own derivation and never to a value the checkpoint does not hold.
+  assert.equal(admitted.messageId, undefined);
+  assert.equal(store.checkpoints()[0]?.messageId, undefined);
+});
+
 test('an unavailable service read is a typed guard fault, never a silent allow', () => {
   const error = new GuardUnavailableError('settings_unavailable');
   assert.equal(error.reason, 'settings_unavailable');

@@ -61,6 +61,11 @@ export class EmailCallbackController {
 
     switch (result.kind) {
       case 'accepted':
+        // The message is admitted but nothing durable holds it yet: acknowledging would tell the
+        // provider to stop retrying a delivery only this process ever saw.
+        if (result.pendingConsumer === true) {
+          throw new HttpException(RETRY_RESPONSE, HttpStatus.SERVICE_UNAVAILABLE);
+        }
         return {
           status: 'accepted',
           messageId: result.message.messageId,

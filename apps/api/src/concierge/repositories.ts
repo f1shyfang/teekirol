@@ -404,22 +404,52 @@ export function createConciergeRepositories(
     /**
      * Consume the reservation this call holds with its typed result.
      *
-     * The store locks the reservation and the verification, refuses a reservation that is not
-     * pending, and applies a match even when it was the last reserved slot: the count was spent
-     * at reservation time, so the finish never increments it a second time.
+     * The finish takes the same per-company settings fence a reservation takes and reads the
+     * revision in force inside that transaction, so a tightening published while the provider
+     * was being asked (or while an ownership check was awaited) shortens the deadline the result
+     * is applied against instead of being ignored. The store then re-samples its own clock under
+     * its row locks: the caller's instant predates those waits, and a late match is settled as an
+     * unknown result rather than granted. A match is applied even when it was the last reserved
+     * slot, because the count was spent at reservation time.
      */
     async completeAttempt(input) {
-      const completed = await open(input.companyId, (scope) =>
-        scope.verifications.completeAttempt({
-          companyId: input.companyId,
-          verificationId: input.verificationId,
-          reservationId: input.reservation.reservationId,
-          outcome: input.outcome,
-          completedAt: input.completedAt,
-        }),
-      );
-      if (completed.kind === 'not_found') return { kind: 'not_found' as const };
-      return { ...completed, record: await withMetadata(completed.verification) };
+      const completed = await open(input.companyId, async (scope) => {
+        await scope.guard.settings.fence(input.companyId);
+        const settle = (outcome: 'matched' | 'mismatched' | 'unknown', lifetimeSeconds?: number) =>
+          scope.verifications.completeAttempt({
+            companyId: input.companyId,
+            verificationId: input.verificationId,
+            reservationId: input.reservation.reservationId,
+            outcome,
+            completedAt: input.completedAt,
+            ...(lifetimeSeconds === undefined ? {} : { fence: { lifetimeSeconds } }),
+          });
+        // Only the guarded settings read and its validation are inside this catch. The finish
+        // itself must not be: catching a settlement or ledger conflict here and then settling
+        // again would consume the slot a second time in the same transaction and leave a
+        // mutated reservation without matching evidence. A settlement fault therefore aborts
+        // this transaction, and the caller surfaces a safe retry.
+        let lifetimeSeconds: number | null = null;
+        try {
+          const active = await scope.guard.settings.readActive(input.companyId);
+          lifetimeSeconds = effectiveChallengePolicy(input.policy, challengeLimitsOf(active)).lifetimeSeconds;
+        } catch {
+          lifetimeSeconds = null;
+        }
+        if (lifetimeSeconds === null) {
+          // The revision in force is unreadable, so the deadline it may have tightened is
+          // unknown. The slot is still consumed as an unknown result — never left waiting and
+          // never applied — and the caller is told to retry.
+          return { settingsRead: false as const, result: await settle('unknown') };
+        }
+        return { settingsRead: true as const, result: await settle(input.outcome, lifetimeSeconds) };
+      });
+      const { result } = completed;
+      if (result.kind === 'not_found') return { kind: 'not_found' as const };
+      if (!completed.settingsRead && result.kind === 'settled') {
+        return { kind: 'settings_unavailable' as const, record: await withMetadata(result.verification) };
+      }
+      return { ...result, record: await withMetadata(result.verification) };
     },
 
     async transition(input) {
@@ -459,6 +489,34 @@ export function createConciergeRepositories(
             : { kind: 'status_conflict' as const, record: await withMetadata(current) };
         }
         throw error;
+      }
+    },
+
+    /**
+     * Record the refusal of one terminal submission before it is reported.
+     *
+     * The submission is named by the opaque reference the server accepted for it, so a retry
+     * reads the disposition already on record and a distinct submission — even in the same tick,
+     * against the same challenge — is a different request. Nothing about the offered answer, the
+     * challenge handle or the provider reaches this write; the slot count it did not consume is
+     * the bounded unit. A ledger fault is reported as unavailable so the caller answers
+     * retryably rather than returning an unaudited refusal.
+     */
+    async recordTerminalSubmission(input) {
+      try {
+        const recorded = await open(input.companyId, (scope) =>
+          scope.verifications.recordTerminalSubmission({
+            companyId: input.companyId,
+            verificationId: input.verificationId,
+            submissionId: input.submissionId,
+            reason: input.reason,
+            at: input.at,
+          }),
+        );
+        if (recorded.kind === 'not_found') return { kind: 'not_found' as const };
+        return { kind: 'recorded' as const, reason: recorded.reason, replayed: recorded.replayed };
+      } catch {
+        return { kind: 'unavailable' as const };
       }
     },
 

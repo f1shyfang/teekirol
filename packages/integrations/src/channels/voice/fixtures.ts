@@ -70,6 +70,7 @@ export class InMemoryInboundDeliveryRepository implements InboundDeliveryReposit
     const key = [
       input.companyId,
       input.subscription.channel,
+      input.endpointRef ?? '',
       input.subscription.address,
       input.subscription.deliveryId,
     ].join('|');

@@ -142,6 +142,16 @@ export interface SubmitVerificationResultCommand {
   /** The conversation the answer arrived on; must be the one that started the challenge. */
   readonly presentedAddress: ChannelAddress;
   readonly correlationId: string;
+  /**
+   * The opaque reference this submission is identified by, when the caller has a stable one.
+   *
+   * It names one submission, not the conversation: a client that repeats the same reference on
+   * a retry is retrying that submission, and two submissions that carry different references
+   * are two submissions even when they arrive in the same tick. It is routing metadata only, so
+   * an unusable value is ignored rather than refused, and a caller that omits it gets a fresh
+   * reference for this attempt. It is never derived from, or compared with, the answer.
+   */
+  readonly submissionId?: string;
 }
 
 /**
@@ -154,7 +164,8 @@ export type SubmitRetryReason =
   | 'attempt_conflict'
   | 'provider_unavailable'
   | 'outcome_unknown'
-  | 'settings_unavailable';
+  | 'settings_unavailable'
+  | 'decision_unavailable';
 
 export type SubmitDenialReason =
   | 'verification_not_found'
@@ -274,7 +285,40 @@ const RETRY_RECOVERY: Readonly<Record<SubmitRetryReason, string>> = {
   provider_unavailable: 'The verification service is not responding. I can try again.',
   outcome_unknown: 'I did not get an answer from the verification service. I can check again rather than send another code.',
   settings_unavailable: 'I cannot confirm the verification rules right now. Nothing was checked; I can try again.',
+  decision_unavailable: 'I cannot confirm where that check stands right now. Nothing was decided; try that again in a moment.',
 };
+
+/** The typed reason a decided challenge's status selects when a submission can no longer use it. */
+const TERMINAL_REFUSAL: Readonly<Record<Verification['status'], ReservationBlockReason>> = {
+  locked: 'attempts_exhausted',
+  expired: 'verification_expired',
+  succeeded: 'verification_not_pending',
+  failed: 'verification_not_pending',
+  abandoned: 'verification_not_pending',
+  pending: 'verification_not_pending',
+};
+
+/** The answer a recorded terminal refusal stands for, whichever status it was recorded against. */
+const TERMINAL_DENIAL: Readonly<
+  Record<ReservationBlockReason, { readonly reason: SubmitDenialReason; readonly detail: string }>
+> = {
+  attempts_exhausted: { reason: 'attempts_exhausted', detail: 'the verification is locked' },
+  verification_expired: { reason: 'verification_expired', detail: 'the verification expired' },
+  verification_not_pending: {
+    reason: 'verification_not_pending',
+    detail: 'the verification is no longer pending',
+  },
+  challenge_invalid: { reason: 'verification_not_pending', detail: 'the challenge cannot be answered' },
+};
+
+/**
+ * A bounded, opaque submission reference.
+ *
+ * Only the shape is checked: the value selects which record a submission is, so a caller can
+ * only ever point at its own submission, never at another tenant's, another challenge's or a
+ * proof value.
+ */
+const OPAQUE_SUBMISSION_REF = /^[A-Za-z0-9._:-]{1,120}$/;
 
 const RESUME_RECOVERY: Readonly<Record<ResumeDenialReason, string>> = {
   ...ACCESS_RECOVERY,
@@ -544,9 +588,12 @@ export class CaseIdentityService {
       );
     }
     // A decided challenge is reported as it stands: no slot is taken and the provider is not
-    // asked again. Every later branch below has already reserved a slot.
+    // asked again. The refusal is recorded, scoped to this tenant, this challenge and this
+    // submission, before it is reported — a terminal submission is still a decision the
+    // platform took, and an equal retry must read it rather than decide it again. Every later
+    // branch below has already reserved a slot.
     if (verification.status !== 'pending') {
-      return this.terminalDenial(verification.status, toView(record));
+      return this.terminalDenial(command, record);
     }
 
     // Signed and legacy challenge constraints, the current tenant limits and the spent slot are
@@ -625,12 +672,13 @@ export class CaseIdentityService {
 
     const outcome = await this.checkProof(command, record, checkedAt);
 
-    // The verdict is applied against the instant it was known, not the instant the answer
-    // arrived: a provider call that returns at or after the expiry cannot verify.
-    const completedAt = this.deps.clock.now();
     // A record reassigned while the provider was checking is not this subject's to change, so
     // the late verdict is never applied and the slot settles conservatively.
     const reassigned = await this.authorizeOwnership(command.companyId, verification);
+    // The verdict is applied against the instant it is known *after* that awaited ownership
+    // reread, never one sampled before it: a check that waited across the deadline cannot verify.
+    // The store fences the grant again at its own trusted instant under its row locks.
+    const completedAt = this.deps.clock.now();
     if (reassigned !== null) {
       const failed = await this.deps.verifications.transition({
         companyId: command.companyId,
@@ -656,11 +704,30 @@ export class CaseIdentityService {
       reservation,
       outcome: outcome.kind,
       completedAt,
+      policy: {
+        attempts: this.deps.config.attemptLimit,
+        lifetimeSeconds: this.deps.config.ttlSeconds,
+      },
     });
     if (completed.kind === 'not_found') {
       return this.submitDenied('verification_not_found', 'the verification disappeared');
     }
     if (completed.kind === 'stale_reservation') return this.attemptConflict(completed.record);
+    if (completed.kind === 'settings_unavailable') {
+      // The limits in force could not be read, so the deadline the result could be applied
+      // against is unknown. The slot is spent as an unknown result and the customer may retry;
+      // nothing is granted.
+      return guardSecretFree(
+        {
+          kind: 'retry' as const,
+          reason: 'settings_unavailable' as const,
+          detail: 'the current challenge limits are not readable',
+          recovery: RETRY_RECOVERY.settings_unavailable,
+          verification: toView(completed.record),
+        },
+        'submitVerificationResult.completeSettingsUnavailable',
+      );
+    }
     if (completed.kind === 'superseded') {
       return this.supersededDenial(completed.reason, completed.record, completedAt);
     }
@@ -707,13 +774,16 @@ export class CaseIdentityService {
         toView(completed.record),
       );
     }
-    const actor = mintVerifiedActor({ verification: verified, authenticatedAt: completedAt });
+    // The actor is minted at the instant the grant actually landed, which is the store's own
+    // fenced instant when it applied the result, not the caller's earlier sample.
+    const grantedAt = verified.completedAt ?? completedAt;
+    const actor = mintVerifiedActor({ verification: verified, authenticatedAt: grantedAt });
     const channelLink = await this.linkVerifiedChannel({
       companyId: command.companyId,
       serviceCase,
       verificationId: verified.verificationId,
       channelAddress: command.presentedAddress,
-      at: completedAt,
+      at: grantedAt,
     });
 
     await this.deps.audit.append(
@@ -722,7 +792,7 @@ export class CaseIdentityService {
         eventId: this.deps.ids.next('audit'),
         companyId: command.companyId,
         caseId: serviceCase.caseId,
-        occurredAt: completedAt,
+        occurredAt: grantedAt,
         kind: 'identity_verified',
         actorId: verified.subjectActorId,
         details: {
@@ -985,6 +1055,10 @@ export class CaseIdentityService {
       reservation,
       outcome: 'unknown',
       completedAt: at,
+      policy: {
+        attempts: this.deps.config.attemptLimit,
+        lifetimeSeconds: this.deps.config.ttlSeconds,
+      },
     });
   }
 
@@ -1001,24 +1075,81 @@ export class CaseIdentityService {
     );
   }
 
-  private terminalDenial(
+  /**
+   * Refuse a submission to a challenge that can no longer take an answer, on the record.
+   *
+   * The tenant and the challenge address have already been resolved above, so this is a scoped
+   * decision and it is recorded before it is reported. The evidence is proof-free: the typed
+   * reason the status selects, the count the challenge spent, and the submission's own opaque
+   * reference scoped to this tenant and this challenge. A retry that carries the same reference
+   * reads the disposition already on record and appends nothing, so it neither spends a slot
+   * that was issued before nor turns a second clock reading into a second decision, while a
+   * distinct submission in the same tick is its own record. The provider is never asked: there
+   * is no slot and no handle to check.
+   */
+  private async terminalDenial(
+    command: SubmitVerificationResultCommand,
+    record: VerificationRecord,
+  ): Promise<SubmitVerificationOutcome> {
+    const view = toView(record);
+    const recorded = await this.deps.verifications.recordTerminalSubmission({
+      companyId: command.companyId,
+      verificationId: record.verification.verificationId,
+      submissionId: this.submissionRef(command),
+      reason: TERMINAL_REFUSAL[record.verification.status],
+      at: this.deps.clock.now(),
+    });
+    if (recorded.kind === 'not_found') {
+      return this.submitDenied('verification_not_found', 'the verification disappeared', view);
+    }
+    if (recorded.kind === 'unavailable') {
+      // Nothing was recorded, so nothing is reported as decided: the customer is asked to
+      // retry instead of being told an outcome the platform cannot show.
+      return guardSecretFree(
+        {
+          kind: 'retry' as const,
+          reason: 'decision_unavailable' as const,
+          detail: 'the terminal submission refusal could not be recorded',
+          recovery: RETRY_RECOVERY.decision_unavailable,
+          verification: view,
+        },
+        'submitVerificationResult.refusalUnavailable',
+      );
+    }
+    // The disposition on record decides the answer, which is what makes a retry stable even if
+    // the challenge has moved on since: the submission was refused once, for one reason.
+    const denial = TERMINAL_DENIAL[recorded.reason];
+    return this.submitDenied(denial.reason, denial.detail, view);
+  }
+
+  /**
+   * Report the refusal a reservation, or the settlement of one, already decided.
+   *
+   * These submissions reached a challenge that was already decided after their slot was taken,
+   * so the reservation or its settlement is the record of this call and there is nothing left to
+   * decide. Appending a terminal submission here would claim a second disposition for an attempt
+   * that is already accounted for, so only the answer is named, from the status on record.
+   */
+  private recordedTerminalDenial(
     status: Verification['status'],
     view: VerificationView,
   ): SubmitVerificationOutcome {
-    switch (status) {
-      case 'locked':
-        return this.submitDenied('attempts_exhausted', 'the verification is locked', view);
-      case 'expired':
-        return this.submitDenied('verification_expired', 'the verification expired', view);
-      case 'succeeded':
-        return this.submitDenied('verification_not_pending', 'the verification already succeeded', view);
-      case 'failed':
-        return this.submitDenied('verification_not_pending', 'the verification failed', view);
-      case 'abandoned':
-        return this.submitDenied('verification_not_pending', 'the verification was abandoned', view);
-      case 'pending':
-        return this.submitDenied('verification_not_pending', 'the verification is not pending', view);
-    }
+    const denial = TERMINAL_DENIAL[TERMINAL_REFUSAL[status]];
+    return this.submitDenied(denial.reason, denial.detail, view);
+  }
+
+  /**
+   * The opaque reference this attempt is identified by.
+   *
+   * A bounded opaque value supplied by the caller is used as it stands, so a client that repeats
+   * it on a retry is retrying the same submission. Anything else is ignored rather than refused
+   * — it is routing metadata and confers nothing — and a caller that supplies none gets a fresh
+   * reference for this attempt, which keeps two submissions in one tick distinguishable.
+   */
+  private submissionRef(command: SubmitVerificationResultCommand): string {
+    const supplied = command.submissionId;
+    if (supplied !== undefined && OPAQUE_SUBMISSION_REF.test(supplied)) return supplied;
+    return this.deps.ids.next('submission');
   }
 
   /**
@@ -1061,7 +1192,7 @@ export class CaseIdentityService {
       return this.submitDenied('attempts_exhausted', 'the verification has no attempts left', toView(current));
     }
     if (reason === 'verification_not_pending') {
-      return this.terminalDenial(verification.status, toView(record));
+      return this.recordedTerminalDenial(verification.status, toView(record));
     }
     return this.submitDenied('verification_not_pending', 'the stored challenge cannot be used', toView(record));
   }
@@ -1075,7 +1206,7 @@ export class CaseIdentityService {
     if (reason === 'verification_expired') {
       return this.blockedReservation('verification_expired', record, at);
     }
-    return this.terminalDenial(record.verification.status, toView(record));
+    return this.recordedTerminalDenial(record.verification.status, toView(record));
   }
 
   private resolveSubject(

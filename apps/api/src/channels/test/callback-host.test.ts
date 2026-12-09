@@ -35,6 +35,7 @@ import {
 import {
   createInMemoryDeliveryRepository,
   signCallbackBody as signWhatsAppCallback,
+  type InboundIntakeConsumer,
 } from '@teekirol/integrations/channels/whatsapp';
 
 import { EmailChannelModule } from '../email/email-channel.module.js';
@@ -124,6 +125,24 @@ function fixtureGuard(): ChannelContentGuard {
   });
 }
 
+/**
+ * The durable consumer the composed app supplies to WhatsApp.
+ *
+ * A channel composed without one completes no intake, so its route answers the retryable 503
+ * rather than message ids: nothing durable holds the item. This stands in for the case store's
+ * inbound commit, keyed by the stable message identity so a repeat applies nothing twice.
+ */
+function fixtureConsumer(): InboundIntakeConsumer {
+  const stored = new Set<string>();
+  return {
+    async commitInbound(message) {
+      if (stored.has(message.messageId)) return { kind: 'already_committed' };
+      stored.add(message.messageId);
+      return { kind: 'committed' };
+    },
+  };
+}
+
 const noReplyConversation: SmsConversationPort = {
   async respond() {
     return { kind: 'no_reply', reason: 'fixture_acknowledgement_only' };
@@ -156,6 +175,7 @@ async function compose(options: { readonly host: boolean; readonly parser?: bool
           transportMode: 'disabled',
         },
         deliveries: createInMemoryDeliveryRepository(),
+        consumer: fixtureConsumer(),
         clock: { now: () => FIXTURE_NOW },
         guard: fixtureGuard(),
       }),

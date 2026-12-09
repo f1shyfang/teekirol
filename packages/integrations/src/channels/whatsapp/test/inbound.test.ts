@@ -18,6 +18,7 @@ import {
   VERIFY_TOKEN,
 } from './support/harness.js';
 import { WhatsAppInboundService } from '../inbound.js';
+import { createInMemoryIntakeConsumer } from '../../../testing/intake.js';
 
 const CASE_ID = '6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928';
 const ACTOR_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -319,10 +320,13 @@ test('only the completion that won reports an accepted message when two attempts
       return { kind: 'already_completed' as const };
     },
   };
+  // A composed consumer: the completion is only attempted after the item is handed on.
+  const consumer = createInMemoryIntakeConsumer();
   const service = new WhatsAppInboundService({
     numbers: harness.numbers,
     deliveries: harness.deliveries,
     continuity: createContinuitySpy(),
+    consumer,
     appSecret: APP_SECRET,
     verifyToken: VERIFY_TOKEN,
     guard: racing as unknown as typeof gate,
@@ -336,4 +340,7 @@ test('only the completion that won reports an accepted message when two attempts
   assert.equal(outcome.duplicates.length, 1);
   assert.equal(outcome.duplicates[0]?.source, 'delivery_repository');
   assert.equal(outcome.duplicates[0]?.providerMessageId, PROVIDER_MESSAGE_ID);
+  // The item was handed on once even though the other attempt reported it: the loser of the
+  // completion race cannot deliver a second copy of the same message.
+  assert.equal(consumer.messages.length, 1);
 });

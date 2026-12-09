@@ -633,6 +633,7 @@ function page(overrides: Partial<ChatRouteData> = {}): ChatRouteData {
     lockedCase: null,
     transcript: [],
     clientMessageId: 'wc-2026-03-04-0002',
+    submissionId: '22222222-0000-4000-8000-000000000003',
     text: '',
     notice: null,
     errors: {},

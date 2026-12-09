@@ -166,6 +166,22 @@ test('an unavailable guard asks the provider to retry instead of acknowledging',
   assert.deepEqual(responseBody(exception), { code: 'handler_unavailable' });
 });
 
+test('an admitted message no consumer holds is retried, not acknowledged with an id', async () => {
+  // The real adapter, composed without a durable consumer: the message is admitted and the
+  // delivery recorded, but no intake is completed, so the route must not claim it.
+  const bundle = createFixtureAdapter({ withoutConsumer: true });
+  const callback = await bundle.provider.createCallback(FIXTURE_INBOUND_BOOKING_CHANGE);
+  const controller = new EmailCallbackController(bundle.adapter);
+
+  const exception = await expectHttpError(controller.receive(await hosted(callback)));
+
+  assert.equal(exception.getStatus(), 503);
+  assert.deepEqual(responseBody(exception), { code: 'handler_unavailable' });
+  // The delivery was claimed, so the provider's retry resumes the same checkpoint rather than
+  // creating a second delivery.
+  assert.equal(bundle.deliveryRepository.size, 1);
+});
+
 test('a handler failure is retryable and its exception text is never returned', async () => {
   const controller = new EmailCallbackController(
     new StubHandler(new Error('priya@example.test body: "move my booking to Friday"')),

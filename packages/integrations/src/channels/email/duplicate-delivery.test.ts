@@ -8,6 +8,7 @@ import type { EmailInboundResult } from './ports.js';
 import {
   FIXTURE_COMPANY_ID,
   FIXTURE_INBOUND_BOOKING_CHANGE,
+  FIXTURE_MAILBOX,
   FIXTURE_NOW,
   createFixtureAdapter,
 } from './fixtures.js';
@@ -85,9 +86,10 @@ test('two different provider messages from one sender are two messages', async (
 });
 
 test('derived ids are stable for one provider message and distinct across messages', async () => {
-  const first = await deriveDeliveryIdentity('<CAF1a2b3c4d5e6f7@mail.example.test>');
-  const repeat = await deriveDeliveryIdentity('<CAF1a2b3c4d5e6f7@mail.example.test>');
-  const other = await deriveDeliveryIdentity('<CAF1a2b3c4d5e6f8@mail.example.test>');
+  const scope = { companyId: FIXTURE_COMPANY_ID, mailboxId: FIXTURE_MAILBOX.mailboxId };
+  const first = await deriveDeliveryIdentity({ ...scope, providerMessageId: '<CAF1a2b3c4d5e6f7@mail.example.test>' });
+  const repeat = await deriveDeliveryIdentity({ ...scope, providerMessageId: '<CAF1a2b3c4d5e6f7@mail.example.test>' });
+  const other = await deriveDeliveryIdentity({ ...scope, providerMessageId: '<CAF1a2b3c4d5e6f8@mail.example.test>' });
 
   assert.deepEqual(first, repeat);
   assert.notEqual(first.messageId, other.messageId);
@@ -103,7 +105,13 @@ test('one company cannot claim a delivery key that belongs to another', async ()
   const subscription = {
     channel: 'email' as const,
     address: 'priya@example.test',
-    deliveryId: (await deriveDeliveryIdentity(FIXTURE_INBOUND_BOOKING_CHANGE.providerMessageId)).deliveryId,
+    deliveryId: (
+      await deriveDeliveryIdentity({
+        companyId: FIXTURE_COMPANY_ID,
+        mailboxId: FIXTURE_MAILBOX.mailboxId,
+        providerMessageId: FIXTURE_INBOUND_BOOKING_CHANGE.providerMessageId,
+      })
+    ).deliveryId,
     receivedAt: FIXTURE_NOW,
   };
   const sameCompany = await bundle.deliveryRepository.recordDelivery({

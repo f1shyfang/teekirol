@@ -45,6 +45,15 @@ export const policyVersionSchema = z.string().regex(/^[0-9]+\.[0-9]+\.[0-9]+$/);
 /** Provider delivery identifier, unique per channel address. */
 export const deliveryIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{6,200}$/);
 
+/**
+ * The authenticated endpoint a delivery arrived on or leaves through.
+ *
+ * It is an internal reference — a provisioned number id, a mailbox id, a chat session id — never
+ * a transport address, and it is part of the identity of the work it scopes. The empty string is
+ * the migration-time scope of a row recorded before an endpoint was part of that identity.
+ */
+export const endpointRefSchema = z.string().max(200);
+
 export const workflowSchema = z.enum(['update_booking', 'issue_refund', 'replace_card', 'verify_identity']);
 
 export type Workflow = z.infer<typeof workflowSchema>;

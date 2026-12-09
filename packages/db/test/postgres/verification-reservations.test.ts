@@ -9,6 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { challengeSubmissionRequestId } from '@teekirol/guardrails';
 import type { Verification } from '@teekirol/shared-types';
 
 import { COMPANY_A, COMPANY_B, errorCode, freshHarness, type Harness } from '../support/harness.js';
@@ -820,6 +821,458 @@ test('a reservation written before the evidence stages settles once, without a f
     );
     assert.equal(again.kind, 'stale_reservation');
     assert.equal((await challengeDecisions(harness, challenge)).length, 1);
+  } finally {
+    await harness.close();
+  }
+});
+
+/** The deadline the issued lifetime gives this fixture challenge, from its own issue instant. */
+const DEADLINE = '2026-03-04T02:30:00.000Z';
+/** One second before that deadline: the result is genuinely in time when it is known. */
+const IN_TIME = '2026-03-04T02:29:59.000Z';
+
+test('a finish that waits for the row lock across the deadline settles the slot as unknown', async () => {
+  let now = IN_TIME;
+  let released = false;
+  let sampledAfterRelease: boolean | undefined;
+  const harness = await freshHarness({
+    // The trusted clock a fenced finish samples under its locks. It records whether the sample
+    // happened after the lock this test holds elsewhere was released.
+    clock: () => {
+      sampledAfterRelease = released;
+      return new Date(now);
+    },
+  });
+  try {
+    const { challenge } = await seedPendingChallenge(harness);
+    const reserved = await reserve(harness, challenge);
+    assert.equal(reserved.kind, 'reserved');
+    if (reserved.kind !== 'reserved') return;
+    assert.equal(reserved.reservation.effectiveExpiresAt, DEADLINE, 'the issued lifetime ends the slot');
+
+    // Another session holds the verification row, exactly as a concurrent finish or transition
+    // would, and keeps it until this test has moved the clock past the deadline.
+    let openGate: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve;
+    });
+    let locked: (() => void) | undefined;
+    const acquired = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const holder = harness.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        SELECT "verificationId" FROM "VerificationRecord"
+        WHERE "companyId" = ${COMPANY_A}::uuid AND "verificationId" = ${challenge.verificationId}::uuid
+        FOR UPDATE
+      `;
+      locked?.();
+      await gate;
+    });
+    await acquired;
+
+    // The result was known in time and the caller's instant says so, but the finish cannot reach
+    // its own locks until after the deadline.
+    const waiting = harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.completeAttempt({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        reservationId: reserved.reservation.reservationId,
+        outcome: 'matched',
+        completedAt: IN_TIME,
+        fence: { lifetimeSeconds: 900 },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    now = DEADLINE;
+    released = true;
+    openGate?.();
+
+    const completed = await waiting;
+    await holder;
+    assert.equal(completed.kind, 'superseded', 'a wait across the deadline cannot grant');
+    if (completed.kind !== 'superseded') return;
+    assert.equal(completed.reason, 'verification_expired');
+    assert.equal(sampledAfterRelease, true, 'the finish is decided at the instant it holds the locks');
+
+    const verification = await storedVerification(harness, challenge);
+    assert.equal(verification?.status, 'pending', 'a late result never revives or expires the challenge');
+    assert.equal(verification?.attempts.used, 1, 'the slot stays spent');
+    const reservation = await harness.prisma.verificationAttemptReservation.findUnique({
+      where: { reservationId: reserved.reservation.reservationId },
+    });
+    assert.equal(reservation?.outcome, 'unknown', 'the late match is recorded as a typed unknown');
+    assert.equal(reservation?.completedAt?.toISOString(), DEADLINE);
+
+    const decisions = await challengeDecisions(harness, challenge);
+    assert.deepEqual(
+      decisions.map((decision) => [decision.stage, decision.winningRule, decision.occurredAt.toISOString()]),
+      [
+        ['verification_reserve', 'challenge_reserved', START],
+        ['verification_settle', 'challenge_expired', DEADLINE],
+      ],
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a lifetime tightened during the provider call ends the slot at the shorter deadline', async () => {
+  let now = '2026-03-04T02:15:30.000Z';
+  const harness = await freshHarness({ clock: () => new Date(now) });
+  try {
+    const { challenge } = await seedPendingChallenge(harness, { attempts: { used: 0, limit: 1 } });
+    const reserved = await reserve(harness, challenge, { policy: { attempts: 1, lifetimeSeconds: 900 } });
+    assert.equal(reserved.kind, 'reserved');
+    if (reserved.kind !== 'reserved') return;
+    assert.equal(reserved.reservation.effectiveExpiresAt, DEADLINE, 'the slot was taken under the old lifetime');
+
+    // Inside the lifetime the slot was taken under, and inside the stored expiry: only the
+    // revision the tenant published during the call makes this result late. The deadline is
+    // inclusive, so the exact tightening instant is already too late.
+    now = '2026-03-04T02:16:00.000Z';
+    const completed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.completeAttempt({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        reservationId: reserved.reservation.reservationId,
+        outcome: 'matched',
+        completedAt: now,
+        fence: { lifetimeSeconds: 60 },
+      }),
+    );
+    assert.equal(completed.kind, 'superseded');
+    if (completed.kind !== 'superseded') return;
+    assert.equal(completed.reason, 'verification_expired');
+
+    const verification = await storedVerification(harness, challenge);
+    assert.equal(verification?.status, 'pending');
+    assert.equal(verification?.attempts.used, 1);
+    const reservation = await harness.prisma.verificationAttemptReservation.findUnique({
+      where: { reservationId: reserved.reservation.reservationId },
+    });
+    assert.equal(reservation?.outcome, 'unknown');
+    const settle = (await challengeDecisions(harness, challenge)).find(
+      (decision) => decision.stage === 'verification_settle',
+    );
+    assert.equal(settle?.winningRule, 'challenge_expired');
+  } finally {
+    await harness.close();
+  }
+});
+
+test('the last permitted slot still succeeds when the fenced instant is inside the deadline', async () => {
+  // One second before the tightened deadline: the last slot may still be granted.
+  const harness = await freshHarness({ clock: () => new Date('2026-03-04T02:15:59.000Z') });
+  try {
+    const { challenge } = await seedPendingChallenge(harness, { attempts: { used: 0, limit: 1 } });
+    const reserved = await reserve(harness, challenge, { policy: { attempts: 1, lifetimeSeconds: 900 } });
+    assert.equal(reserved.kind, 'reserved');
+    if (reserved.kind !== 'reserved') return;
+
+    const completed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.completeAttempt({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        reservationId: reserved.reservation.reservationId,
+        outcome: 'matched',
+        completedAt: '2026-03-04T02:15:59.000Z',
+        fence: { lifetimeSeconds: 60 },
+      }),
+    );
+    assert.equal(completed.kind, 'settled');
+    if (completed.kind !== 'settled') return;
+    assert.equal(completed.verification.status, 'succeeded');
+    assert.equal(completed.verification.attempts.used, 1, 'the last slot is counted once');
+    assert.equal(completed.verification.completedAt, '2026-03-04T02:15:59.000Z');
+
+    const decisions = await challengeDecisions(harness, challenge);
+    assert.deepEqual(
+      decisions.map((decision) => [decision.stage, decision.winningRule]),
+      [
+        ['verification_reserve', 'challenge_reserved'],
+        ['verification_settle', 'allowed'],
+      ],
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+function recordTerminalSubmission(
+  harness: Harness,
+  challenge: Verification,
+  submissionId: string,
+  at: string,
+  reason: 'verification_expired' | 'attempts_exhausted' | 'verification_not_pending' = 'verification_expired',
+) {
+  return harness.store.transaction(COMPANY_A, (scope) =>
+    scope.verifications.recordTerminalSubmission({
+      companyId: COMPANY_A,
+      verificationId: challenge.verificationId,
+      submissionId,
+      reason,
+      at,
+    }),
+  );
+}
+
+/** The one decision recorded for one opaque terminal submission, read by its derived scope. */
+async function terminalSubmissionRow(harness: Harness, challenge: Verification, submissionId: string) {
+  return harness.prisma.guardDecisionRecord.findUnique({
+    where: {
+      companyId_logicalRequestId_stage_evaluationSequence: {
+        companyId: COMPANY_A,
+        logicalRequestId: challengeSubmissionRequestId(
+          COMPANY_A,
+          challenge.verificationId,
+          submissionId,
+        ),
+        stage: 'verification_refuse',
+        evaluationSequence: 1,
+      },
+    },
+  });
+}
+
+test('two terminal submissions in one tick are two records, and an exact retry appends nothing', async () => {
+  const harness = await freshHarness();
+  try {
+    const { challenge } = await seedPendingChallenge(harness);
+    // The challenge is decided: the sweep has already expired it, so no submission can take a
+    // slot and none of them reaches anything but the ledger.
+    await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.settle({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        expectedStatus: 'pending',
+        status: 'expired',
+        failureReason: 'expired',
+      }),
+    );
+
+    // Two submissions arrive at the same instant with distinct opaque references.
+    const at = new Date(Date.parse(EXPIRES) + 1000).toISOString();
+    const first = await recordTerminalSubmission(harness, challenge, 'submission-alpha', at);
+    assert.deepEqual(first, { kind: 'recorded', reason: 'verification_expired', replayed: false });
+    const second = await recordTerminalSubmission(harness, challenge, 'submission-beta', at);
+    assert.deepEqual(second, { kind: 'recorded', reason: 'verification_expired', replayed: false });
+
+    const alpha = await terminalSubmissionRow(harness, challenge, 'submission-alpha');
+    const beta = await terminalSubmissionRow(harness, challenge, 'submission-beta');
+    assert.ok(alpha !== null && beta !== null, 'each distinct submission leaves its own row');
+    assert.notEqual(alpha.decisionId, beta.decisionId);
+    for (const row of [alpha, beta]) {
+      assert.equal(row.stage, 'verification_refuse');
+      assert.equal(row.evaluationSequence, 1);
+      assert.equal(row.outcome, 'block');
+      assert.equal(row.winningRule, 'challenge_expired');
+      assert.equal(row.previousDecisionId, null);
+      assert.deepEqual(row.matchCounts, []);
+      assert.deepEqual(row.ruleUnit, { unit: 'attempts', checked: 0, ceiling: 3 });
+      assert.equal(row.occurredAt.toISOString(), at, 'both were recorded at the same tick');
+      assert.equal(row.caseId, challenge.caseId);
+    }
+
+    // No slot was spent and nothing was reserved by either submission.
+    assert.equal((await storedVerification(harness, challenge))?.attempts.used, 0);
+    assert.equal(
+      await harness.prisma.verificationAttemptReservation.count({ where: { companyId: COMPANY_A } }),
+      0,
+    );
+
+    // The exact same submission again is the disposition already on record: nothing is appended,
+    // even when it is offered at a different instant.
+    const replayed = await recordTerminalSubmission(
+      harness,
+      challenge,
+      'submission-alpha',
+      new Date(Date.parse(at) + 5000).toISOString(),
+    );
+    assert.deepEqual(replayed, { kind: 'recorded', reason: 'verification_expired', replayed: true });
+    const rows = await harness.prisma.guardDecisionRecord.findMany({
+      where: {
+        companyId: COMPANY_A,
+        stage: 'verification_refuse',
+        logicalRequestId: {
+          in: [
+            challengeSubmissionRequestId(COMPANY_A, challenge.verificationId, 'submission-alpha'),
+            challengeSubmissionRequestId(COMPANY_A, challenge.verificationId, 'submission-beta'),
+          ],
+        },
+      },
+    });
+    assert.equal(rows.length, 2, 'the retry appended nothing beside the two submissions');
+    assert.equal(
+      (await terminalSubmissionRow(harness, challenge, 'submission-alpha'))?.decisionId,
+      alpha.decisionId,
+      'the retry reads the same decision',
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test('an identical terminal submission retried concurrently reads the one recorded disposition', async () => {
+  const harness = await freshHarness();
+  try {
+    const { challenge } = await seedPendingChallenge(harness);
+    await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.settle({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        expectedStatus: 'pending',
+        status: 'expired',
+        failureReason: 'expired',
+      }),
+    );
+
+    // The same opaque submission is offered twice at once, at two different instants. The second
+    // waits for the challenge's row instead of racing the first to the decision, so it reads the
+    // disposition already on record rather than failing on the instant it arrived.
+    const firstAt = new Date(Date.parse(EXPIRES) + 1000).toISOString();
+    const secondAt = new Date(Date.parse(EXPIRES) + 6000).toISOString();
+    const outcomes = await Promise.allSettled([
+      recordTerminalSubmission(harness, challenge, 'submission-retry', firstAt),
+      recordTerminalSubmission(harness, challenge, 'submission-retry', secondAt),
+    ]);
+    const results = outcomes.map((outcome) => {
+      assert.equal(outcome.status, 'fulfilled');
+      return (outcome as PromiseFulfilledResult<{ kind: string; reason: string; replayed: boolean }>).value;
+    });
+    assert.deepEqual(
+      results.map((result) => [result.kind, result.reason]),
+      [
+        ['recorded', 'verification_expired'],
+        ['recorded', 'verification_expired'],
+      ],
+      'neither retry is refused for arriving at its own instant',
+    );
+    assert.deepEqual(
+      results.map((result) => result.replayed).sort(),
+      [false, true],
+      'one submission records the disposition and the other replays it',
+    );
+
+    const rows = await harness.prisma.guardDecisionRecord.findMany({
+      where: { companyId: COMPANY_A, stage: 'verification_refuse' },
+    });
+    assert.equal(rows.length, 1, 'the concurrent retry appended nothing');
+    assert.ok(
+      [firstAt, secondAt].includes(rows[0]!.occurredAt.toISOString()),
+      'the recorded instant is the arrival the first record committed',
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a matched finish records the slot deadline, which the API record and case summary report', async () => {
+  const harness = await freshHarness();
+  try {
+    // The challenge was issued under the 900 second lifetime and stores 03:15, but its slot was
+    // taken under the tenant's current 60 seconds, so the grant ends an hour earlier.
+    const { caseId, challenge } = await seedPendingChallenge(harness, { attempts: { used: 0, limit: 1 } });
+    const reserved = await reserve(harness, challenge, { policy: { attempts: 1, lifetimeSeconds: 60 } });
+    assert.equal(reserved.kind, 'reserved');
+    if (reserved.kind !== 'reserved') return;
+    assert.equal(reserved.reservation.effectiveExpiresAt, '2026-03-04T02:16:00.000Z');
+
+    const completed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.completeAttempt({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        reservationId: reserved.reservation.reservationId,
+        outcome: 'matched',
+        completedAt: '2026-03-04T02:15:30.000Z',
+      }),
+    );
+    assert.equal(completed.kind, 'settled');
+    if (completed.kind !== 'settled') return;
+    assert.equal(completed.verification.status, 'succeeded');
+    assert.equal(
+      completed.verification.expiresAt,
+      '2026-03-04T02:16:00.000Z',
+      'the grant carries the earliest deadline that bounded it, not the stored one',
+    );
+    assert.equal(
+      (await storedVerification(harness, challenge))?.expiresAt,
+      '2026-03-04T02:16:00.000Z',
+      'the durable record keeps that deadline',
+    );
+
+    const serviceCase = await harness.store.readCase(COMPANY_A, caseId);
+    assert.equal(serviceCase?.verification.status, 'succeeded');
+    assert.equal(
+      serviceCase?.verification.expiresAt,
+      '2026-03-04T02:16:00.000Z',
+      'the case summary shows the deadline the grant actually has',
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a lifetime tightened during the provider call is the deadline the match is recorded with', async () => {
+  const harness = await freshHarness({ clock: () => new Date('2026-03-04T02:15:30.000Z') });
+  try {
+    const { caseId, challenge } = await seedPendingChallenge(harness, { attempts: { used: 0, limit: 1 } });
+    const reserved = await reserve(harness, challenge, { policy: { attempts: 1, lifetimeSeconds: 900 } });
+    assert.equal(reserved.kind, 'reserved');
+    if (reserved.kind !== 'reserved') return;
+    assert.equal(reserved.reservation.effectiveExpiresAt, DEADLINE, 'the slot was taken under the long lifetime');
+
+    // In time for both the stored expiry and the slot's own bound: only the revision the tenant
+    // published during the call shortens this grant, and the stored deadline follows it.
+    const completed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.completeAttempt({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        reservationId: reserved.reservation.reservationId,
+        outcome: 'matched',
+        completedAt: '2026-03-04T02:15:30.000Z',
+        fence: { lifetimeSeconds: 60 },
+      }),
+    );
+    assert.equal(completed.kind, 'settled');
+    if (completed.kind !== 'settled') return;
+    assert.equal(completed.verification.status, 'succeeded');
+    assert.equal(completed.verification.expiresAt, '2026-03-04T02:16:00.000Z');
+
+    const serviceCase = await harness.store.readCase(COMPANY_A, caseId);
+    assert.equal(serviceCase?.verification.expiresAt, '2026-03-04T02:16:00.000Z');
+  } finally {
+    await harness.close();
+  }
+});
+
+test('a stored expiry earlier than the slot deadline is kept, never extended by the match', async () => {
+  const harness = await freshHarness();
+  try {
+    const { challenge } = await seedPendingChallenge(harness, {
+      attempts: { used: 0, limit: 1 },
+      expiresAt: '2026-03-04T02:20:00.000Z',
+    });
+    const reserved = await reserve(harness, challenge, { policy: { attempts: 1, lifetimeSeconds: 900 } });
+    assert.equal(reserved.kind, 'reserved');
+    if (reserved.kind !== 'reserved') return;
+
+    const completed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.verifications.completeAttempt({
+        companyId: COMPANY_A,
+        verificationId: challenge.verificationId,
+        reservationId: reserved.reservation.reservationId,
+        outcome: 'matched',
+        completedAt: '2026-03-04T02:15:30.000Z',
+      }),
+    );
+    assert.equal(completed.kind, 'settled');
+    if (completed.kind !== 'settled') return;
+    assert.equal(
+      completed.verification.expiresAt,
+      '2026-03-04T02:20:00.000Z',
+      'the stored bound stays the deadline when it is the earliest',
+    );
   } finally {
     await harness.close();
   }

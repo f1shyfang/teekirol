@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import {
   Body,
   Controller,
@@ -43,7 +45,11 @@ import {
 } from '@teekirol/integrations';
 import type { InboundDeliveryRepository } from '@teekirol/shared-types';
 import { deliveryIdSchema } from '@teekirol/shared-types';
-import type { ChannelContentGuard } from '@teekirol/guardrails';
+import {
+  outboundProjectionFields,
+  withProjectedFields,
+  type ChannelContentGuard,
+} from '@teekirol/guardrails';
 
 import { WEB_CHAT_CONTENT_GATE, type WebContentGate } from '../../guardrails/content-gate.js';
 import type { ChatCaseGateway, ChatClock } from './ports.js';
@@ -132,12 +138,60 @@ function readChatSubmission(body: unknown): ChatSubmission {
   return { kind: 'ok', clientMessageId, text: record.text };
 }
 
+/**
+ * The opaque reference a malformed body on a non-message route is audited under.
+ *
+ * It names the route and a fresh random request id, and nothing else: no session, no case, no
+ * tenant and no part of the rejected body. The id is fresh because each authenticated
+ * malformed submission is its own typed decision — a permanent session-and-route identity
+ * would replay the first refusal onto every later call and leave those calls unaudited —
+ * while the random value stays unlinkable to the body it refused.
+ */
+function malformedSubmissionRef(route: 'verification' | 'confirmation'): string {
+  return `web-chat-invalid-shape:${route}:${randomUUID()}`;
+}
+
 /** Shown in place of a stored message the current revision no longer allows to be read. */
 const WITHHELD_MESSAGE = 'This message is withheld while we check it. Ask us again if you need it.';
 /** Shown in place of a materialized summary the current revision refuses. */
 const WITHHELD_FIELD = 'Details are withheld while we check them.';
 /** Shown in place of a reply the current revision refuses to publish. */
 const WITHHELD_REPLY = 'We found an update for you. Ask us again to see it.';
+
+/**
+ * Whether a workflow reply belongs to the conversation this session proved.
+ *
+ * The content gate decides what a reply may say; it does not decide who may receive it. A reply
+ * built for another company, or addressed to anything other than the address the authenticated
+ * session resolved, is therefore discarded before any decision is taken, so no later decision
+ * can make it publishable.
+ */
+function addressedToSession(session: ChatSession, reply: OutboundMessage): boolean {
+  return (
+    reply.companyId === session.companyId &&
+    reply.to.channel === 'web_chat' &&
+    reply.to.address === session.address
+  );
+}
+
+/**
+ * The reply the decision admitted: its checked body, and its claim rebuilt from the stored
+ * values only.
+ *
+ * The caller's own copy of the claim is never consulted for a member, so a projection the
+ * decision did not store refuses the reply instead of publishing text it never read.
+ */
+function projectedReply(
+  reply: OutboundMessage,
+  text: string,
+  values: Readonly<Record<string, string>> | undefined,
+): OutboundMessage | null {
+  const projected = withProjectedFields(
+    { ...reply, content: { ...reply.content, text } },
+    new Map(Object.entries(values ?? {})),
+  );
+  return projected.kind === 'projected' ? projected.message : null;
+}
 
 function sessionView(session: ChatSession) {
   return {
@@ -219,7 +273,11 @@ export class WebChatController {
     if (submission.kind === 'invalid') {
       // The scope is known, so the malformed submission leaves a typed block before the
       // client is told to reload. Nothing from the rejected body is recorded.
-      await this.refuse(session, submission.reason, submission.clientMessageId);
+      await this.refuse(
+        session,
+        submission.reason,
+        submission.clientMessageId === undefined ? {} : { clientMessageId: submission.clientMessageId },
+      );
       throw new HttpException(
         { code: submission.reason, detail: 'Check the message and try again.' },
         400,
@@ -393,17 +451,25 @@ export class WebChatController {
     return { outcome: 'accepted', messageId: outcome.messageId };
   }
 
-  /** Durable block for a scoped submission the untrusted shape refused. */
+  /**
+   * Durable block for a scoped submission the untrusted shape refused.
+   *
+   * The scope is the authenticated session and the case already stored on it. A body field
+   * that names a case or an actor is never consulted, and the reference the decision is
+   * identified by is an opaque one the route supplies rather than anything read from the
+   * rejected body.
+   */
   private async refuse(
     session: ChatSession,
     reason: 'invalid_request_shape',
-    clientMessageId?: string,
+    ref: { readonly clientMessageId?: string; readonly submissionRef?: string } = {},
   ): Promise<void> {
     const gate = this.requireGate();
     const recorded = await gate.refuseInbound({
       companyId: session.companyId,
       sessionId: session.sessionId,
-      ...(clientMessageId === undefined ? {} : { clientMessageId }),
+      ...(ref.clientMessageId === undefined ? {} : { clientMessageId: ref.clientMessageId }),
+      ...(ref.submissionRef === undefined ? {} : { submissionRef: ref.submissionRef }),
       reason,
       receivedAt: this.clock.now(),
       ...(session.caseId === undefined ? {} : { caseId: session.caseId }),
@@ -423,8 +489,10 @@ export class WebChatController {
     @Headers(CHAT_SESSION_HEADER) sessionId: string | undefined,
     @Body() body: unknown,
   ): Promise<VerificationResponse> {
-    const request = parseBody(verificationRequestSchema, body);
+    // The session is authenticated before the body is read, so a malformed submission with no
+    // session is refused as unauthenticated and never reaches a content decision.
     const session = await this.requireSession(sessionId);
+    const request = await this.parseScopedBody('verification', verificationRequestSchema, body, session);
     const now = this.clock.now();
 
     const result = await this.gateway.verify({
@@ -450,8 +518,10 @@ export class WebChatController {
     @Headers(CHAT_SESSION_HEADER) sessionId: string | undefined,
     @Body() body: unknown,
   ): Promise<ConfirmationResponse> {
-    const request = parseBody(confirmationRequestSchema, body);
+    // Authenticate first: a malformed confirmation without a live session is a 401, not a
+    // case-scoped decision.
     const session = await this.requireSession(sessionId);
+    const request = await this.parseScopedBody('confirmation', confirmationRequestSchema, body, session);
 
     try {
       return await this.gateway.confirm({
@@ -474,6 +544,32 @@ export class WebChatController {
       }
       throw error;
     }
+  }
+
+  /**
+   * Read an authenticated route's body, and audit a malformed one against this session.
+   *
+   * The body is the untrusted part of the request: a shape it fails is refused for the session
+   * the header authenticated and the case already stored on that session — never for a case, a
+   * tenant or an actor the body names — and nothing from the rejected body is recorded. The
+   * refusal is durable before the customer is told the request was malformed, so an
+   * unrecordable refusal is a retryable 503 rather than a decision that left no trace.
+   */
+  private async parseScopedBody<T>(
+    route: 'verification' | 'confirmation',
+    schema: SchemaLike<T>,
+    body: unknown,
+    session: ChatSession,
+  ): Promise<T> {
+    const parsed = schema.safeParse(body ?? {});
+    if (parsed.success) return parsed.data;
+    await this.refuse(session, 'invalid_request_shape', {
+      submissionRef: malformedSubmissionRef(route),
+    });
+    throw new HttpException(
+      { code: 'invalid_request_shape', detail: 'Check the request and try again.' },
+      400,
+    );
   }
 
   private async requireSession(sessionId: string | undefined): Promise<ChatSession> {
@@ -665,17 +761,27 @@ export class WebChatController {
     // No gate means no publication decision, and an undecided reply is never published. The
     // accepted message and its operation status stand; only the reply is withheld.
     if (gate === null) return null;
+    // The workflow's reply is published only to the conversation this session verified, so a
+    // reply for another tenant or another recipient never reaches a decision or the transport.
+    if (!addressedToSession(session, reply)) return null;
     const verdict = await gate.publishReply({
       companyId: session.companyId,
       sessionId: session.sessionId,
       messageId: reply.messageId,
       text: reply.content.text,
+      // The reply is one candidate with its claim: the shared projection names every value it
+      // delivers, so the decision and its stored values cover the whole reply.
+      projectionFields: outboundProjectionFields(reply),
       to: { channel: 'web_chat', address: session.address },
       createdAt: reply.createdAt,
       ...(session.caseId === undefined ? {} : { caseId: session.caseId }),
     });
     if (verdict.kind === 'publish') {
-      return { ...reply, content: { ...reply.content, text: verdict.text } };
+      // Only the checked body and the stored claim are published. A projection the decision
+      // did not store refuses the reply rather than sending the workflow's own copy.
+      const projected = projectedReply(reply, verdict.text, verdict.values);
+      if (projected !== null) return projected;
+      return this.publishFallback(session, reply);
     }
     if (verdict.kind === 'unavailable') return null;
     return this.publishFallback(session, reply);
@@ -687,7 +793,8 @@ export class WebChatController {
    * The fallback text is a code constant with no personal data and no claim about the
    * booking, so it cannot recursively generate another fallback: if its own decision does not
    * allow it, nothing is published and the customer keeps the operation status they already
-   * have.
+   * have. It is decided on its own — its own message id, its own projection, its own claim —
+   * and never inherits the refused reply's authorization.
    */
   private async publishFallback(
     session: ChatSession,
@@ -695,6 +802,9 @@ export class WebChatController {
   ): Promise<OutboundMessage | null> {
     const gate = this.gate;
     if (gate === null) return null;
+    // The fallback is derived from the reply and keeps its company and recipient, so the same
+    // session-scope check guards what the transport would be handed.
+    if (!addressedToSession(session, reply)) return null;
     const fallback: OutboundMessage = {
       ...reply,
       messageId: deterministicUuid(`web-chat-fallback:${reply.messageId}`),
@@ -706,12 +816,13 @@ export class WebChatController {
       sessionId: session.sessionId,
       messageId: fallback.messageId,
       text: fallback.content.text,
+      projectionFields: outboundProjectionFields(fallback),
       to: { channel: 'web_chat', address: session.address },
       createdAt: reply.createdAt,
       ...(session.caseId === undefined ? {} : { caseId: session.caseId }),
     });
     if (verdict.kind !== 'publish') return null;
-    return { ...fallback, content: { ...fallback.content, text: verdict.text } };
+    return projectedReply(fallback, verdict.text, verdict.values);
   }
 }
 

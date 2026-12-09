@@ -170,6 +170,11 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
           reason: 'status_update',
           detail: `delivery receipt ${asText(status.status) ?? 'unknown'} for a message this service sent`,
           providerMessageId: asText(status.id),
+          // A receipt is an authenticated item too. When the business number resolved, the
+          // tenant and the number it belongs to travel with it, so anything recorded about the
+          // item names the real scope instead of a placeholder.
+          ...(number === undefined ? {} : { companyId: number.companyId }),
+          ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
         });
       }
 
@@ -214,6 +219,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             detail: 'the message carried no usable sender number',
             providerMessageId,
             companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -226,6 +232,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             detail: 'the message carried no parseable timestamp',
             providerMessageId,
             companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -240,6 +247,9 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             detail: 'the message had no text to interpret',
             providerMessageId,
             companyId: number.companyId,
+            // The business number resolved, so the refusal belongs to that number: a known
+            // tenant's refusal is never audited against a placeholder endpoint.
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -249,6 +259,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             detail: `text longer than the contract's ${MAX_BODY_LENGTH} character limit`,
             providerMessageId,
             companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -256,7 +267,10 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
         const deliveryId = toContractDeliveryId(providerMessageId);
         const candidate = {
           contractVersion: CONTRACT_VERSION,
-          messageId: inboundMessageId(`whatsapp:${from}:${deliveryId}`),
+          // Scoped to the registered number that issued the provider id, so the same legitimate
+          // id delivered to two of a company's numbers produces two messages rather than one
+          // message that collides with itself.
+          messageId: inboundMessageId(`whatsapp:${number.phoneNumberId}:${from}:${deliveryId}`),
           companyId: number.companyId,
           delivery: {
             channel: 'whatsapp' as const,
@@ -279,6 +293,8 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
               .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
               .join('; '),
             providerMessageId,
+            companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }

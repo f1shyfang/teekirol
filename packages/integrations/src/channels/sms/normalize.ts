@@ -1,4 +1,4 @@
-import { inboundMessageSchema, type InboundMessage } from '@teekirol/shared-types';
+import { inboundMessageSchema, type Consent, type InboundMessage } from '@teekirol/shared-types';
 
 import { consentFromKeyword, interpretSmsConsentKeyword } from './consent.js';
 import { isSmsAddress } from './types.js';
@@ -39,6 +39,14 @@ export interface SmsNormalisationInput {
    * so normalisation never trims it a second time.
    */
   readonly admittedText?: string;
+  /**
+   * The consent status the intake decision recorded for this delivery.
+   *
+   * A retry resumes the declaration the first attempt was admitted under instead of reading the
+   * keyword out of its own copy of the body. Absent means the admission recorded none, and the
+   * ordinary interpretation applies.
+   */
+  readonly admittedConsentStatus?: Consent['status'];
 }
 
 export type SmsNormalisationResult =
@@ -92,7 +100,11 @@ export function normalizeSmsInbound(input: SmsNormalisationInput): SmsNormalisat
     };
   }
 
-  const consent = consentFromKeyword(interpretSmsConsentKeyword(text), input.receivedAt);
+  const declared = consentFromKeyword(interpretSmsConsentKeyword(text), input.receivedAt);
+  const consent =
+    input.admittedConsentStatus === undefined
+      ? declared
+      : { ...declared, status: input.admittedConsentStatus };
   const candidate = {
     contractVersion: '1.0' as const,
     messageId: input.messageId,

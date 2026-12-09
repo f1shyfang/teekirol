@@ -19,8 +19,9 @@ import {
   resolveCallbackBodyCap,
   type CallbackBodyFailure,
 } from '../../http/callback-body.js';
+import type { InboundIntakeConsumer } from '../intake.js';
 import { deriveDeliveryIdentity, normaliseEmailAddress } from './identifiers.js';
-import { isValidProviderId, normaliseInbound, validateEnvelope } from './inbound.js';
+import { isValidProviderId, normaliseInbound, retainedThreading, validateEnvelope } from './inbound.js';
 import { buildOutboundDispatch, evaluateOutboundGuard } from './outbound.js';
 import type {
   EmailCallbackRequest,
@@ -47,6 +48,13 @@ import type {
  * The adapter performs no case, identity or policy writes. It reports what happened and
  * leaves the decision to the layers that own it.
  *
+ * A delivery is not "done" because this method returned: the admitted message is handed to the
+ * injected {@link InboundIntakeConsumer} consumer, whose commit is durable and idempotent for
+ * the message identity, and only that commit lets the intake complete. A repeat callback for a
+ * delivery whose intake is still pending therefore resumes it — the message is returned from the
+ * durable checkpoint rather than answered with a bare duplicate — and a service composed without a
+ * consumer leaves the checkpoint pending instead of claiming work it never handed on.
+ *
  * Two platform boundaries sit in front of everything above:
  *
  * - **Ingress.** After the callback is authenticated and its receiving mailbox resolves to a
@@ -71,6 +79,8 @@ export class EmailChannelAdapter implements EmailInboundHandler {
   private readonly maxBodyBytes: number;
   private readonly defaultSubject: string;
   private readonly maxReferences: number;
+  private readonly threadingDomains: readonly string[];
+  private readonly consumer: InboundIntakeConsumer | undefined;
 
   constructor(dependencies: EmailChannelAdapterDependencies) {
     this.deps = dependencies;
@@ -79,6 +89,8 @@ export class EmailChannelAdapter implements EmailInboundHandler {
     this.maxBodyBytes = resolveCallbackBodyCap(dependencies.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES);
     this.defaultSubject = dependencies.defaultSubject ?? DEFAULT_SUBJECT;
     this.maxReferences = dependencies.maxReferences ?? 10;
+    this.threadingDomains = dependencies.threadingDomains ?? [];
+    this.consumer = dependencies.consumer;
   }
 
   async receive(request: EmailCallbackRequest): Promise<EmailInboundResult> {
@@ -133,24 +145,68 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       );
     }
 
+    // The threading hints this delivery may report are checked against the receiving mailbox's
+    // own domains *before* the decision, so the identifiers the handoff sees are the ones the
+    // admission was taken for: a well-formed Message-ID this mailbox threads, never opaque
+    // caller text and never a reference from a mail system this deployment does not run.
+    const threading = retainedThreading(envelope, mailbox, this.threadingDomains, this.maxReferences);
+
     // The company is known now, so this delivery can be decided and checkpointed. The
     // complete subject and body are decided here: before quoting is collapsed, before the
     // contract ceiling truncates anything and before the delivery ledger records acceptance.
     const guard = this.deps.guard;
     if (guard === undefined) {
-      return {
-        kind: 'guard_refused',
-        code: 'guard_scope_missing',
-      };
+      // A service composed without a guard decided nothing and wrote no checkpoint, so there is
+      // no durable refusal to acknowledge here: answering as refused would tell the provider to
+      // stop retrying a delivery nothing ever committed. It is a retryable failure instead.
+      return { kind: 'guard_unavailable' };
     }
+    // The identity this delivery produces, derived from the authenticated scope before the
+    // decision so it can be written into the checkpoint with the admission. A retry then resumes
+    // that same identity instead of deriving a second message.
+    const identity = await deriveDeliveryIdentity({
+      companyId: mailbox.companyId,
+      mailboxId: mailbox.mailboxId,
+      providerMessageId: envelope.providerMessageId,
+    });
     const verdict = await guard.admitInbound({
       companyId: mailbox.companyId,
       channel: 'email',
       endpointRef: mailbox.mailboxId,
       eventId: envelope.providerMessageId,
+      messageId: identity.messageId,
       text: envelope.text,
       ...(envelope.subject === undefined ? {} : { subject: envelope.subject }),
       ...(envelope.attachments === undefined ? {} : { attachments: envelope.attachments }),
+      // The stable facts of this delivery: the trusted sender the authenticator accepted, the
+      // mailbox it was addressed to, any declared attachment, the consent the envelope asserts
+      // and the threading identifiers checked above. A retry that keeps the event and the text but
+      // changes one of them describes a different delivery.
+      delivery: {
+        sender: { channel: 'email', address: validation.senderAddress },
+        route: [validation.recipientAddress],
+        ...(envelope.attachments === undefined
+          ? {}
+          : { attachments: [...envelope.attachments] }),
+        ...(envelope.consent === undefined
+          ? {}
+          : {
+              consent: {
+                status: envelope.consent.status,
+                ...(envelope.consent.consentId === undefined
+                  ? {}
+                  : { consentId: envelope.consent.consentId }),
+                ...(envelope.consent.capturedAt === undefined
+                  ? {}
+                  : { capturedAt: envelope.consent.capturedAt }),
+              },
+            }),
+        // The reply target and the reference chain are bound as the two different facts they
+        // are: a delivery that named none of either must not come back as one that named a
+        // reference to reply to.
+        ...(threading.inReplyTo === undefined ? {} : { inReplyTo: threading.inReplyTo }),
+        ...(threading.references.length === 0 ? {} : { references: [...threading.references] }),
+      },
       envelopeBytes: bodyBytes,
       at: validation.receivedAt,
     });
@@ -163,17 +219,52 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       };
     }
 
-    const identity = await deriveDeliveryIdentity(envelope.providerMessageId);
+    // The admitted facts, not this attempt's copy of the callback: the sender the checkpoint
+    // recorded, the consent it asserted and the threading identifiers it was admitted for. An
+    // admission that recorded no facts is one this build never wrote, and it cannot prove which
+    // delivery it was taken for, so it is answered as a retry instead of being filled in from the
+    // callback in hand.
+    const admittedFacts = verdict.delivery;
+    if (admittedFacts?.sender === undefined) return { kind: 'guard_unavailable' };
+    const admittedSender = admittedFacts.sender.address;
+    const admittedConsent =
+      admittedFacts.consent === undefined
+        ? { status: 'not_requested' as const }
+        : {
+            status: admittedFacts.consent.status,
+            ...(admittedFacts.consent.consentId === undefined
+              ? {}
+              : { consentId: admittedFacts.consent.consentId }),
+            ...(admittedFacts.consent.capturedAt === undefined
+              ? {}
+              : { capturedAt: admittedFacts.consent.capturedAt }),
+          };
+    // The reply target stays a reply target only if one was admitted, and the chain keeps the
+    // order it was admitted in. The dropped count is this attempt's own measurement of what it
+    // presented, not routing authority.
+    const admittedThreading = {
+      ...(admittedFacts.inReplyTo === undefined ? {} : { inReplyTo: admittedFacts.inReplyTo }),
+      references: [...(admittedFacts.references ?? [])],
+      rejectedCount: threading.rejectedCount,
+    };
     const normalised = normaliseInbound({
       // The admitted projection is what leaves this adapter, for the body *and* the subject:
       // normalisation and the threading hints it reports are built from the admitted subject,
       // so the subject the decision covered is the only one any later layer can see.
-      envelope: { ...envelope, text: verdict.text, subject: verdict.subject ?? '' },
+      envelope: {
+        ...envelope,
+        text: verdict.text,
+        subject: verdict.subject ?? '',
+        consent: admittedConsent,
+      },
       mailbox,
       providerId,
-      identity,
-      senderAddress: validation.senderAddress,
+      // The identity the checkpoint recorded: a resumed attempt cannot fork this delivery into a
+      // second downstream message by deriving another one.
+      identity: { ...identity, messageId: verdict.messageId ?? identity.messageId },
+      senderAddress: admittedSender,
       receivedAt: validation.receivedAt,
+      threading: admittedThreading,
     });
 
     const contractCheck = inboundMessageSchema.safeParse(normalised.message);
@@ -184,6 +275,10 @@ export class EmailChannelAdapter implements EmailInboundHandler {
 
     const outcome = await this.deps.deliveries.recordDelivery({
       companyId: mailbox.companyId,
+      // The mailbox the callback authenticated as: a provider message id is unique for the
+      // mailbox that issued it, so the same id delivered to two of our mailboxes is two
+      // deliveries, exactly as the guard's intake scope already treats them.
+      endpointRef: mailbox.mailboxId,
       messageId: message.messageId,
       subscription: {
         channel: 'email',
@@ -193,7 +288,10 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       },
     });
 
-    if (outcome.kind === 'duplicate') {
+    const resumed = outcome.kind === 'duplicate' || (verdict.replayed && verdict.pending);
+    if (outcome.kind === 'duplicate' && !verdict.pending) {
+      // The delivery is recorded and its intake is durably complete, so the message is already in
+      // the consumer's store: this is a finished item, not work to run again.
       return {
         kind: 'duplicate',
         deliveryKey: deliveryKey(message),
@@ -202,13 +300,75 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       };
     }
 
+    // Either this attempt recorded the delivery, or a previous attempt recorded it and left the
+    // intake pending. Both hand the admitted message to the durable consumer, and only that commit
+    // lets the intake complete.
+    const consumption = await this.consumeIntake(message);
+    if (consumption === 'failed') {
+      // The item is not durable downstream, so nothing is acknowledged: the checkpoint stays
+      // pending and the provider retries the same callback.
+      return { kind: 'guard_unavailable' };
+    }
+    if (consumption === 'consumed') {
+      const completion = await guard.completeInbound({
+        companyId: mailbox.companyId,
+        channel: 'email',
+        endpointRef: mailbox.mailboxId,
+        eventId: envelope.providerMessageId,
+        completionRef: `message:${message.messageId}`,
+        at: message.delivery.receivedAt,
+      });
+      if (completion.kind === 'unavailable' || completion.kind === 'not_found') {
+        // The message is durable but its intake is not recorded as finished, so the provider
+        // retries: the retry reopens the pending checkpoint and consumes the same identity once.
+        return { kind: 'guard_unavailable' };
+      }
+      if (completion.kind === 'already_completed') {
+        // Another attempt finished this delivery first. It reported the message, so this one is a
+        // duplicate of the same delivery and cannot hand the item out twice.
+        return {
+          kind: 'duplicate',
+          deliveryKey: deliveryKey(message),
+          messageId: message.messageId,
+          firstReceivedAt:
+            outcome.kind === 'duplicate' ? outcome.firstReceivedAt : message.delivery.receivedAt,
+        };
+      }
+    }
+
     return {
       kind: 'accepted',
       message,
       mailboxId: normalised.mailboxId,
       threading: normalised.threading,
       truncated: normalised.truncated,
+      ...(resumed ? { resumed: true } : {}),
+      // No consumer committed the message, so nothing downstream holds it: the intake stays
+      // pending and the route must not report it as accepted.
+      ...(consumption === 'unconsumed' ? { pendingConsumer: true } : {}),
     };
+  }
+
+  /**
+   * Hand the admitted message to the durable downstream consumer.
+   *
+   * `consumed` means the consumer holds the message, including when it answered that this exact
+   * identity was already stored — the resumed attempt after a crash between the commit and the
+   * intake completion. A throw is a downstream fault, so the intake stays pending and the route
+   * answers with a retry. Without a consumer nothing is recorded as finished, and every retry
+   * returns the same admitted message from the checkpoint.
+   */
+  private async consumeIntake(
+    message: InboundMessage,
+  ): Promise<'consumed' | 'unconsumed' | 'failed'> {
+    const consumer = this.consumer;
+    if (consumer === undefined) return 'unconsumed';
+    try {
+      await consumer.commitInbound(message);
+    } catch {
+      return 'failed';
+    }
+    return 'consumed';
   }
 
   async send(command: EmailOutboundCommand): Promise<EmailOutboundResult> {

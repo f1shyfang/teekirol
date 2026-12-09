@@ -120,6 +120,11 @@ export class WhatsAppWebhookController {
       // or losing a delivery it believes was accepted.
       throw new HttpException(RETRY_RESPONSE, HttpStatus.SERVICE_UNAVAILABLE);
     }
+    if (outcome.accepted.some((accepted) => accepted.pendingConsumer === true)) {
+      // An admitted item was never handed to a durable consumer, so its intake is still pending.
+      // Acknowledging would publish message ids the provider treats as delivered and never resends.
+      throw new HttpException(RETRY_RESPONSE, HttpStatus.SERVICE_UNAVAILABLE);
+    }
     return {
       status: 'processed',
       accepted: outcome.accepted.length,

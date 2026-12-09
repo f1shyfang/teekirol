@@ -6,6 +6,7 @@ import {
   projectClaimedMessage,
 } from '@teekirol/guardrails';
 import type {
+  GuardInboundDeliveryFacts,
   GuardReasonCode,
   InboundDeliveryRepository,
   InboundMessage,
@@ -202,6 +203,18 @@ export type VoiceCallbackOutcome =
       readonly code: GuardReasonCode;
       readonly decisionId?: string;
     }
+  /**
+   * The signed original callback is larger than the effective envelope cap — the smallest of the
+   * code ceiling and this tenant's own limit — decided on the bytes as received, before the
+   * recording was authorised or transcribed. The refusal is durable and scoped; nothing
+   * downstream read the audio.
+   */
+  | {
+      readonly kind: 'envelope_refused';
+      readonly eventId: string;
+      readonly code: GuardReasonCode;
+      readonly decisionId?: string;
+    }
   /** No durable commit for the decision: retry, and never hand the turn to the assistant. */
   | { readonly kind: 'guard_unavailable'; readonly eventId: string; readonly session: VoiceCallSession | null }
   | {
@@ -217,7 +230,13 @@ export type VoiceCallbackOutcome =
         | 'unsupported_audio'
         | 'audio_too_large'
         /** The recording is not the original this delivery identity was authorised for. */
-        | 'audio_replay_conflict';
+        | 'audio_replay_conflict'
+        /**
+         * The event names another caller or another registered number than the call it belongs
+         * to. A lifecycle event may not move a call's identity, so it is refused and the
+         * persisted state is left exactly as it was.
+         */
+        | 'call_scope_mismatch';
       readonly detail: string;
     }
   | { readonly kind: 'rejected'; readonly reason: VoiceCallbackRejectionReason; readonly detail: string };
@@ -333,6 +352,57 @@ export class VoiceChannelAdapter {
       occurredAt: event.occurredAt,
     };
 
+    // The guard is part of the composition, not something one event can supply. It must be
+    // reachable *before* any state changes and before any recording is handed to speech-to-text:
+    // a missing or unavailable guard has decided nothing and can acknowledge nothing, so it is a
+    // retryable service fault.
+    const guard = this.deps.guard;
+    if (guard === undefined) {
+      return {
+        kind: 'guard_unavailable',
+        eventId: event.eventId,
+        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+      };
+    }
+
+    // A content-free, scoped read under the active policy, before the authorizer is asked for
+    // anything and before speech-to-text is called. It decides no content and writes no row: it
+    // proves the durable guard is reachable for this company, so an outage is answered with a
+    // retry instead of a trusted recording being handed to a vendor the platform cannot decide.
+    // The permit also settles the immutable size bound, on the exact bytes the signature covers,
+    // *before* the recording is authorised and long before speech-to-text: a body past the
+    // smallest of the code ceiling and this tenant's limit is a durable, scoped refusal, and no
+    // trusted recording is handed to a vendor on the strength of a callback the tenant does not
+    // accept. Only an unrecordable refusal, or an unreachable ledger, is a retry.
+    //
+    // Every authenticated callback is measured here, not only the ones that carry speech. A
+    // lifecycle event moves durable call state, and a receipt moves the state it reports, so a
+    // tenant that accepts less than the code ceiling has to be honoured before either is applied:
+    // the cap is decided on the signed original and no state is touched past it.
+    const permit = await guard.permit({
+      companyId: authorization.companyId,
+      channel: 'voice',
+      endpointRef: authorization.numberId,
+      envelopeBytes: body.byteLength,
+      subjectRef: event.eventId,
+      at: request.receivedAt,
+    });
+    if (permit.kind === 'unavailable') {
+      return {
+        kind: 'guard_unavailable',
+        eventId: event.eventId,
+        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+      };
+    }
+    if (permit.kind === 'refused') {
+      return {
+        kind: 'envelope_refused',
+        eventId: event.eventId,
+        code: permit.code,
+        ...(permit.decisionId === undefined ? {} : { decisionId: permit.decisionId }),
+      };
+    }
+
     if (event.kind === 'call_answered' || event.kind === 'call_disconnected' || event.kind === 'call_failed') {
       // A lifecycle event carries no customer content, so the delivery is claimed before the
       // transition: a repeat must not apply the same call state twice.
@@ -358,38 +428,8 @@ export class VoiceChannelAdapter {
     // A content-bearing event is *not* claimed here. Its delivery is claimed only once the
     // content has been decided, because a claimed delivery is what makes the provider's retry
     // a duplicate: claiming first would burn the only replay of a recording the platform has
-    // not yet checked, and an unavailable decision would lose the turn for good.
-
-    // The guard is part of the composition, not something one event can supply. It must be
-    // reachable *before* the delivery is claimed and before any recording is handed to
-    // speech-to-text: a missing or unavailable guard has decided nothing and can acknowledge
-    // nothing, so it is a retryable service fault. Claiming first would turn the provider's
-    // only retry into a duplicate of a turn that was never decided.
-    const guard = this.deps.guard;
-    if (guard === undefined) {
-      return {
-        kind: 'guard_unavailable',
-        eventId: event.eventId,
-        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
-      };
-    }
-
-    // A content-free, scoped read under the active policy, before the authorizer is asked for
-    // anything and before speech-to-text is called. It decides no content and writes no row: it
-    // proves the durable guard is reachable for this company, so an outage is answered with a
-    // retry instead of a trusted recording being handed to a vendor the platform cannot decide.
-    const permit = await guard.permit({
-      companyId: authorization.companyId,
-      channel: 'voice',
-      endpointRef: authorization.numberId,
-    });
-    if (permit.kind === 'unavailable') {
-      return {
-        kind: 'guard_unavailable',
-        eventId: event.eventId,
-        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
-      };
-    }
+    // not yet checked, and an unavailable decision would lose the turn for good. Claiming first
+    // would also turn the provider's only retry into a duplicate of a turn that was never decided.
 
     // Bound and authorise the recording before any speech-to-text call. The authorizer is
     // asked about the exact call, number and asset, and answers with the bounds this
@@ -450,6 +490,14 @@ export class VoiceChannelAdapter {
         endpointRef: authorization.numberId,
         callId: event.call.callId,
         eventId: event.eventId,
+        // The facts the resumed turn is applied under. They come from the authenticated event and
+        // the deployment's own number record, never from what was said, so a retry that presents
+        // the same recording for another caller, another number or another consent instruction
+        // recomputes a different witness and is refused instead of resumed.
+        callerNumber: event.call.fromNumber,
+        route: [authorization.toNumber],
+        ...(event.consent === undefined ? {} : { consent: { status: event.consent.status } }),
+        sequence: event.sequence,
         audio: {
           assetId: authorizedAudio.assetId,
           durationMs: authorizedAudio.durationMs,
@@ -521,6 +569,7 @@ export class VoiceChannelAdapter {
           request,
           messageId,
           admitted: bound.text,
+          admittedFacts: this.admittedTurnFacts(bound.delivery, authorization),
           withheldSpans: withheldSpanCount(bound.text),
           onlyWithheldSpans: onlyWithheldText(bound.text),
         });
@@ -591,6 +640,30 @@ export class VoiceChannelAdapter {
       // The size of the spoken turn as transcribed, before a withheld span was replaced by a
       // marker. Only the count is passed: no part of the proof is retained or measured on.
       measuredCodeUnits: Math.max(candidate.length, spokenCandidateCodeUnits(transcripts.segments)),
+      // The measured size of the signed original callback, and the stable facts this turn is
+      // applied under. The same bound the permit settled is re-applied here, on the attempt that
+      // actually persists the turn, so the cap is never inherited from an earlier allow.
+      envelopeBytes: body.byteLength,
+      delivery: {
+        sender: { channel: 'voice', address: event.call.fromNumber },
+        route: [authorization.toNumber],
+        ...(event.consent === undefined
+          ? {}
+          : {
+              consent: {
+                status: event.consent.status,
+                // The evidence reference and the capture instant are bound with the status: they
+                // are what authorizes a later customer action, so a resumed turn must be applied
+                // under the ones that were attested.
+                ...(event.consent.consentId === undefined
+                  ? {}
+                  : { consentId: event.consent.consentId }),
+                ...(event.consent.capturedAt === undefined
+                  ? {}
+                  : { capturedAt: event.consent.capturedAt }),
+              },
+            }),
+      },
       at: request.receivedAt,
     });
     if (verdict.kind === 'unavailable') {
@@ -640,6 +713,7 @@ export class VoiceChannelAdapter {
         request,
         messageId,
         admitted: verdict.text,
+        admittedFacts: this.admittedTurnFacts(verdict.delivery, authorization),
         withheldSpans: redacted.withheldSpans,
         onlyWithheldSpans: allWithheld,
       });
@@ -748,13 +822,17 @@ export class VoiceChannelAdapter {
    * writes nothing again. Returning `null` means this callback owns the event.
    */
   private async claimDelivery(
-    authorization: { readonly companyId: string },
+    authorization: { readonly companyId: string; readonly numberId: string },
     event: VoiceProviderEvent,
     request: VoiceCallbackRequest,
     messageId: string,
   ): Promise<Extract<VoiceCallbackOutcome, { kind: 'duplicate' }> | null> {
     const delivery = await this.deps.deliveries.recordDelivery({
       companyId: authorization.companyId,
+      // The registered number the callback authenticated against: a provider event id is only
+      // unique for the number that issued it, so the same id on two of a company's numbers is two
+      // deliveries here as well as in the intake scope.
+      endpointRef: authorization.numberId,
       messageId,
       subscription: {
         channel: 'voice',
@@ -803,6 +881,26 @@ export class VoiceChannelAdapter {
   }
 
   /**
+   * The restricted facts a resumed turn may be applied under, taken from the admission record.
+   *
+   * A resumed turn is written under the caller and route the checkpoint holds, so both have to
+   * be there and both have to describe *this* delivery: a stored route that does not name the
+   * endpoint this callback was authorised for belongs to another number, and a record with no
+   * caller names nobody. Either way the facts are not usable, and the caller answers with a
+   * retry rather than filling the gaps in from the attempt in hand.
+   */
+  private admittedTurnFacts(
+    facts: GuardInboundDeliveryFacts | undefined,
+    authorization: { readonly toNumber: string },
+  ): GuardInboundDeliveryFacts | undefined {
+    if (facts === undefined) return undefined;
+    if (facts.sender?.address === undefined) return undefined;
+    if (facts.route === undefined) return undefined;
+    if (!facts.route.includes(authorization.toNumber)) return undefined;
+    return facts;
+  }
+
+  /**
    * Finishes a turn whose delivery was claimed but whose intake is still pending.
    *
    * A previous attempt admitted the content, committed the sanitized checkpoint and claimed the
@@ -819,20 +917,71 @@ export class VoiceChannelAdapter {
     readonly request: VoiceCallbackRequest;
     readonly messageId: string;
     readonly admitted: string;
+    /**
+     * The routing the admission recorded: the caller and the asserted consent this turn was
+     * admitted under, already checked against this callback's authorised endpoint. The resumed
+     * message is built from it, never from the retry's own copy. `undefined` means the record
+     * does not carry the facts a resumed turn has to be applied under.
+     */
+    readonly admittedFacts: GuardInboundDeliveryFacts | undefined;
     readonly withheldSpans: number;
     readonly onlyWithheldSpans: boolean;
   }): Promise<VoiceCallbackOutcome> {
     const { event, authorization, scope, request, messageId } = input;
+    // The caller and the consent the checkpoint holds, not this attempt's copy of the event: the
+    // witness proved this attempt presents the same original, and the record decides which values
+    // the resumed turn is applied under. They are resolved *before* the state transition, because
+    // the transition is itself a write: applying it under the retry's own copy and only correcting
+    // the returned message would persist an identity and a consent nobody attested.
+    const admittedFacts = input.admittedFacts;
+    const admittedSender = admittedFacts?.sender?.address;
+    if (admittedSender === undefined) {
+      // The record carries no caller this turn can be attributed to. The retry's own copy of the
+      // event is not a substitute for it, so nothing is written here — not even the state
+      // transition — and the provider retries the same event instead of the turn being applied
+      // under a sender nobody admitted.
+      return {
+        kind: 'guard_unavailable',
+        eventId: event.eventId,
+        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+      };
+    }
+    const admittedConsent =
+      admittedFacts?.consent === undefined
+        ? undefined
+        : {
+            status: admittedFacts.consent.status,
+            ...(admittedFacts.consent.consentId === undefined
+              ? {}
+              : { consentId: admittedFacts.consent.consentId }),
+            ...(admittedFacts.consent.capturedAt === undefined
+              ? {}
+              : { capturedAt: admittedFacts.consent.capturedAt }),
+          };
+    const resumedScope = {
+      ...scope,
+      callerNumber: admittedSender,
+    };
+    const resumedEvent = {
+      ...event,
+      call: {
+        ...event.call,
+        fromNumber: admittedSender,
+      },
+      // No consent field is taken from the retry that was not attested and stored: when the
+      // checkpoint recorded none, none is applied.
+      ...(admittedConsent === undefined ? { consent: undefined } : { consent: admittedConsent }),
+    };
     // One final span of exactly the admitted text: the recording and any fresh transcription of
     // it are never part of what this attempt persists or forwards.
     const storedSegments: readonly VoiceTranscriptSegment[] = [
       { text: input.admitted, offsetMs: 0, final: true, sensitivity: 'content' },
     ];
     const transition = await this.deps.sessions.applyEvent({
-      ...scope,
+      ...resumedScope,
       kind: 'speech_transcript',
       segments: storedSegments,
-      ...(event.consent === undefined ? {} : { reportedConsent: event.consent }),
+      ...(admittedConsent === undefined ? {} : { reportedConsent: admittedConsent }),
     });
     const session = sessionFromTransition(transition);
     if (session === null) {
@@ -868,8 +1017,11 @@ export class VoiceChannelAdapter {
       return { kind: 'withheld', eventId: event.eventId, session, code: 'verification_secret' };
     }
 
+    // The caller and the consent the checkpoint holds, not this attempt's copy of the event: the
+    // witness proved this attempt presents the same original, and the record decides which values
+    // the resumed turn is applied under.
     const normalized = normalizeVoiceTranscript({
-      event,
+      event: resumedEvent,
       authorization,
       request,
       messageId,
@@ -910,7 +1062,7 @@ export class VoiceChannelAdapter {
    */
   private async emptyTurn(
     event: Extract<VoiceProviderEvent, { kind: 'speech_transcript' | 'speech_audio' }>,
-    authorization: { readonly companyId: string },
+    authorization: { readonly companyId: string; readonly numberId: string },
     scope: Omit<VoiceSessionEvent, 'kind'>,
     request: VoiceCallbackRequest,
     messageId: string,
@@ -1259,6 +1411,15 @@ export class VoiceChannelAdapter {
         return { kind: 'ignored', eventId, reason: 'out_of_order', session: transition.session };
       case 'ignored_after_disconnect':
         return { kind: 'ignored', eventId, reason: 'stale_after_disconnect', session: transition.session };
+      case 'scope_mismatch':
+        // The event names another caller or another registered number than the persisted call.
+        // It is a typed refusal, and the record it would have moved is left untouched.
+        return {
+          kind: 'invalid_event',
+          eventId,
+          reason: 'call_scope_mismatch',
+          detail: 'the event does not belong to this call',
+        };
       case 'not_found':
         return {
           kind: 'invalid_event',

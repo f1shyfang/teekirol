@@ -435,6 +435,91 @@ export const guardSanitizedFieldsSchema = z
 
 export type GuardSanitizedFields = z.infer<typeof guardSanitizedFieldsSchema>;
 
+/**
+ * Consent facts a delivery asserts, as the delivery states them.
+ *
+ * The status alone is not the authority. A granted consent is only usable when it has the
+ * internal evidence reference *and* the instant the consent was captured, so the same three
+ * fields that authorize a later customer action are the ones bound here and handed back to a
+ * retry. The instant is the one the evidence carries: a callback's own receipt time is never
+ * substituted for it, because a retried delivery arrives later and must still describe the
+ * consent that was given.
+ */
+export const guardInboundConsentFactsSchema = z
+  .object({
+    status: z.enum(['granted', 'withheld', 'not_requested']),
+    consentId: uuidSchema.optional(),
+    /** When the evidence says the consent was captured, never when a callback arrived. */
+    capturedAt: timestampSchema.optional(),
+  })
+  .strict();
+
+export type GuardInboundConsentFacts = z.infer<typeof guardInboundConsentFactsSchema>;
+
+/**
+ * A structurally valid RFC 5322 Message-ID, bounded to what a mailbox-scoped parser accepts.
+ *
+ * The bounds are the measured ones the mail adapter parses against — at most 128 characters
+ * before the `@` and 255 after it, no angle bracket, `@`, whitespace or control character
+ * inside — so 385 characters is the longest identifier any channel can present. Keeping the
+ * contract and the parser in agreement is what lets the storage envelope below be sized from
+ * the shape instead of hoping a longer string never arrives.
+ */
+export const guardMessageIdSchema = z
+  .string()
+  .regex(/^<[^<>\s@\u0000-\u001f]{1,128}@[^<>\s@\u0000-\u001f]{1,255}>$/);
+
+export type GuardMessageId = z.infer<typeof guardMessageIdSchema>;
+
+/**
+ * The stable delivery facts an authenticated inbound callback establishes.
+ *
+ * An adapter that builds downstream metadata out of the callback it is handling — the
+ * customer's address on the message, the route it arrived on, the content types it declares,
+ * the consent it asserts, the threading references it carries — is describing *which delivery*
+ * it is, not what was said. Those facts are bound with the intake decision, kept in the
+ * restricted checkpoint, and handed back to a retry, so the second attempt acts on the routing
+ * the first attempt was admitted for instead of a fresh copy of the callback.
+ *
+ * Nothing content-bearing belongs here: no body, no subject, no attachment body, no proof, no
+ * verification answer, no callback secret, and no receipt or retry instant. A public,
+ * content-independent identifier is not a fact of the delivery either, so it cannot be bound
+ * here to prove that two attempts are the same one.
+ *
+ * The whole document is bounded so it fits the restricted checkpoint column it is stored in:
+ * a 320-character sender, four 320-character route entries, eight 64-character content types, a
+ * consent record of three short members and ten 385-character Message-IDs are 6,035 characters of
+ * value, so at most 12,070 bytes even when every one of them needs JSON escaping. The column's own
+ * limit is sized from that, which is what keeps a permitted delivery from failing on write.
+ */
+export const guardInboundDeliveryFactsSchema = z
+  .object({
+    /** The trusted sender the authenticated transport establishes: never derived from text. */
+    sender: channelAddressSchema.optional(),
+    /** The declared route: the provisioned endpoint address the item was addressed to. */
+    route: z.array(z.string().min(1).max(320)).max(4).optional(),
+    /** Content types the callback declared; the bodies are never fetched. */
+    attachments: z.array(z.string().min(1).max(64)).max(8).optional(),
+    /** Consent the delivery asserts, used when a later customer action depends on it. */
+    consent: guardInboundConsentFactsSchema.optional(),
+    /**
+     * The Message-ID this item replies to, when the callback carries one. It is a distinct fact
+     * from the chain below: a delivery that names no reply target has none, and a reference must
+     * never be read back as one.
+     */
+    inReplyTo: guardMessageIdSchema.optional(),
+    /**
+     * Structurally checked correlation references the callback carries, for example threading
+     * Message-IDs already checked against the receiving mailbox's own domain, in the order the
+     * callback listed them. Evidence only: a reference never links a case and never authorizes
+     * an action.
+     */
+    references: z.array(guardMessageIdSchema).max(10).optional(),
+  })
+  .strict();
+
+export type GuardInboundDeliveryFacts = z.infer<typeof guardInboundDeliveryFactsSchema>;
+
 /** `sha256:` for non-secret derivations, `hmac-sha256:` for keyed content bindings. */
 export const guardBindingDigestSchema = z
   .string()

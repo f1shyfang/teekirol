@@ -21,6 +21,11 @@ import type {
  * - **Terminal on disconnect.** Once a call is `disconnected`, `completed` or `failed`,
  *   no later event moves it back to `active`, and late speech is ignored. Provider
  *   retries and reordered webhooks therefore cannot resurrect a finished call.
+ * - **Identity is fixed at the first event.** The caller and the registered number a call was
+ *   first recorded under cannot be changed by a later event: a callback naming another caller
+ *   or another of our numbers is `scope_mismatch` and the record stays exactly as it was. The
+ *   call id alone is not enough to adopt a call, and state written under one number is never
+ *   read as if it belonged to another.
  * - **Append only.** Transcript spans are only ever appended, and only from redacted
  *   segments, so a verification response never reaches the record.
  */
@@ -112,6 +117,13 @@ export function applyVoiceSessionEvent(
     throw new VoiceChannelScopeError(
       `session ${current.callId} is not the call this event (${event.callId}) belongs to`,
     );
+  }
+  if (current.callerNumber !== event.callerNumber || current.numberId !== event.numberId) {
+    // A call is identified by the registered number and the caller it was first recorded under as
+    // well as by its provider call id. Another caller, or the same call id presented on another of
+    // our numbers, is a different scope: the record is returned untouched so the caller can answer
+    // the event and the audit shows which state it would have moved.
+    return { kind: 'scope_mismatch', session: current };
   }
   if (current.lastEventId === event.eventId) {
     return { kind: 'duplicate', session: current };

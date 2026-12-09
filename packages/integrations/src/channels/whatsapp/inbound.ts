@@ -8,6 +8,7 @@ import {
 } from '@teekirol/shared-types';
 
 import { checkCallbackBody, type CallbackBodyFailure } from '../../http/callback-body.js';
+import type { InboundIntakeConsumer } from '../intake.js';
 import { createNewRequestContinuity, type CaseContinuityPort, type ContinuityDecision } from './continuity.js';
 import { readHeaderValue, type RawCallbackRequest } from './http.js';
 import type { WhatsAppBusinessNumber, WhatsAppNumberRegistry } from './numbers.js';
@@ -22,6 +23,7 @@ import {
   normalizeCallbackPayload,
   type IgnoredProviderEvent,
   type NormalizationProblemReason,
+  type NormalizedInbound,
 } from './webhook.js';
 
 /**
@@ -48,6 +50,14 @@ import {
  * restart or a downstream exception — or *completed*, which means the retry answers from the
  * durable outcome and never runs the item again. A mixed batch keeps the items a previous
  * attempt completed and finishes only the ones still pending.
+ *
+ * "Finished" is not this service's opinion. The admitted item is handed to the injected
+ * [`InboundIntakeConsumer`](../intake.ts), whose commit is durable and idempotent for the
+ * message identity, and only that commit lets the intake complete. A batch therefore cannot
+ * strand an item that a later retry would drop: an item whose consumer committed and whose
+ * completion failed is resumed and consumed once, and a service composed without a consumer
+ * never completes an intake at all — the item stays pending in the checkpoint and every retry
+ * returns the same admitted message.
  *
  * Every authenticated item is decided on its own: a batch can carry several customers'
  * messages, and one refusal must not suppress the others. A refused item is reported and
@@ -80,6 +90,12 @@ export interface AcceptedInbound {
   readonly requiresVerification: boolean;
   /** True when this item finished intake work a previous attempt left pending. */
   readonly resumed: boolean;
+  /**
+   * True when no durable consumer was wired, so the admitted item was never handed on: the
+   * intake stays pending in the checkpoint and the caller must not acknowledge it as delivered.
+   * The route asks the provider to retry, and the retry reports the same item.
+   */
+  readonly pendingConsumer?: boolean;
 }
 
 export interface DuplicateDelivery {
@@ -144,6 +160,16 @@ export interface WhatsAppInboundServiceOptions {
   readonly deliveries: InboundDeliveryRepository;
   /** C's implementation. Defaults to "every delivery starts a new request". */
   readonly continuity?: CaseContinuityPort;
+  /**
+   * The durable downstream consumer of an admitted customer message.
+   *
+   * It is handed the message built from the admitted checkpoint — the decided text, the routing
+   * the admission was taken for and the checkpoint's own message identity — and its commit is
+   * what allows the intake to complete. Without one, no intake is completed: the checkpoint
+   * stays pending and a retry returns the same admitted item, which is the honest answer for a
+   * deployment that has not wired a case store to this channel.
+   */
+  readonly consumer?: InboundIntakeConsumer;
   /** Provider app secret used to verify the callback signature. */
   readonly appSecret?: string;
   /** Provider subscription token used by the `GET` handshake. */
@@ -160,6 +186,7 @@ export class WhatsAppInboundService {
   private readonly numbers: WhatsAppNumberRegistry;
   private readonly deliveries: InboundDeliveryRepository;
   private readonly continuity: CaseContinuityPort;
+  private readonly consumer: InboundIntakeConsumer | undefined;
   private readonly appSecret: string | undefined;
   private readonly verifyToken: string | undefined;
   private readonly provider: string;
@@ -169,6 +196,7 @@ export class WhatsAppInboundService {
     this.numbers = options.numbers;
     this.deliveries = options.deliveries;
     this.continuity = options.continuity ?? createNewRequestContinuity();
+    this.consumer = options.consumer;
     this.appSecret = options.appSecret;
     this.verifyToken = options.verifyToken;
     this.provider = options.provider ?? 'whatsapp_cloud_api';
@@ -234,6 +262,11 @@ export class WhatsAppInboundService {
       provider: this.provider,
     });
 
+    // The measured size of the signed original callback. Every scoped item of this callback is
+    // decided against it, so a tenant envelope cap the code ceiling allows cannot be bypassed by
+    // the channel that happens to carry the item.
+    const envelopeBytes = body.byteLength;
+
     const accepted: AcceptedInbound[] = [];
     const duplicates: DuplicateDelivery[] = [];
     const rejected: RejectedInbound[] = normalized.problems.map((problem) => ({
@@ -250,13 +283,22 @@ export class WhatsAppInboundService {
       if (reason === null || problem.companyId === undefined || problem.providerMessageId === undefined) {
         continue;
       }
+      if (problem.phoneNumberId === undefined) {
+        // A refusal that names a company but not the number it arrived on cannot be attributed:
+        // recording it against a placeholder would put one tenant's refusal on an endpoint that
+        // does not exist. The item is not acknowledged, so the provider resends it.
+        return { kind: 'guard_unavailable', detail: RETRY_DETAIL };
+      }
       const recorded = await this.guard?.recordRefusal({
         companyId: problem.companyId,
         channel: 'whatsapp',
-        endpointRef: problem.phoneNumberId ?? 'unknown-number',
+        // The authenticated business number the item arrived on, never a constant: two numbers
+        // of one company keep separate scoped decisions.
+        endpointRef: problem.phoneNumberId,
         subjectRef: problem.providerMessageId,
         reason,
         direction: 'inbound',
+        envelopeBytes,
         at: request.receivedAt,
       });
       if (recorded === undefined) return { kind: 'guard_unavailable', detail: RETRY_DETAIL };
@@ -270,15 +312,19 @@ export class WhatsAppInboundService {
     for (const ignoredItem of normalized.ignored) {
       if (ignoredItem.reason !== 'unsupported_message_type') continue;
       if (ignoredItem.companyId === undefined || ignoredItem.providerMessageId === undefined) continue;
+      if (ignoredItem.phoneNumberId === undefined) {
+        return { kind: 'guard_unavailable', detail: RETRY_DETAIL };
+      }
       // The endpoint is the authenticated business number the item arrived on, never a provider
-      // name: two numbers of one company keep separate scoped decisions.
+      // name and never a placeholder: two numbers of one company keep separate scoped decisions.
       const recorded = await this.guard?.recordRefusal({
         companyId: ignoredItem.companyId,
         channel: 'whatsapp',
-        endpointRef: ignoredItem.phoneNumberId ?? 'unknown-number',
+        endpointRef: ignoredItem.phoneNumberId,
         subjectRef: ignoredItem.providerMessageId,
         reason: 'attachment_unsupported',
         direction: 'inbound',
+        envelopeBytes,
         at: request.receivedAt,
       });
       if (recorded === undefined || recorded.kind === 'unavailable') {
@@ -297,10 +343,16 @@ export class WhatsAppInboundService {
     // tuple with *different* content is not mistaken for an equal duplicate: one delivery id
     // cannot describe two different messages, and counting the second as "already processed"
     // would acknowledge content the platform never recorded.
+    // The key includes the authenticated number as well as the sender address and provider id: a
+    // provider id is only unique for the number that issued it, so the same legitimate id on two
+    // registered numbers is two deliveries even inside one callback.
+    const batchKey = (inbound: NormalizedInbound): string =>
+      `${inbound.number.phoneNumberId}\u001f${inbound.deliveryKey}`;
     const seenInBatch = new Map<string, { readonly receivedAt: string; readonly text: string }>();
 
     for (const inbound of normalized.messages) {
-      const firstInBatch = seenInBatch.get(inbound.deliveryKey);
+      const key = batchKey(inbound);
+      const firstInBatch = seenInBatch.get(key);
       const repeatedInBatch = firstInBatch !== undefined;
       const repeatedWithDifferentContent = firstInBatch !== undefined && firstInBatch.text !== inbound.message.text;
       const duplicateOfBatch = (firstReceivedAt: string): DuplicateDelivery => ({
@@ -330,7 +382,19 @@ export class WhatsAppInboundService {
         channel: 'whatsapp',
         endpointRef: inbound.number.phoneNumberId,
         eventId: inbound.providerMessageId,
+        // The identity this delivery produces, written into the checkpoint with the admission so
+        // a retry resumes the same downstream message instead of deriving another one.
+        messageId: inbound.message.messageId,
         text: inbound.message.text,
+        // The frozen facts of this delivery: the customer number the authenticated callback
+        // reports, and the business number it arrived on. The body was never trimmed, so the
+        // candidate is the complete normalised text.
+        delivery: {
+          sender: { channel: 'whatsapp', address: inbound.message.from.address },
+          route: [inbound.number.phoneNumberId],
+        },
+        // The size measured on the signed original bytes of this callback.
+        envelopeBytes,
         at: inbound.message.delivery.receivedAt,
       });
       if (verdict.kind === 'unavailable') {
@@ -338,7 +402,7 @@ export class WhatsAppInboundService {
       }
 
       if (!repeatedInBatch) {
-        seenInBatch.set(inbound.deliveryKey, {
+        seenInBatch.set(key, {
           receivedAt: inbound.message.delivery.receivedAt,
           text: inbound.message.text,
         });
@@ -387,12 +451,27 @@ export class WhatsAppInboundService {
         duplicates.push(duplicateOfBatch(firstInBatch.receivedAt));
         continue;
       }
-      const admitted = { ...inbound.message, text: verdict.text };
+      // The sender the checkpoint holds, not this attempt's copy of the callback. A retry proves
+      // its own candidate equal to the recorded one before it reaches this point, so the two are
+      // the same values; the record is what decides which of them the message carries. The
+      // message identity is the checkpoint's own: a resumed attempt cannot fork the delivery into
+      // a second downstream message by naming a different one.
+      const admitted = {
+        ...inbound.message,
+        messageId: verdict.messageId ?? inbound.message.messageId,
+        ...(verdict.delivery?.sender === undefined
+          ? { from: inbound.message.from }
+          : { from: verdict.delivery.sender }),
+        text: verdict.text,
+      };
 
       let outcome: DeliveryOutcome;
       try {
         outcome = await this.deliveries.recordDelivery({
           companyId: admitted.companyId,
+          // The number that issued the provider id: the same authenticated identity the intake
+          // used, so the same id on two of a company's numbers is two deliveries here too.
+          endpointRef: inbound.number.phoneNumberId,
           messageId: admitted.messageId,
           subscription: {
             channel: admitted.delivery.channel,
@@ -415,7 +494,7 @@ export class WhatsAppInboundService {
           kind: 'duplicate',
           deliveryKey: inbound.deliveryKey,
           providerMessageId: inbound.providerMessageId,
-          messageId: inbound.message.messageId,
+          messageId: admitted.messageId,
           firstReceivedAt: outcome.firstReceivedAt,
           source: 'delivery_repository',
         });
@@ -428,6 +507,33 @@ export class WhatsAppInboundService {
       const resolved = await this.resolveContinuity(admitted, inbound.number);
       if (resolved.kind === 'failed') {
         return { kind: 'storage_unavailable', detail: RETRY_DETAIL };
+      }
+
+      // The admitted item is handed to the durable consumer *before* the intake is recorded as
+      // finished. A batch that fails on a later item therefore leaves this one consumed and
+      // completed rather than only present in a result array the caller never sees, and an item
+      // whose consumer committed while its completion did not is resumed and consumed once.
+      const consumption = await this.consumeIntake(resolved.message);
+      if (consumption === 'failed') {
+        return { kind: 'storage_unavailable', detail: RETRY_DETAIL };
+      }
+      if (consumption === 'unconsumed') {
+        // No consumer is wired to this channel, so nothing has been handed on yet: the item stays
+        // pending in the checkpoint and every retry reports the same admitted message. Recording
+        // a completion here would be the assertion the review rejected — that an in-process
+        // result is a durable delivery.
+        accepted.push({
+          message: resolved.message,
+          number: inbound.number,
+          providerMessageId: inbound.providerMessageId,
+          deliveryKey: inbound.deliveryKey,
+          continuity: resolved.continuity,
+          requiresVerification: resolved.continuity.kind === 'verification_required',
+          resumed: outcome.kind === 'duplicate' || (verdict.replayed && verdict.pending),
+          // Nothing downstream holds this item, so the caller must not acknowledge it.
+          pendingConsumer: true,
+        });
+        continue;
       }
 
       // The completion is recorded after the work it authorises, and its reference is the
@@ -454,7 +560,7 @@ export class WhatsAppInboundService {
           kind: 'duplicate',
           deliveryKey: inbound.deliveryKey,
           providerMessageId: inbound.providerMessageId,
-          messageId: resolved.message.messageId,
+          messageId: admitted.messageId,
           firstReceivedAt:
             outcome.kind === 'duplicate' ? outcome.firstReceivedAt : admitted.delivery.receivedAt,
           source: 'delivery_repository',
@@ -474,6 +580,28 @@ export class WhatsAppInboundService {
     }
 
     return { kind: 'processed', authentication, accepted, duplicates, rejected, ignored: normalized.ignored };
+  }
+
+  /**
+   * Hand the admitted item to the durable downstream consumer.
+   *
+   * `committed` means the consumer holds the message — including when it answered that this exact
+   * identity was already stored, which is the resumed attempt after a crash between the commit and
+   * the intake completion. A throw is a downstream fault: the item is not durable, so the intake
+   * stays pending and the caller asks the provider to retry. Nothing from the exception travels;
+   * its text can quote the row it failed on.
+   */
+  private async consumeIntake(
+    message: InboundMessage,
+  ): Promise<'committed' | 'unconsumed' | 'failed'> {
+    const consumer = this.consumer;
+    if (consumer === undefined) return 'unconsumed';
+    try {
+      await consumer.commitInbound(message);
+    } catch {
+      return 'failed';
+    }
+    return 'committed';
   }
 
   /**

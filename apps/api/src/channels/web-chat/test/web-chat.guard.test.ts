@@ -68,6 +68,8 @@ interface Harness {
   readonly app: INestApplication;
   readonly baseUrl: string;
   readonly transport: RecordingChatTransport;
+  /** The session store the controller reads, so a test can attach the case intake opened. */
+  readonly sessions: InMemoryChatSessionStore;
   readonly decisions: GuardDecisionService;
   readonly store: ReturnType<typeof createInMemoryGuardStore>;
   readonly sent: readonly InboundMessage[];
@@ -100,7 +102,9 @@ function scriptedIntake(replyText: string | null): ChatIntake & { readonly seen:
   };
 }
 
-async function start(options: { readonly reply?: string | null } = {}): Promise<Harness> {
+async function start(
+  options: { readonly reply?: string | null; readonly refusalLedger?: 'unavailable' } = {},
+): Promise<Harness> {
   const store = createInMemoryGuardStore();
   store.seedRevision(revision);
   const decisions = new GuardDecisionService({
@@ -143,7 +147,9 @@ async function start(options: { readonly reply?: string | null } = {}): Promise<
           blockedReason: { code: 'not_used', detail: 'not used' },
         }),
       },
-      guard: gate,
+      guard: options.refusalLedger === 'unavailable'
+        ? { ...gate, refuseInbound: async () => 'unavailable' as const }
+        : gate,
       claimGuard,
     }),
     { logger: false },
@@ -154,6 +160,7 @@ async function start(options: { readonly reply?: string | null } = {}): Promise<
     app,
     baseUrl: `http://127.0.0.1:${address.port}`,
     transport,
+    sessions,
     decisions,
     store,
     sent: intake.seen,
@@ -550,6 +557,107 @@ test('a wrong-typed or empty body is audited for the scoped session', async () =
       decisions.map((row) => row.winningRule).sort(),
       ['empty_text', 'invalid_request_shape', 'invalid_request_shape'],
     );
+    assert.equal(harness.store.checkpoints().length, 0);
+    assert.equal(harness.sent.length, 0);
+  } finally {
+    await harness.app.close();
+  }
+});
+
+/** Field markers that are only ever sent, so a refusal or a ledger row that carries one is a leak. */
+const RAW = 'raw-submitted-field-0001';
+
+test('a malformed verification or confirmation body is refused for the session tenant and stored case', async () => {
+  const harness = await start();
+  try {
+    // Without a session neither route decides anything: the body is never read.
+    for (const path of [webChatEndpoints.verification, webChatEndpoints.confirmation]) {
+      const anonymous = await call<{ code: string }>(harness, {
+        path,
+        method: 'POST',
+        body: { caseId: CASE, note: RAW },
+      });
+      assert.equal(anonymous.status, 401);
+      assert.equal(anonymous.body.code, 'unknown_session');
+    }
+    assert.equal(harness.store.decisions().length, 0, 'an anonymous body leaves no decision');
+    assert.equal(harness.sent.length, 0);
+
+    const sessionId = await openSession(harness);
+    // The conversation already carries the case intake opened for it.
+    await harness.sessions.attachCase(sessionId, CASE);
+
+    // Two malformed submissions on one route and one on the other, each with its own marker.
+    const refusals = [
+      await call<{ code: string }>(harness, {
+        path: webChatEndpoints.verification,
+        method: 'POST',
+        sessionId,
+        body: { caseId: CASE, note: `${RAW}-verification-a` },
+      }),
+      await call<{ code: string }>(harness, {
+        path: webChatEndpoints.verification,
+        method: 'POST',
+        sessionId,
+        body: { caseId: CASE, code: 42, note: `${RAW}-verification-b` },
+      }),
+      await call<{ code: string }>(harness, {
+        path: webChatEndpoints.confirmation,
+        method: 'POST',
+        sessionId,
+        body: { caseId: CASE, proposalId: `${RAW}-confirmation` },
+      }),
+    ];
+    for (const refusal of refusals) {
+      assert.equal(refusal.status, 400);
+      assert.equal(refusal.body.code, 'invalid_request_shape');
+      assert.equal(JSON.stringify(refusal.body).includes(RAW), false, 'the refusal echoes no field');
+    }
+
+    // Each malformed submission is audited against the session's tenant and stored case.
+    const rows = harness.store.decisions();
+    assert.equal(rows.length, 3, 'every malformed submission leaves its own decision');
+    for (const row of rows) {
+      assert.equal(row.companyId, COMPANY);
+      assert.equal(row.caseId, CASE, 'the stored case, never one named by the body');
+      assert.equal(row.outcome, 'block');
+      assert.equal(row.winningRule, 'invalid_request_shape');
+    }
+
+    // Each refusal is its own opaque logical request, so no two submissions share a slot and
+    // none of them carries any submitted text.
+    const refs = rows.map((row) => row.logicalRequestId);
+    assert.equal(new Set(refs).size, 3, 'each malformed submission is its own logical request');
+    assert.equal(new Set(rows.map((row) => row.decisionId)).size, 3);
+    for (const ref of refs) assert.match(ref, /^[0-9a-f-]{36}$/);
+    assert.equal(JSON.stringify(rows).includes(RAW), false, 'the rejected body is not recorded');
+    assert.equal(harness.store.checkpoints().length, 0);
+    assert.equal(harness.sent.length, 0);
+  } finally {
+    await harness.app.close();
+  }
+});
+
+test('a malformed submission the ledger cannot record is a retryable service failure', async () => {
+  const harness = await start({ refusalLedger: 'unavailable' });
+  try {
+    const sessionId = await openSession(harness);
+    await harness.sessions.attachCase(sessionId, CASE);
+
+    const reply = await call<{ code: string; detail: string }>(harness, {
+      path: webChatEndpoints.verification,
+      method: 'POST',
+      sessionId,
+      body: { caseId: CASE, note: RAW },
+    });
+
+    // No trace means no refusal: the customer is asked to retry, and nothing is acknowledged.
+    assert.equal(reply.status, 503);
+    assert.equal(reply.body.code, 'chat_unavailable');
+    // The fixed retry copy, never anything read from the rejected body or the store fault.
+    assert.match(reply.body.detail, /Try again shortly/);
+    assert.equal(JSON.stringify(reply.body).includes(RAW), false);
+    assert.equal(harness.store.decisions().length, 0);
     assert.equal(harness.store.checkpoints().length, 0);
     assert.equal(harness.sent.length, 0);
   } finally {

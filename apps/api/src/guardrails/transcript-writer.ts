@@ -8,10 +8,8 @@ import {
 import type { OutboundMessage } from '@teekirol/shared-types';
 
 import type {
-  MaterializedVerdict,
   OutboundPublicationInput,
   OutboundVerdict,
-  ReplyFieldInput,
   WebContentGate,
 } from './content-gate.js';
 
@@ -26,8 +24,12 @@ import type {
  *
  * - the body decision records the exact text, the reply's subject case and the route;
  * - every other value the reply delivers — a next-step summary, a record label, an external
- *   reference, a template id — is a candidate in its own right and gets its own decision with
- *   its own stable id, so a raw value cannot ride along unchecked behind a safe body;
+ *   reference, a template id — is part of that same preparation: the complete field list from
+ *   the shared projection module is frozen before the decision, decided with the body, bound in
+ *   the keyed candidate and stored with the outbox projection, so a raw value cannot ride along
+ *   unchecked behind a safe body and no claim part is resolved after the decision was taken;
+ * - the saved reply is reconstructed from the decided body and those stored values only, so a
+ *   member the decision never decided has no authority;
  * - a refusal leaves no saved reply at all, and the operation's real status is untouched;
  * - what the customer sees instead is a fixed, content-only fallback with its own derived id
  *   and its own decisions under the current revision. The fallback is a code constant, so it
@@ -42,8 +44,8 @@ import type {
  *
  * The development gateway keeps its conversation rows in memory rather than in the guard's
  * store, so it uses the same admission through `createStandaloneReplyPublication`. That path
- * opens the decisions in their own transactions instead of sharing one, and every other rule —
- * the reply scope, the subsidiary fields, the exactness rule and the fixed fallback — is the
+ * opens the decision in its own transaction instead of sharing one, and every other rule —
+ * the reply scope, the complete projection, the exactness rule and the fixed fallback — is the
  * same, so a simulated transcript cannot publish what the durable one would refuse.
  */
 
@@ -72,7 +74,7 @@ export interface TranscriptPublicationOptions {
 }
 
 export interface StandaloneReplyPublicationOptions {
-  readonly gate: Pick<WebContentGate, 'publishReply' | 'reviewField'>;
+  readonly gate: Pick<WebContentGate, 'publishReply'>;
 }
 
 /**
@@ -107,18 +109,21 @@ type Admission =
 /**
  * Where one reply's decisions are recorded.
  *
- * The transcript writer passes closures over its own transaction; the development gateway
- * passes the gate's own-transaction methods. Nothing else differs between them.
+ * The transcript writer passes a closure over its own transaction; the development gateway
+ * passes the gate's own-transaction method. Nothing else differs between them.
  */
 interface ReplyDeciders {
   publishReply(input: OutboundPublicationInput): Promise<OutboundVerdict>;
-  reviewField(input: ReplyFieldInput): Promise<MaterializedVerdict>;
 }
 
 /**
- * Admit one message: the body first, because it binds the recipient, then every subsidiary
- * field. A field is never rewritten into anything the guard did not check, and a field that
- * is refused refuses the message.
+ * Admit one message: the complete projection in a single preparation decision.
+ *
+ * The field list comes from the shared projection module and is frozen before the decision, so
+ * the body, the claim's discriminator, its members and a template id bind to one evaluation and
+ * one stored set of values. The saved reply is then reconstructed from the decided body and
+ * those stored values only: a member the decision did not decide has no authority, and a value
+ * the shared claim contract rejects refuses the reply rather than being typed into a claim.
  */
 async function admitReply(
   deciders: ReplyDeciders,
@@ -131,6 +136,7 @@ async function admitReply(
     sessionId: 'transcript',
     messageId: message.messageId,
     text: message.content.text,
+    projectionFields: outboundProjectionFields(message),
     to: message.to,
     createdAt: message.createdAt,
     caseId: message.caseId,
@@ -145,26 +151,13 @@ async function admitReply(
     content: { ...message.content, text: verdict.text },
   };
 
-  const fields = outboundProjectionFields(admitted);
-  if (fields.length === 0) return { kind: 'admitted', message: admitted };
-
-  const guarded = new Map<string, string>();
-  for (const field of fields) {
-    const fieldVerdict = await deciders.reviewField({
-      companyId: admitted.companyId,
-      messageId: admitted.messageId,
-      fieldKey: field.key,
-      text: field.text,
-      at: admitted.createdAt,
-      caseId: admitted.caseId,
-    });
-    if (fieldVerdict.kind === 'unavailable') return { kind: 'unavailable' };
-    if (fieldVerdict.kind === 'withhold') return { kind: 'refused' };
-    // A masked reference would assert something else, so only an exact value is published.
-    if (fieldVerdict.redacted && field.exact) return { kind: 'refused' };
-    guarded.set(field.key, fieldVerdict.text);
-  }
-  return { kind: 'admitted', message: withProjectedFields(admitted, guarded) };
+  // The claim is rebuilt from the decided values alone, discriminator included. A projection
+  // the decision did not store is missing authority, so nothing is published from the caller's
+  // own copy of a member.
+  const decided = new Map<string, string>(Object.entries(verdict.values ?? {}));
+  const projected = withProjectedFields(admitted, decided);
+  if (projected.kind === 'refused') return { kind: 'refused' };
+  return { kind: 'admitted', message: projected.message };
 }
 
 /**
@@ -207,7 +200,6 @@ export function createTranscriptPublication(
       publishReply(
         {
           publishReply: (input) => options.gate.publishReplyWithin(scope, input),
-          reviewField: (input) => options.gate.reviewFieldWithin(scope, input),
         },
         message,
       ),
@@ -223,7 +215,6 @@ export function createStandaloneReplyPublication(
         return await publishReply(
           {
             publishReply: (input) => options.gate.publishReply(input),
-            reviewField: (input) => options.gate.reviewField(input),
           },
           message,
         );

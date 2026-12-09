@@ -33,6 +33,9 @@ import {
   challengeResultDecision,
   effectiveChallengePolicy,
   evaluateChallengeUse,
+  challengeRefusalOf,
+  challengeSubmissionRefusalDecision,
+  challengeSubmissionRequestId,
   resolveChallengePolicy,
   type ChallengeBlockReason,
   type ChallengeRefusal,
@@ -122,6 +125,17 @@ export interface CompleteAttemptStoreInput {
   readonly outcome: 'matched' | 'mismatched' | 'unknown';
   /** The server instant the result was known, or the instant the outcome was abandoned. */
   readonly completedAt: string;
+  /**
+   * Opt in to the proof-expiry fence, with the current effective lifetime in force.
+   *
+   * With a fence the finish is decided at an instant sampled from the transaction clock *after*
+   * the verification and reservation row locks, and the deadline is re-derived from the current
+   * lifetime as well as the record's and the slot's own expiry: a result that is late — because
+   * the caller, an ownership check or a lock wait crossed the deadline — settles as `unknown`
+   * instead of being applied. A caller that already fixed the instant for a replay of a
+   * historical clock omits it and keeps the supplied `completedAt`.
+   */
+  readonly fence?: { readonly lifetimeSeconds: number };
 }
 
 export type CompleteAttemptStoreResult =
@@ -134,6 +148,30 @@ export type CompleteAttemptStoreResult =
     }
   /** This reservation is no longer the one that may finish: it is already complete. */
   | { readonly kind: 'stale_reservation'; readonly verification: Verification }
+  | { readonly kind: 'not_found' };
+
+export interface RecordTerminalSubmissionStoreInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /**
+   * The opaque submission reference the server accepted for this attempt: a bounded client
+   * correlation value, or one it generated for the attempt itself. It is routing metadata
+   * only and never the offered answer.
+   */
+  readonly submissionId: string;
+  /** The typed disposition this submission is refused with. It carries no proof material. */
+  readonly reason: ChallengeRefusal;
+  /** The server instant the submission arrived. Recorded once, never used for equality. */
+  readonly at: string;
+}
+
+export type RecordTerminalSubmissionStoreResult =
+  /**
+   * The submission has one recorded disposition. `replayed` means this exact submission was
+   * already recorded and nothing was appended; `reason` is then the disposition on record, not
+   * the one the caller would have chosen now.
+   */
+  | { readonly kind: 'recorded'; readonly reason: ChallengeRefusal; readonly replayed: boolean }
   | { readonly kind: 'not_found' };
 
 interface ReservationRow {
@@ -160,6 +198,29 @@ function toReservation(row: ReservationRow): AttemptReservation {
     outcome: row.outcome,
     ...(row.completedAt === null ? {} : { completedAt: row.completedAt.toISOString() }),
   };
+}
+
+/**
+ * The earliest instant at which this slot can no longer be applied.
+ *
+ * The record's own expiry, the expiry recorded with the slot and — when the caller supplies the
+ * current lifetime — the issue instant plus that lifetime all bound the challenge, and the
+ * earliest of them wins. A tenant that tightened the lifetime after the slot was taken therefore
+ * shortens the deadline instead of being ignored, and an unreadable bound is dropped rather than
+ * read as an unlimited challenge.
+ */
+function effectiveExpiry(
+  verification: Verification,
+  reservationExpiresAt: number,
+  lifetimeSeconds?: number,
+): number {
+  const bounds = [Date.parse(verification.expiresAt), reservationExpiresAt];
+  if (lifetimeSeconds !== undefined) {
+    const issued = Date.parse(verification.startedAt);
+    if (Number.isFinite(issued)) bounds.push(issued + lifetimeSeconds * 1000);
+  }
+  const finite = bounds.filter((bound) => Number.isFinite(bound));
+  return finite.length === 0 ? Number.NEGATIVE_INFINITY : Math.min(...finite);
 }
 
 /** Keep the case summary equal to the verification it summarizes. */
@@ -225,6 +286,13 @@ export interface VerificationRepository {
     verificationId: string,
     reservationId: string,
   ): Promise<AttemptReservation | null>;
+  /**
+   * Record, once, the typed refusal of one submission to a challenge that can no longer take an
+   * answer. An equal retry reads the recorded disposition and appends nothing.
+   */
+  recordTerminalSubmission(
+    input: RecordTerminalSubmissionStoreInput,
+  ): Promise<RecordTerminalSubmissionStoreResult>;
 }
 
 export function createVerificationRepository(context: RepositoryContext): VerificationRepository {
@@ -687,17 +755,17 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         return { kind: 'stale_reservation', verification: row };
       }
 
-      // The result may only be applied while the challenge is live at *this* instant: the same
-      // server clock the caller sampled after the provider answered. A verdict that arrives at
-      // or after the effective expiry is recorded as a refusal, never as an applied result.
-      const recordExpiry = Date.parse(row.expiresAt);
-      const reservedExpiry = reservation.effectiveExpiresAt.getTime();
-      const finishedAt = Date.parse(input.completedAt);
-      const effectiveExpiry = Math.min(
-        Number.isFinite(recordExpiry) ? recordExpiry : reservedExpiry,
-        Number.isFinite(reservedExpiry) ? reservedExpiry : recordExpiry,
-      );
-      const live = row.status === 'pending' && !(finishedAt >= effectiveExpiry);
+      // The result may only be applied while the challenge is live at *this* instant: a fenced
+      // finish samples the trusted transaction clock here, after both row locks and as close to
+      // the write as the decision can be made, so a caller's earlier instant — taken before an
+      // ownership reread or these locks — cannot grant a challenge that has ended since. The
+      // deadline includes the lifetime in force now, so a revision published during the provider
+      // call tightens it. A verdict that arrives at or after the effective expiry is recorded as
+      // a refusal, never as an applied result.
+      const settledAt = input.fence === undefined ? input.completedAt : context.clock().toISOString();
+      const finishedAt = Date.parse(settledAt);
+      const expiry = effectiveExpiry(row, reservation.effectiveExpiresAt.getTime(), input.fence?.lifetimeSeconds);
+      const live = row.status === 'pending' && Number.isFinite(finishedAt) && finishedAt < expiry;
       const recordedOutcome = live ? input.outcome : 'unknown';
 
       // Consume the reservation. `pending` in the predicate means the transition happens once,
@@ -705,7 +773,7 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       const finished = await tx.$queryRaw<{ attemptNumber: number }[]>`
         UPDATE "VerificationAttemptReservation"
         SET "outcome" = ${recordedOutcome}::"VerificationAttemptOutcome",
-            "completedAt" = ${input.completedAt}::timestamptz
+            "completedAt" = ${settledAt}::timestamptz
         WHERE "companyId" = ${companyId}::uuid
           AND "reservationId" = ${input.reservationId}::uuid
           AND "outcome" = 'pending'
@@ -730,7 +798,7 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
             attemptNumber: reservation.attemptNumber,
             effectiveLimit: Math.min(row.attempts.limit, reservation.effectiveLimit),
             settingsRevision: await settingsRevision(),
-            occurredAt: input.completedAt,
+            occurredAt: settledAt,
           },
           result,
           await reservationDecisionLink(input.verificationId, reservation.attemptNumber),
@@ -765,7 +833,7 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
           UPDATE "VerificationRecord" v
           SET "status" = ${exhausted ? 'locked' : 'pending'}::"VerificationStatus",
               "failureReason" = ${exhausted ? 'attempts_exhausted' : null},
-              "completedAt" = ${exhausted ? input.completedAt : null}::timestamptz
+              "completedAt" = ${exhausted ? settledAt : null}::timestamptz
           WHERE v."companyId" = ${companyId}::uuid
             AND v."verificationId" = ${input.verificationId}::uuid
             AND v."status" = 'pending'::"VerificationStatus"
@@ -790,12 +858,19 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       }
 
       // A match succeeds even when this was the last reserved slot: the count was spent at
-      // reservation time, so the finish never has to increment it again.
+      // reservation time, so the finish never has to increment it again. The grant is only good
+      // until the deadline it was actually applied against — the stored expiry, the expiry the
+      // slot was reserved under and the lifetime in force now — so the earliest of those bounds
+      // is written back with it. Leaving the originally stored instant in place would report a
+      // deadline the grant no longer has, which a reader (the API's view, the case summary)
+      // would take as still open. `live` above guarantees this bound is finite.
+      const appliedExpiresAt = new Date(expiry).toISOString();
       const updated = await tx.$queryRaw<{ caseId: string | null; expiresAt: Date }[]>`
         UPDATE "VerificationRecord" v
         SET "status" = 'succeeded'::"VerificationStatus",
-            "completedAt" = ${input.completedAt}::timestamptz,
-            "failureReason" = NULL
+            "completedAt" = ${settledAt}::timestamptz,
+            "failureReason" = NULL,
+            "expiresAt" = LEAST(v."expiresAt", ${appliedExpiresAt}::timestamptz)
         WHERE v."companyId" = ${companyId}::uuid
           AND v."verificationId" = ${input.verificationId}::uuid
           AND v."status" = 'pending'::"VerificationStatus"
@@ -809,7 +884,7 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
 
       await syncCaseSummary(tx, companyId, input.verificationId, updated[0].caseId, 'succeeded', updated[0].expiresAt);
       if (updated[0].caseId !== null) {
-        await recordFirstVerification(tx, companyId, updated[0].caseId, input.verificationId, input.completedAt);
+        await recordFirstVerification(tx, companyId, updated[0].caseId, input.verificationId, settledAt);
       }
       const after = await current(input.verificationId);
       if (after === null) return { kind: 'not_found' };
@@ -829,6 +904,73 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
           AND "reservationId" = ${reservationId}::uuid
       `;
       return rows[0] === undefined ? null : toReservation(rows[0]);
+    },
+
+    async recordTerminalSubmission(
+      input: RecordTerminalSubmissionStoreInput,
+    ): Promise<RecordTerminalSubmissionStoreResult> {
+      assertCompany(context, input.companyId);
+      // Lock this challenge's own row before reading the ledger, the same order `reserveAttempt`,
+      // `completeAttempt` and `settle` take. An identical retry that arrives concurrently waits
+      // here instead of racing the first one to the decision row, so it reads the disposition
+      // that record committed — with the instant the first submission arrived — and appends
+      // nothing, rather than disagreeing about `occurredAt` and failing the write. The lock is
+      // per verification, so distinct challenges never contend with each other.
+      await tx.$queryRaw`
+        SELECT "verificationId" FROM "VerificationRecord"
+        WHERE "companyId" = ${companyId}::uuid AND "verificationId" = ${input.verificationId}::uuid
+        FOR UPDATE
+      `;
+      // The submission's own opaque scope: tenant, challenge and the server-accepted reference.
+      // It is derived, never stored as a client string, so no submitted text, case or clock
+      // reading names this row.
+      const logicalRequestId = challengeSubmissionRequestId(
+        companyId,
+        input.verificationId,
+        input.submissionId,
+      );
+      // A retry of this exact submission reads the disposition that was recorded for it and
+      // appends nothing. Two distinct submissions of the same challenge produce different
+      // scopes even when they arrive in the same tick, so neither can be mistaken for the
+      // other's replay.
+      const existing = await guard.decisions.find(
+        companyId,
+        logicalRequestId,
+        CHALLENGE_REFUSE_STAGE,
+        1,
+      );
+      if (existing !== null) {
+        const recorded = challengeRefusalOf(existing);
+        if (recorded === null) {
+          // A row at this scope that is not a challenge refusal cannot stand for one.
+          throw conflict('the recorded submission decision is not a challenge refusal', {
+            logicalRequestId,
+          });
+        }
+        return { kind: 'recorded', reason: recorded, replayed: true };
+      }
+
+      const verification = await current(input.verificationId);
+      if (verification === null) return { kind: 'not_found' };
+      // The record and its evidence commit together: a submission refused before any slot was
+      // taken still leaves a linked, proof-free decision naming the attempt count it did not
+      // change.
+      await appendChallengeDecision(
+        challengeSubmissionRefusalDecision(
+          {
+            companyId,
+            verificationId: input.verificationId,
+            ...(verification.caseId === undefined ? {} : { caseId: verification.caseId }),
+            submissionId: input.submissionId,
+            attemptsUsed: verification.attempts.used,
+            effectiveLimit: Math.max(1, verification.attempts.limit),
+            settingsRevision: await settingsRevision(),
+            occurredAt: input.at,
+          },
+          input.reason,
+        ),
+      );
+      return { kind: 'recorded', reason: input.reason, replayed: false };
     },
 
   };

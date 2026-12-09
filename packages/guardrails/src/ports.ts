@@ -3,6 +3,7 @@ import type {
   ChannelAddress,
   CheckedProjection,
   GuardDecision,
+  GuardInboundDeliveryFacts,
   GuardQuoteBinding,
   GuardSanitizedFields,
   GuardSettingsRevision,
@@ -107,6 +108,19 @@ export interface GuardInboxCheckpointInput {
   readonly decisionId: string;
   readonly fields: GuardSanitizedFields;
   readonly bindingDigest: string;
+  /**
+   * The stable delivery facts the admission was taken for: the trusted sender, the declared
+   * route, the declared attachments, the consent the delivery asserts and the references it
+   * carries.
+   *
+   * They are restricted routing metadata, not customer content: they are never part of the
+   * decision, an audit event, an operator page or a model context, and they deliberately do not
+   * live in `fields`, because that document is the customer's payload. The record is what a
+   * retry resumes from, so the second attempt acts on the routing the first attempt was
+   * admitted for instead of a fresh copy of the callback. Absent means the checkpoint was
+   * written before the facts were bound, which a retry that presents facts can never verify.
+   */
+  readonly deliveryFacts?: GuardInboundDeliveryFacts;
   readonly createdAt: string;
 }
 

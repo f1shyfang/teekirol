@@ -89,6 +89,40 @@ export interface ChallengeRefusalScope extends ChallengeDecisionFields {
 }
 
 /**
+ * One client submission of a challenge that can no longer take an answer.
+ *
+ * The submission is named by the opaque reference the server accepted for it — a bounded
+ * client correlation value, or one this server generated for that attempt — never by the
+ * answer and never by a clock reading. Two submissions that arrive in the same instant are
+ * therefore two submissions, and a retry that carries the same reference is the same one.
+ */
+export interface ChallengeSubmissionScope extends ChallengeDecisionFields {
+  /** Opaque, tenant- and challenge-scoped submission reference. Never proof material. */
+  readonly submissionId: string;
+  /** The slots the challenge had already spent when this submission was refused. */
+  readonly attemptsUsed: number;
+}
+
+/**
+ * The tenant- and challenge-scoped opaque identity of one submission.
+ *
+ * Derived from the tenant, the challenge it was submitted to and the submission reference
+ * only, so the same retry names the same request in every process and after a restart, while
+ * a distinct submission of the same challenge — even in the same tick — names a different one.
+ */
+export function challengeSubmissionRequestId(
+  companyId: string,
+  verificationId: string,
+  submissionId: string,
+): string {
+  return deterministicGuardId('guard-challenge-submission-request', [
+    companyId,
+    verificationId,
+    submissionId,
+  ]);
+}
+
+/**
  * The stable identity of one decision at one stage.
  *
  * Derived from the opaque verification id, the stage and the recorded sequence only, so the same
@@ -146,13 +180,15 @@ function buildDecision(
   reason: GuardReasonCode,
   checked: number,
   previousDecisionId?: string,
+  identity?: { readonly logicalRequestId: string; readonly decisionId: string },
 ): GuardDecision {
   return guardDecisionSchema.parse({
     contractVersion: CONTRACT_VERSION,
     schemaVersion: GUARD_SCHEMA_VERSION,
-    decisionId: challengeDecisionId(scope.companyId, scope.verificationId, stage, sequence),
+    decisionId:
+      identity?.decisionId ?? challengeDecisionId(scope.companyId, scope.verificationId, stage, sequence),
     companyId: scope.companyId,
-    logicalRequestId: scope.verificationId,
+    logicalRequestId: identity?.logicalRequestId ?? scope.verificationId,
     evaluationSequence: boundedSequence(sequence),
     stage,
     actor: { kind: 'service' },
@@ -232,4 +268,60 @@ export function challengeRefusalDecision(
     scope.attemptsUsed,
     previousDecisionId,
   );
+}
+
+/**
+ * The evidence of one terminal submission: an answer offered to a challenge that can no longer
+ * take it, refused before any slot was even considered.
+ *
+ * The decision is keyed by the submission's own opaque request identity, not by an attempt and
+ * not by an instant, so every distinct submission of a decided challenge leaves its own
+ * record — two arriving together do not collapse into one — while an equal retry of the same
+ * submission reads the record that already exists and appends nothing. Its bounded unit is the
+ * count the challenge had spent, and its reason is a typed code chosen from the challenge's
+ * status; nothing about the offered answer, the handle or the provider is carried.
+ */
+export function challengeSubmissionRefusalDecision(
+  scope: ChallengeSubmissionScope,
+  reason: ChallengeRefusal,
+): GuardDecision {
+  return buildDecision(
+    scope,
+    CHALLENGE_REFUSE_STAGE,
+    1,
+    'block',
+    REFUSAL_REASONS[reason],
+    scope.attemptsUsed,
+    undefined,
+    {
+      logicalRequestId: challengeSubmissionRequestId(
+        scope.companyId,
+        scope.verificationId,
+        scope.submissionId,
+      ),
+      decisionId: deterministicGuardId('guard-challenge-submission-decision', [
+        scope.companyId,
+        scope.verificationId,
+        scope.submissionId,
+      ]),
+    },
+  );
+}
+
+/**
+ * The typed refusal a recorded decision stands for, or `null` when the decision is not a
+ * proof-free challenge refusal.
+ *
+ * This is how a replay reports the disposition that was actually recorded instead of deciding
+ * the refused submission again: the ledger row is the answer, and a row that is not a refusal
+ * of this stage is an integrity fault rather than a disposition to reuse.
+ */
+export function challengeRefusalOf(decision: GuardDecision): ChallengeRefusal | null {
+  if (decision.stage !== CHALLENGE_REFUSE_STAGE || decision.outcome !== 'block') return null;
+  const rule = decision.winningRule;
+  if (rule === undefined) return null;
+  for (const [reason, code] of Object.entries(REFUSAL_REASONS) as [ChallengeRefusal, GuardReasonCode][]) {
+    if (code === rule) return reason;
+  }
+  return null;
 }

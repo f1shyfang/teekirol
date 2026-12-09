@@ -36,6 +36,7 @@ export type {
   ContinuityDecision,
   IgnoredProviderEvent,
   InboundDeliveryRepository,
+  InboundIntakeConsumer,
   InMemoryDeliveryRepository,
   InboundMessage,
   InboundOutcome,

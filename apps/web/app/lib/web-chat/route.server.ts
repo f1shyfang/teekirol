@@ -48,6 +48,14 @@ export interface ChatRouteData {
   readonly transcript: readonly ChatMessageView[];
   /** Fresh per render, and reused by a retry so a repeat submission is deduplicated. */
   readonly clientMessageId: string;
+  /**
+   * An opaque reference for the proof this page may submit.
+   *
+   * Fresh per render, so a resent form names the same submission and a new page names a new
+   * one. It carries nothing about the code: the API uses it only to identify the submission in
+   * its own decision record.
+   */
+  readonly submissionId: string;
   readonly text: string;
   readonly notice: ChatNotice | null;
   readonly errors: ChatFieldErrors;
@@ -70,6 +78,7 @@ function pageData(
     lockedCase: conversation.lockedCase,
     transcript: view === null ? [] : conversation.transcript,
     clientMessageId: randomUUID(),
+    submissionId: randomUUID(),
     text: '',
     notice: null,
     errors: {},
@@ -85,6 +94,7 @@ function errorData(message: string | null, sessionId: string | null): ChatRouteD
     lockedCase: null,
     transcript: [],
     clientMessageId: randomUUID(),
+    submissionId: randomUUID(),
     text: '',
     notice: null,
     errors: {},
@@ -254,6 +264,10 @@ async function submitVerification(
   const caseId = String(form.get('caseId') ?? '');
   const action = String(form.get('action') ?? '');
   const code = String(form.get('code') ?? '').trim();
+  // The rendered form names its own submission, so a resent form retries that submission and
+  // the API keeps one decision for it. A form that carries none is answered with a fresh
+  // server-side reference by the trusted API.
+  const submissionId = String(form.get('submissionId') ?? '').trim();
 
   if (!caseId || !action) {
     return json(errorData('Reload the page and try again.', sessionId), { status: 400 });
@@ -267,6 +281,7 @@ async function submitVerification(
     sessionId,
     caseId,
     action: action as ActionKind,
+    ...(submissionId.length === 0 ? {} : { submissionId }),
     ...(requestNewCode ? { requestNewCode: true } : { code }),
   });
   if (result.outcome === 'verified') return redirect('/concierge/chat');

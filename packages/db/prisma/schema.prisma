@@ -644,6 +644,10 @@ model InboundDelivery {
   companyId              String   @db.Uuid
   company                Company  @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
   channel                Channel
+  /// The authenticated endpoint that issued the provider id: a provisioned number, a mailbox or
+  /// a chat session. A provider id is only unique inside the endpoint that issued it, so this is
+  /// part of the delivery identity. Rows written before it was recorded keep the empty scope.
+  endpointRef            String   @default("") @db.VarChar(200)
   address                String   @db.VarChar(320)
   deliveryId             String   @db.VarChar(200)
   messageId              String   @db.Uuid
@@ -654,7 +658,9 @@ model InboundDelivery {
   /// The challenge holding this delivery until the customer verifies.
   heldVerificationId     String?  @db.Uuid
 
-  @@id([companyId, channel, address, deliveryId])
+  @@id([companyId, channel, endpointRef, address, deliveryId])
+  /// Scoped lookup of a delivery recorded before the endpoint was part of the identity.
+  @@index([companyId, channel, address, deliveryId], map: "InboundDelivery_legacy_scope_idx")
   @@index([companyId, messageId])
   @@index([companyId, heldVerificationId])
 }
@@ -911,6 +917,11 @@ model GuardInboxCheckpoint {
   /// Sanitized fields only, validated with guardSanitizedFieldsSchema on write and read.
   fields           Json
   bindingDigest    String              @db.VarChar(80)
+  /// Restricted routing metadata for this delivery: the trusted sender, declared route and
+  /// attachments, asserted consent and carried references. Validated with
+  /// guardInboundDeliveryFactsSchema on write and read, never part of a decision or an audit
+  /// event. Null on a checkpoint written before the facts were bound.
+  deliveryFacts    Json?
   createdAt        DateTime            @db.Timestamptz(3)
   /// Fenced intake disposition. One conditional transition takes a pending intake to
   /// completed; a completed intake is never returned to pending, so a retry cannot re-run

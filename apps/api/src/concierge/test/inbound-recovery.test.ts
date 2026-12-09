@@ -300,7 +300,7 @@ for (const cut of ['receipt', 'case', 'reply'] as const) {
         where: { companyId, stage: 'intake' },
         orderBy: [{ evaluationSequence: 'asc' }],
       });
-      const accepted = intake.find((row) => row.outcome === 'allow');
+      const accepted = intake.find((row) => row.outcome === 'allow' && row.caseId === null);
       assert.ok(accepted);
       const conflict = intake.find((row) => row.winningRule === 'replay_conflict');
       assert.ok(conflict, 'the changed reuse leaves a typed refusal');

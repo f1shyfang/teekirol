@@ -34,11 +34,13 @@ import type {
 import {
   GUARD_RULESET_RELEASE,
   guardDecisionSchema,
+  guardInboundDeliveryFactsSchema,
   guardQuoteBindingSchema,
   guardSanitizedFieldsSchema,
   guardSettingsRevisionSchema,
   guardSlotSchema,
   type GuardDecision,
+  type GuardInboundDeliveryFacts,
   type GuardQuoteBinding,
   type GuardSanitizedFields,
   type GuardSettingsRevision,
@@ -75,6 +77,17 @@ function isUniqueViolation(error: unknown): boolean {
 
 function parseFields(value: unknown): GuardSanitizedFields {
   return parseContract(guardSanitizedFieldsSchema, value, 'guard sanitized fields');
+}
+
+/**
+ * The restricted delivery facts of one checkpoint.
+ *
+ * The document is routing metadata, not customer content: it is validated strictly on the way
+ * in and out so a writer that bypasses the guard cannot leave an unbounded value in a column
+ * that is read when a retry resumes a delivery.
+ */
+function parseDeliveryFacts(value: unknown): GuardInboundDeliveryFacts {
+  return parseContract(guardInboundDeliveryFactsSchema, value, 'guard inbound delivery facts');
 }
 
 function equalJson(left: unknown, right: unknown): boolean {
@@ -154,6 +167,7 @@ function toCheckpointDocument(row: GuardInboxCheckpoint): GuardInboxCheckpointIn
     decisionId: row.decisionId,
     fields: parseFields(row.fields),
     bindingDigest: row.bindingDigest,
+    ...(row.deliveryFacts === null ? {} : { deliveryFacts: parseDeliveryFacts(row.deliveryFacts) }),
     createdAt: toIso(row.createdAt),
   };
 }
@@ -549,6 +563,10 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
             decisionId: input.decisionId,
             fields: jsonInput(fields),
             bindingDigest: input.bindingDigest,
+            deliveryFacts:
+              input.deliveryFacts === undefined
+                ? Prisma.DbNull
+                : jsonInput(parseDeliveryFacts(input.deliveryFacts)),
             createdAt: toDate(input.createdAt),
           },
         });

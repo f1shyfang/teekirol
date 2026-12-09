@@ -55,7 +55,7 @@ interface DeliveryRecord {
   readonly receivedAt: string;
 }
 
-/** Unique on company, channel, address and delivery id, like the PostgreSQL constraint. */
+/** Unique on company, channel, endpoint, address and delivery id, like the PostgreSQL constraint. */
 export class InMemoryDeliveryRepository implements InboundDeliveryRepository {
   private readonly records = new Map<string, DeliveryRecord>();
 
@@ -63,6 +63,7 @@ export class InMemoryDeliveryRepository implements InboundDeliveryRepository {
     const key = [
       input.companyId,
       input.subscription.channel,
+      input.endpointRef ?? '',
       input.subscription.address,
       input.subscription.deliveryId,
     ].join('|');

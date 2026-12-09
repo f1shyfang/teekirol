@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { findVerificationSecrets } from '@teekirol/shared-types';
+import { CODE_CEILINGS, findVerificationSecrets } from '@teekirol/shared-types';
 
 import {
   BOOKING,
@@ -28,6 +28,9 @@ import { createHarness, type Harness } from './support/harness.js';
  * at all, or twice.
  */
 
+/** The deployment bounds the harness is configured with; the store is told them explicitly. */
+const POLICY = { attempts: 3, lifetimeSeconds: CODE_CEILINGS.challengeLifetimeSeconds };
+
 interface Started {
   readonly harness: Harness;
   readonly verificationId: string;
@@ -41,13 +44,20 @@ async function start(harness: Harness): Promise<Started> {
   return { harness, verificationId: started.verification.verificationId };
 }
 
-function submit(harness: Harness, verificationId: string, response: string, correlationId: string) {
+function submit(
+  harness: Harness,
+  verificationId: string,
+  response: string,
+  correlationId: string,
+  submissionId?: string,
+) {
   return harness.service.submitVerificationResult({
     companyId: COMPANY,
     verificationId,
     response,
     presentedAddress: CHAT_SESSION,
     correlationId,
+    ...(submissionId === undefined ? {} : { submissionId }),
   });
 }
 
@@ -671,6 +681,7 @@ test('a reservation that is already complete refuses a second finish', async () 
     reservation: reserved.reservation,
     outcome: 'mismatched',
     completedAt: START,
+    policy: POLICY,
   });
   assert.equal(first.kind, 'settled');
 
@@ -680,6 +691,7 @@ test('a reservation that is already complete refuses a second finish', async () 
     reservation: reserved.reservation,
     outcome: 'matched',
     completedAt: START,
+    policy: POLICY,
   });
   assert.equal(second.kind, 'stale_reservation');
 
@@ -736,6 +748,7 @@ test('a slot left pending by a crash is never handed out again when the customer
     reservation: crashed.reservation,
     outcome: 'matched',
     completedAt: START,
+    policy: POLICY,
   });
   assert.equal(late.kind, 'superseded');
   const afterLate = await harness.verifications.find(COMPANY, verificationId);
@@ -768,4 +781,240 @@ test('the expiry sweep records a slot a crash left waiting as unknown, and it st
   const stored = await harness.verifications.find(COMPANY, verificationId);
   assert.equal(stored?.verification.status, 'expired');
   assert.equal(stored?.verification.attempts.used, 1, 'the slot the crash spent stays spent');
+});
+
+test('an ownership reread that waits across the deadline cannot verify, and its slot settles unknown', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  // The challenge was issued under the deployment lifetime, so this slot ends at its own deadline.
+  const deadline = '2026-03-04T02:30:00.000Z';
+  const inTime = '2026-03-04T02:29:59.000Z';
+
+  // The provider answers one second before the deadline, so the verdict is known in time.
+  harness.provider.beforeCheck = async () => {
+    harness.clock.advanceTo(inTime);
+  };
+  // The awaited ownership reread that follows the answer is then held until the deadline itself.
+  // The instant the verdict is applied must be the one sampled after that wait, never one taken
+  // before it, or a check that stalled across the deadline would still verify.
+  const describe = harness.resources.describe.bind(harness.resources);
+  let waited = false;
+  harness.resources.describe = async (input) => {
+    if (!waited && Date.parse(harness.clock.now()) >= Date.parse(inTime)) {
+      waited = true;
+      harness.clock.advanceTo(deadline);
+    }
+    return describe(input);
+  };
+
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-slow-ownership');
+  assert.equal(outcome.kind, 'denied');
+  if (outcome.kind !== 'denied') return;
+  assert.equal(outcome.reason, 'verification_expired');
+  assert.equal(harness.audit.events.length, 0, 'nothing is granted after the deadline');
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'the answer was asked about once');
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 1, 'the slot stays spent');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'unknown']],
+  );
+  const settlement = harness.verifications
+    .decisionsFor(COMPANY, verificationId)
+    .find((decision) => decision.stage === 'verification_settle');
+  assert.equal(settlement?.outcome, 'block');
+  assert.equal(settlement?.winningRule, 'challenge_expired');
+});
+
+test('two terminal submissions in one tick are two records, and each exact retry reads its own', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+
+  // The one permitted answer is wrong, so the challenge locks with its only slot spent.
+  const locked = await submit(harness, verificationId, '000000', 'correlation-lock', 'submission-lock');
+  assert.equal(locked.kind, 'incorrect_response');
+  assert.equal(harness.provider.checksFor(verificationId), 1);
+
+  // Both terminal submissions are refused at the same instant, each under its own opaque
+  // reference: two submissions are two decisions, not one decided twice.
+  const decidedAt = harness.clock.now();
+  const first = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-alpha', 'submission-alpha');
+  const second = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-beta', 'submission-beta');
+  for (const outcome of [first, second]) {
+    assert.equal(outcome.kind, 'denied');
+    if (outcome.kind !== 'denied') return;
+    assert.equal(outcome.reason, 'attempts_exhausted');
+    assert.equal(outcome.verification?.status, 'locked');
+    assert.equal(outcome.verification?.attemptsUsed, 1);
+  }
+
+  const alpha = harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-alpha');
+  const beta = harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-beta');
+  assert.ok(alpha !== undefined && beta !== undefined, 'each distinct submission leaves its own record');
+  assert.notEqual(alpha.decisionId, beta.decisionId);
+  for (const decision of [alpha, beta]) {
+    assert.deepEqual(
+      [decision.stage, decision.evaluationSequence, decision.outcome, decision.winningRule],
+      ['verification_refuse', 1, 'block', 'challenge_attempts_exhausted'],
+    );
+    assert.equal(decision.occurredAt, decidedAt, 'both were decided at the same tick');
+    assert.deepEqual(decision.ruleUnit, { unit: 'attempts', checked: 1, ceiling: 1 });
+  }
+
+  // A terminal submission spends no slot and asks the provider nothing.
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'no second proof call was made');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'mismatched']],
+  );
+
+  // Repeating either reference is that same submission: the recorded disposition answers, and
+  // nothing new is appended beside it.
+  const replay = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-alpha-again', 'submission-alpha');
+  assert.equal(replay.kind, 'denied');
+  if (replay.kind !== 'denied') return;
+  assert.equal(replay.reason, 'attempts_exhausted');
+  assert.equal(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-alpha')?.decisionId,
+    alpha.decisionId,
+    'the exact retry is the same decision',
+  );
+  assert.equal(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-beta')?.decisionId,
+    beta.decisionId,
+  );
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'the retry never reaches the provider');
+});
+
+test('a terminal refusal that cannot be recorded is retried, never reported as decided', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+  const locked = await submit(harness, verificationId, '000000', 'correlation-lock-store', 'submission-lock-store');
+  assert.equal(locked.kind, 'incorrect_response');
+  const checks = harness.provider.checksFor(verificationId);
+
+  // The ledger cannot take the refusal: nothing was decided, so nothing may be reported as if
+  // it had been, and the customer is asked to retry.
+  const record = harness.verifications.recordTerminalSubmission.bind(harness.verifications);
+  harness.verifications.recordTerminalSubmission = async () => ({ kind: 'unavailable' });
+  const unavailable = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-store-failure',
+    'submission-store-failure',
+  );
+  assert.equal(unavailable.kind, 'retry');
+  if (unavailable.kind !== 'retry') return;
+  assert.equal(unavailable.reason, 'decision_unavailable');
+  assert.equal(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-store-failure'),
+    undefined,
+    'an unwritten refusal is not on the record',
+  );
+  assert.equal(harness.provider.checksFor(verificationId), checks, 'no proof is checked to fill the gap');
+
+  // Once the store recovers, the same submission is recorded once and refused on the record.
+  harness.verifications.recordTerminalSubmission = record;
+  const retried = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-store-recovered',
+    'submission-store-failure',
+  );
+  assert.equal(retried.kind, 'denied');
+  if (retried.kind !== 'denied') return;
+  assert.equal(retried.reason, 'attempts_exhausted');
+  assert.ok(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-store-failure') !== undefined,
+    'the recovered retry leaves its one decision',
+  );
+  assert.equal(harness.provider.checksFor(verificationId), checks);
+});
+
+test('two concurrent submissions of one exact reference leave one record and one answer', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+  await submit(harness, verificationId, '000000', 'correlation-lock-concurrent', 'submission-lock-concurrent');
+  const checks = harness.provider.checksFor(verificationId);
+
+  // Both callers submit the same reference together, so the store sees one submission and must
+  // both answer it and record it once.
+  const replayed: boolean[] = [];
+  const record = harness.verifications.recordTerminalSubmission.bind(harness.verifications);
+  harness.verifications.recordTerminalSubmission = async (input) => {
+    const recorded = await record(input);
+    if (recorded.kind === 'recorded') replayed.push(recorded.replayed);
+    return recorded;
+  };
+
+  const outcomes = await Promise.all([
+    submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-concurrent-a', 'submission-concurrent'),
+    submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-concurrent-b', 'submission-concurrent'),
+  ]);
+  harness.verifications.recordTerminalSubmission = record;
+
+  for (const outcome of outcomes) {
+    assert.equal(outcome.kind, 'denied');
+    if (outcome.kind !== 'denied') return;
+    assert.equal(outcome.reason, 'attempts_exhausted');
+    assert.equal(outcome.verification?.status, 'locked');
+  }
+  assert.deepEqual(replayed.sort(), [false, true], 'one submission was recorded, the other replayed it');
+  assert.equal(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-concurrent')?.winningRule,
+    'challenge_attempts_exhausted',
+  );
+  assert.equal(harness.provider.checksFor(verificationId), checks, 'no concurrent proof call was made');
+});
+
+test('a normal settlement keeps the effective lifetime and mints the actor at the fenced instant', async () => {
+  let lifetime: number | null = null;
+  const harness = createHarness({
+    challengeLimits: {
+      read: async () => (lifetime === null ? null : { lifetimeSeconds: lifetime }),
+    },
+  });
+  const { verificationId } = await start(harness);
+
+  // The tenant shortens the life after issue, so the slot taken next records the shorter
+  // deadline — and a result known inside it still settles normally.
+  lifetime = 60;
+  const answeredAt = '2026-03-04T02:15:30.000Z';
+  harness.clock.advanceTo(answeredAt);
+
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-tightened-in-time');
+  assert.equal(outcome.kind, 'verified');
+  if (outcome.kind !== 'verified') return;
+  assert.equal(outcome.verification.completedAt, answeredAt);
+  assert.equal(outcome.actor.authenticatedAt, answeredAt, 'the actor is minted at the instant the grant landed');
+  assert.equal(harness.audit.events.length, 1);
+  assert.equal(harness.audit.events[0]?.occurredAt, answeredAt);
+
+  const [reservation] = harness.verifications.reservationsFor(COMPANY, verificationId);
+  assert.equal(
+    reservation?.effectiveExpiresAt,
+    '2026-03-04T02:16:00.000Z',
+    'the slot keeps the effective lifetime it was taken under',
+  );
+  assert.equal(reservation?.outcome, 'matched');
+  assert.equal(
+    outcome.verification.expiresAt,
+    '2026-03-04T02:16:00.000Z',
+    'the verified readback reports the deadline the grant was actually applied against',
+  );
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(
+    stored?.verification.expiresAt,
+    '2026-03-04T02:16:00.000Z',
+    'the settled record carries the effective deadline, not the superseded deployment lifetime',
+  );
+  assert.equal(stored?.verification.status, 'succeeded');
 });
