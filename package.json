@@ -17,6 +17,7 @@
     "db:seed": "dotenv -e .env -- pnpm --filter @teekirol/db db:seed",
     "test:pilot": "node tests/acceptance/pilot/run-pilot.mjs",
     "test:team": "node tests/acceptance/team/run-team.mjs",
+    "test:coach": "node tests/acceptance/coach/run-coach.mjs",
     "db:migrate:deploy": "dotenv -e .env -- pnpm --filter @teekirol/db db:migrate:deploy"
   },
   "devDependencies": {

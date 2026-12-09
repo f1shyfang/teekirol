@@ -1,6 +1,7 @@
 import type { AuthenticatedActor } from './actor.js';
 import type { AuditEvent } from './audit.js';
 import type { ActionProposal, Confirmation } from './action.js';
+import type { AnalyticsCaptureScope } from './analytics.js';
 import type { CaseOwner, CaseStatus, ServiceCase } from './case.js';
 import type { Operation, OperationStatus } from './operation.js';
 import type { Approval, PolicyDecision } from './policy.js';
@@ -194,6 +195,12 @@ export interface TransactionScope {
   readonly ownership: CaseOwnershipRepository;
   readonly operations: OperationRepository;
   readonly audit: AuditRepository;
+  /**
+   * Analytics side records, written in the same transaction as the turn or the dispatch
+   * that proves them. Absent when a deployment has no analytics capture: nothing else in
+   * this scope depends on it.
+   */
+  readonly analytics?: AnalyticsCaptureScope;
 }
 
 /**

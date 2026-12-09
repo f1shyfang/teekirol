@@ -10,11 +10,13 @@ import type {
   InboundDeliveryRepository,
   InboundMessage,
   OutboundMessage,
+  OutboundProducer,
   RecordInboundDeliveryInput,
 } from '@teekirol/shared-types';
 import { channelAddressSchema, deliveryIdSchema, inboundMessageSchema, outboundMessageSchema } from '@teekirol/shared-types';
 
 import { assertCompany, type RepositoryContext } from '../context.js';
+import { captureInboundTurn, captureOutboundReply, observeAttachment, observeInboundOnCase } from '../analytics/capture.js';
 import { parseContract, toDate } from '../contract.js';
 import { conflict, contractViolation } from '../errors.js';
 import { translatePrismaError } from '../prisma-errors.js';
@@ -23,8 +25,14 @@ import { toInboundMessage, toOutboundMessage } from '../serialize.js';
 export interface CaseMessageRepository {
   /** Deduplicate the delivery, then append the message. Nothing is appended twice. */
   recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
-  /** Append a customer-facing reply. Replaying the same message id is a no-op. */
-  recordOutbound(message: OutboundMessage): Promise<OutboundMessage>;
+  /**
+   * Append a customer-facing reply. Replaying the same message id is a no-op.
+   *
+   * `producer` is what the writing component declares about the turn: who authored it and
+   * the operation revision it had read. A caller that does not declare it leaves the turn
+   * unknown, which is a real answer, rather than being recorded as automation.
+   */
+  recordOutbound(message: OutboundMessage, producer?: OutboundProducer): Promise<OutboundMessage>;
   hasReplyTo(companyId: string, address: string, messageId: string): Promise<boolean>;
   recordConfirmationLink(message: InboundMessage, proposalId: string): Promise<void>;
   findConfirmationLink(message: InboundMessage): Promise<string | null>;
@@ -211,6 +219,22 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
         };
       }
 
+      // The turn and its analytics side records commit with the message. The hold is
+      // opened from this message's own text and delivery, never from a later scan.
+      await captureInboundTurn(context, message);
+      if (message.caseId !== undefined) {
+        await observeInboundOnCase(context, {
+          companyId: context.companyId,
+          caseId: message.caseId,
+          messageId: message.messageId,
+          text: message.text,
+          contentKind: message.contentType,
+          deliveryId: message.delivery.deliveryId,
+          deliveryAuthenticated: message.delivery.authenticated,
+          observedAt: toDate(message.delivery.receivedAt),
+        });
+      }
+
       return { kind: 'accepted', messageId: message.messageId };
     },
 
@@ -306,7 +330,7 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
       return row === null ? null : toInboundMessage(row);
     },
 
-    async recordOutbound(input: OutboundMessage): Promise<OutboundMessage> {
+    async recordOutbound(input: OutboundMessage, producer?: OutboundProducer): Promise<OutboundMessage> {
       const message = parseContract(outboundMessageSchema, input, 'outbound message');
       assertCompany(context, message.companyId);
 
@@ -348,7 +372,11 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
           messageId: message.messageId,
         });
       }
-      return toOutboundMessage(stored);
+      const reply = toOutboundMessage(stored);
+      // The reply basis records what this producer had observed, in the reply's own
+      // transaction, so a later reconciliation cannot rewrite the issuance history.
+      await captureOutboundReply(context, reply, producer);
+      return reply;
     },
 
     async attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean> {
@@ -357,7 +385,11 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
         where: { companyId, messageId, caseId: null },
         data: { caseId },
       });
-      return result.count === 1;
+      if (result.count !== 1) return false;
+      // The attachment retires the provisional identity (in the capture trigger) and
+      // observes this turn as a case turn in the same commit.
+      await observeAttachment(context, { caseId, messageId });
+      return true;
     },
 
     async listForCase(companyId, caseId, limit = 200, window = 'earliest') {

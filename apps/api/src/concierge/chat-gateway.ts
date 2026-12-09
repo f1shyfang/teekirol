@@ -21,12 +21,13 @@ import type {
   InboundMessage,
   Operation,
   OutboundMessage,
+  OutboundProducer,
   PolicyDecision,
   ResolutionClaim,
   ServiceCase,
   Verification,
 } from '@teekirol/shared-types';
-import { createActionProposal, isVerifiedParticipant, parametersDigest } from '@teekirol/shared-types';
+import { createActionProposal, isVerifiedParticipant, observeOperation, parametersDigest } from '@teekirol/shared-types';
 import { createApprovalRequest, ExecutionConflictError, ExecutionStateError, type PolicyRegistry } from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
@@ -473,6 +474,11 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       }
     }
 
+    // A proposal that already carries a confirmation is a replay of work this customer has
+    // already done: the verification behind it is on the case's record and is never replaced.
+    // Only the confirmation this request is the first to record names the authority it was
+    // made under, so the confirmation transaction can capture it as it stands.
+    const firstConfirmation = proposal.confirmation === undefined;
     let confirmation =
       proposal.confirmation ??
       {
@@ -487,7 +493,12 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       };
 
     try {
-      confirmation = await this.repositories.cases.recordConfirmation(confirmation);
+      confirmation = await this.repositories.cases.recordConfirmation(
+        confirmation,
+        firstConfirmation
+          ? { caseId, verification: resumed.verification, action: proposal.action }
+          : undefined,
+      );
     } catch (error) {
       this.log(`concierge chat: confirmation was refused for ${proposal.proposalId}: ${describe(error)}`);
       return this.blocked('confirmation_refused', 'The details changed. Reload and confirm the current details.');
@@ -763,7 +774,11 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         return this.blockedReply(session, message, serviceCase, now, 'The details changed. Check the new details and confirm again.');
       }
       try {
-        await this.repositories.messages.recordInboundConfirmation(message, confirmation);
+        await this.repositories.messages.recordInboundConfirmation(message, confirmation, {
+          caseId,
+          verification: resumed.verification,
+          action: proposal.action,
+        });
       } catch (error) {
         if (!isConciergePersistenceError(error)) throw error;
         this.log(`concierge chat: the confirmation was refused: ${describe(error)}`);
@@ -809,6 +824,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           text,
           claim,
           kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
+          observedOperation: operation,
         });
       }
     }
@@ -824,6 +840,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       text: outcome.detail,
       claim,
       kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
+      ...(stored === null ? {} : { observedOperation: stored }),
     });
   }
 
@@ -1232,7 +1249,14 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     caseId: string,
     session: ChatSession,
     message: InboundMessage | null,
-    input: { text: string; claim: ResolutionClaim; kind: 'text' | 'template' | 'readback'; heldVerificationId?: string },
+    input: {
+      text: string;
+      claim: ResolutionClaim;
+      kind: 'text' | 'template' | 'readback';
+      heldVerificationId?: string;
+      /** The operation this turn was composed from, as it read it. */
+      observedOperation?: Operation;
+    },
   ): Promise<OutboundMessage> {
     const sentAt = this.options.clock.now();
     const reply = buildConciergeReply({
@@ -1245,7 +1269,15 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       kind: input.kind,
       ...(message === null ? {} : { inReplyToMessageId: message.messageId }),
     });
-    return this.repositories.messages.recordOutbound(reply, input.heldVerificationId);
+    // The gateway is the assistant: it declares itself, and states the operation revision
+    // it read when it composed this turn. Anything else about the turn stays unknown.
+    const producer: OutboundProducer = {
+      authorKind: 'automation',
+      ...(input.observedOperation === undefined
+        ? {}
+        : { observedOperation: observeOperation(input.observedOperation, sentAt) }),
+    };
+    return this.repositories.messages.recordOutbound(reply, input.heldVerificationId, producer);
   }
 
   private async ensureVerification(

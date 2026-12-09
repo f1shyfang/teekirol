@@ -428,8 +428,8 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       const { messages } = running.composition.repositories;
       if (scenario !== 'dispatch') {
         const recordConfirmation = messages.recordInboundConfirmation;
-        messages.recordInboundConfirmation = async (message, confirmation) => {
-          await recordConfirmation(message, confirmation);
+        messages.recordInboundConfirmation = async (message, confirmation, authority) => {
+          await recordConfirmation(message, confirmation, authority);
           throw new Error('Interrupted after recording confirmation');
         };
       } else {

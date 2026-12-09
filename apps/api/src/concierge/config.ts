@@ -3,6 +3,7 @@ import { isAbsolute, join } from 'node:path';
 
 import { PILOT_BOOKING } from '@teekirol/integrations';
 
+import { ANALYTICS_CAPABILITIES, type AnalyticsCapability } from '../analytics/http/capabilities.js';
 import { isCoordinationFailpoint, type CoordinationFailpoint } from '../coordination/failpoint.js';
 
 /**
@@ -120,6 +121,64 @@ export interface TeamConfig {
   readonly failpoint: TeamFailpointConfig | null;
 }
 
+/**
+ * One local actor session with Coach analytics grants.
+ *
+ * The pilot has no identity provider: each fixture actor is a long bearer token from
+ * configuration, mapped to one actor id and to the grants that actor holds. The token has
+ * no default and is never logged, echoed in an error or derived from another value, so a
+ * session credential that ships with the code cannot exist.
+ *
+ * The grants are explicit and separate: reading aggregates, reading provisional evidence,
+ * adjudicating QA and taxonomy, reviewing coaching and disposing a billing hold are
+ * different capabilities, and an ordinary operator bearer grants none of them. `caseIds` is
+ * ordinary case read authority, which a drill-down needs besides its grant; listing it per
+ * actor is what keeps an aggregate reader to permitted cohort counts and the evidence of the
+ * cases it may actually read.
+ */
+export interface AnalyticsActorSessionConfig {
+  readonly token: string;
+  readonly actorId: string;
+  readonly displayName: string;
+  readonly capabilities: readonly AnalyticsCapability[];
+  /** The cases this actor may read. Empty means it may open no case at all. */
+  readonly caseIds: readonly string[];
+  /** The unclaimed inbound messages this actor's provisional grant covers. */
+  readonly provisionalMessageIds: readonly string[];
+}
+
+/**
+ * The evaluator's own lease.
+ *
+ * The maintenance loop drives the cadence, and every pass is bounded by the pages it may
+ * scan and the passes it may run. The lease is short enough that the next pass restarts what
+ * a dead worker left behind, and long enough that a slow pass is not restarted underneath
+ * itself.
+ */
+export interface AnalyticsWorkerConfig {
+  readonly leaseMs: number;
+}
+
+/**
+ * Fixture analytics.
+ *
+ * Off unless `CONCIERGE_ANALYTICS_ENABLED` says otherwise, and only honoured in fixture
+ * mode: capture is installed by the migration, but the inventory catch-up, the evaluator's
+ * claims and the reads that would expose findings stay dark until a deployment opts in.
+ * Analytics never changes what a customer conversation does.
+ *
+ * An enabled deployment is a local rehearsal and says so: the database, the AI service and
+ * the listener must all be loopback, and the two actor sessions must carry their own tokens
+ * and grants. Turning the option off pauses claims and reads in place; every queued
+ * generation is kept, so re-enabling catches up rather than starting over.
+ */
+export interface AnalyticsConfig {
+  readonly enabled: boolean;
+  readonly worker: AnalyticsWorkerConfig;
+  /** The configured local actor sessions. Empty unless the option is enabled. */
+  readonly sessions: readonly AnalyticsActorSessionConfig[];
+}
+
 export interface ConciergeConfig {
   readonly mode: ConciergeMode;
   readonly companyId: string;
@@ -136,6 +195,14 @@ export interface ConciergeConfig {
     readonly bookingFixture: string;
     readonly chatSessions: string;
     readonly verificationMetadata: string;
+    /**
+     * The optional `fee_proof/v1` file fixture analytics may read.
+     *
+     * It holds synthetic quotes and offer receipts for the local rehearsal, never customer
+     * data: with no file at this path the reader answers nothing and fee evidence stays
+     * unproven, which is what an ordinary deployment sees.
+     */
+    readonly feeProofFixture: string;
   };
   readonly booking: {
     readonly bookingId: string;
@@ -147,6 +214,7 @@ export interface ConciergeConfig {
   readonly verification: PilotVerificationConfig;
   readonly operator: PilotOperatorConfig;
   readonly team: TeamConfig;
+  readonly analytics: AnalyticsConfig;
   readonly policy: {
     readonly policyId: string;
     readonly version: string;
@@ -194,8 +262,15 @@ function integer(env: NodeJS.ProcessEnv, name: string, fallback: number, issues:
   return parsed;
 }
 
+const LOOPBACK_HOSTS = ['127.0.0.1', 'localhost', '::1'] as const;
+
 function isLoopback(url: URL): boolean {
-  return url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '::1';
+  return (LOOPBACK_HOSTS as readonly string[]).includes(url.hostname);
+}
+
+/** True for a loopback listener address, which is where a fixture process belongs. */
+function isLoopbackHost(host: string): boolean {
+  return (LOOPBACK_HOSTS as readonly string[]).includes(host);
 }
 
 function flag(env: NodeJS.ProcessEnv, name: string, issues: string[]): boolean {
@@ -393,6 +468,179 @@ function readFailpoint(
 }
 
 /**
+ * The two local actor sessions the fixture analytics option requires.
+ *
+ * They are read by name, not derived from one another or from the operator token: a
+ * rehearsal needs a reader and a reviewer, and the review commands refuse a submission the
+ * same actor made. Adding a third session would be a deployment decision, so this list is
+ * deliberately fixed.
+ */
+const ANALYTICS_ACTOR_SESSIONS = ['READER', 'REVIEWER'] as const;
+
+/** A session token shorter than this is not worth calling a credential. */
+const ANALYTICS_TOKEN_MINIMUM = 32;
+
+/** A comma-separated environment list, trimmed, with empty entries dropped. */
+function list(env: NodeJS.ProcessEnv, name: string): string[] {
+  const raw = env[name]?.trim() ?? '';
+  if (raw === '') return [];
+  return raw
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value !== '');
+}
+
+/** The grants one session lists, checked one by one against the analytics vocabulary. */
+function analyticsGrants(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  issues: string[],
+): AnalyticsCapability[] {
+  const grants: AnalyticsCapability[] = [];
+  for (const value of list(env, name)) {
+    const match = ANALYTICS_CAPABILITIES.find((capability) => capability === value);
+    if (match === undefined) {
+      issues.push(`${name} names ${JSON.stringify(value)}, which is not one of ${ANALYTICS_CAPABILITIES.join(', ')}`);
+      continue;
+    }
+    if (grants.includes(match)) {
+      issues.push(`${name} lists ${match} more than once`);
+      continue;
+    }
+    grants.push(match);
+  }
+  return grants;
+}
+
+function uuidList(env: NodeJS.ProcessEnv, name: string, issues: string[]): string[] {
+  const values = list(env, name);
+  for (const value of values) {
+    if (!UUID.test(value)) issues.push(`${name} must list uuids, received ${JSON.stringify(value)}`);
+  }
+  return values;
+}
+
+/**
+ * Read the fixture analytics option.
+ *
+ * Three decisions keep an unchanged pilot working:
+ *
+ * - with the option off, nothing is required and no session is created, so a deployment
+ *   that never opted in needs no analytics configuration at all;
+ * - with the option on, both actor sessions are required, each with its own token, actor id
+ *   and explicit grants, because a half-configured grant boundary is worse than none;
+ * - a session variable that is set while the option is off is refused rather than ignored,
+ *   so a deployment cannot believe it granted something it does not honour.
+ *
+ * The tokens are only ever compared here and passed to the authenticator; no message quotes
+ * one.
+ */
+function loadAnalyticsConfig(
+  env: NodeJS.ProcessEnv,
+  mode: string | null,
+  operatorToken: string,
+  issues: string[],
+): AnalyticsConfig {
+  const enabled = flag(env, 'CONCIERGE_ANALYTICS_ENABLED', issues);
+  const worker: AnalyticsWorkerConfig = {
+    leaseMs: integer(env, 'CONCIERGE_ANALYTICS_WORKER_LEASE_MS', 60_000, issues),
+  };
+
+  if (enabled && mode !== CONCIERGE_MODE) {
+    issues.push(
+      'CONCIERGE_ANALYTICS_ENABLED requires CONCIERGE_MODE=fixture: the analytics slice reads synthetic records only',
+    );
+  }
+  if (worker.leaseMs < 5_000) {
+    issues.push('CONCIERGE_ANALYTICS_WORKER_LEASE_MS must be at least 5000');
+  }
+
+  const suffixes = ['_TOKEN', '_ID', '_NAME', '_CAPABILITIES', '_CASES', '_PROVISIONAL'] as const;
+  const anySessionValue = ANALYTICS_ACTOR_SESSIONS.some((actor) =>
+    suffixes.some((suffix) => (env[`CONCIERGE_ANALYTICS_${actor}${suffix}`]?.trim() ?? '') !== ''),
+  );
+  if (!enabled) {
+    if (anySessionValue) {
+      issues.push(
+        'CONCIERGE_ANALYTICS_READER_* or CONCIERGE_ANALYTICS_REVIEWER_* is set without CONCIERGE_ANALYTICS_ENABLED: the local analytics sessions are only honoured when the option is on',
+      );
+    }
+    return { enabled, worker, sessions: [] };
+  }
+
+  const sessions: AnalyticsActorSessionConfig[] = [];
+  for (const actor of ANALYTICS_ACTOR_SESSIONS) {
+    const prefix = `CONCIERGE_ANALYTICS_${actor}`;
+    const read = (suffix: string): string => env[`${prefix}${suffix}`]?.trim() ?? '';
+    const token = read('_TOKEN');
+    if (token === '') {
+      issues.push(`${prefix}_TOKEN is required when fixture analytics is enabled: each local actor session carries its own token`);
+      continue;
+    }
+    if (token.length < ANALYTICS_TOKEN_MINIMUM) {
+      issues.push(`${prefix}_TOKEN must be at least ${ANALYTICS_TOKEN_MINIMUM} characters`);
+    }
+    if (token === operatorToken) {
+      issues.push(
+        `${prefix}_TOKEN must differ from CONCIERGE_OPERATOR_TOKEN: an ordinary operator bearer does not grant analytics access`,
+      );
+    }
+    const actorId = read('_ID');
+    if (!UUID.test(actorId)) {
+      issues.push(`${prefix}_ID must be a uuid naming the actor this session authenticates as`);
+    }
+    const capabilities = analyticsGrants(env, `${prefix}_CAPABILITIES`, issues);
+    if (capabilities.length === 0) {
+      issues.push(
+        `${prefix}_CAPABILITIES must name at least one grant from ${ANALYTICS_CAPABILITIES.join(', ')}`,
+      );
+    }
+    const caseIds = uuidList(env, `${prefix}_CASES`, issues);
+    if (list(env, `${prefix}_CASES`).length === 0) {
+      issues.push(
+        `${prefix}_CASES must name at least one case: a Coach session reads the cohort and only the cases it is granted, so it needs a case authority to hold`,
+      );
+    }
+    const provisionalMessageIds = uuidList(env, `${prefix}_PROVISIONAL`, issues);
+    if (provisionalMessageIds.length > 0 && !capabilities.includes('provisional_evidence')) {
+      issues.push(
+        `${prefix}_PROVISIONAL names unclaimed messages without the provisional_evidence grant, which would cover nothing`,
+      );
+    }
+    sessions.push({
+      token,
+      actorId,
+      displayName: read('_NAME') || `Coach ${actor.toLowerCase()}`,
+      capabilities,
+      caseIds,
+      provisionalMessageIds,
+    });
+  }
+
+  if (sessions.length === 2) {
+    if (sessions[0].actorId === sessions[1].actorId) {
+      issues.push(
+        'the two analytics actor sessions must name different actors: coaching and billing review must come from someone other than the submitter',
+      );
+    }
+    if (sessions[0].token === sessions[1].token) {
+      issues.push('the two analytics actor sessions must authenticate with different tokens');
+    }
+  }
+
+  return { enabled, worker, sessions };
+}
+
+/** True when an absolute URL names a loopback host and nothing else. */
+function isLoopbackUrl(value: string): boolean {
+  try {
+    return isLoopback(new URL(value));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Read the pilot configuration.
  *
  * Local-only defaults (fixture files, the contract fixture's booking and company ids) are
@@ -464,6 +712,8 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
       chatSessions: env.CONCIERGE_CHAT_SESSION_FILE?.trim() || join(directory, 'chat-sessions.json'),
       verificationMetadata:
         env.CONCIERGE_VERIFICATION_FILE?.trim() || join(directory, 'verification-records.json'),
+      feeProofFixture:
+        env.CONCIERGE_ANALYTICS_FEE_PROOF_FILE?.trim() || join(directory, 'fee-proof-fixture.json'),
     },
     booking: {
       bookingId: uuid(env, 'CONCIERGE_PILOT_BOOKING_ID', PILOT_BOOKING.bookingId, issues),
@@ -500,6 +750,7 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
       role: env.CONCIERGE_OPERATOR_ROLE?.trim() || 'booking_supervisor',
     },
     team: loadTeamConfig(env, mode, companyId, issues),
+    analytics: loadAnalyticsConfig(env, mode, operatorToken, issues),
     policy: {
       policyId: env.CONCIERGE_POLICY_ID?.trim() || 'booking-changes',
       version: env.CONCIERGE_POLICY_VERSION?.trim() || '1.0.0',
@@ -525,6 +776,26 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
   }
   if (config.policy.approvalThresholdMinor > config.policy.feeLimitMinor) {
     issues.push('CONCIERGE_POLICY_APPROVAL_THRESHOLD_MINOR may not exceed CONCIERGE_POLICY_FEE_LIMIT_MINOR');
+  }
+  if (config.analytics.enabled) {
+    // The rehearsal is local, and says so at boot: a shared database, a remote AI service or
+    // a public listener would put synthetic findings and real traffic in the same place.
+    if (!isLoopbackUrl(config.databaseUrl)) {
+      issues.push(
+        'CONCIERGE_ANALYTICS_ENABLED is a local rehearsal: DATABASE_URL must point at a loopback database',
+      );
+    }
+    if (parsedAiUrl === null || !isLoopback(parsedAiUrl)) {
+      issues.push(
+        'CONCIERGE_ANALYTICS_ENABLED is a local rehearsal: CONCIERGE_AI_URL must be loopback',
+      );
+    }
+    const listener = env.CONCIERGE_HOST?.trim();
+    if (listener !== undefined && listener !== '' && !isLoopbackHost(listener)) {
+      issues.push(
+        'CONCIERGE_ANALYTICS_ENABLED is a local rehearsal: CONCIERGE_HOST must be a loopback address',
+      );
+    }
   }
 
   if (issues.length > 0) throw new ConciergeConfigError(issues);

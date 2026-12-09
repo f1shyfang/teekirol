@@ -85,6 +85,13 @@ model Company {
   cases      ServiceCase[]
   policies   PolicyVersionRecord[]
   deliveries InboundDelivery[]
+  /// Analytics definitions, retention and capture bookkeeping. These add no column.
+  analyticsRubrics       AnalyticsRubricVersion[]
+  analyticsTaxonomies    AnalyticsTaxonomyVersion[]
+  analyticsAgreements    AnalyticsAgreementVersion[]
+  analyticsRetention     AnalyticsRetentionSchedule?
+  analyticsCheckpoint    AnalyticsCaptureCheckpoint?
+  analyticsDeletionEpochs AnalyticsDeletionEpoch[]
 }
 
 enum Channel {
@@ -321,6 +328,14 @@ model ServiceCase {
   outreachEvidence      OutreachEvidence[]
   outreachPublications  OutreachPublication[]
   coordinationAudits    CoordinationAuditEvent[]
+  /// Analytics. These relations add no column to ServiceCase.
+  analyticsSubjects        AnalyticsSubject[]
+  analyticsEntitlement     AnalyticsEntitlement?
+  analyticsShadowDecisions AnalyticsShadowDecision[]
+  analyticsHolds           AnalyticsResolutionHold[]
+  analyticsLifecycleEvents AnalyticsLifecycleEvent[]
+  analyticsDispatchAuthorizations AnalyticsDispatchAuthorization[]
+  analyticsConfirmationBindings AnalyticsConfirmationBinding[]
 
   @@unique([companyId, caseId])
   @@index([companyId, status, updatedAt])
@@ -381,6 +396,13 @@ model CaseMessage {
   resolutionClaim        Json?
   createdAt              DateTime             @db.Timestamptz(3)
   recordedAt             DateTime             @default(now()) @db.Timestamptz(3)
+
+  /// Analytics side records. A message may have at most one of each, and deletion of a
+  /// message removes the provenance and basis it can no longer support.
+  analyticsSubject      AnalyticsSubject?
+  analyticsTurnProvenance AnalyticsTurnProvenance?
+  analyticsReplyBasis   AnalyticsReplyBasis?
+  analyticsHolds        AnalyticsResolutionHold[]
 
   @@unique([companyId, messageId])
   @@index([companyId, caseId, createdAt])
@@ -531,6 +553,10 @@ model Operation {
   updatedAt                DateTime              @updatedAt @db.Timestamptz(3)
 
   attempts OperationAttempt[]
+
+  /// Analytics side records captured when a reply is written and when a dispatch is claimed.
+  analyticsReplyBases          AnalyticsReplyBasis[]
+  analyticsDispatchAuthorizations AnalyticsDispatchAuthorization[]
 
   @@unique([companyId, operationKey])
   @@unique([companyId, operationId])
@@ -1027,4 +1053,981 @@ model CoordinationAuditEvent {
   @@unique([companyId, eventId])
   @@index([companyId, caseId, occurredAt, eventId])
   @@index([companyId, runId, occurredAt, eventId])
+}
+
+// ---------------------------------------------------------------------------
+// Coach, Topics and shadow-eligibility analytics.
+//
+// Analytics observes committed concierge records. It never writes a customer
+// message, an operation, an ownership change or a policy, and no runtime path
+// reads these tables to answer a customer.
+//
+// Scoping is structural: a subject is one case or one provisional inbound
+// message, and every result row hangs off a subject by (companyId, subjectId).
+// A case subject references its case by (companyId, caseId), a provisional
+// subject references its message by (companyId, messageId), so a row for another
+// company cannot be attached even by direct SQL. The polymorphic invariant (a
+// case subject has a case and no message, a provisional subject the reverse) is
+// a check constraint added by the migration because Prisma cannot express it.
+//
+// Identity and idempotency:
+//   - one subject per (company, case) and per (company, unlinked message);
+//   - one work item per (company, subject, component), so QA, Topics and
+//     eligibility fail independently;
+//   - one change event per (company, event key), so a replayed capture is a no-op;
+//   - one result per (company, subject, generation, definition and evaluator
+//     versions), so a retried worker cannot fork a result;
+//   - one current entitlement per (company, case), keyed by a stable entitlement
+//     key that survives retries and late evidence;
+//   - one hold per (company, case, canonical message).
+//
+// Retention is explicit: evidence links carry their own expiry, derived results
+// are invalidated by a deletion epoch, and audit tombstones outlive the evidence
+// under a separately configured period.
+// ---------------------------------------------------------------------------
+
+enum AnalyticsSubjectKind {
+  case
+  provisional
+}
+
+enum AnalyticsDiscoveredBy {
+  capture
+  backfill
+  provisional
+}
+
+enum AnalyticsComponent {
+  qa
+  topic
+  eligibility
+}
+
+enum AnalyticsWorkState {
+  pending
+  claimed
+  retrying
+  done
+  unscored
+  exhausted
+}
+
+enum AnalyticsChangeKind {
+  case_changed
+  message_changed
+  attachment_changed
+  turn_provenance_changed
+  reply_basis_changed
+  operation_changed
+  operation_attempt_changed
+  proposal_changed
+  policy_decision_changed
+  confirmation_changed
+  approval_changed
+  handoff_changed
+  ownership_changed
+  audit_recorded
+  verification_changed
+  dispatch_authorization_changed
+  coordination_run_changed
+  outreach_delivery_changed
+  outreach_evidence_changed
+  outreach_publication_changed
+  hold_changed
+  lifecycle_changed
+  definition_published
+  evidence_expired
+}
+
+enum AnalyticsChangeOperation {
+  insert
+  update
+  delete
+}
+
+enum AnalyticsDefinitionStatus {
+  draft
+  published
+  retired
+}
+
+enum AnalyticsAssessmentKind {
+  initial
+  regrade
+  correction
+}
+
+enum AnalyticsAssessmentState {
+  published
+  retracted
+  superseded
+}
+
+enum AnalyticsTotalState {
+  scored
+  unscored
+}
+
+enum AnalyticsTopicState {
+  assigned
+  unknown
+  ambiguous
+  insufficient
+}
+
+enum AnalyticsTopicUnknownReason {
+  no_phrase_matched
+  phrase_ambiguity
+  insufficient_material
+  source_expired
+  outside_supported_language
+}
+
+enum AnalyticsQaReviewDisposition {
+  affirmed
+  corrected
+  insufficient_evidence
+}
+
+enum AnalyticsProposalState {
+  draft
+  submitted
+  edits_requested
+  accepted
+  rejected
+  superseded
+}
+
+enum AnalyticsReviewDecision {
+  accept
+  reject
+  request_edits
+}
+
+enum AnalyticsDecisionState {
+  excluded
+  hold
+  no_unit
+  pending
+  eligible
+  retracted
+}
+
+enum AnalyticsHoldState {
+  open
+  cleared
+  excluded
+}
+
+enum AnalyticsHoldDispositionKind {
+  clear_harmless
+  clear_corroborated
+  exclude_transfer_request
+  exclude_wrong_effect
+  remain_disputed
+}
+
+enum AnalyticsAuthorKind {
+  customer
+  operator
+  automation
+  system
+}
+
+enum AnalyticsHandlingKind {
+  customer_turn
+  automated_reply
+  human_reply
+  recorded_handling
+  mechanical_receipt
+}
+
+enum AnalyticsLifecycleKind {
+  case_created
+  case_resolved
+  case_reopened
+  case_re_resolved
+  ownership_changed
+  handoff_recorded
+  escalation_recorded
+  dispute_opened
+  dispute_resolved
+  correction_recorded
+  manual_outcome_recorded
+  source_deleted
+  source_expired
+  regrade_requested
+  adjudication_recorded
+  eligibility_retracted
+}
+
+enum AnalyticsJobKind {
+  inventory_backfill
+  retention_sweep
+  source_reconcile
+}
+
+enum AnalyticsJobState {
+  pending
+  running
+  completed
+  failed
+  cancelled
+}
+
+enum AnalyticsSnapshotKind {
+  evidence
+  backfill_manifest
+}
+
+enum AnalyticsDeletionScope {
+  company
+  case
+  subject
+  expired_sources
+}
+
+/// One inventory ticket: a case, or an inbound message no case has claimed.
+model AnalyticsSubject {
+  subjectId             String               @id @db.Uuid
+  companyId             String               @db.Uuid
+  subjectKind           AnalyticsSubjectKind
+  caseId                String?              @db.Uuid
+  messageId             String?              @db.Uuid
+  channel               Channel
+  /// The case's own creation time, which selects the rubric and trend cohort.
+  caseCreatedAt         DateTime?            @db.Timestamptz(3)
+  firstSeenAt           DateTime             @db.Timestamptz(3)
+  discoveredBy          AnalyticsDiscoveredBy
+  /// Bumped by every captured change; a worker must still hold it to publish.
+  sourceGeneration      Int                  @default(1)
+  /// Fences queued work after retention: a worker may not publish past it.
+  deletionEpoch         Int                  @default(0)
+  /// Set when a provisional identity is retired into its case on attachment.
+  retiredAt             DateTime?            @db.Timestamptz(3)
+  retiredIntoSubjectId  String?              @db.Uuid
+  lastChangedAt         DateTime             @db.Timestamptz(3)
+  createdAt             DateTime             @default(now()) @db.Timestamptz(3)
+
+  serviceCase ServiceCase? @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  message     CaseMessage? @relation(fields: [companyId, messageId], references: [companyId, messageId], onDelete: Cascade)
+
+  workItems         AnalyticsWorkItem[]
+  generations       AnalyticsSubjectGeneration[]
+  snapshots         AnalyticsSnapshot[]
+  evidenceLinks     AnalyticsEvidenceLink[]
+  assessments       AnalyticsAssessment[]
+  assessmentReviews AnalyticsAssessmentReview[]
+  topicAssignments  AnalyticsTopicAssignment[]
+  topicOverrides    AnalyticsTopicOverride[]
+
+  @@unique([companyId, subjectId])
+  @@unique([companyId, caseId])
+  @@unique([companyId, messageId])
+  @@index([companyId, subjectKind, firstSeenAt])
+  @@index([companyId, retiredAt])
+}
+
+/// The durable generation log of one subject: why the input changed.
+model AnalyticsSubjectGeneration {
+  companyId   String   @db.Uuid
+  subjectId   String   @db.Uuid
+  generation  Int
+  reason      String   @db.VarChar(40)
+  /// Optional fingerprint of the source rows this generation covers.
+  fingerprint String?  @db.VarChar(71)
+  recordedAt  DateTime @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  @@id([companyId, subjectId, generation])
+}
+
+/// Dirty work per component, with a lease and an attempt budget.
+model AnalyticsWorkItem {
+  workItemId    String             @id @db.Uuid
+  companyId     String             @db.Uuid
+  subjectId     String             @db.Uuid
+  component     AnalyticsComponent
+  state         AnalyticsWorkState
+  /// The input generation a worker must still hold when it publishes.
+  generation    Int
+  attemptCount  Int                @default(0)
+  maxAttempts   Int                @default(5)
+  leaseToken    String?            @db.Uuid
+  leaseExpiresAt DateTime?         @db.Timestamptz(3)
+  claimedBy     String?            @db.VarChar(200)
+  nextEligibleAt DateTime?         @db.Timestamptz(3)
+  lastError     String?            @db.VarChar(500)
+  /// Set when the item was completed, so a report can show how far behind it is.
+  completedAt   DateTime?          @db.Timestamptz(3)
+  createdAt     DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime           @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  @@unique([companyId, workItemId])
+  @@unique([companyId, subjectId, component])
+  @@index([companyId, state, nextEligibleAt])
+  @@index([companyId, leaseExpiresAt])
+}
+
+/// Transactional change capture: metadata only, never transcript text.
+model AnalyticsChangeEvent {
+  eventId       BigInt                   @id @default(autoincrement())
+  companyId     String                   @db.Uuid
+  /// Opaque, unique per company and logical change: a replayed capture is a no-op.
+  eventKey      String                   @db.VarChar(200)
+  kind          AnalyticsChangeKind
+  operation     AnalyticsChangeOperation
+  sourceId      String                   @db.VarChar(200)
+  sourceVersion String?                  @db.VarChar(120)
+  caseId        String?                  @db.Uuid
+  messageId     String?                  @db.Uuid
+  caseIdOld     String?                  @db.Uuid
+  caseIdNew     String?                  @db.Uuid
+  statusOld     String?                  @db.VarChar(40)
+  statusNew     String?                  @db.VarChar(40)
+  payload       Json?
+  occurredAt    DateTime                 @db.Timestamptz(3)
+  recordedAt    DateTime                 @default(now()) @db.Timestamptz(3)
+  consumedAt    DateTime?                @db.Timestamptz(3)
+
+  @@unique([companyId, eventKey])
+  @@index([companyId, eventId])
+  @@index([companyId, consumedAt, eventId])
+}
+
+/// How far a company's change journal has been consumed.
+model AnalyticsCaptureCheckpoint {
+  companyId   String   @id @db.Uuid
+  lastEventId BigInt   @default(0)
+  updatedAt   DateTime @db.Timestamptz(3)
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+}
+
+/// One durable inventory/backfill sweep with resumable page checkpoints.
+model AnalyticsBackfillRun {
+  runId               String           @id @db.Uuid
+  companyId           String           @db.Uuid
+  kind                String           @db.VarChar(40)
+  state               AnalyticsJobState
+  /// The last primary key committed in each source scan.
+  cursorCaseId        String?          @db.Uuid
+  cursorMessageId     String?          @db.Uuid
+  pagesCompleted      Int              @default(0)
+  casesScanned        Int              @default(0)
+  messagesScanned     Int              @default(0)
+  provisionalScanned  Int              @default(0)
+  /// True once a primary-key scan reached the end of its source in this run.
+  casesComplete       Boolean          @default(false)
+  messagesComplete    Boolean          @default(false)
+  sourceCaseCount     Int?
+  sourceMessageCount  Int?
+  manifest            Json?
+  startedAt           DateTime         @db.Timestamptz(3)
+  completedAt         DateTime?        @db.Timestamptz(3)
+  updatedAt           DateTime         @db.Timestamptz(3)
+
+  @@unique([companyId, runId])
+  @@index([companyId, state, updatedAt])
+}
+
+/// A bounded evidence snapshot, so an evaluation can be replayed from one input.
+model AnalyticsSnapshot {
+  snapshotId    String              @id @db.Uuid
+  companyId     String              @db.Uuid
+  subjectId     String              @db.Uuid
+  kind          AnalyticsSnapshotKind
+  inputDigest   String              @db.VarChar(71)
+  pageCount     Int                 @default(0)
+  messageCount  Int                 @default(0)
+  lastMessageId String?             @db.Uuid
+  manifest      Json?
+  asOf          DateTime            @db.Timestamptz(3)
+  createdAt     DateTime            @default(now()) @db.Timestamptz(3)
+  expiresAt     DateTime?           @db.Timestamptz(3)
+  deletedAt     DateTime?           @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  @@unique([companyId, snapshotId])
+  @@index([companyId, subjectId, createdAt])
+  @@index([companyId, expiresAt])
+}
+
+/// A minimal, expiring link to one cited source row.
+model AnalyticsEvidenceLink {
+  evidenceId    String    @id @db.Uuid
+  companyId     String    @db.Uuid
+  subjectId     String    @db.Uuid
+  source        String    @db.VarChar(40)
+  sourceId      String    @db.VarChar(200)
+  sourceVersion String    @db.VarChar(120)
+  digest        String?   @db.VarChar(71)
+  spanStart     Int?
+  spanEnd       Int?
+  structured    Json?
+  createdAt     DateTime  @db.Timestamptz(3)
+  expiresAt     DateTime? @db.Timestamptz(3)
+  deletedAt     DateTime? @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  @@unique([companyId, evidenceId])
+  @@index([companyId, subjectId, createdAt])
+  @@index([companyId, expiresAt])
+}
+
+/// One immutable published rubric version.
+model AnalyticsRubricVersion {
+  companyId        String                    @db.Uuid
+  rubricId         String                    @db.VarChar(64)
+  version          String                    @db.VarChar(20)
+  status           AnalyticsDefinitionStatus
+  ownerActorId     String                    @db.Uuid
+  languages        String[]
+  workflows        String[]
+  criteria         Json
+  definitionDigest String                    @db.VarChar(71)
+  effectiveFrom    DateTime                  @db.Timestamptz(3)
+  effectiveTo      DateTime?                 @db.Timestamptz(3)
+  publishedAt      DateTime?                 @db.Timestamptz(3)
+  createdAt        DateTime                  @default(now()) @db.Timestamptz(3)
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+
+  @@id([companyId, rubricId, version])
+  @@index([companyId, status, effectiveFrom])
+}
+
+/// One immutable published topic taxonomy version.
+model AnalyticsTaxonomyVersion {
+  companyId        String                    @db.Uuid
+  taxonomyId       String                    @db.VarChar(64)
+  version          String                    @db.VarChar(20)
+  status           AnalyticsDefinitionStatus
+  ownerActorId     String                    @db.Uuid
+  languages        String[]
+  topics           Json
+  definitionDigest String                    @db.VarChar(71)
+  effectiveFrom    DateTime                  @db.Timestamptz(3)
+  effectiveTo      DateTime?                 @db.Timestamptz(3)
+  publishedAt      DateTime?                 @db.Timestamptz(3)
+  createdAt        DateTime                  @default(now()) @db.Timestamptz(3)
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+
+  @@id([companyId, taxonomyId, version])
+  @@index([companyId, status, effectiveFrom])
+}
+
+/// The billing agreement effective at ticket creation.
+model AnalyticsAgreementVersion {
+  companyId                   String                    @db.Uuid
+  agreementId                 String                    @db.VarChar(64)
+  version                     String                    @db.VarChar(20)
+  status                      AnalyticsDefinitionStatus
+  ownerActorId                String                    @db.Uuid
+  coveredOutcomes             String[]
+  observationHours            Int
+  requiresHistoricalAuthority Boolean                   @default(true)
+  definitionDigest            String                    @db.VarChar(71)
+  effectiveFrom               DateTime                  @db.Timestamptz(3)
+  effectiveTo                 DateTime?                 @db.Timestamptz(3)
+  publishedAt                 DateTime?                 @db.Timestamptz(3)
+  createdAt                   DateTime                  @default(now()) @db.Timestamptz(3)
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+
+  @@id([companyId, agreementId, version])
+  @@index([companyId, status, effectiveFrom])
+}
+
+/// One published QA result revision, pinned to its input and definition versions.
+model AnalyticsAssessment {
+  assessmentId           String                  @id @db.Uuid
+  companyId              String                  @db.Uuid
+  subjectId              String                  @db.Uuid
+  generation             Int
+  revision               Int
+  kind                   AnalyticsAssessmentKind
+  state                  AnalyticsAssessmentState
+  supersedesAssessmentId String?                 @db.Uuid
+  definitions            Json
+  rubricId               String                  @db.VarChar(64)
+  rubricVersion          String                  @db.VarChar(20)
+  rubricDigest           String                  @db.VarChar(71)
+  evaluatorBuild         String                  @db.VarChar(120)
+  rulesVersion           String                  @db.VarChar(20)
+  promptVersion          String?                 @db.VarChar(40)
+  language               String                  @db.VarChar(10)
+  inputDigest            String                  @db.VarChar(71)
+  asOf                   DateTime                @db.Timestamptz(3)
+  evaluatedAt            DateTime                @db.Timestamptz(3)
+  findings               Json
+  totalState             AnalyticsTotalState
+  /// The published total in tenths, so 83.3 is stored as 833 without a float.
+  totalTenths            Int?
+  unscoredReason         String?                 @db.VarChar(64)
+  reviewRevision         Int                     @default(0)
+  createdAt              DateTime                @default(now()) @db.Timestamptz(3)
+  publishedAt            DateTime?               @db.Timestamptz(3)
+  retractedAt            DateTime?               @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+  reviews AnalyticsAssessmentReview[]
+
+  @@unique([companyId, assessmentId])
+  @@unique([companyId, subjectId, revision])
+  @@unique([companyId, subjectId, generation, rubricId, rubricVersion, evaluatorBuild, rulesVersion], map: "AnalyticsAssessment_subject_generation_key")
+  @@index([companyId, subjectId, evaluatedAt])
+}
+
+/// A reviewer's decision on one assessment revision.
+model AnalyticsAssessmentReview {
+  reviewId           String                       @id @db.Uuid
+  companyId          String                       @db.Uuid
+  assessmentId       String                       @db.Uuid
+  subjectId          String                       @db.Uuid
+  revision           Int
+  disposition        AnalyticsQaReviewDisposition
+  reviewerActorId    String                       @db.Uuid
+  reason             String                       @db.VarChar(500)
+  evidenceGeneration Int
+  evidence           Json
+  /// Idempotency key: a retried request returns the recorded decision.
+  requestKey         String                       @db.VarChar(120)
+  supersedesReviewId String?                      @db.Uuid
+  decidedAt          DateTime                     @db.Timestamptz(3)
+  createdAt          DateTime                     @default(now()) @db.Timestamptz(3)
+
+  subject    AnalyticsSubject    @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+  assessment AnalyticsAssessment @relation(fields: [companyId, assessmentId], references: [companyId, assessmentId], onDelete: Cascade)
+
+  @@unique([companyId, reviewId])
+  @@unique([companyId, requestKey])
+  @@unique([companyId, assessmentId, revision])
+}
+
+/// One topic assignment revision: exactly one primary driver or an explicit non-answer.
+model AnalyticsTopicAssignment {
+  assignmentId            String                    @id @db.Uuid
+  companyId               String                    @db.Uuid
+  subjectId               String                    @db.Uuid
+  generation              Int
+  revision                Int
+  supersedesAssignmentId  String?                   @db.Uuid
+  definitions             Json
+  taxonomyId              String                    @db.VarChar(64)
+  taxonomyVersion         String                    @db.VarChar(20)
+  taxonomyDigest          String                    @db.VarChar(71)
+  rulesVersion            String                    @db.VarChar(20)
+  inputDigest             String                    @db.VarChar(71)
+  state                   AnalyticsTopicState
+  primaryTopicId          String?                   @db.VarChar(64)
+  unknownReason           AnalyticsTopicUnknownReason?
+  candidates              Json
+  assignedAt              DateTime                  @db.Timestamptz(3)
+  createdAt               DateTime                  @default(now()) @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  @@unique([companyId, assignmentId])
+  @@unique([companyId, subjectId, revision])
+  @@unique([companyId, subjectId, generation, taxonomyId, taxonomyVersion, rulesVersion], map: "AnalyticsTopicAssignment_subject_generation_key")
+  @@index([companyId, subjectId, assignedAt])
+}
+
+/// A reviewer's override of one assignment; the overridden assignment is retained.
+model AnalyticsTopicOverride {
+  overrideId        String                    @id @db.Uuid
+  companyId         String                    @db.Uuid
+  subjectId         String                    @db.Uuid
+  assignmentId      String                    @db.Uuid
+  state             AnalyticsTopicState
+  topicId           String?                   @db.VarChar(64)
+  authorActorId     String                    @db.Uuid
+  reason            String                    @db.VarChar(500)
+  evidence          Json
+  priorAssignmentId String?                   @db.Uuid
+  createdAt         DateTime                  @db.Timestamptz(3)
+  revokedAt         DateTime?                 @db.Timestamptz(3)
+
+  subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  @@unique([companyId, overrideId])
+  @@index([companyId, subjectId, createdAt])
+}
+
+/// A coaching proposal. It is a draft until an authorized reviewer decides a revision.
+model AnalyticsCoachingProposal {
+  proposalId       String                  @id @db.Uuid
+  companyId        String                  @db.Uuid
+  patternId        String                  @db.VarChar(64)
+  patternVersion   String                  @db.VarChar(20)
+  reasonCode       String                  @db.VarChar(64)
+  windowFrom       DateTime                @db.Timestamptz(3)
+  windowTo         DateTime                @db.Timestamptz(3)
+  definitions      Json
+  state            AnalyticsProposalState
+  submitterActorId String                  @db.Uuid
+  /// Compare-and-swap token for review decisions.
+  revision         Int                     @default(1)
+  createdAt        DateTime                @db.Timestamptz(3)
+  updatedAt        DateTime                @db.Timestamptz(3)
+
+  revisions AnalyticsProposalRevision[]
+  reviews   AnalyticsProposalReview[]
+
+  @@unique([companyId, proposalId])
+  @@index([companyId, state, updatedAt])
+}
+
+/// One editable revision of a proposal.
+model AnalyticsProposalRevision {
+  companyId            String   @db.Uuid
+  proposalId           String   @db.Uuid
+  revision             Int
+  observedPattern      String   @db.VarChar(2000)
+  baseline             String   @db.VarChar(2000)
+  recommendation       String   @db.VarChar(8000)
+  trialMetric          String   @db.VarChar(2000)
+  limitations          String   @db.VarChar(2000)
+  supportingCases      String[]
+  evidence             Json
+  proposedOwnerActorId String?  @db.Uuid
+  authorActorId        String   @db.Uuid
+  createdAt            DateTime @db.Timestamptz(3)
+
+  proposal AnalyticsCoachingProposal @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
+
+  @@id([companyId, proposalId, revision])
+}
+
+/// Exactly one terminal decision per proposal revision.
+model AnalyticsProposalReview {
+  reviewId         String                    @id @db.Uuid
+  companyId        String                    @db.Uuid
+  proposalId       String                    @db.Uuid
+  revision         Int
+  decision         AnalyticsReviewDecision
+  reviewerActorId  String                    @db.Uuid
+  submitterActorId String                    @db.Uuid
+  reason           String                    @db.VarChar(500)
+  requestKey       String                    @db.VarChar(120)
+  decidedAt        DateTime                  @db.Timestamptz(3)
+
+  proposal AnalyticsCoachingProposal @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
+
+  @@unique([companyId, reviewId])
+  @@unique([companyId, requestKey])
+  @@unique([companyId, proposalId, revision])
+}
+
+/// One shadow entitlement decision revision.
+model AnalyticsShadowDecision {
+  decisionId           String                 @id @db.Uuid
+  companyId            String                 @db.Uuid
+  caseId               String                 @db.Uuid
+  entitlementKey       String                 @db.VarChar(200)
+  agreementId          String                 @db.VarChar(64)
+  agreementVersion     String                 @db.VarChar(20)
+  generation           Int
+  revision             Int
+  ruleVersion          String                 @db.VarChar(20)
+  configVersion        String                 @db.VarChar(20)
+  inputDigest          String                 @db.VarChar(71)
+  state                AnalyticsDecisionState
+  unitCount            Int                    @default(0)
+  gates                String[]
+  reasons              String[]
+  observation          Json?
+  observationHours     Int?
+  authority            Json?
+  supersedesDecisionId String?                @db.Uuid
+  retractedAt          DateTime?              @db.Timestamptz(3)
+  retractionReason     String?                @db.VarChar(64)
+  asOf                 DateTime               @db.Timestamptz(3)
+  evaluatedAt          DateTime               @db.Timestamptz(3)
+  recordedAt           DateTime               @db.Timestamptz(3)
+  createdAt            DateTime               @default(now()) @db.Timestamptz(3)
+
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+
+  @@unique([companyId, decisionId])
+  @@unique([companyId, entitlementKey, generation, revision], map: "AnalyticsShadowDecision_entitlement_revision_key")
+  @@index([companyId, caseId, evaluatedAt])
+}
+
+/// The current projection of one entitlement key: at most one net unit.
+model AnalyticsEntitlement {
+  companyId           String                 @db.Uuid
+  caseId              String                 @db.Uuid
+  entitlementKey      String                 @db.VarChar(200)
+  agreementId         String                 @db.VarChar(64)
+  agreementVersion    String                 @db.VarChar(20)
+  state               AnalyticsDecisionState
+  /// The decision this projection rests on. Only an eligible projection carries a unit,
+  /// and only an eligible projection must name one; a hold keeps the decision that
+  /// withdrew the unit so the retraction stays inspectable.
+  currentDecisionId   String?                @db.Uuid
+  unitCount           Int                    @default(0)
+  revision            Int                    @default(1)
+  observationDeadline DateTime?              @db.Timestamptz(3)
+  updatedAt           DateTime               @db.Timestamptz(3)
+
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+
+  @@id([companyId, caseId])
+  @@unique([companyId, entitlementKey])
+}
+
+/// One open question about a customer turn that arrived after a resolution.
+model AnalyticsResolutionHold {
+  holdId                String              @id @db.Uuid
+  companyId             String              @db.Uuid
+  caseId                String              @db.Uuid
+  messageId             String              @db.Uuid
+  canonicalMessageId    String              @db.Uuid
+  deliveryId            String?             @db.VarChar(200)
+  deliveryAuthenticated Boolean
+  state                 AnalyticsHoldState
+  openedAt              DateTime            @db.Timestamptz(3)
+  dispositionRevision   Int                 @default(0)
+  dispositionedAt       DateTime?           @db.Timestamptz(3)
+  dispositionId         String?             @db.Uuid
+  sourceGeneration      Int
+  createdAt             DateTime            @default(now()) @db.Timestamptz(3)
+
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  message     CaseMessage @relation(fields: [companyId, messageId], references: [companyId, messageId], onDelete: Cascade)
+  dispositions AnalyticsHoldDisposition[]
+
+  @@unique([companyId, holdId])
+  @@unique([companyId, caseId, canonicalMessageId], map: "AnalyticsResolutionHold_case_message_key")
+  @@index([companyId, caseId, state])
+}
+
+/// An authorized reviewer's disposition of one hold revision.
+model AnalyticsHoldDisposition {
+  dispositionId   String                      @id @db.Uuid
+  companyId       String                      @db.Uuid
+  holdId          String                      @db.Uuid
+  caseId          String                      @db.Uuid
+  messageId       String                      @db.Uuid
+  revision        Int
+  kind            AnalyticsHoldDispositionKind
+  reviewerActorId String                      @db.Uuid
+  reason          String                      @db.VarChar(500)
+  evidence        Json
+  /// Idempotency key: a retried request returns the recorded decision, and the digest of
+  /// the whole request proves the retry asked for the same thing.
+  requestKey      String                      @db.VarChar(120)
+  requestDigest   String                      @db.VarChar(71)
+  /// The source generation the reviewer read, so a decision made on superseded evidence
+  /// cannot be recorded.
+  evidenceGeneration Int
+  decidedAt       DateTime                    @db.Timestamptz(3)
+
+  hold AnalyticsResolutionHold @relation(fields: [companyId, holdId], references: [companyId, holdId], onDelete: Cascade)
+
+  @@unique([companyId, dispositionId])
+  @@unique([companyId, requestKey])
+  @@unique([companyId, holdId, revision])
+}
+
+/// A durable lifecycle fact a positive decision depends on. Append-only.
+model AnalyticsLifecycleEvent {
+  eventId          String               @id @db.Uuid
+  companyId        String               @db.Uuid
+  caseId           String               @db.Uuid
+  subjectId        String?              @db.Uuid
+  kind             AnalyticsLifecycleKind
+  authority        String               @db.VarChar(120)
+  actorId          String?              @db.Uuid
+  reasonCode       String               @db.VarChar(64)
+  reason           String?              @db.VarChar(500)
+  evidence         Json
+  effectiveAt      DateTime             @db.Timestamptz(3)
+  recordedAt       DateTime             @db.Timestamptz(3)
+  sourceGeneration Int                  @default(1)
+  createdAt        DateTime             @default(now()) @db.Timestamptz(3)
+
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+
+  @@unique([companyId, eventId])
+  @@index([companyId, caseId, effectiveAt, eventId], map: "AnalyticsLifecycleEvent_case_effective_idx")
+}
+
+/// Who wrote a turn, written by a trusted caller in the turn's own transaction.
+model AnalyticsTurnProvenance {
+  companyId        String                  @db.Uuid
+  messageId        String                  @db.Uuid
+  caseId           String?                 @db.Uuid
+  direction        MessageDirection
+  authorKind       AnalyticsAuthorKind
+  authorActorId    String?                 @db.Uuid
+  handling         AnalyticsHandlingKind
+  authenticated    Boolean
+  recordedAt       DateTime                @db.Timestamptz(3)
+  sourceGeneration Int                     @default(1)
+
+  message CaseMessage @relation(fields: [companyId, messageId], references: [companyId, messageId], onDelete: Cascade)
+
+  @@id([companyId, messageId])
+  @@index([companyId, caseId, recordedAt])
+}
+
+/// What the producer of a reply had observed when it issued that reply. Immutable.
+model AnalyticsReplyBasis {
+  companyId                      String               @db.Uuid
+  replyMessageId                 String               @db.Uuid
+  caseId                         String               @db.Uuid
+  claimKind                      String               @db.VarChar(40)
+  operationId                    String?              @db.Uuid
+  operationKey                   String?              @db.VarChar(128)
+  observedAttemptNumber          Int?
+  observedStatus                 OperationStatus?
+  observedStatusDetail           OperationStatusDetail?
+  observedReference              String?              @db.VarChar(200)
+  observedRequiresReconciliation Boolean?
+  observedParametersDigest       String?              @db.VarChar(71)
+  claimDigest                    String               @db.VarChar(71)
+  observedAt                     DateTime             @db.Timestamptz(3)
+  recordedAt                     DateTime             @db.Timestamptz(3)
+  sourceGeneration               Int                  @default(1)
+
+  message   CaseMessage @relation(fields: [companyId, replyMessageId], references: [companyId, messageId], onDelete: Cascade)
+  operation Operation?  @relation(fields: [companyId, operationId], references: [companyId, operationId], onDelete: Cascade)
+
+  @@id([companyId, replyMessageId])
+  @@index([companyId, caseId, observedAt])
+}
+
+/// What the confirmation transaction proved about the customer's authority. Immutable.
+///
+/// It is written when the customer confirms, because the verification summary on the case
+/// is mutable: by dispatch time it may have been refreshed, replaced or expired, and
+/// re-reading it later cannot say what was true at the confirmation instant.
+model AnalyticsConfirmationBinding {
+  companyId           String               @db.Uuid
+  confirmationId      String               @db.Uuid
+  caseId              String               @db.Uuid
+  proposalId          String               @db.Uuid
+  parametersDigest    String               @db.VarChar(71)
+  confirmedByActorId  String               @db.Uuid
+  confirmedByKind     String               @db.VarChar(32)
+  confirmedAt         DateTime             @db.Timestamptz(3)
+  channel             Channel
+  subjectActorId      String               @db.Uuid
+  workflow            WorkflowKind
+  resourceType        ResourceType
+  resourceId          String               @db.Uuid
+  permittedActions    ActionKind[]
+  /// The verification record as it stood at the confirmation instant.
+  verificationId      String               @db.Uuid
+  verificationRevision String              @db.VarChar(71)
+  verificationStatus  VerificationStatus
+  verificationStartedAt DateTime           @db.Timestamptz(3)
+  verificationValidFrom DateTime?          @db.Timestamptz(3)
+  verificationExpiresAt DateTime           @db.Timestamptz(3)
+  verificationAuthorized Boolean
+  recordedAt          DateTime             @db.Timestamptz(3)
+
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+
+  @@id([companyId, confirmationId])
+  @@unique([companyId, proposalId, parametersDigest])
+  @@index([companyId, caseId, confirmedAt], map: "AnalyticsConfirmationBinding_case_confirmed_idx")
+}
+
+/// The dispatch guard's binding at confirmation and at dispatch. Immutable.
+model AnalyticsDispatchAuthorization {
+  authorizationId     String               @id @db.Uuid
+  companyId           String               @db.Uuid
+  caseId              String               @db.Uuid
+  operationId         String               @db.Uuid
+  operationKey        String               @db.VarChar(128)
+  proposalId          String               @db.Uuid
+  workflow            WorkflowKind
+  action              ActionKind
+  resourceType        ResourceType
+  resourceId          String               @db.Uuid
+  permittedActions    ActionKind[]
+  actorId             String               @db.Uuid
+  subjectActorId      String               @db.Uuid
+  actorKind           String               @db.VarChar(32)
+  confirmationId      String               @db.Uuid
+  confirmationActorId String               @db.Uuid
+  confirmedAt         DateTime             @db.Timestamptz(3)
+  confirmationParametersDigest String      @db.VarChar(71)
+  confirmationDigest  String               @db.VarChar(71)
+  /// Both the confirmation and the dispatch verification revisions.
+  verification        Json
+  policyDecisionId    String               @db.Uuid
+  policyId            String               @db.VarChar(200)
+  policyVersion       String               @db.VarChar(20)
+  approvalId          String?              @db.Uuid
+  claimToken          String               @db.Uuid
+  dispatchAt          DateTime             @db.Timestamptz(3)
+  recordedAt          DateTime             @db.Timestamptz(3)
+
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  operation   Operation   @relation(fields: [companyId, operationId], references: [companyId, operationId], onDelete: Cascade)
+
+  @@unique([companyId, authorizationId])
+  @@unique([companyId, claimToken])
+  @@index([companyId, caseId, dispatchAt], map: "AnalyticsDispatchAuthorization_case_dispatch_idx")
+  @@index([companyId, operationId])
+}
+
+/// The tenant's retention schedule. Required, so a finding cannot live forever by default.
+model AnalyticsRetentionSchedule {
+  companyId   String   @id @db.Uuid
+  sourceDays  Int
+  derivedDays Int
+  auditDays   Int
+  updatedAt   DateTime @db.Timestamptz(3)
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+}
+
+/// A deletion epoch: work queued before it may not publish after it.
+model AnalyticsDeletionEpoch {
+  companyId   String                @db.Uuid
+  epoch       Int
+  scope       AnalyticsDeletionScope
+  scopeId     String?               @db.VarChar(200)
+  reason      String                @db.VarChar(64)
+  effectiveAt DateTime              @db.Timestamptz(3)
+  recordedAt  DateTime              @db.Timestamptz(3)
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+
+  @@id([companyId, epoch])
+  @@index([companyId, effectiveAt])
+}
+
+/// A durable maintenance job (inventory, retention, reconciliation) with a lease.
+model AnalyticsJob {
+  jobId          String           @id @db.Uuid
+  companyId      String           @db.Uuid
+  kind           AnalyticsJobKind
+  state          AnalyticsJobState
+  requestKey     String           @db.VarChar(120)
+  payloadDigest  String           @db.VarChar(71)
+  leaseToken     String?          @db.Uuid
+  leaseExpiresAt DateTime?        @db.Timestamptz(3)
+  attemptCount   Int              @default(0)
+  maxAttempts    Int              @default(5)
+  nextEligibleAt DateTime?        @db.Timestamptz(3)
+  detail         Json?
+  createdAt      DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime         @db.Timestamptz(3)
+
+  @@unique([companyId, jobId])
+  @@unique([companyId, kind, requestKey])
+  @@index([companyId, state, nextEligibleAt])
 }

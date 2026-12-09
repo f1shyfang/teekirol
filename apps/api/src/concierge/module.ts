@@ -10,8 +10,12 @@ import {
 } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 
+import { AnalyticsController } from '../analytics/http/analytics.controller.js';
+import { AnalyticsOperatorService } from '../analytics/http/analytics-operator.service.js';
+import { ANALYTICS_OPERATOR_PORT } from '../analytics/http/ports.js';
 import { ApprovalsModule } from '../approvals/approvals.module.js';
 import { HealthController } from '../health.js';
+import { OPERATOR_AUTHENTICATOR } from '../handoffs/domain/ports.js';
 import { OperatorHandoffsModule } from '../handoffs/handoffs.module.js';
 import { bearerToken } from '../handoffs/http/operator-session.js';
 import { OperationsController } from '../operations/operations.controller.js';
@@ -34,6 +38,7 @@ import type { ConciergeComposition } from './composition.js';
  * | `/channels/web-chat/coordination/*` | team inquiry | session header plus scoped verification |
  * | `/coordination/merchant-callback` | fixture merchant | provider and merchant proofs over raw bytes |
  * | `/operator/cases/*` | I | operator bearer session, company-scoped |
+ * | `/analytics/*` | Coach | operator bearer session, company-scoped, plus an explicit grant |
  * | `/approvals/*`, `/policies/*` | D | operator bearer session |
  * | `/operations/*` | E | operator bearer session (this module) |
  * | `/v1/*` (AI service) | F | service token when configured, loopback otherwise |
@@ -116,6 +121,14 @@ export class ConciergeMaintenance implements OnApplicationShutdown {
 @Module({})
 export class ConciergeModule {
   static register(composition: ConciergeComposition): DynamicModule {
+    // Analytics is registered only when the fixture option produced a concrete port: an off
+    // deployment has no analytics route at all, rather than one that answers empty.
+    const analytics = composition.analytics;
+    const operatorPorts =
+      analytics === null
+        ? composition.operator.ports
+        : { ...composition.operator.ports, authenticator: analytics.authenticator };
+
     const maintenance = new ConciergeMaintenance(async () => {
       try {
         const report = await composition.runMaintenance();
@@ -156,12 +169,14 @@ export class ConciergeModule {
           audit: composition.operator.approvalsModule.audit,
           operatorSessions: composition.operator.sessions,
         }),
-        OperatorHandoffsModule.register(composition.operator.ports),
+        OperatorHandoffsModule.register(operatorPorts),
       ],
-      controllers:
-        composition.coordination?.callback === null || composition.coordination === null
+      controllers: [
+        ...(composition.coordination?.callback === null || composition.coordination === null
           ? [HealthController, OperationsController]
-          : [HealthController, OperationsController, MerchantCallbackController],
+          : [HealthController, OperationsController, MerchantCallbackController]),
+        ...(analytics === null ? [] : [AnalyticsController]),
+      ],
       providers: [
         { provide: OPERATIONS_SERVICE, useValue: composition.operator.operations },
         {
@@ -171,6 +186,15 @@ export class ConciergeModule {
         ...(composition.coordination?.callback === null || composition.coordination === null
           ? []
           : [{ provide: COORDINATION_CALLBACK_HANDLER, useValue: composition.coordination.callback }]),
+        ...(analytics === null
+          ? []
+          : [
+              // The controller's guard resolves the session from this module, and the
+              // use-case layer asks this port for the actor's explicit grants.
+              { provide: OPERATOR_AUTHENTICATOR, useValue: analytics.authenticator },
+              { provide: ANALYTICS_OPERATOR_PORT, useValue: analytics.port },
+              AnalyticsOperatorService,
+            ]),
         { provide: APP_GUARD, useClass: OperationsActorGuard },
         { provide: ConciergeMaintenance, useValue: maintenance },
         { provide: 'TEEKIROL_CONCIERGE_SHUTDOWN', useValue: () => composition.stop() },

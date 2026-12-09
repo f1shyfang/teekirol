@@ -1,13 +1,13 @@
 import type { ConciergeStore, ConciergeTransactionScope, PrismaClient } from '@teekirol/db';
 import { isConciergePersistenceError, toOperation, toPolicyDecision, toVerification } from '@teekirol/db';
 import type {
+  ActionKind,
   ActionProposal,
   Approval,
   AuditEvent,
   AuditRepository,
   AuthenticatedActor,
   ChannelAddress,
-  CaseRepository,
   CaseSnapshot,
   CaseStatus,
   Confirmation,
@@ -16,12 +16,19 @@ import type {
   InboundMessage,
   Operation,
   OutboundMessage,
+  OutboundProducer,
   PolicyDecision,
   ResourceType,
   ServiceCase,
   Verification,
 } from '@teekirol/shared-types';
-import { authenticatedActorSchema, caseSnapshotSchema } from '@teekirol/shared-types';
+import {
+  authenticatedActorSchema,
+  caseSnapshotSchema,
+  confirmationBindingFrom,
+  verificationAuthorizes,
+  verificationRevision,
+} from '@teekirol/shared-types';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
 import type {
@@ -50,9 +57,40 @@ import type { VerificationMetadataStore } from './verification.js';
  * repository method to set a case's verification summary when a challenge is issued
  * (this adapter publishes it on insert and the store updates it when an attempt settles).
  */
+/**
+ * The confirmation-time authority a trusted caller presents when it records a confirmation:
+ * the case, the verification the customer's actor was minted from, and the action the
+ * proposal requests.
+ *
+ * Only the gateway passes this, and only with a confirmation it has just read. The
+ * verification is re-read inside the confirmation's transaction, so the record states the
+ * authority that existed at the confirmation instant instead of whatever the case, or a
+ * refreshed verification, says later.
+ */
+export interface ConfirmationAuthority {
+  readonly caseId: string;
+  readonly verification: Verification;
+  readonly action: ActionKind;
+}
+
+/**
+ * The case repository the concierge uses: the shared `CaseRepository` contract plus the
+ * optional authority the trusted caller passes with a confirmation.
+ *
+ * `authority` is optional, so every existing call site and every single-argument fake keeps
+ * working, and a replay of a confirmation the case already holds never has to name an
+ * authority at all.
+ */
+export interface ConciergeCaseRepository extends IdentityCaseRepository {
+  recordConfirmation(
+    confirmation: Confirmation,
+    authority?: ConfirmationAuthority,
+  ): Promise<Confirmation>;
+}
+
 export interface ConciergeRepositories {
   readonly store: ConciergeStore;
-  readonly cases: IdentityCaseRepository;
+  readonly cases: ConciergeCaseRepository;
   readonly verifications: VerificationRepository;
   readonly resources: ResourceDirectoryPort;
   readonly audits: AuditRepository;
@@ -82,12 +120,29 @@ export interface ConciergeRepositories {
     findInbound(companyId: string, messageId: string): Promise<InboundMessage | null>;
     hasReplyTo(message: InboundMessage): Promise<boolean>;
     withChatSession<T>(companyId: string, address: string, process: () => Promise<T>): Promise<T>;
-    recordInboundConfirmation(message: InboundMessage, confirmation: Confirmation): Promise<void>;
+    /**
+     * Record the customer's confirmation and, in the same transaction, the authority the
+     * confirmation transaction can prove. `action` is the action the proposal requests.
+     */
+    recordInboundConfirmation(
+      message: InboundMessage,
+      confirmation: Confirmation,
+      authority: ConfirmationAuthority,
+    ): Promise<void>;
     findInboundConfirmationProposalId(message: InboundMessage): Promise<string | null>;
     findInboundVerificationId(message: InboundMessage): Promise<string | null>;
     findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
     findLegacyHeldInbound(companyId: string, caseId: string, address: string, verifiedAt: string): Promise<InboundMessage | null>;
-    recordOutbound(message: OutboundMessage, heldVerificationId?: string): Promise<OutboundMessage>;
+    /**
+     * Write a customer-facing reply. The producer declares who authored it and the
+     * operation revision it read, so the analytics side record states what this component
+     * observed rather than what the operation says later.
+     */
+    recordOutbound(
+      message: OutboundMessage,
+      heldVerificationId?: string,
+      producer?: OutboundProducer,
+    ): Promise<OutboundMessage>;
     /** Claim the first message of a conversation once its case exists. */
     attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
     listForCase(
@@ -139,11 +194,77 @@ export function currentProposalForCase(rows: readonly ActionProposal[]): ActionP
   )).at(-1) ?? latest;
 }
 
-function asCaseRepository(store: ConciergeStore): IdentityCaseRepository {
+/**
+ * True when the stored verification is still the record the caller presented.
+ *
+ * The revision digests the whole record, so it covers status, subject, company, case and
+ * scope in one comparison; the fields are compared as well so the intent stays readable and
+ * a revision collision cannot pass silently.
+ */
+function sameVerification(stored: Verification, presented: Verification): boolean {
+  return (
+    verificationRevision(stored) === verificationRevision(presented) &&
+    stored.status === presented.status &&
+    stored.subjectActorId === presented.subjectActorId &&
+    stored.companyId === presented.companyId &&
+    stored.caseId === presented.caseId &&
+    stored.scope.resourceType === presented.scope.resourceType &&
+    stored.scope.resourceId === presented.scope.resourceId &&
+    stored.scope.actions.length === presented.scope.actions.length &&
+    stored.scope.actions.every((action) => presented.scope.actions.includes(action))
+  );
+}
+
+/**
+ * Record the authority the confirmation transaction can prove, in that transaction.
+ *
+ * The exact verification the presented actor was minted from is read back and compared with
+ * what the caller presented. Only a record that is still the same revision, status, subject,
+ * company, case and scope, and that authorises this action at the confirmation instant, is
+ * recorded. Anything else leaves the proof absent — a hold for analytics — instead of
+ * manufacturing it from the case's current summary, so the dispatch guard that reads this
+ * record keeps behaving exactly as it does today.
+ *
+ * `confirmation` is the record the store returned, not the one submitted, so the binding
+ * carries the stored confirmation and its original instant. An existing binding is returned
+ * untouched, so a replay never replaces the verification the customer confirmed with, and
+ * the normal structured form — which is not a linked inbound message — mints no hold.
+ */
+async function recordConfirmationAuthority(
+  scope: ConciergeTransactionScope,
+  companyId: string,
+  confirmation: Confirmation,
+  authority: ConfirmationAuthority,
+): Promise<void> {
+  const stored = await scope.verifications.findById(
+    companyId,
+    authority.verification.verificationId,
+  );
+  if (stored === null || !sameVerification(stored, authority.verification)) return;
+  if (!verificationAuthorizes(stored, confirmation.confirmedAt, authority.action)) return;
+  const prior = await scope.analytics.confirmationBindings.find({
+    companyId,
+    proposalId: confirmation.proposalId,
+    parametersDigest: confirmation.parametersDigest,
+  });
+  if (prior !== null) return;
+  await scope.analytics.confirmationBindings.record(
+    confirmationBindingFrom({
+      companyId,
+      caseId: authority.caseId,
+      confirmation,
+      verification: stored,
+      action: authority.action,
+      recordedAt: confirmation.confirmedAt,
+    }),
+  );
+}
+
+function asCaseRepository(store: ConciergeStore): ConciergeCaseRepository {
   const open = <T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>) =>
     store.transaction(companyId, work);
 
-  const repository: CaseRepository = {
+  const repository: ConciergeCaseRepository = {
     findById: (companyId, caseId) => open(companyId, (scope) => scope.cases.findById(companyId, caseId)),
     insert: (serviceCase) => open(serviceCase.companyId, (scope) => scope.cases.insert(serviceCase)),
     updateStatus: (companyId, caseId, status, updatedAt) =>
@@ -151,18 +272,26 @@ function asCaseRepository(store: ConciergeStore): IdentityCaseRepository {
     linkChannel: (input) => open(input.companyId, (scope) => scope.cases.linkChannel(input)),
     recordProposal: (proposal) =>
       open(proposal.companyId, (scope) => scope.cases.recordProposal(proposal)),
-    async recordConfirmation(confirmation: Confirmation) {
+    async recordConfirmation(confirmation, authority) {
       // A confirmation carries no company field of its own. Resolve the case's company
       // from the proposal, then record inside that company's transaction so the store's
       // digest check and its company boundary both apply.
       const proposal = await store.prisma.actionProposalRecord.findFirst({
         where: { proposalId: confirmation.proposalId },
-        select: { companyId: true },
+        select: { companyId: true, caseId: true },
       });
       if (proposal === null) {
         throw new Error(`confirmation ${confirmation.confirmationId} names a proposal that does not exist`);
       }
-      return open(proposal.companyId, (scope) => scope.cases.recordConfirmation(confirmation));
+      return open(proposal.companyId, async (scope) => {
+        // Recording the confirmation takes the case's row lock, so the authority read below
+        // is serialised against a second confirmation for this case: whichever request
+        // commits first is the one whose verification the binding keeps.
+        const stored = await scope.cases.recordConfirmation(confirmation);
+        if (authority === undefined || proposal.caseId !== authority.caseId) return stored;
+        await recordConfirmationAuthority(scope, proposal.companyId, stored, authority);
+        return stored;
+      });
     },
     recordDecision: (decision) =>
       open(decision.companyId, (scope) => scope.cases.recordDecision(decision)),
@@ -418,12 +547,24 @@ export function createConciergeRepositories(
         return process();
       }, { maxWait: 10_000, timeout: 2_147_483_647 });
     },
-    async recordInboundConfirmation(message, confirmation) {
+    async recordInboundConfirmation(message, confirmation, authority) {
       await open(message.companyId, async (scope) => {
         // Persist the link atomically with the confirmation so a retry can resume dispatch
         // for these exact parameters without asking the assistant to reinterpret the text.
         await scope.cases.recordConfirmation(confirmation);
         await scope.messages.recordConfirmationLink(message, confirmation.proposalId);
+        // The verification summary on the case is mutable: this is the only moment the
+        // confirmation-time authority can be recorded as it was.
+        await scope.analytics.confirmationBindings.record(
+          confirmationBindingFrom({
+            companyId: message.companyId,
+            caseId: authority.caseId,
+            confirmation,
+            verification: authority.verification,
+            action: authority.action,
+            recordedAt: confirmation.confirmedAt,
+          }),
+        );
       });
     },
     findInboundConfirmationProposalId: (message) =>
@@ -434,9 +575,9 @@ export function createConciergeRepositories(
       open(companyId, (scope) => scope.messages.findHeldInbound(companyId, address, verificationId)),
     findLegacyHeldInbound: (companyId, caseId, address, verifiedAt) =>
       open(companyId, (scope) => scope.messages.findLegacyHeldInbound(companyId, caseId, address, verifiedAt)),
-    recordOutbound: (message, heldVerificationId) =>
+    recordOutbound: (message, heldVerificationId, producer) =>
       open(message.companyId, async (scope) => {
-        const reply = await scope.messages.recordOutbound(message);
+        const reply = await scope.messages.recordOutbound(message, producer);
         await scope.messages.setVerificationLink(reply, heldVerificationId ?? null);
         return reply;
       }),
