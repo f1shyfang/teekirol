@@ -75,6 +75,14 @@ export { WITHHELD_READBACK };
 const POLICY = { policyId: 'booking-changes', version: '3.2.0', effectiveFrom: '2026-01-01T00:00:00.000Z' } as const;
 
 export interface DevelopmentGatewayOptions {
+  /**
+   * Explicit opt-in to synthetic state, and the only value that composes this gateway.
+   *
+   * The gateway holds a scripted booking and verification flow in memory, so it is never a
+   * default: a caller has to name the fixture composition, and the module refuses to build it
+   * where the gateway is missing.
+   */
+  readonly developmentFixture: boolean;
   readonly clock: ChatClock;
   readonly companyId?: string;
   readonly scenario?: DevScenario;
@@ -140,6 +148,22 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
   private readonly publication: StandaloneReplyPublication;
 
   constructor(options: DevelopmentGatewayOptions) {
+    // Synthetic state is only reachable through an explicit fixture composition. The check is
+    // repeated here, not only at the module boundary, so a directly constructed gateway cannot
+    // stand in for a durable one by omission.
+    if (options.developmentFixture !== true) {
+      throw new Error(
+        'web chat: the scripted development gateway requires developmentFixture: true',
+      );
+    }
+    // The production refusal the module boundary enforces is repeated here, so a directly
+    // constructed gateway cannot put the synthetic proof simulator into a production process by
+    // bypassing the composition that would have refused it.
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'web chat: the scripted development gateway cannot be composed in production; supply a case gateway',
+      );
+    }
     this.clock = options.clock;
     this.companyId = options.companyId ?? DEV_COMPANY_ID;
     this.scenario = options.scenario ?? 'confirmed';
@@ -297,8 +321,13 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
   }
 
   async verify(input: Parameters<ChatCaseGateway['verify']>[0]): Promise<ChatVerificationResult> {
-    const conversation = this.conversations.get(input.session.address);
-    if (!conversation || conversation.caseId !== input.caseId || input.action !== 'booking.update' ||
+    // The conversation is resolved from the stored session and its case link, never from the
+    // address the caller passed: another conversation's case cannot be verified from here.
+    const conversation = await this.ownedConversation({
+      session: input.session,
+      caseId: input.caseId,
+    });
+    if (!conversation || input.action !== 'booking.update' ||
       (input.resourceId !== undefined && input.resourceId !== DEV_BOOKING_ID)) {
       return {
         outcome: 'not_available',
@@ -383,8 +412,12 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     parametersDigest: string;
     now: string;
   }): Promise<ChatConfirmationResult> {
-    const conversation = this.conversations.get(input.session.address);
-    if (!conversation || conversation.caseId !== input.caseId || !conversation.proposal) {
+    // As in `verify`, the confirmation is a decision over the caller's stored conversation.
+    const conversation = await this.ownedConversation({
+      session: input.session,
+      caseId: input.caseId,
+    });
+    if (!conversation || !conversation.proposal) {
       return this.blocked('request_unavailable', 'That request is not available in this conversation.');
     }
     if (conversation.proposal.proposalId !== input.proposalId) {
@@ -501,6 +534,26 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     if (stored.companyId !== this.companyId || stored.companyId !== presented.companyId) return null;
     if (stored.address !== presented.address) return null;
     return stored;
+  }
+
+  /**
+   * The conversation a stored session actually owns for the case it names.
+   *
+   * A verification or confirmation changes synthetic state, so it is resolved the way a read is:
+   * the session id, tenant and address come from the store, and the case has to be the one that
+   * session is linked to. A hand-built session therefore cannot decide another conversation.
+   */
+  private async ownedConversation(input: {
+    readonly session: ChatSession;
+    readonly caseId: string;
+  }): Promise<DevConversation | null> {
+    const stored = await this.storedSession(input.session);
+    if (stored === null) return null;
+    const conversation = this.conversations.get(stored.address);
+    if (!conversation) return null;
+    if (stored.caseId !== undefined && stored.caseId !== conversation.caseId) return null;
+    if (input.caseId !== conversation.caseId) return null;
+    return conversation;
   }
 
   private conversationFor(address: string, now: string): DevConversation {

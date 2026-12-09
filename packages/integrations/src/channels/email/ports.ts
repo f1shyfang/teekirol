@@ -207,7 +207,15 @@ export type EmailOutboundBlockCode =
   | 'invalid_message'
   | 'not_email_channel'
   | 'company_mismatch'
-  | 'consent_required';
+  | 'consent_required'
+  /**
+   * The sending mailbox is not one this deployment's directory holds for this company.
+   *
+   * The command's `from` is a claim about identity; the mailbox registry is the authority. An
+   * unregistered address, or a record presented for another mailbox or another company, sends
+   * nothing.
+   */
+  | 'mailbox_not_authorised';
 
 export type EmailThreadingOutcome =
   | { readonly mode: 'reply'; readonly inReplyTo: string; readonly references: readonly string[] }

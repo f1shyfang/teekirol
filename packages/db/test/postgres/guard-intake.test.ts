@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { buildGuardDecision, deterministicGuardId } from '@teekirol/guardrails';
 
 import { COMPANY_A, COMPANY_B, freshHarness, type Harness } from '../support/harness.js';
+import { openedRequestCase } from '../support/fixtures.js';
 
 const NOW = '2026-03-04T02:15:00.000Z';
 const CHANNEL = 'whatsapp' as const;
@@ -239,6 +240,107 @@ test('a settled dispatch leaves the parked read, and a foreign claim cannot sett
       scope.guard.outbox.list(COMPANY_B, { status: 'claimed' }),
     );
     assert.equal(otherTenant.length, 0);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('the stored email route round-trips through the JSON column and stays out of the decision', async () => {
+  const harness = await freshHarness();
+  try {
+    const serviceCase = openedRequestCase();
+    // Synthetic routing material: the authorised sender plus the exact reply target and ordered
+    // reference chain the transport would render.
+    const providerRouting = {
+      channel: 'email' as const,
+      from: 'support-route-sentinel@acme.example.test',
+      inReplyTo: '<route-sentinel-parent@acme.example.test>',
+      references: [
+        '<route-sentinel-thread-root@acme.example.test>',
+        '<route-sentinel-parent@acme.example.test>',
+      ],
+    };
+    const emailText = 'Friday 6 March at 09:00 is available.';
+    const decision = buildGuardDecision({
+      companyId: COMPANY_A,
+      logicalRequestId: deterministicGuardId('channel-effect', [
+        COMPANY_A,
+        'email',
+        'endpoint',
+        'reply-pg-email-1',
+      ]),
+      evaluationSequence: 1,
+      stage: 'preparation',
+      direction: 'outbound',
+      channel: 'email',
+      actor: { kind: 'automation' },
+      caseId: serviceCase.caseId,
+      settingsRevision: 0,
+      outcome: 'allow',
+      winningRule: 'allowed',
+      reasonCodes: ['allowed'],
+      checkedRules: ['allowed'],
+      occurredAt: NOW,
+    });
+    const logicalRequestId = decision.logicalRequestId;
+    await harness.store.transaction(COMPANY_A, async (scope) => {
+      await scope.cases.insert(serviceCase);
+      await scope.guard.decisions.append(decision);
+      await scope.guard.outbox.put({
+        intentId: deterministicGuardId('intent', [COMPANY_A, logicalRequestId]),
+        companyId: COMPANY_A,
+        logicalRequestId,
+        channel: 'email',
+        recipient: { channel: 'email', address: 'customer@example.test' },
+        settingsRevision: 0,
+        decisionId: decision.decisionId,
+        fields: { text: emailText, providerRouting },
+        bindingDigest: 'digest.pg-outbox-email',
+        createdAt: NOW,
+      });
+    });
+
+    // The route is one discriminated email document beside the content, and the read back from
+    // PostgreSQL preserves every value, including the reference order.
+    const stored = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.guard.outbox.find(COMPANY_A, logicalRequestId),
+    );
+    assert.deepEqual(stored?.fields.providerRouting, providerRouting);
+    assert.equal(stored?.fields.text, emailText);
+    assert.equal(stored?.channel, 'email');
+
+    // The conditional claim hands the same restricted route back with the won row.
+    const claimed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.guard.outbox.claim({
+        companyId: COMPANY_A,
+        logicalRequestId,
+        claimToken: '33333333-0000-4000-8000-000000000003',
+        claimedAt: NOW,
+        leaseExpiresAt: '2026-03-04T02:16:00.000Z',
+      }),
+    );
+    assert.equal(claimed.kind, 'claimed');
+    if (claimed.kind !== 'claimed') throw new Error('unreachable: asserted a won claim');
+    assert.deepEqual(claimed.intent.fields.providerRouting, providerRouting);
+    assert.equal(claimed.intent.status, 'claimed');
+
+    // The decision row is content-free and route-free: no routing value or member is stored in
+    // any column of the row the intent cites.
+    const rows = await harness.prisma.$queryRaw<{ stored: unknown }[]>`
+      SELECT to_jsonb(d) AS stored
+      FROM "GuardDecisionRecord" d
+      WHERE d."companyId" = ${COMPANY_A}::uuid AND d."decisionId" = ${decision.decisionId}::uuid
+    `;
+    assert.equal(rows.length, 1);
+    const storedDecision = JSON.stringify(rows[0]?.stored);
+    for (const restricted of [
+      providerRouting.from,
+      providerRouting.inReplyTo,
+      ...providerRouting.references,
+    ]) {
+      assert.equal(storedDecision.includes(restricted), false);
+    }
+    assert.equal(storedDecision.includes('providerRouting'), false);
   } finally {
     await harness.close();
   }

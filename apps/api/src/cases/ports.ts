@@ -247,6 +247,13 @@ export interface CompleteAttemptInput {
    * deadline the result is applied against.
    */
   readonly policy: ChallengePolicyBounds;
+  /**
+   * The opaque submission reference the server accepted for this attempt, when the caller
+   * supplied a stable one. It names the submission — never the offered answer, the challenge
+   * handle or a clock reading — and is what a successful result is attributed to. Absent means
+   * the success names no submission.
+   */
+  readonly submissionId?: string;
 }
 
 export type CompleteAttemptResult =

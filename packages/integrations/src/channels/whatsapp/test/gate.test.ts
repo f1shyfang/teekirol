@@ -505,6 +505,73 @@ test('a valid callback between the tenant cap and the code ceiling is refused be
   assert.equal(decisions[0]?.companyId, COMPANY_ID);
 });
 
+test('an ordinary delivery receipt is settled against the tenant callback cap, not called ignored', async () => {
+  // One ordinary, correctly signed callback with a delivery receipt and no customer message.
+  // The same signed bytes are answered by two tenants: the first accepts exactly this many
+  // bytes of callback, the second accepts one byte less.
+  const payload = buildCallback({
+    messages: [],
+    statuses: [{ id: 'wamid.RECEIPT001', status: 'delivered' }],
+  });
+  const rawBody = JSON.stringify(payload);
+  const envelopeBytes = Buffer.byteLength(rawBody, 'utf8');
+  const revisionAccepting = (limit: number): GuardSettingsRevision => ({
+    contractVersion: '1.0',
+    companyId: COMPANY_ID,
+    revision: 9,
+    publishedAt: CALLBACK_RECEIVED_AT,
+    publishedBy: { kind: 'operator' },
+    previousRevision: null,
+    limits: { callbackEnvelopeBytes: limit },
+    pii: [{ piiClass: 'email', direction: 'inbound', handling: 'redact' }],
+    detectorRelease: GUARD_DETECTOR_RELEASE,
+  });
+
+  const within = createInboundHarness({
+    guard: createFixtureChannelGuard({
+      now: () => CALLBACK_RECEIVED_AT,
+      revision: revisionAccepting(envelopeBytes),
+    }),
+  });
+  const permitted = await within.accept(payload, { rawBody });
+
+  assert.equal(permitted.kind, 'processed');
+  if (permitted.kind !== 'processed') return;
+  // The receipt keeps its own semantics: measured and permitted, it stays an ignored item and
+  // is never customer intake, a delivery claim or a content decision.
+  assert.deepEqual(permitted.ignored.map((event) => event.reason), ['status_update']);
+  assert.equal(permitted.accepted.length, 0);
+  assert.equal(permitted.rejected.length, 0);
+  assert.equal(within.guard.decisions().length, 0);
+  assert.equal(within.guard.checkpoints().length, 0);
+  assert.equal(within.deliveries.records.length, 0);
+
+  const over = createInboundHarness({
+    guard: createFixtureChannelGuard({
+      now: () => CALLBACK_RECEIVED_AT,
+      revision: revisionAccepting(envelopeBytes - 1),
+    }),
+  });
+  const refused = await over.accept(payload, { rawBody });
+
+  assert.equal(refused.kind, 'processed');
+  if (refused.kind !== 'processed') return;
+  // Past the cap the receipt is a typed, scoped refusal: reported once, under the immutable
+  // code, and no longer counted as an ignored item the callback accepted.
+  assert.equal(refused.ignored.length, 0);
+  assert.equal(refused.accepted.length, 0);
+  assert.equal(refused.rejected.length, 1);
+  assert.equal(refused.rejected[0]?.reason, 'guard_refused');
+  assert.equal(refused.rejected[0]?.guardCode, 'callback_envelope_too_large');
+  assert.equal(refused.rejected[0]?.providerMessageId, 'wamid.RECEIPT001');
+  const decisions = over.guard.decisions();
+  assert.equal(decisions.length, 1);
+  assert.deepEqual(decisions[0]?.reasonCodes, ['callback_envelope_too_large']);
+  assert.equal(decisions[0]?.companyId, COMPANY_ID);
+  assert.equal(decisions[0]?.channel, 'whatsapp');
+  assert.equal(over.deliveries.records.length, 0);
+});
+
 test('a known number refuses an over-limit body on the number the callback authenticated', async () => {
   // Two registered numbers of one company. The same provider message id and the same
   // unnormalisable body arrive on both; each refusal belongs to the number it arrived on, so the

@@ -656,3 +656,106 @@ test('the same provider message id delivered to two mailboxes is two deliveries'
     ['mailbox-sales-au', 'mailbox-support-au'],
   );
 });
+
+test('the claimed outbox holds the directory sender and the case-local reply route, and a later route change is a linked refusal', async () => {
+  const bundle = createFixtureAdapter();
+
+  // The thread parent: the first message of this case's conversation.
+  const parent = outboundReply({ content: { kind: 'text', text: 'Your booking is held for Friday.' } });
+  sent(await bundle.adapter.send({ message: parent, caseOriginChannel: 'email', from: FIXTURE_MAILBOX }));
+  const parentSent = bundle.channel.threads.listForCase(FIXTURE_COMPANY_ID, FIXTURE_CASE_ID)[0];
+  assert.ok(parentSent !== undefined);
+  const parentProviderId = parentSent.providerMessageId;
+
+  // The caller presents its own spelling of the sending mailbox. The directory is the authority
+  // for which mailbox sends, so the route that is claimed below cannot be that spelling.
+  const presented = { ...FIXTURE_MAILBOX, address: 'Support@ACME.example.test' };
+  const replySubject = 'Re: Move my booking to Friday';
+  const reply = outboundReply({
+    inReplyToMessageId: parent.messageId,
+    content: { kind: 'text', text: 'Friday 6 March at 09:00 is confirmed.' },
+  });
+
+  const replied = sent(
+    await bundle.adapter.send({ message: reply, caseOriginChannel: 'email', from: presented, subject: replySubject }),
+  );
+  assert.equal(replied.threading.mode, 'reply');
+
+  const intents = bundle.guard.intents();
+  assert.equal(intents.length, 2);
+  const replyIntent = intents[1];
+  assert.ok(replyIntent !== undefined);
+  const claimedRoute = replyIntent.fields.providerRouting;
+  assert.ok(claimedRoute !== undefined);
+  if (claimedRoute.channel !== 'email') assert.fail('the claimed route is not a mail route');
+  // The restricted outbox document holds the route this effect is dispatched with: the
+  // directory's own sending address and this case's thread parent as the exact reply target and
+  // the exact reference chain.
+  assert.deepEqual(claimedRoute, {
+    channel: 'email',
+    from: FIXTURE_MAILBOX.address,
+    inReplyTo: parentProviderId,
+    references: [parentProviderId],
+  });
+  assert.notEqual(claimedRoute.from, presented.address);
+  // The record was claimed before the port was called and settled by its definitive answer.
+  assert.equal(replyIntent.claimToken !== undefined, true);
+  assert.equal(replyIntent.status, 'sent');
+
+  // The one fake send sees the sender and the threading headers the claim stored, verbatim.
+  const replyDispatch = bundle.deliveries.dispatches[1];
+  assert.ok(replyDispatch !== undefined);
+  assert.equal(replyDispatch.from, claimedRoute.from);
+  assert.notEqual(replyDispatch.from, presented.address);
+  assert.deepEqual(replyDispatch.headers, {
+    'In-Reply-To': parentProviderId,
+    References: parentProviderId,
+  });
+  assert.equal(replyDispatch.subject, replySubject);
+  assert.equal(replyDispatch.text, 'Friday 6 March at 09:00 is confirmed.');
+
+  // The same effect id, the same rendered subject and the same body — now an ordinary update in
+  // this case's thread rather than a reply to its parent, so the route it would leave through no
+  // longer names the reply target or the reference.
+  const update = await bundle.adapter.send({
+    message: outboundReply({
+      messageId: reply.messageId,
+      content: { kind: 'text', text: 'Friday 6 March at 09:00 is confirmed.' },
+    }),
+    caseOriginChannel: 'email',
+    from: FIXTURE_MAILBOX,
+    subject: replySubject,
+  });
+  assert.equal(update.kind, 'withheld');
+  if (update.kind !== 'withheld') return;
+  assert.equal(update.code, 'replay_conflict');
+  const refusal = bundle.guard
+    .decisions()
+    .find((decision) => decision.decisionId === update.decisionId);
+  assert.ok(refusal !== undefined);
+  assert.equal(refusal.outcome, 'block');
+  assert.equal(refusal.stage, 'preparation');
+  assert.equal(refusal.winningRule, 'replay_conflict');
+  // Linked to the decision the effect was already dispatched under.
+  assert.equal(refusal.previousDecisionId, replyIntent.decisionId);
+
+  // Nothing second was stored, claimed or handed to the fake send.
+  assert.equal(bundle.guard.intents().length, 2);
+  assert.equal(bundle.guard.intents()[1]?.status, 'sent');
+  assert.equal(bundle.deliveries.dispatches.length, 2);
+  assert.equal(bundle.channel.threads.listForCase(FIXTURE_COMPANY_ID, FIXTURE_CASE_ID).length, 2);
+
+  // The audit keeps the restricted routing out of it: no sending address, no reply target, no
+  // reference chain and no route member.
+  const audit = JSON.stringify(bundle.guard.decisions()).toLowerCase();
+  for (const raw of [
+    FIXTURE_MAILBOX.address,
+    presented.address,
+    parentProviderId,
+    'providerrouting',
+    'in-reply-to',
+    'references',
+  ]) {
+    assert.equal(audit.includes(raw.toLowerCase()), false);
+  }
+});

@@ -1,13 +1,16 @@
 import { createHash } from 'node:crypto';
 
-import type {
-  Channel,
-  ChannelAddress,
-  GuardInboundDeliveryFacts,
-  GuardProjectedField,
-  GuardReasonCode,
-  GuardSanitizedFields,
-  GuardTemplateRef,
+import {
+  guardOutboundProviderRoutingSchema,
+  guardSanitizedFieldsOf,
+  type Channel,
+  type ChannelAddress,
+  type GuardInboundDeliveryFacts,
+  type GuardOutboundProviderRouting,
+  type GuardProjectedField,
+  type GuardReasonCode,
+  type GuardSanitizedFields,
+  type GuardTemplateRef,
 } from '@teekirol/shared-types';
 
 import type { GuardFingerprintKey } from './binding.js';
@@ -195,6 +198,18 @@ export interface ChannelOutboundGuardInput extends ChannelGuardScope {
    * send before the one dispatch attempt is claimed.
    */
   readonly fields?: readonly GuardProjectedField[];
+  /**
+   * The exact restricted provider route this effect is dispatched with, when the transport needs
+   * one: the provisioned number and call of a spoken reply, the authorised SMTP `From` and the
+   * exact reply target and references of a mail reply.
+   *
+   * It is decided and stored with the projection, takes part in the keyed candidate and in the
+   * stored intent digest, and is handed back with the won claim, so the transport dispatches the
+   * route the decision covers instead of resolving one after it. It is restricted routing
+   * material: it never enters the decision, an audit event, an operator page or a detector input.
+   * A route that does not belong to this channel is refused rather than stored.
+   */
+  readonly providerRouting?: GuardOutboundProviderRouting;
   readonly caseId?: string;
   readonly at: string;
 }
@@ -218,6 +233,14 @@ export type ChannelOutboundVerdict =
       readonly fields: GuardSanitizedFields;
       /** The stored template identity and revision, when the send uses one. */
       readonly template?: GuardTemplateRef;
+      /**
+       * The stored restricted provider route, exactly as the intent recorded it.
+       *
+       * A transport dispatches this value, never a route it resolved for itself. Absent means the
+       * intent holds no route: an old pending send written before routes were bound, which a
+       * channel that needs one refuses rather than filling in.
+       */
+      readonly providerRouting?: GuardOutboundProviderRouting;
       /** The preparation decision the claimed intent cites. */
       readonly decisionId: string;
       /** The `effect_claim` decision that admitted this dispatch attempt. */
@@ -774,6 +797,51 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
       if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
         return { kind: 'withhold', code: 'guard_scope_missing' };
       }
+      // The route is validated as a bounded, typed, channel-discriminated document before it can
+      // become part of a decision, a candidate or a stored intent: a route this build cannot read
+      // is a refusal, never a value passed through to a transport.
+      let providerRouting: GuardOutboundProviderRouting | undefined;
+      if (input.providerRouting !== undefined) {
+        const parsed = guardOutboundProviderRoutingSchema.safeParse(input.providerRouting);
+        if (
+          !parsed.success ||
+          parsed.data.channel !== input.channel ||
+          parsed.data.channel !== input.recipient.channel
+        ) {
+          // The route must also match the channel the effect is actually dispatched on, not only
+          // the channel this attempt names. The refusal is durable before the caller is answered,
+          // so an unreadable route is attributable rather than a silent withholding; a ledger
+          // that cannot record it, or settings that cannot be read, stay a retry.
+          try {
+            const recorded = await options.service.recordRefusal({
+              companyId: input.companyId,
+              logicalRequestId: deterministicGuardId('channel-refusal', [
+                ...scopeOf(input),
+                input.effectId,
+                'routing_material_missing',
+              ]),
+              stage: 'effect_claim',
+              direction: 'outbound',
+              channel: input.channel,
+              actor: { kind: 'automation' },
+              reason: 'routing_material_missing',
+              ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+              occurredAt: input.at,
+            });
+            if (recorded.decision.winningRule === 'guard_settings_unavailable') {
+              return { kind: 'unavailable' };
+            }
+            return {
+              kind: 'withhold',
+              code: 'routing_material_missing',
+              decisionId: recorded.decision.decisionId,
+            };
+          } catch {
+            return { kind: 'unavailable' };
+          }
+        }
+        providerRouting = parsed.data;
+      }
       const parts = [...scopeOf(input), input.effectId];
       const logicalRequestId = deterministicGuardId('channel-effect', parts);
       try {
@@ -810,6 +878,10 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
               channel: input.recipient.channel,
               recipient: input.recipient,
               endpointRef: input.endpointRef,
+              // The exact route the effect is dispatched with is part of the candidate and of the
+              // stored restricted document, so a resubmission that changes it is a conflicting
+              // reuse rather than a silent substitution behind an admitted body.
+              ...(providerRouting === undefined ? {} : { providerRouting }),
             },
           },
         });
@@ -852,13 +924,18 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           // resolved for itself has already been compared against that record, so a
           // difference is a refusal earlier in this method rather than a silent override.
           const claimed = lease.intent;
+          // The stored restricted document is split here: the admitted content is what every
+          // projection reader sees, and the route travels beside it. Neither is taken from this
+          // attempt, and a stored route is never silently dropped into the content document.
+          const claimedRouting = claimed.fields.providerRouting;
           return {
             kind: 'authorized',
             text: claimed.fields.text,
             ...(claimed.fields.subject === undefined ? {} : { subject: claimed.fields.subject }),
             recipient: claimed.recipient,
-            fields: claimed.fields,
+            fields: guardSanitizedFieldsOf(claimed.fields),
             ...(claimed.fields.template === undefined ? {} : { template: claimed.fields.template }),
+            ...(claimedRouting === undefined ? {} : { providerRouting: claimedRouting }),
             decisionId: claimed.decisionId,
             claimDecisionId: lease.decisionId,
             intentId: claimed.intentId,
@@ -920,6 +997,11 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
           occurredAt: input.at,
         });
+        if (evaluation.decision.winningRule === 'guard_settings_unavailable') {
+          // Only an infrastructure fault was recorded, not the requested business denial, so the
+          // caller retries rather than believing the refusal was durably attributed.
+          return { kind: 'unavailable' };
+        }
         return { kind: 'recorded', decisionId: evaluation.decision.decisionId };
       } catch {
         return { kind: 'unavailable' };
@@ -1001,6 +1083,11 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           reason: 'callback_envelope_too_large',
           occurredAt: input.at,
         });
+        if (recorded.decision.winningRule === 'guard_settings_unavailable') {
+          // The envelope refusal was not recorded as the business denial: only a settings fault
+          // was, so the cap answer is withheld and the caller retries.
+          return { kind: 'unavailable' };
+        }
         return {
           kind: 'refused',
           code: 'callback_envelope_too_large',

@@ -438,15 +438,24 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== input.session.address) {
         return this.notAvailable();
       }
+      let exact: boolean;
+      try {
+        exact = await this.repositories.hasSuccessfulProofSubmission({
+          companyId: this.config.companyId,
+          verificationId: latest.verification.verificationId,
+          ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+        });
+      } catch {
+        return { ...this.notAvailable(), detail: 'Verification is temporarily unavailable. Try again.' };
+      }
       const now = this.options.clock.now();
-      if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) {
-        return this.verificationFailure('expired', 'Request a new code to continue.', latest.verification);
+      if (exact && Date.parse(now) < Date.parse(latest.verification.expiresAt)) {
+        const authorized = await this.resume(input.session, caseId, now, 'read');
+        if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
+          return this.notAvailable();
+        }
+        return this.finishVerification(input.session, authorized.serviceCase, latest.verification);
       }
-      const authorized = await this.resume(input.session, caseId, now, 'read');
-      if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
-        return this.notAvailable();
-      }
-      return this.finishVerification(input.session, authorized.serviceCase, latest.verification);
     }
 
     const result = await this.options.identity.submitVerificationResult({

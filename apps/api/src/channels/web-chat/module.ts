@@ -40,6 +40,10 @@ import {
  * `forRoot` refuses to build without either, and the controller fails closed on every content
  * route as well, so there is no composition in which a submission is admitted, a reply is
  * published or a stored value is rendered without a decision.
+ *
+ * The scripted development gateway is synthetic state, so it is not a fallback: it is composed
+ * only when a caller passes `developmentFixture: true` instead of a case gateway, and never in a
+ * production process.
  */
 
 export interface WebChatModuleOptions {
@@ -54,8 +58,16 @@ export interface WebChatModuleOptions {
   readonly clock?: ChatClock;
   /** Company the routes serve when a deployment has one tenant. */
   readonly companyId?: string;
-  /** Case, identity, policy, execution and AI work. Defaults to the scripted development gateway. */
+  /** Case, identity, policy, execution and AI work. Required unless the fixture composition is opted into. */
   readonly gateway?: ChatCaseGateway;
+  /**
+   * Development only: opt into the scripted gateway when no `gateway` is supplied.
+   *
+   * The scripted gateway holds synthetic booking and verification state, so it is never a
+   * default. Without this flag and without a gateway the module refuses to build, and with
+   * `NODE_ENV=production` it refuses the synthetic composition even when the flag is set.
+   */
+  readonly developmentFixture?: boolean;
   /** Development only: which booking outcome the scripted gateway produces. */
   readonly devScenario?: DevScenario;
   /** Development only: the one-time code the scripted gateway accepts. */
@@ -75,6 +87,47 @@ export interface WebChatModuleOptions {
 
 const systemClock: ChatClock = { now: () => new Date().toISOString() };
 
+/**
+ * The scripted gateway, composed only on an explicit development opt-in.
+ *
+ * `forRoot` has no default case gateway: a composition that forgets to pass one fails to build
+ * rather than serving synthetic bookings, and a production process refuses this composition even
+ * when a configuration still asks for it. The gateway repeats the fixture check on construction.
+ */
+function fixtureGateway(
+  options: WebChatModuleOptions,
+  wiring: {
+    readonly clock: ChatClock;
+    readonly companyId: string;
+    readonly sessions: ChatSessionStore;
+  },
+): DevelopmentChatGateway {
+  if (options.developmentFixture !== true) {
+    throw new Error(
+      'web chat: no case gateway was supplied; pass `gateway`, or opt into the scripted development gateway with developmentFixture: true',
+    );
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'web chat: the scripted development gateway cannot be composed in production; supply a case gateway',
+    );
+  }
+  return new DevelopmentChatGateway({
+    developmentFixture: true,
+    clock: wiring.clock,
+    companyId: wiring.companyId,
+    // The development gateway reads the admitted content from the same gate the route used,
+    // and links each message to its case through the same append-only ledger.
+    guard: options.guard,
+    // The simulated transcript is what the customer reads, so its replies are published
+    // under the same body and field decisions a durable reply gets.
+    publication: createStandaloneReplyPublication({ gate: options.guard }),
+    sessions: wiring.sessions,
+    ...(options.devScenario ? { scenario: options.devScenario } : {}),
+    ...(options.devVerificationCode ? { verificationCode: options.devVerificationCode } : {}),
+  });
+}
+
 @Module({})
 export class WebChatModule {
   static forRoot(options: WebChatModuleOptions): DynamicModule {
@@ -89,21 +142,8 @@ export class WebChatModule {
     const companyId = options.companyId ?? DEV_COMPANY_ID;
     const sessions = options.sessions ?? new InMemoryChatSessionStore();
 
-    const gateway =
-      options.gateway ??
-      new DevelopmentChatGateway({
-        clock,
-        companyId,
-        sessions,
-        // The development gateway reads the admitted content from the same gate the route
-        // used, and links each message to its case through the same append-only ledger.
-        guard: options.guard,
-        // The simulated transcript is what the customer reads, so its replies are published
-        // under the same body and field decisions a durable reply gets.
-        publication: createStandaloneReplyPublication({ gate: options.guard }),
-        ...(options.devScenario ? { scenario: options.devScenario } : {}),
-        ...(options.devVerificationCode ? { verificationCode: options.devVerificationCode } : {}),
-      });
+    // No fixture gateway by default: the composition is named explicitly or not at all.
+    const gateway = options.gateway ?? fixtureGateway(options, { clock, companyId, sessions });
 
     const providers: Provider[] = [
       { provide: WEB_CHAT_SESSION_STORE, useValue: sessions },

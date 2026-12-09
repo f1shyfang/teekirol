@@ -2,6 +2,7 @@ import {
   outboundProjectionFields,
   projectClaimedMessage,
   type ChannelContentGuard,
+  type ChannelRefusalVerdict,
 } from '@teekirol/guardrails';
 import {
   outboundMessageSchema,
@@ -43,8 +44,9 @@ import {
  * the free-form text inside the window, together with every other value the reply delivers — a
  * next-step summary, a record label, an external reference, the template id. The transport then
  * sends the stored destination, body and field values the claim decided, never the caller's own
- * copy of them. A consent or window denial is recorded as a scoped refusal, and an unavailable
- * ledger refuses the send with a retryable outcome instead of acknowledging it. A definitive
+ * copy of them. A consent, window or template denial is recorded as a scoped refusal, and a
+ * refusal that cannot be recorded — or a guard that cannot decide — refuses the send with the
+ * same retryable outcome instead of acknowledging it. A definitive
  * provider answer is settled against the exact claim, so it stops being an unknown outcome; an
  * ambiguous one is not settled and stays parked for reconciliation.
  */
@@ -157,6 +159,14 @@ export type ReplyWindowDecision =
     };
 
 export const DEFAULT_REPLY_WINDOW_HOURS = 24;
+
+/**
+ * The one retryable refusal this channel answers when the platform could not decide a send or
+ * could not record why it was refused. It is shared so a scratch storage failure and an
+ * unreachable guard read the same to the caller: nothing was sent, and the attempt may be
+ * retried.
+ */
+const GUARD_UNAVAILABLE_DETAIL = 'the platform could not decide this send; retry it';
 
 /**
  * WhatsApp only allows a free-form message within 24 hours of the customer's last
@@ -292,7 +302,13 @@ export class WhatsAppReplyService {
       };
     }
     if (!consent.allowed) {
-      await this.recordRefusal(outbound, conversation, 'consent_missing');
+      // The denial is only terminal once the platform holds the scoped record of it: a refusal
+      // that could not be recorded is answered as a retryable unavailability, never as an
+      // acknowledged denial.
+      const refusal = await this.recordRefusal(outbound, conversation, 'consent_missing');
+      if (refusal.kind === 'unavailable') {
+        return { kind: 'rejected', reason: 'guard_unavailable', detail: GUARD_UNAVAILABLE_DETAIL };
+      }
       return {
         kind: 'rejected',
         reason: 'consent_required',
@@ -309,7 +325,10 @@ export class WhatsAppReplyService {
       windowHours: this.windowHours,
     });
     if (!window.allowed) {
-      await this.recordRefusal(outbound, conversation, 'messaging_window_closed');
+      const refusal = await this.recordRefusal(outbound, conversation, 'messaging_window_closed');
+      if (refusal.kind === 'unavailable') {
+        return { kind: 'rejected', reason: 'guard_unavailable', detail: GUARD_UNAVAILABLE_DETAIL };
+      }
       return {
         kind: 'rejected',
         reason: 'template_required',
@@ -332,6 +351,13 @@ export class WhatsAppReplyService {
         ...(this.templates === undefined ? {} : { catalog: this.templates }),
       });
       if (projection.kind === 'refused') {
+        // A template the channel cannot resolve or approve is a policy denial like the consent
+        // and window ones: it is recorded under the projection's own registered reason before
+        // the refusal becomes terminal, and an unrecordable one stays a retry.
+        const refusal = await this.recordRefusal(outbound, conversation, projection.reason);
+        if (refusal.kind === 'unavailable') {
+          return { kind: 'rejected', reason: 'guard_unavailable', detail: GUARD_UNAVAILABLE_DETAIL };
+        }
         return {
           kind: 'rejected',
           reason: projection.reason,
@@ -386,7 +412,7 @@ export class WhatsAppReplyService {
       return {
         kind: 'rejected',
         reason: 'guard_unavailable',
-        detail: 'the platform could not decide this send; retry it',
+        detail: GUARD_UNAVAILABLE_DETAIL,
       };
     }
     if (recorded !== undefined) {
@@ -454,22 +480,36 @@ export class WhatsAppReplyService {
     });
   }
 
-  /** Record a consent or window denial as a content-free, company-scoped refusal. */
+  /**
+   * Record a consent, window or template denial as a content-free, company-scoped refusal.
+   *
+   * The scope is the reply's own company and the exact business number the conversation is on,
+   * and the subject is the outbound message id; nothing about the content is stored. The
+   * platform's typed answer is returned: a channel with no guard, or a guard that could not
+   * write the record, answers `unavailable` so the caller keeps the denial retryable instead of
+   * acknowledging it.
+   */
   private async recordRefusal(
     outbound: OutboundMessage,
     conversation: ReplyConversation,
     reason: GuardReasonCode,
-  ): Promise<void> {
-    await this.guard?.recordRefusal({
-      companyId: outbound.companyId,
-      channel: 'whatsapp',
-      endpointRef: conversation.business.phoneNumberId,
-      subjectRef: outbound.messageId,
-      reason,
-      direction: 'outbound',
-      caseId: outbound.caseId,
-      at: this.clock.now(),
-    });
+  ): Promise<ChannelRefusalVerdict> {
+    if (this.guard === undefined) return { kind: 'unavailable' };
+    try {
+      return await this.guard.recordRefusal({
+        companyId: outbound.companyId,
+        channel: 'whatsapp',
+        endpointRef: conversation.business.phoneNumberId,
+        subjectRef: outbound.messageId,
+        reason,
+        direction: 'outbound',
+        caseId: outbound.caseId,
+        at: this.clock.now(),
+      });
+    } catch {
+      // No durable refusal was recorded, so the denial is not terminal yet.
+      return { kind: 'unavailable' };
+    }
   }
 
   /**

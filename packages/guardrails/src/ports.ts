@@ -4,6 +4,7 @@ import type {
   CheckedProjection,
   GuardDecision,
   GuardInboundDeliveryFacts,
+  GuardOutboxFields,
   GuardQuoteBinding,
   GuardSanitizedFields,
   GuardSettingsRevision,
@@ -180,7 +181,17 @@ export interface GuardInboxStore {
 
 export type GuardIntentStatus = 'pending' | 'claimed' | 'sent' | 'failed';
 
-/** An exact sanitized send intent. Routing material stays in this restricted record. */
+/**
+ * An exact sanitized send intent. Routing material stays in this restricted record.
+ *
+ * `fields` is the restricted outbox document: the admitted sanitized projection plus, when the
+ * transport needs it, the exact provider routing the effect is dispatched with (see
+ * `GuardOutboxFields`). The routing is bounded, typed and channel-discriminated, it takes part in
+ * the keyed candidate and in the stored digest, and it is never part of a decision, an audit
+ * event, an operator page or a model context. An intent written before the member existed carries
+ * no routing, and a channel that needs one refuses to dispatch it rather than resolving the route
+ * again.
+ */
 export interface GuardOutboxIntentInput {
   readonly intentId: string;
   readonly companyId: string;
@@ -189,7 +200,7 @@ export interface GuardOutboxIntentInput {
   readonly recipient: ChannelAddress;
   readonly settingsRevision: number;
   readonly decisionId: string;
-  readonly fields: GuardSanitizedFields;
+  readonly fields: GuardOutboxFields;
   readonly bindingDigest: string;
   readonly createdAt: string;
 }

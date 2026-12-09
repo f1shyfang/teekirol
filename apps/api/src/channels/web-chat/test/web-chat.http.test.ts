@@ -70,6 +70,9 @@ async function start(options: Partial<WebChatModuleOptions> = {}): Promise<Harne
   const guards = developmentGuards();
   const app = await NestFactory.create(
     WebChatModule.forRoot({
+      // The synthetic composition, opted into explicitly: this suite exercises the scripted
+      // gateway, which is never a default.
+      developmentFixture: true,
       sessions,
       transport,
       ...options,

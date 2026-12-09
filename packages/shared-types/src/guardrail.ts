@@ -498,6 +498,16 @@ export const guardInboundDeliveryFactsSchema = z
     sender: channelAddressSchema.optional(),
     /** The declared route: the provisioned endpoint address the item was addressed to. */
     route: z.array(z.string().min(1).max(320)).max(4).optional(),
+    /**
+     * The authenticated provider call this voice delivery belongs to, when the surface binds one.
+     * Restricted trusted voice routing material, never customer content: it is compared to keep a
+     * stored admission from being applied under another call, and is never written to a decision,
+     * an audit event, a detector input or a model context.
+     */
+    callId: z
+      .string()
+      .regex(/^[A-Za-z0-9_.:-]{6,200}$/)
+      .optional(),
     /** Content types the callback declared; the bodies are never fetched. */
     attachments: z.array(z.string().min(1).max(64)).max(8).optional(),
     /** Consent the delivery asserts, used when a later customer action depends on it. */
@@ -519,6 +529,101 @@ export const guardInboundDeliveryFactsSchema = z
   .strict();
 
 export type GuardInboundDeliveryFacts = z.infer<typeof guardInboundDeliveryFactsSchema>;
+
+/**
+ * The provisioned route one outbound voice reply is spoken on.
+ *
+ * A spoken reply is delivered into exactly one call on exactly one provisioned number. Both are
+ * provider routing material, not customer content: they are bound with the send intent in the
+ * restricted outbox record, handed back with the won claim, and never written to a decision, an
+ * audit event, a detector input or a model context. A reply whose claim carries no route, or a
+ * route for another call or another number, is not spoken at all.
+ */
+export const guardVoiceProviderRoutingSchema = z
+  .object({
+    channel: z.literal('voice'),
+    /** The provisioned number the call was dialled on, in E.164. */
+    serviceNumber: z.string().regex(/^\+[1-9][0-9]{7,14}$/),
+    /** The authenticated provider call the reply is spoken into. Opaque, bounded, log-safe. */
+    callId: z.string().regex(/^[A-Za-z0-9_.:-]{6,200}$/),
+  })
+  .strict();
+
+export type GuardVoiceProviderRouting = z.infer<typeof guardVoiceProviderRoutingSchema>;
+
+/** The bounded mailbox address shape a provider routing record carries, already normalised. */
+const PROVIDER_SMTP_FROM_PATTERN =
+  /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+
+/**
+ * The provider routing one outbound email reply is dispatched with.
+ *
+ * It is the exact SMTP `From` the mailbox directory authorised for this company plus the exact
+ * reply target and reference chain the transport will render, and nothing else. The threading
+ * values are the ones already resolved against this case's own sent messages, so they are a
+ * routing decision the decision covers rather than caller text. Like the voice shape it is
+ * restricted: stored with the intent, compared by the keyed bindings, and never part of an audit
+ * document, a detector input or a model context.
+ */
+export const guardEmailProviderRoutingSchema = z
+  .object({
+    channel: z.literal('email'),
+    /** The normalised mailbox address the reply is sent from. */
+    from: z.string().min(3).max(320).regex(PROVIDER_SMTP_FROM_PATTERN),
+    /** The provider Message-ID this reply is threaded under, when it is a reply. */
+    inReplyTo: guardMessageIdSchema.optional(),
+    /** The reference chain, in the order the transport will send it. */
+    references: z.array(guardMessageIdSchema).max(10).optional(),
+  })
+  .strict();
+
+export type GuardEmailProviderRouting = z.infer<typeof guardEmailProviderRoutingSchema>;
+
+/**
+ * The provider routing an outbound effect is dispatched with, discriminated by channel.
+ *
+ * Only the channels whose transport needs routing material the decision would otherwise not
+ * cover have a shape here. A channel without one passes no routing and keeps exactly the
+ * candidate and digest it had before this shape existed.
+ */
+export const guardOutboundProviderRoutingSchema = z.discriminatedUnion('channel', [
+  guardVoiceProviderRoutingSchema,
+  guardEmailProviderRoutingSchema,
+]);
+
+export type GuardOutboundProviderRouting = z.infer<typeof guardOutboundProviderRoutingSchema>;
+
+/**
+ * The restricted document one outbox intent stores.
+ *
+ * It is the admitted sanitized projection plus, when the transport needs it, the exact provider
+ * routing the effect is dispatched with. The routing is a bounded, typed, channel-discriminated
+ * member beside the content fields rather than part of them: the sanitized fields keep their own
+ * strict shape, a projection or an audit reader never sees the route, and an intent written
+ * before the member existed is still a valid document that simply carries no route.
+ */
+export const guardOutboxFieldsSchema = guardSanitizedFieldsSchema
+  .extend({ providerRouting: guardOutboundProviderRoutingSchema.optional() })
+  .strict();
+
+export type GuardOutboxFields = z.infer<typeof guardOutboxFieldsSchema>;
+
+/**
+ * The sanitized projection of an outbox document, without its provider routing.
+ *
+ * The keyed digest, the checked projection and every reader of admitted content take this shape:
+ * the route is compared separately and is never folded into the content document that a
+ * projection, an audit event or a detector input is built from.
+ */
+export function guardSanitizedFieldsOf(fields: GuardOutboxFields): GuardSanitizedFields {
+  return {
+    text: fields.text,
+    ...(fields.subject === undefined ? {} : { subject: fields.subject }),
+    ...(fields.segments === undefined ? {} : { segments: fields.segments }),
+    ...(fields.template === undefined ? {} : { template: fields.template }),
+    ...(fields.values === undefined ? {} : { values: fields.values }),
+  };
+}
 
 /** `sha256:` for non-secret derivations, `hmac-sha256:` for keyed content bindings. */
 export const guardBindingDigestSchema = z

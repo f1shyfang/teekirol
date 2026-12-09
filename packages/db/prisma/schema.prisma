@@ -403,25 +403,33 @@ model CaseMessage {
 }
 
 model VerificationRecord {
-  verificationId    String                           @id @db.Uuid
-  companyId         String                           @db.Uuid
-  caseId            String?                          @db.Uuid
-  serviceCase       ServiceCase?                     @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
-  subjectActorId    String                           @db.Uuid
-  workflow          WorkflowKind
-  scopeResourceType ResourceType
-  scopeResourceId   String                           @db.Uuid
-  scopeActions      ActionKind[]
-  level             VerificationLevel
-  status            VerificationStatus
-  attemptsUsed      Int
-  attemptsLimit     Int
-  startedAt         DateTime                         @db.Timestamptz(3)
-  expiresAt         DateTime                         @db.Timestamptz(3)
-  completedAt       DateTime?                        @db.Timestamptz(3)
-  failureReason     String?                          @db.VarChar(40)
-  secretsRecorded   Boolean                          @default(false)
-  reservations      VerificationAttemptReservation[]
+  verificationId          String                           @id @db.Uuid
+  companyId               String                           @db.Uuid
+  caseId                  String?                          @db.Uuid
+  serviceCase             ServiceCase?                     @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  subjectActorId          String                           @db.Uuid
+  workflow                WorkflowKind
+  scopeResourceType       ResourceType
+  scopeResourceId         String                           @db.Uuid
+  scopeActions            ActionKind[]
+  level                   VerificationLevel
+  status                  VerificationStatus
+  attemptsUsed            Int
+  attemptsLimit           Int
+  startedAt               DateTime                         @db.Timestamptz(3)
+  expiresAt               DateTime                         @db.Timestamptz(3)
+  completedAt             DateTime?                        @db.Timestamptz(3)
+  failureReason           String?                          @db.VarChar(40)
+  /// The opaque, tenant- and challenge-scoped identity of the submission that succeeded.
+  ///
+  /// Derived from the tenant, the challenge and the explicit submission reference the server
+  /// accepted — never the offered proof — and written in the same statement that makes the
+  /// challenge `succeeded`, so a success can never be read apart from its own submission.
+  /// Null means no submission is recorded: a legacy success, or a success whose caller named
+  /// no stable submission, answers no question about a submission.
+  successfulSubmissionRef String?                          @db.Uuid
+  secretsRecorded         Boolean                          @default(false)
+  reservations            VerificationAttemptReservation[]
 
   @@unique([companyId, verificationId])
   @@index([companyId, caseId, startedAt])

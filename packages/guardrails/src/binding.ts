@@ -7,6 +7,7 @@ import {
   type ChannelAddress,
   type GuardDirection,
   type GuardInboundDeliveryFacts,
+  type GuardOutboundProviderRouting,
   type GuardProjectedField,
   type GuardSanitizedFields,
   type GuardStage,
@@ -55,6 +56,10 @@ export function keyedDigest(value: unknown, key: GuardFingerprintKey): string {
  * the logical request, the channel and the scoped recipient. A claim recomputes it before any
  * provider I/O, so a stored intent whose recipient or admitted fields were altered after the
  * decision was written cannot be dispatched.
+ *
+ * The provider routing is covered only when the intent carries one: a route added, removed or
+ * changed under the same effect produces a different digest, while an intent of a channel that
+ * needs no routing keeps exactly the digest it was stored with before this member existed.
  */
 export function outboxBindingDigest(
   input: {
@@ -64,6 +69,8 @@ export function outboxBindingDigest(
     readonly recipient: ChannelAddress;
     readonly decisionId: string;
     readonly fields: GuardSanitizedFields;
+    /** The exact restricted route the effect is dispatched with, when the channel carries one. */
+    readonly providerRouting?: GuardOutboundProviderRouting;
   },
   key: GuardFingerprintKey,
 ): string {
@@ -76,9 +83,33 @@ export function outboxBindingDigest(
       recipient: { channel: input.recipient.channel, address: input.recipient.address },
       decisionId: input.decisionId,
       fields: input.fields,
+      // Absent keeps the digest it already had; present is part of the binding, so the route
+      // cannot be replaced after the decision without the claim refusing it.
+      ...(input.providerRouting === undefined
+        ? {}
+        : { providerRouting: providerRoutingSlot(input.providerRouting) }),
     },
     key,
   );
+}
+
+/** The stable encoding of one provider route, with absence kept distinct from a value. */
+function providerRoutingSlot(routing: GuardOutboundProviderRouting): Record<string, unknown> {
+  switch (routing.channel) {
+    case 'voice':
+      return {
+        channel: 'voice',
+        serviceNumber: routing.serviceNumber,
+        callId: routing.callId,
+      };
+    case 'email':
+      return {
+        channel: 'email',
+        from: routing.from,
+        inReplyTo: slot(routing.inReplyTo),
+        references: slot(routing.references === undefined ? undefined : [...routing.references]),
+      };
+  }
 }
 
 export interface ReplayCandidate {
@@ -103,6 +134,18 @@ export interface ReplayCandidate {
    * describes a different delivery.
    */
   readonly delivery?: GuardInboundDeliveryFacts;
+  /**
+   * The exact restricted route an outbound effect is dispatched with, when the channel carries
+   * one: the provisioned number and call for a spoken reply, the authorised SMTP `From` and the
+   * exact reply target and references for a mail reply.
+   *
+   * It is part of the candidate because it is what the transport acts on: a resubmission that
+   * keeps the body but dispatches the same effect on another call, another service number or
+   * another sender describes a different send. A channel that carries no routing passes none, so
+   * its candidate — and every recorded fingerprint — is exactly what it was before this member
+   * existed.
+   */
+  readonly providerRouting?: GuardOutboundProviderRouting;
   readonly structuredNames?: readonly string[];
   readonly protectedTerms?: readonly string[];
   readonly endpointLimits?: ContentEndpointLimits;
@@ -176,6 +219,9 @@ function deliverySlot(facts: GuardInboundDeliveryFacts): Record<string, unknown>
           },
     inReplyTo: slot(facts.inReplyTo),
     references: slot(facts.references === undefined ? undefined : [...facts.references]),
+    // A surface that binds no call keeps exactly the digest it had before the member existed,
+    // so a legacy record still proves an equal replay of the same delivery.
+    ...(facts.callId === undefined ? {} : { callId: facts.callId }),
   };
 }
 
@@ -221,6 +267,12 @@ function canonicalCandidate(scope: string, candidate: ReplayCandidate): Record<s
     // Only the surfaces that provide the facts carry them, and only then do they change the
     // tuple; every other candidate keeps the fingerprint it already had.
     ...(candidate.delivery === undefined ? {} : { delivery: deliverySlot(candidate.delivery) }),
+    // The same rule for the restricted provider route: a channel that carries none is compared by
+    // exactly the tuple it was compared by before the member existed, so a recorded fingerprint
+    // still proves an equal replay.
+    ...(candidate.providerRouting === undefined
+      ? {}
+      : { providerRouting: providerRoutingSlot(candidate.providerRouting) }),
     attachments: slot(candidate.attachments === undefined ? undefined : [...candidate.attachments]),
     structuredNames: slot(
       candidate.structuredNames === undefined ? undefined : [...candidate.structuredNames],

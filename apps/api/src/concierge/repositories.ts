@@ -174,6 +174,21 @@ export interface ConciergeRepositories {
   ): Promise<ServiceCase[]>;
   latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null>;
   findVerification(companyId: string, verificationId: string): Promise<VerificationRecord | null>;
+  /**
+   * Whether this challenge succeeded on exactly this submission.
+   *
+   * The reference is derived from the company, the challenge and the opaque submission the
+   * caller presents — never proof material — and compared with the one stored when the
+   * challenge succeeded. An absent or unusable submission, a success recorded before the
+   * reference existed and a reference naming another submission all answer false. It is a read
+   * of one scoped row: nothing is written, no contract shape changes and no ledger entry is
+   * appended.
+   */
+  hasSuccessfulProofSubmission(input: {
+    readonly companyId: string;
+    readonly verificationId: string;
+    readonly submissionId?: string;
+  }): Promise<boolean>;
   latestDecision(companyId: string, proposalId: string): Promise<PolicyDecision | null>;
 }
 
@@ -422,6 +437,7 @@ export function createConciergeRepositories(
             reservationId: input.reservation.reservationId,
             outcome,
             completedAt: input.completedAt,
+            ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
             ...(lifetimeSeconds === undefined ? {} : { fence: { lifetimeSeconds } }),
           });
         // Only the guarded settings read and its validation are inside this catch. The finish
@@ -972,6 +988,18 @@ export function createConciergeRepositories(
     },
     latestVerification,
     findVerification: (companyId, verificationId) => verifications.find(companyId, verificationId),
+    async hasSuccessfulProofSubmission(input) {
+      // Nothing is read without a submission to look for: absence is not an empty match.
+      const submissionId = input.submissionId;
+      if (submissionId === undefined) return false;
+      return open(input.companyId, (scope) =>
+        scope.verifications.hasSuccessfulProofSubmission({
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          submissionId,
+        }),
+      );
+    },
     latestDecision,
   };
 }

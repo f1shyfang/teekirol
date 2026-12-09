@@ -377,6 +377,9 @@ export class WebChatController {
       outcome = await acceptChatMessage(
         {
           sessions: this.sessions,
+          // The same gate that decided this submission also holds the checkpoint the decision
+          // wrote, so the delivery is admitted — or refused — before any receipt is written.
+          admissions: this.requireGate(),
           ...(useLedger ? { deliveries: this.deliveries as InboundDeliveryRepository } : {}),
           intake: this.gateway,
         },

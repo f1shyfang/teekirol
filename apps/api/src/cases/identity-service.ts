@@ -698,6 +698,9 @@ export class CaseIdentityService {
       );
     }
 
+    // The submission the caller named, if any: the store only attributes a match to it, and a
+    // mismatch or an unknown result leaves it unrecorded.
+    const submissionId = this.explicitSubmissionRef(command);
     const completed = await this.deps.verifications.completeAttempt({
       companyId: command.companyId,
       verificationId: verification.verificationId,
@@ -708,6 +711,7 @@ export class CaseIdentityService {
         attempts: this.deps.config.attemptLimit,
         lifetimeSeconds: this.deps.config.ttlSeconds,
       },
+      ...(submissionId === undefined ? {} : { submissionId }),
     });
     if (completed.kind === 'not_found') {
       return this.submitDenied('verification_not_found', 'the verification disappeared');
@@ -1092,12 +1096,20 @@ export class CaseIdentityService {
     record: VerificationRecord,
   ): Promise<SubmitVerificationOutcome> {
     const view = toView(record);
+    // One clock reading decides both what is recorded and when. A challenge that succeeded but
+    // is read at or after its stored expiry is refused as expired, so a new terminal proof keeps
+    // the outcome the gateway composes after routing reaches this decision.
+    const at = this.deps.clock.now();
+    const refusal =
+      record.verification.status === 'succeeded' && Date.parse(at) >= Date.parse(record.verification.expiresAt)
+        ? 'verification_expired'
+        : TERMINAL_REFUSAL[record.verification.status];
     const recorded = await this.deps.verifications.recordTerminalSubmission({
       companyId: command.companyId,
       verificationId: record.verification.verificationId,
       submissionId: this.submissionRef(command),
-      reason: TERMINAL_REFUSAL[record.verification.status],
-      at: this.deps.clock.now(),
+      reason: refusal,
+      at,
     });
     if (recorded.kind === 'not_found') {
       return this.submitDenied('verification_not_found', 'the verification disappeared', view);
@@ -1147,9 +1159,21 @@ export class CaseIdentityService {
    * reference for this attempt, which keeps two submissions in one tick distinguishable.
    */
   private submissionRef(command: SubmitVerificationResultCommand): string {
+    return this.explicitSubmissionRef(command) ?? this.deps.ids.next('submission');
+  }
+
+  /**
+   * The submission's own stable reference, when the caller supplied one.
+   *
+   * Only an explicit, well-shaped reference the client sent names a submission it can present
+   * again. The generated fallback keeps two submissions in one tick distinguishable in the
+   * ledger, but it names this call rather than a submission the caller chose, so a success is
+   * never attributed to it: an absent or unusable value leaves the success unattributed instead
+   * of marking it with a value no reader could ever present.
+   */
+  private explicitSubmissionRef(command: SubmitVerificationResultCommand): string | undefined {
     const supplied = command.submissionId;
-    if (supplied !== undefined && OPAQUE_SUBMISSION_REF.test(supplied)) return supplied;
-    return this.deps.ids.next('submission');
+    return supplied !== undefined && OPAQUE_SUBMISSION_REF.test(supplied) ? supplied : undefined;
   }
 
   /**

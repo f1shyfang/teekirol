@@ -11,6 +11,7 @@ import { checkCallbackBody, type CallbackBodyFailure } from '../../http/callback
 import type { InboundIntakeConsumer } from '../intake.js';
 import { createNewRequestContinuity, type CaseContinuityPort, type ContinuityDecision } from './continuity.js';
 import { readHeaderValue, type RawCallbackRequest } from './http.js';
+import { deterministicUuid } from './ids.js';
 import type { WhatsAppBusinessNumber, WhatsAppNumberRegistry } from './numbers.js';
 import {
   WHATSAPP_SIGNATURE_HEADER,
@@ -332,6 +333,60 @@ export class WhatsAppInboundService {
       }
     }
 
+    // A delivery receipt carries no customer content, so no content decision is fabricated for
+    // it and it never becomes customer intake. It is still an authenticated item of a measured
+    // callback, so the tenant's immutable envelope bound is settled for it under the same signed
+    // original bytes as a message: past the effective cap the receipt is a durable, typed
+    // refusal answered straight away instead of being reported as ignored, and under it the
+    // receipt keeps its own semantics. A refusal that cannot be recorded, or an unreachable
+    // guard, is not a refusal: the whole callback is retried.
+    //
+    // Only a receipt whose tenant and business number actually resolved is decided. A receipt
+    // that names neither has no scope to be decided in, and recording it under a placeholder
+    // would put one tenant's item on an endpoint that does not exist.
+    const refusedReceipts = new Set<IgnoredProviderEvent>();
+    for (const receipt of normalized.ignored) {
+      if (receipt.reason !== 'status_update') continue;
+      if (receipt.companyId === undefined || receipt.phoneNumberId === undefined) continue;
+      const guard = this.guard;
+      if (guard === undefined) {
+        return { kind: 'guard_unavailable', detail: RETRY_DETAIL };
+      }
+      const permit = await guard.permit({
+        companyId: receipt.companyId,
+        channel: 'whatsapp',
+        // The authenticated business number the receipt arrived on, never a constant: two
+        // numbers of one company keep separate scoped decisions.
+        endpointRef: receipt.phoneNumberId,
+        envelopeBytes,
+        subjectRef: receiptSubjectRef(
+          { companyId: receipt.companyId, phoneNumberId: receipt.phoneNumberId },
+          receipt.providerMessageId,
+          request.receivedAt,
+        ),
+        at: request.receivedAt,
+      });
+      if (permit.kind === 'unavailable') {
+        return { kind: 'guard_unavailable', detail: RETRY_DETAIL };
+      }
+      if (permit.kind === 'permitted') continue;
+
+      // The typed cap is what stopped the receipt, so that is what is reported. The item is
+      // excluded from `ignored` below: it was refused, not quietly accepted as delivery state.
+      refusedReceipts.add(receipt);
+      rejected.push({
+        kind: 'rejected',
+        reason: 'guard_refused',
+        detail: 'the platform refused this callback',
+        ...(receipt.providerMessageId === undefined
+          ? {}
+          : { providerMessageId: receipt.providerMessageId }),
+        guardCode: permit.code,
+        ...(permit.decisionId === undefined ? {} : { decisionId: permit.decisionId }),
+      });
+    }
+    const ignored = normalized.ignored.filter((item) => !refusedReceipts.has(item));
+
     // Contract rule `unique_channel_delivery`: a duplicate inside one callback is dropped
     // before any delivery is recorded. The guard still decides the item first, so the exact
     // scoped replay candidate is compared before this shortcut as well as before the delivery
@@ -579,7 +634,7 @@ export class WhatsAppInboundService {
       });
     }
 
-    return { kind: 'processed', authentication, accepted, duplicates, rejected, ignored: normalized.ignored };
+    return { kind: 'processed', authentication, accepted, duplicates, rejected, ignored };
   }
 
   /**
@@ -673,6 +728,28 @@ export class WhatsAppInboundService {
  * timestamp or an unusable sender is a protocol failure that belongs to no tenant, and is
  * counted out-of-band instead of manufacturing a company decision.
  */
+/**
+ * The stable reference a delivery receipt is measured under.
+ *
+ * The provider's own receipt id is used, namespaced so a receipt can never be read as one of
+ * this adapter's message ids in the same scope. A receipt that carries no id has no provider
+ * identity, so the reference names the callback it arrived on instead — an opaque, non-content
+ * value bounded to the resolved tenant and number — rather than a provider id this adapter
+ * would have invented.
+ */
+function receiptSubjectRef(
+  scope: { readonly companyId: string; readonly phoneNumberId: string },
+  providerReceiptId: string | undefined,
+  receivedAt: string,
+): string {
+  if (providerReceiptId !== undefined && providerReceiptId !== '') {
+    return `whatsapp:receipt:${providerReceiptId}`;
+  }
+  return `whatsapp:receipt:${deterministicUuid(
+    `teekirol.whatsapp-receipt:${scope.companyId}:${scope.phoneNumberId}:${receivedAt}`,
+  )}`;
+}
+
 /** The protocol-level reason for a body the bounded reader refused. */
 function rejectionForBody(failure: CallbackBodyFailure): CallbackRejectionReason {
   switch (failure) {

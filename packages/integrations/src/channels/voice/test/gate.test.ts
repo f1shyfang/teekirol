@@ -8,6 +8,7 @@ import {
   FIXTURE_COMPANY_ID,
   FIXTURE_KEY_ID,
   FIXTURE_NOW,
+  FIXTURE_NUMBER,
   FIXTURE_SECRET,
   FixtureVoiceCodec,
   createFixtureVoiceChannel,
@@ -849,6 +850,25 @@ test('the exact spoken reply is decided, and only its projection is synthesised'
   // The reply was spoken, so the claim is settled as sent against its own token rather than left
   // looking like an unknown outcome.
   assert.equal(channel.guard.intents()[0]?.status, 'sent');
+  // The route the reply was decided on is the call it was spoken on, not the caller's document.
+  assert.deepEqual(channel.guard.intents()[0]?.fields.providerRouting, {
+    channel: 'voice',
+    serviceNumber: FIXTURE_NUMBER,
+    callId: 'voice-call-fixture01',
+  });
+
+  // A second, legitimate call exists on the same provisioned number pair. The same message
+  // identity cannot be spoken a second time on it: the one dispatch attempt is already recorded.
+  await channel.adapter.acceptCallback(
+    await callback(answeredEvent({ eventId: 'voice-event-0002', callId: 'voice-call-fixture02' })),
+  );
+  const second = await channel.adapter.sendReply(reply, 'voice-call-fixture02');
+
+  assert.equal(second.status, 'withheld');
+  if (second.status !== 'withheld') return;
+  assert.equal(second.code, 'replay_conflict');
+  assert.equal(channel.speechOutput.requests.length, 1, 'the reply is synthesised once');
+  assert.equal(channel.gateway.spoken.length, 1, 'the reply is spoken once');
 });
 
 test('a reply carrying a card number is withheld before synthesis', async () => {
@@ -926,23 +946,39 @@ test('a refusal that cannot be written keeps the delivery unclaimed and the turn
 });
 
 test('a turn claimed before a restart is finished from the checkpoint, not reported as a duplicate', async () => {
-  const guard = createFixtureChannelGuard();
+  const fixture = createFixtureChannelGuard();
+  // The completion is the one durable call that cannot be written: the admission permit, the
+  // delivery witness and the intake decision all commit, so the delivery is claimed and the
+  // sanitized checkpoint stays pending. Aiming the fault at the completion itself rather than at
+  // a transaction ordinal keeps it independent of how many durable calls the intake makes.
+  let completions = 0;
+  const guard = {
+    ...fixture,
+    guard: {
+      ...fixture.guard,
+      async completeInbound(
+        input: Parameters<typeof fixture.guard.completeInbound>[0],
+      ): Promise<Awaited<ReturnType<typeof fixture.guard.completeInbound>>> {
+        completions += 1;
+        if (completions === 1) return { kind: 'unavailable' };
+        return fixture.guard.completeInbound(input);
+      },
+    },
+  };
   const channel = channelWith({ guard });
   await channel.adapter.acceptCallback(await callback(answeredEvent()));
 
-  // The admission permit and the intake decision commit, then the completion cannot be written:
-  // the delivery is claimed and the sanitized checkpoint stays pending.
-  guard.faults.failAfter(2, new Error('the decision ledger is down'));
   const interrupted = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
 
   assert.equal(interrupted.kind, 'guard_unavailable');
   assert.equal(channel.deliveries.acceptedDeliveries, 2, 'the turn was claimed before the fault');
   assert.equal(guard.checkpoints()[0]?.status, 'pending');
+  assert.equal(guard.checkpoints()[0]?.deliveryFacts?.callId, 'voice-call-fixture01');
+  assert.equal(JSON.stringify(guard.decisions()).includes('voice-call-fixture01'), false);
   assert.equal(guard.decisions().length, 1, 'the content was decided exactly once');
 
   // The provider retries the same event. The delivery is already claimed, but the intake is
   // pending, so the turn is finished from the checkpoint rather than dropped as a duplicate.
-  guard.faults.clear();
   const resumed = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
 
   assert.equal(resumed.kind, 'message_accepted');

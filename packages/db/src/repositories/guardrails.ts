@@ -35,12 +35,14 @@ import {
   GUARD_RULESET_RELEASE,
   guardDecisionSchema,
   guardInboundDeliveryFactsSchema,
+  guardOutboxFieldsSchema,
   guardQuoteBindingSchema,
   guardSanitizedFieldsSchema,
   guardSettingsRevisionSchema,
   guardSlotSchema,
   type GuardDecision,
   type GuardInboundDeliveryFacts,
+  type GuardOutboxFields,
   type GuardQuoteBinding,
   type GuardSanitizedFields,
   type GuardSettingsRevision,
@@ -77,6 +79,19 @@ function isUniqueViolation(error: unknown): boolean {
 
 function parseFields(value: unknown): GuardSanitizedFields {
   return parseContract(guardSanitizedFieldsSchema, value, 'guard sanitized fields');
+}
+
+/**
+ * The restricted outbox document of one send intent.
+ *
+ * It is the sanitized projection plus, when the transport needs it, the exact provider route the
+ * effect is dispatched with. The document is validated strictly in both directions — a route the
+ * contract does not define, a route outside its bounds or an unknown member is a contract
+ * violation rather than a value a claim would later dispatch — and the route stays in this
+ * restricted column rather than in the admitted content a projection or an audit reader sees.
+ */
+function parseOutboxFields(value: unknown): GuardOutboxFields {
+  return parseContract(guardOutboxFieldsSchema, value, 'guard outbox fields');
 }
 
 /**
@@ -190,7 +205,7 @@ function toIntent(row: GuardOutboxIntent): GuardIntentRecord {
     recipient: { channel: row.recipientChannel, address: row.recipientAddress },
     settingsRevision: row.settingsRevision,
     decisionId: row.decisionId,
-    fields: parseFields(row.fields),
+    fields: parseOutboxFields(row.fields),
     bindingDigest: row.bindingDigest,
     createdAt: toIso(row.createdAt),
     status: row.status,
@@ -641,7 +656,7 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
   const outbox: GuardScope['outbox'] = {
     async put(input) {
       assertCompany(context, input.companyId);
-      const fields = parseFields(input.fields);
+      const fields = parseOutboxFields(input.fields);
       const existing = await tx.guardOutboxIntent.findUnique({
         where: { companyId_logicalRequestId: { companyId, logicalRequestId: input.logicalRequestId } },
       });

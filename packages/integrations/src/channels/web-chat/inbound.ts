@@ -202,16 +202,112 @@ export type InboundChatOutcome =
   | { readonly kind: 'rejected'; readonly code: InboundRejectionCode; readonly detail: string }
   | { readonly kind: 'unknown_session' };
 
+/**
+ * The checked admission the platform recorded for one browser delivery.
+ *
+ * It is the read side of the checkpoint a content decision wrote in the same transaction as
+ * that decision, so the admitted text and the contract message id belong to the decision and
+ * never to the caller. The shape is the guard's own commit verdict, which lets a content gate
+ * be handed over as it is.
+ */
+export type ChatInboundAdmission =
+  | {
+      readonly kind: 'committed';
+      /** The content the decision admitted for this delivery. */
+      readonly text: string;
+      /** The contract message id the decision recorded, when it recorded one. */
+      readonly messageId?: string;
+    }
+  /** Nothing was admitted for this tenant, conversation and delivery. */
+  | { readonly kind: 'not_committed' }
+  /** The admission ledger could not be read: a retryable fault, never an acceptance. */
+  | { readonly kind: 'unavailable' };
+
+/**
+ * The authenticated, checked admission a delivery is received under.
+ *
+ * The scope is the session-resolved tenant and conversation plus the client delivery id. A
+ * reader resolves the record for exactly that scope: a caller-built message, its company, its
+ * address and its text confer no authority of their own.
+ */
+export interface ChatInboundAdmissionReader {
+  resumeInbound(input: {
+    readonly companyId: string;
+    readonly sessionId: string;
+    readonly clientMessageId: string;
+  }): Promise<ChatInboundAdmission>;
+}
+
 export interface InboundChatDependencies {
   readonly sessions: ChatSessionStore;
-  /** Omit when intake owns durable deduplication and recovery. */
+  /**
+   * The checked admission for this conversation and delivery.
+   *
+   * It is required: a delivery may be receipted and handed to intake only when a content
+   * decision already admitted exactly that content for this tenant, conversation and delivery
+   * id. Without the read, an optional receipt would be the first durable write of a delivery
+   * nothing admitted, and its dedupe answer would replace the checked admission.
+   */
+  readonly admissions: ChatInboundAdmissionReader;
+  /**
+   * Optional per-delivery receipt. It is written only after the checked admission and never
+   * decides authority on its own: intake stays the durable writer of the message. Omit when
+   * intake owns delivery deduplication and recovery.
+   */
   readonly deliveries?: InboundDeliveryRepository;
   readonly intake: ChatIntake;
 }
 
 /**
- * Normalize one browser submission and hand it to intake. Durable intake must see retries
- * so it can resume a delivery whose transcript entry was recorded before processing finished.
+ * Refuse a delivery the platform has not already admitted for exactly this scope.
+ *
+ * The read names the session-resolved company and conversation, never a value the submission
+ * carried, so a message for another tenant or another conversation finds nothing. What comes
+ * back must then agree with the message the adapter normalised: the contract message id of
+ * this delivery, and admitted content equal to the whole submitted text rather than a prefix
+ * of it. The comparison is against the submitted text the decision admitted, not the trimmed
+ * body the contract message carries. An unreadable ledger is a retryable service failure; a
+ * missing or disagreeing admission is a delivery nothing accepted, and neither writes a
+ * receipt.
+ */
+async function requireCheckedAdmission(
+  admissions: ChatInboundAdmissionReader,
+  session: ChatSession,
+  message: InboundMessage,
+  submittedText: string,
+): Promise<void> {
+  let admitted: ChatInboundAdmission;
+  try {
+    admitted = await admissions.resumeInbound({
+      companyId: session.companyId,
+      sessionId: session.sessionId,
+      clientMessageId: message.delivery.deliveryId,
+    });
+  } catch {
+    throw new ChatIntakeUnavailableError();
+  }
+  if (admitted.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+  if (admitted.kind === 'not_committed') throw new ChatIntakeNotAdmittedError();
+
+  // The message id is derived from the trusted conversation and delivery, so a record written
+  // for another delivery cannot be spent here, and a historical checkpoint that carries no
+  // message id is proved through the same derived id.
+  if (admitted.messageId !== undefined && admitted.messageId !== message.messageId) {
+    throw new ChatIntakeNotAdmittedError();
+  }
+  if (admitted.text !== submittedText) throw new ChatIntakeNotAdmittedError();
+}
+
+/**
+ * Normalize one browser submission, prove the platform already admitted it, and hand it to
+ * intake. Durable intake must see retries so it can resume a delivery whose transcript entry
+ * was recorded before processing finished.
+ *
+ * The optional receipt is written after the checked admission read, so it can neither admit a
+ * delivery on the caller's word nor short-circuit ahead of the scoped admission: a duplicate
+ * receipt reports the message this delivery was admitted as, and a receipt naming any other
+ * message is refused. A delivery whose receipt exists but whose intake work did not finish is
+ * resumed through the retry path, which does not consult the receipt.
  */
 export async function acceptChatMessage(
   dependencies: InboundChatDependencies,
@@ -224,8 +320,10 @@ export async function acceptChatMessage(
   const session = await dependencies.sessions.find(input.sessionId);
   if (!session) return { kind: 'unknown_session' };
 
+  // Only the delivery id and the admitted text make up the event: the raw provider, consent
+  // and content type are not covered by the website checkpoint, so they get no say here.
   const normalized = normalizeInboundChatEvent({
-    event: input.event,
+    event: { clientMessageId: input.event.clientMessageId, text: input.event.text },
     session,
     receivedAt: input.receivedAt,
   });
@@ -234,6 +332,8 @@ export async function acceptChatMessage(
   }
 
   const message = normalized.message;
+  await requireCheckedAdmission(dependencies.admissions, session, message, input.event.text);
+
   if (dependencies.deliveries !== undefined) {
     const delivery = await dependencies.deliveries.recordDelivery({
       companyId: message.companyId,
@@ -245,6 +345,10 @@ export async function acceptChatMessage(
         receivedAt: message.delivery.receivedAt,
       },
     });
+    // The receipt is this delivery's own record, so it must name the message the admission
+    // resolved. A receipt for another message is not an outcome for this one, whether it
+    // reports an acceptance or a duplicate, so neither can continue.
+    if (delivery.messageId !== message.messageId) throw new ChatIntakeNotAdmittedError();
     if (delivery.kind === 'duplicate') return delivery;
   }
 

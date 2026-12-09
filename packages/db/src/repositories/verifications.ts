@@ -136,6 +136,15 @@ export interface CompleteAttemptStoreInput {
    * historical clock omits it and keeps the supplied `completedAt`.
    */
   readonly fence?: { readonly lifetimeSeconds: number };
+  /**
+   * The opaque submission reference the server accepted for this attempt, when it had one.
+   *
+   * It names the submission, never the offered answer: the successful reference written with a
+   * match is derived from the tenant, the challenge and this value, and only a well-shaped
+   * value can produce one. Absent — or not the accepted shape — leaves the success unattributed,
+   * which answers no question about any submission instead of guessing at one.
+   */
+  readonly submissionId?: string;
 }
 
 export type CompleteAttemptStoreResult =
@@ -173,6 +182,20 @@ export type RecordTerminalSubmissionStoreResult =
    */
   | { readonly kind: 'recorded'; readonly reason: ChallengeRefusal; readonly replayed: boolean }
   | { readonly kind: 'not_found' };
+
+/**
+ * One submission, asked whether it is the one this challenge succeeded on.
+ *
+ * The identity is the tenant, the challenge and the opaque reference the server accepted for the
+ * submission — never the offered answer. The reference is derived the same way the success wrote
+ * it, so the comparison is against an opaque scoped id, not against anything a caller sent.
+ */
+export interface HasSuccessfulProofSubmissionInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The opaque submission reference presented by the reader. Not proof material. */
+  readonly submissionId: string;
+}
 
 interface ReservationRow {
   reservationId: string;
@@ -221,6 +244,33 @@ function effectiveExpiry(
   }
   const finite = bounds.filter((bound) => Number.isFinite(bound));
   return finite.length === 0 ? Number.NEGATIVE_INFINITY : Math.min(...finite);
+}
+
+/**
+ * The accepted shape of an opaque submission reference.
+ *
+ * The value only selects which record a submission is, so it is bounded and opaque: a caller can
+ * name its own submission and nothing else. It is routing metadata and never proof material.
+ */
+const SUBMISSION_REF = /^[A-Za-z0-9._:-]{1,120}$/;
+
+/**
+ * The tenant- and challenge-scoped identity of one successful submission, or `null`.
+ *
+ * Derived with the guardrail's own submission scope from the tenant, the challenge and the
+ * explicit reference the server accepted, so the stored value names the submission wherever it
+ * is recomputed — in another process, after a restart — and a different submission of the same
+ * challenge names a different one, even in the same tick. `null` means the caller named no
+ * usable submission: an absent value or one outside the accepted shape must not be attributed
+ * to a success.
+ */
+function deriveSuccessfulSubmissionRef(
+  companyId: string,
+  verificationId: string,
+  submissionId: string | undefined,
+): string | null {
+  if (submissionId === undefined || !SUBMISSION_REF.test(submissionId)) return null;
+  return challengeSubmissionRequestId(companyId, verificationId, submissionId);
 }
 
 /** Keep the case summary equal to the verification it summarizes. */
@@ -293,6 +343,14 @@ export interface VerificationRepository {
   recordTerminalSubmission(
     input: RecordTerminalSubmissionStoreInput,
   ): Promise<RecordTerminalSubmissionStoreResult>;
+  /**
+   * Whether this challenge's success belongs to exactly this submission.
+   *
+   * One scoped row is read: the challenge must have ended `succeeded` and its stored reference
+   * must equal the one this submission derives. An absent submission, a success recorded before
+   * references existed and a reference that names another submission all answer false.
+   */
+  hasSuccessfulProofSubmission(input: HasSuccessfulProofSubmissionInput): Promise<boolean>;
 }
 
 export function createVerificationRepository(context: RepositoryContext): VerificationRepository {
@@ -864,12 +922,23 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       // is written back with it. Leaving the originally stored instant in place would report a
       // deadline the grant no longer has, which a reader (the API's view, the case summary)
       // would take as still open. `live` above guarantees this bound is finite.
+      //
+      // The submission that earned the success is written in the same statement, so no reader
+      // can see a succeeded challenge apart from the submission it belongs to, and a concurrent
+      // finish can never attach a second one. A caller that named no usable submission — or a
+      // record that succeeded before this column existed — keeps the reference null.
       const appliedExpiresAt = new Date(expiry).toISOString();
+      const successfulRef = deriveSuccessfulSubmissionRef(
+        companyId,
+        input.verificationId,
+        input.submissionId,
+      );
       const updated = await tx.$queryRaw<{ caseId: string | null; expiresAt: Date }[]>`
         UPDATE "VerificationRecord" v
         SET "status" = 'succeeded'::"VerificationStatus",
             "completedAt" = ${settledAt}::timestamptz,
             "failureReason" = NULL,
+            "successfulSubmissionRef" = ${successfulRef}::uuid,
             "expiresAt" = LEAST(v."expiresAt", ${appliedExpiresAt}::timestamptz)
         WHERE v."companyId" = ${companyId}::uuid
           AND v."verificationId" = ${input.verificationId}::uuid
@@ -971,6 +1040,34 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         ),
       );
       return { kind: 'recorded', reason: input.reason, replayed: false };
+    },
+
+    async hasSuccessfulProofSubmission(
+      input: HasSuccessfulProofSubmissionInput,
+    ): Promise<boolean> {
+      assertCompany(context, input.companyId);
+      // The comparison is against the derived opaque scope, never against anything the reader
+      // sent: a submission outside the accepted shape cannot name a recorded success at all.
+      const successfulRef = deriveSuccessfulSubmissionRef(
+        companyId,
+        input.verificationId,
+        input.submissionId,
+      );
+      if (successfulRef === null) return false;
+      // One existence probe inside the company and challenge, answered by the existing
+      // (company, verification) key: a success only counts when it is `succeeded` *and* carries
+      // exactly this submission's reference. A null reference (a legacy success) or another
+      // submission's reference is absent here, which reads as false.
+      const rows = await tx.$queryRaw<{ present: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM "VerificationRecord" v
+          WHERE v."companyId" = ${companyId}::uuid
+            AND v."verificationId" = ${input.verificationId}::uuid
+            AND v."status" = 'succeeded'::"VerificationStatus"
+            AND v."successfulSubmissionRef" = ${successfulRef}::uuid
+        ) AS "present"
+      `;
+      return rows[0]?.present === true;
     },
 
   };

@@ -92,6 +92,7 @@ function harness(options: { readonly withhold?: boolean } = {}): Harness {
         };
   const sessions = new InMemoryChatSessionStore();
   const gateway = new DevelopmentChatGateway({
+    developmentFixture: true,
     clock: { now: () => NOW },
     companyId: COMPANY,
     sessions,

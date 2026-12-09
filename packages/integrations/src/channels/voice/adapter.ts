@@ -232,6 +232,11 @@ export type VoiceCallbackOutcome =
         /** The recording is not the original this delivery identity was authorised for. */
         | 'audio_replay_conflict'
         /**
+         * The transcript is not the original this delivery identity was authorised for: it was
+         * admitted for another signed call (or the proof that it was the same call has lapsed).
+         */
+        | 'transcript_replay_conflict'
+        /**
          * The event names another caller or another registered number than the call it belongs
          * to. A lifecycle event may not move a call's identity, so it is refused and the
          * persisted state is left exactly as it was.
@@ -437,6 +442,16 @@ export class VoiceChannelAdapter {
     // an absent or replaceable value cannot widen what is transcribed. Raw audio is transient
     // and is never logged, stored or passed to an unauthorised vendor.
     let authorizedAudio: AuthorizedSpeechAudio | undefined;
+    // The recording descriptor this delivery is bound with, when the event carries a recording of
+    // its own. Absent for a transcript event, which is a different original of the same kind.
+    let boundAudio:
+      | {
+          readonly assetId: string;
+          readonly durationMs: number;
+          readonly format: string;
+          readonly offsetMs: number;
+        }
+      | undefined;
     if (event.kind === 'speech_audio') {
       const authorizationOfAudio = await this.authorizeAudio(event, authorization);
       if (authorizationOfAudio.kind === 'rejected') {
@@ -477,103 +492,127 @@ export class VoiceChannelAdapter {
       // that omits or inflates a duration cannot change what speech-to-text is given.
       authorizedAudio = authorizationOfAudio.audio;
 
-      // The original this callback presents is bound to the delivery before speech-to-text is
-      // called at all. The witness is restricted, keyed and versioned, and covers the
-      // authenticated transport scope, the call and event, and the descriptor above with the
-      // offset the recording is read from — never a transcript or a withheld span — so a retry
-      // either proves it is the same recording or is refused. When an earlier attempt already
-      // admitted this delivery, its sanitized checkpoint is what this callback resumes: the
-      // vendor is not asked to transcribe the same recording twice.
-      const bound = await guard.bindInboundDelivery({
+      // The recording this delivery may be read from, in the terms the authoriser recorded: the
+      // asset it matched, the duration and format it holds for it, and the authenticated offset
+      // the speech is read from. The provider's own `audio` object is never part of it.
+      boundAudio = {
+        assetId: authorizedAudio.assetId,
+        durationMs: authorizedAudio.durationMs,
+        format: authorizedAudio.format,
+        offsetMs: event.offsetMs,
+      };
+    }
+
+    // The original this callback presents is bound to the delivery *before* any intake decision
+    // compares or writes a checkpoint, and before speech-to-text is called for a recording. The
+    // witness is restricted, keyed and versioned, and covers the authenticated transport scope,
+    // the signed call and event, the recording descriptor when the event carries one, and the
+    // stable facts the resumed turn is applied under — never a transcript, a withheld span or
+    // anything else derived from what was said. When an earlier attempt already admitted this
+    // delivery, its sanitized checkpoint is what this callback resumes: the vendor is not asked to
+    // transcribe the same recording twice.
+    //
+    // The signed call is bound for a transcript event as well as for a recording. A provider
+    // event id is only unique for the number that issued it, so without the call in the witness
+    // two calls on one number could present the same event id and the second would be compared
+    // against — and could resume — the first call's checkpoint. Binding the call here makes that
+    // comparison call-scoped. The decision and effect identity stay derived from the authenticated
+    // scope and the event id alone, so a retry cannot fork the effect by call and a repeat of one
+    // event still answers as the same delivery.
+    //
+    // The recording descriptor is passed only when the event carries one, which keeps the witness
+    // the audio path already recorded byte-for-byte: a transcript event for the same call and
+    // event is a different original, not an audio delivery whose descriptor went missing.
+    const bound = await guard.bindInboundDelivery({
+      companyId: authorization.companyId,
+      channel: 'voice',
+      endpointRef: authorization.numberId,
+      callId: event.call.callId,
+      eventId: event.eventId,
+      // The facts the resumed turn is applied under. They come from the authenticated event and
+      // the deployment's own number record, never from what was said, so a retry that presents
+      // the same original for another caller, another number or another consent instruction
+      // recomputes a different witness and is refused instead of resumed.
+      callerNumber: event.call.fromNumber,
+      route: [authorization.toNumber],
+      ...(event.consent === undefined ? {} : { consent: { status: event.consent.status } }),
+      sequence: event.sequence,
+      ...(boundAudio === undefined ? {} : { audio: boundAudio }),
+      at: request.receivedAt,
+    });
+    if (bound.kind === 'unavailable') {
+      return {
+        kind: 'guard_unavailable',
+        eventId: event.eventId,
+        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+      };
+    }
+    if (bound.kind === 'changed' || bound.kind === 'unproven') {
+      // A different original was recorded for this delivery identity, or the bounded window that
+      // proves the original has lapsed. Either way the stored transcript is not resumed and a
+      // recording is not read: the refusal is durable and content-free, and an unrecordable one
+      // leaves the delivery unclaimed so the provider retries.
+      const recorded = await guard.recordRefusal({
         companyId: authorization.companyId,
         channel: 'voice',
         endpointRef: authorization.numberId,
-        callId: event.call.callId,
-        eventId: event.eventId,
-        // The facts the resumed turn is applied under. They come from the authenticated event and
-        // the deployment's own number record, never from what was said, so a retry that presents
-        // the same recording for another caller, another number or another consent instruction
-        // recomputes a different witness and is refused instead of resumed.
-        callerNumber: event.call.fromNumber,
-        route: [authorization.toNumber],
-        ...(event.consent === undefined ? {} : { consent: { status: event.consent.status } }),
-        sequence: event.sequence,
-        audio: {
-          assetId: authorizedAudio.assetId,
-          durationMs: authorizedAudio.durationMs,
-          format: authorizedAudio.format,
-          offsetMs: event.offsetMs,
-        },
+        subjectRef: `${event.eventId}:delivery`,
+        reason: 'replay_conflict',
+        direction: 'inbound',
         at: request.receivedAt,
       });
-      if (bound.kind === 'unavailable') {
+      if (recorded.kind === 'unavailable') {
         return {
           kind: 'guard_unavailable',
           eventId: event.eventId,
           session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
         };
       }
-      if (bound.kind === 'changed' || bound.kind === 'unproven') {
-        // A different original was recorded for this delivery identity, or the bounded window
-        // that proves the original has lapsed. Either way the stored transcript is not resumed
-        // and the recording is not read: the refusal is durable and content-free, and an
-        // unrecordable one leaves the delivery unclaimed so the provider retries.
-        const recorded = await guard.recordRefusal({
-          companyId: authorization.companyId,
-          channel: 'voice',
-          endpointRef: authorization.numberId,
-          subjectRef: `${event.eventId}:delivery`,
-          reason: 'replay_conflict',
-          direction: 'inbound',
-          at: request.receivedAt,
-        });
-        if (recorded.kind === 'unavailable') {
-          return {
-            kind: 'guard_unavailable',
+      // The refusal is a durable, terminal disposition, so the delivery is claimed: a retry of
+      // this event is answered from the same record instead of deciding the original again. A
+      // claim the admitting attempt already made still answers as the refusal below — the
+      // callback presented an original this delivery was not authorised for, which is the fact
+      // the provider has to see.
+      await this.claimDelivery(authorization, event, request, messageId);
+      return {
+        kind: 'invalid_event',
+        eventId: event.eventId,
+        reason:
+          event.kind === 'speech_audio' ? 'audio_replay_conflict' : 'transcript_replay_conflict',
+        detail:
+          event.kind === 'speech_audio'
+            ? 'the recording does not match the one this delivery was authorised for'
+            : 'the transcript does not belong to the call this delivery was authorised for',
+      };
+    }
+    if (bound.kind === 'resume' && event.kind === 'speech_audio') {
+      // The delivery is claimed here as well, so a claim the first attempt never reached is made
+      // and every later delivery of this event is a duplicate of it.
+      const duplicate = await this.claimDelivery(authorization, event, request, messageId);
+      if (bound.status === 'completed') {
+        return (
+          duplicate ?? {
+            kind: 'duplicate',
             eventId: event.eventId,
-            session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
-          };
-        }
-        // The refusal is a durable, terminal disposition, so the delivery is claimed: a retry of
-        // this event is answered from the same record instead of deciding the recording again.
-        // A claim the admitting attempt already made still answers as the refusal below — the
-        // callback presented a recording this delivery was not authorised for, which is the
-        // fact the provider has to see.
-        await this.claimDelivery(authorization, event, request, messageId);
-        return {
-          kind: 'invalid_event',
-          eventId: event.eventId,
-          reason: 'audio_replay_conflict',
-          detail: 'the recording does not match the one this delivery was authorised for',
-        };
+            firstReceivedAt:
+              (await this.deps.sessions.findById(authorization.companyId, event.call.callId))
+                ?.updatedAt ?? request.receivedAt,
+          }
+        );
       }
-      if (bound.kind === 'resume') {
-        // The delivery is claimed here as well, so a claim the first attempt never reached is
-        // made and every later delivery of this event is a duplicate of it.
-        const duplicate = await this.claimDelivery(authorization, event, request, messageId);
-        if (bound.status === 'completed') {
-          return (
-            duplicate ?? {
-              kind: 'duplicate',
-              eventId: event.eventId,
-              firstReceivedAt:
-                (await this.deps.sessions.findById(authorization.companyId, event.call.callId))
-                  ?.updatedAt ?? request.receivedAt,
-            }
-          );
-        }
-        return this.resumeAdmittedTurn({
-          event,
-          authorization,
-          scope,
-          request,
-          messageId,
-          admitted: bound.text,
-          admittedFacts: this.admittedTurnFacts(bound.delivery, authorization),
-          withheldSpans: withheldSpanCount(bound.text),
-          onlyWithheldSpans: onlyWithheldText(bound.text),
-        });
-      }
+      return this.resumeAdmittedTurn({
+        event,
+        authorization,
+        scope,
+        request,
+        messageId,
+        admitted: bound.text,
+        // The witness this branch resumed already compared the signed call, so a record stored
+        // before the facts carried a call id may still be applied under this call.
+        admittedFacts: this.admittedTurnFacts(bound.delivery, authorization, event.call.callId, true),
+        withheldSpans: withheldSpanCount(bound.text),
+        onlyWithheldSpans: onlyWithheldText(bound.text),
+      });
     }
 
     const transcripts = await this.resolveTranscript(event, authorization, authorizedAudio);
@@ -647,6 +686,9 @@ export class VoiceChannelAdapter {
       delivery: {
         sender: { channel: 'voice', address: event.call.fromNumber },
         route: [authorization.toNumber],
+        // The authenticated call the turn belongs to, so a resumed turn cannot be applied under
+        // another call's admission.
+        callId: event.call.callId,
         ...(event.consent === undefined
           ? {}
           : {
@@ -713,7 +755,7 @@ export class VoiceChannelAdapter {
         request,
         messageId,
         admitted: verdict.text,
-        admittedFacts: this.admittedTurnFacts(verdict.delivery, authorization),
+        admittedFacts: this.admittedTurnFacts(verdict.delivery, authorization, event.call.callId),
         withheldSpans: redacted.withheldSpans,
         onlyWithheldSpans: allWithheld,
       });
@@ -888,15 +930,23 @@ export class VoiceChannelAdapter {
    * endpoint this callback was authorised for belongs to another number, and a record with no
    * caller names nobody. Either way the facts are not usable, and the caller answers with a
    * retry rather than filling the gaps in from the attempt in hand.
+   *
+   * The call id is compared the same way: a record that names another call belongs to another
+   * delivery and is not usable. `legacyWitness` is supplied only by the verified early audio
+   * branch, whose original already checked the call, so a record stored before the facts carried
+   * a call id may still be resumed there. Everywhere else an absent call id is unusable.
    */
   private admittedTurnFacts(
     facts: GuardInboundDeliveryFacts | undefined,
     authorization: { readonly toNumber: string },
+    callId: string,
+    legacyWitness = false,
   ): GuardInboundDeliveryFacts | undefined {
     if (facts === undefined) return undefined;
     if (facts.sender?.address === undefined) return undefined;
     if (facts.route === undefined) return undefined;
     if (!facts.route.includes(authorization.toNumber)) return undefined;
+    if (facts.callId !== callId && !(facts.callId === undefined && legacyWitness)) return undefined;
     return facts;
   }
 
@@ -1132,6 +1182,15 @@ export class VoiceChannelAdapter {
     // The resolution claim the reply asserts reaches the customer in the spoken text and on the
     // receipt, so it is a candidate of this decision rather than a raw field carried through.
     const projectionFields = outboundProjectionFields(outbound);
+    // The exact route this reply is spoken on, taken from the persisted call and not from the
+    // caller's document: the provisioned number the call was dialled on and the call itself. It is
+    // decided and stored with the intent, so the same effect cannot be dispatched on another
+    // number or into another call without the binding refusing it.
+    const providerRouting = {
+      channel: 'voice' as const,
+      serviceNumber: session.toNumber,
+      callId: session.callId,
+    };
     const verdict = await guard.authorizeOutbound({
       companyId: session.companyId,
       channel: 'voice',
@@ -1143,6 +1202,7 @@ export class VoiceChannelAdapter {
       // claim a receipt carries is the one this decision took, not a raw field of the caller's
       // document.
       ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
+      providerRouting,
       at: this.deps.clock(),
     });
     if (verdict.kind === 'unavailable') {
@@ -1168,6 +1228,43 @@ export class VoiceChannelAdapter {
       };
     }
 
+    // The stored route is recovered before anything is spoken or settled, and it has to be the
+    // route of the call in hand: an intent with no recorded route (one written before routes were
+    // bound) or a route for another call or another number is not dispatched, and no vendor is
+    // called on the strength of a route this attempt resolved for itself.
+    const claimedRouting = verdict.providerRouting;
+    const routeDrift =
+      claimedRouting === undefined ||
+      claimedRouting.channel !== 'voice' ||
+      claimedRouting.callId !== session.callId ||
+      claimedRouting.serviceNumber !== session.toNumber;
+    if (routeDrift) {
+      // The route this reply is bound to cannot be read back, so nothing is spoken: the effect is
+      // withheld and nothing is settled on the strength of the preparation allow. The refusal is
+      // recorded in the scope this attempt already trusts, and the terminal answer carries the
+      // decision that refused it rather than the allow it was claimed under. A refusal that
+      // cannot be recorded is not a refusal the platform can stand behind, so the reply answers
+      // as an unavailable guard instead of a terminal withholding.
+      const recorded = await guard.recordRefusal({
+        companyId: session.companyId,
+        channel: 'voice',
+        endpointRef: session.numberId,
+        subjectRef: outbound.messageId,
+        reason: 'routing_material_missing',
+        direction: 'outbound',
+        at: this.deps.clock(),
+      });
+      if (recorded.kind === 'unavailable') {
+        return { status: 'guard_unavailable', callId: session.callId, messageId: outbound.messageId };
+      }
+      return {
+        status: 'withheld',
+        callId: session.callId,
+        messageId: outbound.messageId,
+        code: 'routing_material_missing',
+        decisionId: recorded.decisionId,
+      };
+    }
     // The claim decides what is spoken: the stored body, the stored destination, the stored
     // template identity and the decided claim fields this session's reply was bound to.
     const prepared = projectClaimedMessage(outbound, {

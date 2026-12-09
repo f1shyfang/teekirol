@@ -13,6 +13,9 @@ export * from './transcript.js';
 export * from './session.js';
 export * from './consent.js';
 export * from './normalize.js';
-export * from './reply.js';
+// The reply scope guard and its receipt are public. The unchecked
+// `speakOutboundMessage` and its input stay private to the guarded adapter.
+export { assertVoiceReplyScope, type VoiceReplyReceipt } from './reply.js';
+export { VoiceChannelScopeError } from './types.js';
 export * from './adapter.js';
 export * from './fixtures.js';

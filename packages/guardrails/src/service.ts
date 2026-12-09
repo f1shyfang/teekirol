@@ -2,6 +2,7 @@ import {
   GUARD_DETECTOR_RELEASE,
   LEGACY_GUARD_RULESET_RELEASES,
   checkedProjectionSchema,
+  guardSanitizedFieldsOf,
   type ActionKind,
   type Channel,
   type ChannelAddress,
@@ -9,6 +10,8 @@ import {
   type GuardDecision,
   type GuardDirection,
   type GuardInboundDeliveryFacts,
+  type GuardOutboxFields,
+  type GuardOutboundProviderRouting,
   type GuardReasonCode,
   type GuardSanitizedFields,
   type GuardStage,
@@ -138,6 +141,14 @@ export interface ContentEffects {
     readonly recipient: ChannelAddress;
     /** The authenticated endpoint the send leaves through, bound with the candidate. */
     readonly endpointRef?: string;
+    /**
+     * The exact restricted provider route this effect is dispatched with, when the transport
+     * needs one. It is part of the keyed candidate and of the stored intent digest, and it is
+     * handed back with the won claim, so the transport never resolves the route again. It is
+     * restricted routing material: it never enters the decision, the projection, an audit event
+     * or a detector input.
+     */
+    readonly providerRouting?: GuardOutboundProviderRouting;
   };
 }
 
@@ -1067,6 +1078,11 @@ export class GuardDecisionService {
         : {
             endpointRef: effects.outbox.endpointRef,
             recipient: effects.outbox.recipient,
+            // Only a send that carries a route is compared by it; every other outbound candidate
+            // keeps the tuple — and the recorded fingerprint — it already had.
+            ...(effects.outbox.providerRouting === undefined
+              ? {}
+              : { providerRouting: effects.outbox.providerRouting }),
           }),
       ...(effects?.inbox === undefined ? {} : { endpointRef: effects.inbox.endpointRef }),
       ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
@@ -1383,6 +1399,14 @@ export class GuardDecisionService {
       }
       if (effects.outbox !== undefined) {
         intentId = this.deps.ids.next('intent');
+        // The stored restricted document: the admitted sanitized projection, plus the exact
+        // provider route when the transport carries one. The route is a typed, bounded member
+        // beside the content fields rather than part of them, so the projection and every audit
+        // reader keep seeing content only.
+        const storedFields: GuardOutboxFields =
+          effects.outbox.providerRouting === undefined
+            ? admittedFields
+            : { ...admittedFields, providerRouting: effects.outbox.providerRouting };
         const stored = await scope.outbox.put({
           intentId,
           companyId: request.companyId,
@@ -1391,7 +1415,7 @@ export class GuardDecisionService {
           recipient: effects.outbox.recipient,
           settingsRevision: settings.revision,
           decisionId: decision.decisionId,
-          fields: admittedFields,
+          fields: storedFields,
           // Bound to the exact scope as well as the exact fields, so the claim can prove both
           // before any provider I/O.
           bindingDigest: outboxBindingDigest(
@@ -1402,6 +1426,9 @@ export class GuardDecisionService {
               recipient: effects.outbox.recipient,
               decisionId: decision.decisionId,
               fields: admittedFields,
+              ...(effects.outbox.providerRouting === undefined
+                ? {}
+                : { providerRouting: effects.outbox.providerRouting }),
             },
             bindingKey,
           ),
@@ -1913,7 +1940,14 @@ export class GuardDecisionService {
           channel: intent.channel,
           recipient: intent.recipient,
           decisionId: intent.decisionId,
-          fields: intent.fields,
+          // The route comes from the stored restricted document, never from this attempt, so an
+          // intent whose route was replaced after the decision fails the binding here. An intent
+          // written before routes were bound carries none and is compared by the fields alone —
+          // the channel then refuses it for want of proof rather than resolving a fresh route.
+          fields: guardSanitizedFieldsOf(intent.fields),
+          ...(intent.fields.providerRouting === undefined
+            ? {}
+            : { providerRouting: intent.fields.providerRouting }),
         },
         request.key,
       );
@@ -2299,7 +2333,12 @@ export class GuardDecisionService {
       checkpoint !== null && checkpoint.decisionId === decision.decisionId ? checkpoint : null;
     const linkedIntent =
       intent !== null && intent.decisionId === decision.decisionId ? intent : null;
-    const fields = linkedCheckpoint?.fields ?? linkedIntent?.fields;
+    // The content document only: an intent's stored provider route is compared by the keyed
+    // bindings and handed back with the won claim, never folded into the admitted projection a
+    // replay reports.
+    const fields =
+      linkedCheckpoint?.fields ??
+      (linkedIntent === null ? undefined : guardSanitizedFieldsOf(linkedIntent.fields));
     return {
       decision,
       replayed: true,

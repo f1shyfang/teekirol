@@ -6,8 +6,10 @@ import {
 import {
   deliveryKey,
   findVerificationSecrets,
+  guardEmailProviderRoutingSchema,
   inboundMessageSchema,
   outboundMessageSchema,
+  type GuardEmailProviderRouting,
   type GuardReasonCode,
   type InboundMessage,
   type OutboundMessage,
@@ -26,9 +28,11 @@ import { buildOutboundDispatch, evaluateOutboundGuard } from './outbound.js';
 import type {
   EmailCallbackRequest,
   EmailChannelAdapterDependencies,
+  EmailDispatch,
   EmailInboundRejectionCode,
   EmailInboundHandler,
   EmailInboundResult,
+  EmailMailbox,
   EmailOutboundCommand,
   EmailOutboundResult,
 } from './ports.js';
@@ -371,6 +375,29 @@ export class EmailChannelAdapter implements EmailInboundHandler {
     return 'consumed';
   }
 
+  /**
+   * The directory's own record of the mailbox a send leaves through.
+   *
+   * The command carries an `EmailMailbox`, which is a claim about identity, not authority. This
+   * resolves the presented address through the deployment's mailbox registry and answers with the
+   * record it holds, or `null` when the address is not configured, when the presented mailbox
+   * identity belongs to another mailbox, or when it belongs to another company. The resolved
+   * record is what the consent rules and the guard see, so a send is bound to a mailbox this
+   * deployment actually owns.
+   *
+   * Addresses are compared by resolution rather than by string, so an alias the registry maps to
+   * a configured mailbox keeps sending from that mailbox and no caller-supplied spelling becomes
+   * the sender.
+   */
+  private async authorisedSendingMailbox(from: EmailMailbox): Promise<EmailMailbox | null> {
+    const resolved = await this.deps.mailboxes.resolveMailbox(from.address);
+    if (resolved === null) return null;
+    if (resolved.mailboxId !== from.mailboxId) return null;
+    if (resolved.companyId !== from.companyId) return null;
+    if (normaliseEmailAddress(resolved.address) === null) return null;
+    return resolved;
+  }
+
   async send(command: EmailOutboundCommand): Promise<EmailOutboundResult> {
     const contractCheck = outboundMessageSchema.safeParse(command.message);
     if (!contractCheck.success) {
@@ -384,9 +411,21 @@ export class EmailChannelAdapter implements EmailInboundHandler {
     }
 
     const destination = normaliseEmailAddress(message.to.address);
+
+    // The sending mailbox is resolved through this deployment's own directory before anything is
+    // decided and before any provider I/O. The object a caller hands in is a claim about which
+    // mailbox is sending the reply; the directory is the authority for it, so an unregistered
+    // mailbox, or one whose identity was presented for another mailbox or another company, cannot
+    // send. The address the directory holds is what the decision binds and what the transport
+    // then uses, so an alias that resolves to a configured mailbox keeps sending from that
+    // mailbox rather than from a string the caller composed.
+    const sendingMailbox = await this.authorisedSendingMailbox(command.from);
+    if (sendingMailbox === null) {
+      return blocked('mailbox_not_authorised', 'the sending mailbox is not configured for this company');
+    }
     const guard = evaluateOutboundGuard({
       message,
-      mailbox: command.from,
+      mailbox: sendingMailbox,
       caseOriginChannel: command.caseOriginChannel,
       ...(command.consent !== undefined ? { consent: command.consent } : {}),
       to: destination ?? '',
@@ -404,7 +443,7 @@ export class EmailChannelAdapter implements EmailInboundHandler {
         const recorded = await platform.recordRefusal({
           companyId: message.companyId,
           channel: 'email',
-          endpointRef: command.from.mailboxId,
+          endpointRef: sendingMailbox.mailboxId,
           subjectRef: message.messageId,
           reason: 'consent_missing',
           direction: 'outbound',
@@ -424,7 +463,7 @@ export class EmailChannelAdapter implements EmailInboundHandler {
 
     const plan = await buildOutboundDispatch({
       message,
-      mailbox: command.from,
+      mailbox: sendingMailbox,
       threads: this.deps.threads,
       to: destination,
       ...(command.subject !== undefined ? { subject: command.subject } : {}),
@@ -439,12 +478,28 @@ export class EmailChannelAdapter implements EmailInboundHandler {
     const projectionFields = outboundProjectionFields(message);
     const platform = this.deps.guard;
     if (platform === undefined) return { kind: 'withheld', code: 'guard_scope_missing' };
-    // The body, the final subject and every other value the reply delivers are one candidate,
-    // decided in a single preparation evaluation and claimed once.
+    // The producer routing this reply is dispatched with, resolved from the directory-authorised
+    // mailbox and from the threading this case's own sent messages produced: the exact SMTP
+    // `From`, the exact reply target and the reference chain in the order the transport renders
+    // them. It is decided and stored with the intent, so an attempt cannot send from another
+    // mailbox or into another thread behind an admitted body.
+    const fromAddress = normaliseEmailAddress(sendingMailbox.address);
+    if (fromAddress === null) {
+      return blocked('invalid_message', 'the sending mailbox address is not an email address');
+    }
+    const providerRouting: GuardEmailProviderRouting = {
+      channel: 'email',
+      from: fromAddress,
+      ...(plan.threading.mode === 'reply'
+        ? { inReplyTo: plan.threading.inReplyTo, references: [...plan.threading.references] }
+        : {}),
+    };
+    // The body, the final subject, every other value the reply delivers and the route it leaves
+    // through are one candidate, decided in a single preparation evaluation and claimed once.
     const verdict = await platform.authorizeOutbound({
       companyId: message.companyId,
       channel: 'email',
-      endpointRef: command.from.mailboxId,
+      endpointRef: sendingMailbox.mailboxId,
       effectId: message.messageId,
       recipient: { channel: 'email', address: destination },
       text: plan.dispatch.text,
@@ -454,6 +509,7 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       // size would never be decided.
       subjectCodeUnits: plan.subjectCodeUnits,
       ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
+      providerRouting,
       caseId: message.caseId,
       at: this.now(),
     });
@@ -519,11 +575,45 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       };
     }
     const admittedSubject = verdict.subject;
-    const dispatch = {
-      ...plan.dispatch,
+    // The route the claim recorded is what leaves, not the plan this attempt built: an intent with
+    // no recorded route (written before routes were bound) or a route this build cannot read is
+    // not dispatched, and the sender and threading headers come from the stored value rather than
+    // from anything resolved after the decision.
+    const claimedRouting = guardEmailProviderRoutingSchema.safeParse(verdict.providerRouting);
+    if (!claimedRouting.success) {
+      // The recorded route cannot be read, so the reply is withheld and neither the sent ledger
+      // nor the provider is touched on the strength of the preparation allow. The refusal is
+      // recorded in the scope this attempt already trusts — the company, the authorised mailbox
+      // and this effect — and the answer carries the decision that refused it, not the allow the
+      // intent was claimed under. A refusal that cannot be recorded is not a refusal the platform
+      // can stand behind, so the send answers with a retryable fault instead.
+      const recorded = await platform.recordRefusal({
+        companyId: message.companyId,
+        channel: 'email',
+        endpointRef: sendingMailbox.mailboxId,
+        subjectRef: message.messageId,
+        reason: 'routing_material_missing',
+        direction: 'outbound',
+        caseId: message.caseId,
+        at: this.now(),
+      });
+      if (recorded.kind === 'unavailable') return { kind: 'guard_unavailable' };
+      return {
+        kind: 'withheld',
+        code: 'routing_material_missing',
+        decisionId: recorded.decisionId,
+      };
+    }
+    const routing = claimedRouting.data;
+    const dispatch: EmailDispatch = {
+      companyId: message.companyId,
+      caseId: message.caseId,
+      messageId: message.messageId,
+      from: routing.from,
       to: verdict.recipient.address,
       subject: admittedSubject,
       text: admitted.message.content.text,
+      headers: replyHeaders(routing),
     };
     const sent = await this.deps.delivery.send(dispatch);
     if (sent.kind === 'sent') {
@@ -541,7 +631,7 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       await platform.settleOutbound({
         companyId: message.companyId,
         channel: 'email',
-        endpointRef: command.from.mailboxId,
+        endpointRef: sendingMailbox.mailboxId,
         effectId: message.messageId,
         claimToken: verdict.claimToken,
         outcome: 'sent',
@@ -558,7 +648,7 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       await platform.settleOutbound({
         companyId: message.companyId,
         channel: 'email',
-        endpointRef: command.from.mailboxId,
+        endpointRef: sendingMailbox.mailboxId,
         effectId: message.messageId,
         claimToken: verdict.claimToken,
         outcome: 'failed',
@@ -587,6 +677,23 @@ function invalid(
   detail: string,
 ): EmailInboundResult {
   return { kind: 'invalid', code, detail };
+}
+
+/**
+ * The reply headers the stored route says to send.
+ *
+ * The values are the ones the intent was bound with, so the transport cannot be given a reply
+ * target or a reference chain that was resolved after the decision: a route with no reply target
+ * sends no threading headers at all, and a reference chain is rendered in the order it was stored.
+ */
+function replyHeaders(routing: GuardEmailProviderRouting): Readonly<Record<string, string>> {
+  if (routing.inReplyTo === undefined) return {};
+  return {
+    'In-Reply-To': routing.inReplyTo,
+    ...(routing.references === undefined || routing.references.length === 0
+      ? {}
+      : { References: routing.references.join(' ') }),
+  };
 }
 
 /** Refusal copy for the platform codes, exported so a route can answer without echoing input. */
