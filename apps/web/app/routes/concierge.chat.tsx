@@ -185,7 +185,7 @@ export default function ConciergeChat() {
                     : `We could not confirm the code for ${ACTION_LABELS[retryVerification.action]} just now. Enter it again and we will resume the same check.`
                 }
                 submissionId={retryVerification.submissionId}
-                errors={{}}
+                errors={data.errors}
                 busy={busy}
                 requestNewCode={retryVerification.requestNewCode}
               />

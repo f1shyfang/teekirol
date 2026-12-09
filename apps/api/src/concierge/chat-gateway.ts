@@ -50,6 +50,7 @@ import type {
   ChatCaseGateway,
   ChatConfirmationResult,
   ChatConversationState,
+  ChatRetryVerification,
   ChatVerificationResult,
 } from '../channels/web-chat/ports.js';
 import { AssistantRejectedError, AssistantUnavailableError, type AssistantClient, type AssistantTurnResult } from './assistant.js';
@@ -59,7 +60,7 @@ import {
   readBookingFacts,
   type LiveBookingFacts,
 } from './booking-facts.js';
-import type { DurableChatSessionStore } from './chat-session-store.js';
+import type { DurableChatSessionStore, PendingProofRetry } from './chat-session-store.js';
 import type { ConciergeConfig } from './config.js';
 import { currentProposalForCase, type ConciergeRepositories } from './repositories.js';
 import type { ExecutionWiring } from './execution.js';
@@ -200,9 +201,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (serviceCase === null) return { kind: 'no_case' };
 
     const resumed = await this.resume(input.session, caseId, input.now, 'read');
+    const storedRetry = await this.options.sessions.pendingProofRetry(input.session.sessionId);
     if (resumed.kind !== 'resumed') {
       const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
       const canRequestNewCode = this.canRenewVerification(latest, input.session, serviceCase, input.now);
+      const retryVerification = storedRetry === null
+        ? null
+        : await this.pendingRetryFor(input.session, serviceCase, storedRetry, latest, false, input.now);
       return {
         kind: 'locked',
         caseId,
@@ -213,6 +218,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           actions: [ACTION],
         },
         ...(canRequestNewCode ? { canRequestNewCode } : {}),
+        ...(retryVerification === null ? {} : { retryVerification }),
         detail: canRequestNewCode
           ? 'Your verification expired. Request a new code to see your conversation.'
           : resumed.kind === 'verification_required'
@@ -223,11 +229,89 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
     const snapshot = await this.repositories.readCaseSnapshot(this.config.companyId, caseId, input.now, 'latest');
     if (snapshot === null) return { kind: 'no_case' };
+    const retryVerification = storedRetry === null
+      ? null
+      : await this.pendingRetryFor(
+        input.session,
+        serviceCase,
+        storedRetry,
+        await this.repositories.latestVerification(this.config.companyId, caseId),
+        true,
+        input.now,
+      );
     return {
       kind: 'visible',
       snapshot,
       options: this.optionsFor(snapshot),
+      ...(retryVerification === null ? {} : { retryVerification }),
     };
+  }
+
+  /**
+   * The customer's own retry this conversation may still be offered, or nothing.
+   *
+   * The record is a routing reference, never authority: it is offered only while the session,
+   * the address, the case and the challenge it was written for are the ones in force, and only
+   * before the challenge deadline and the recorded one pass. A pending challenge is offered
+   * without resource authority because nothing has settled — the retry only re-presents the
+   * customer's own submission for the open challenge. A settled one is offered only while this
+   * session still reads the case, the exact submission that settled is still the recorded
+   * success, and the held turn it resumed has not been dealt with: once the reply exists the
+   * held link is cleared, so completion, expiry, another challenge, another session and lost
+   * scope all answer nothing.
+   */
+  private async pendingRetryFor(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    stored: PendingProofRetry,
+    latest: VerificationRecord | null,
+    readAuthorized: boolean,
+    now: string,
+  ): Promise<ChatRetryVerification | null> {
+    if (stored.caseId !== serviceCase.caseId || stored.address !== session.address || stored.action !== ACTION) return null;
+    if (latest === null || latest.verification.verificationId !== stored.verificationId) return null;
+    if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== session.address) {
+      return null;
+    }
+    if (Date.parse(now) >= Date.parse(stored.expiresAt)) return null;
+    if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) return null;
+    const offer: ChatRetryVerification = {
+      caseId: serviceCase.caseId,
+      action: ACTION,
+      submissionId: stored.submissionId,
+    };
+
+    if (latest.verification.status === 'pending') return offer;
+    if (latest.verification.status !== 'succeeded' || !readAuthorized) return null;
+
+    try {
+      const exact = await this.repositories.hasSuccessfulProofSubmission({
+        companyId: this.config.companyId,
+        verificationId: latest.verification.verificationId,
+        submissionId: stored.submissionId,
+      });
+      if (!exact) return null;
+      const held = await this.repositories.messages.findHeldInbound(
+        this.config.companyId,
+        session.address,
+        latest.verification.verificationId,
+      );
+      if (held?.caseId === serviceCase.caseId) return offer;
+      const completedAt = latest.verification.completedAt;
+      if (completedAt === undefined) return null;
+      if (!this.legacyHeldApplies(session, serviceCase, latest.verification)) return null;
+      const legacy = await this.repositories.messages.findLegacyHeldInbound(
+        this.config.companyId,
+        serviceCase.caseId,
+        session.address,
+        completedAt,
+      );
+      return legacy === null ? null : offer;
+    } catch {
+      // An unreadable lookup says nothing about the submission, so no retry is offered and the
+      // record is left for a later authorized load.
+      return null;
+    }
   }
 
   // ------------------------------------------------------------------------ inbound
@@ -462,9 +546,19 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
           return this.notAvailable();
         }
-        return this.finishVerification(input.session, authorized.serviceCase, latest.verification);
+        const verified = await this.finishVerification(input.session, authorized.serviceCase, latest.verification);
+        // The attempt this retry names is the one that settled, so the record it came from is
+        // done with. A distinct submission never reaches here, and a fault above leaves the
+        // record in place for the next authorized try.
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return verified;
       }
     }
+
+    // A pending challenge this authorized same-address browser is about to answer is the only
+    // attempt whose retry is remembered. Nothing about a renewal, a settled challenge or another
+    // conversation's challenge can strand a held turn, so none of them records anything.
+    await this.rememberPendingProofRetry(input, serviceCase, latest);
 
     const result = await this.options.identity.submitVerificationResult({
       companyId: this.config.companyId,
@@ -480,8 +574,8 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     });
 
     switch (result.kind) {
-      case 'verified':
-        return this.finishVerification(input.session, serviceCase, {
+      case 'verified': {
+        const verified = await this.finishVerification(input.session, serviceCase, {
           ...latest.verification,
           status: 'succeeded',
           completedAt: result.verification.completedAt,
@@ -491,8 +585,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           // would show a deadline this verification no longer has.
           expiresAt: result.verification.expiresAt,
         });
-      case 'incorrect_response':
-        return {
+        // The held turn is dealt with, so the retry has nothing left to finish. A fault above
+        // is an outage, not an outcome: the record stays for the next authorized try.
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return verified;
+      }
+      case 'incorrect_response': {
+        const failed: ChatVerificationResult = {
           outcome: result.attemptsRemaining <= 0 ? 'locked' : 'failed',
           detail: result.recovery,
           verification: latest.verification,
@@ -500,11 +599,77 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           attemptsLimit: this.config.verification.attemptLimit,
           expiresAt: result.verification.expiresAt,
         };
+        // A decision about this exact submission is terminal, so its record is dropped. A retry
+        // of an earlier or later submission matches nothing and clears nothing.
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return failed;
+      }
       case 'retry':
         throw new ChatIntakeUnavailableError();
-      case 'denied':
-        return this.verificationFailure(result.reason, result.recovery, latest.verification);
+      case 'denied': {
+        const refusal = this.verificationFailure(result.reason, result.recovery, latest.verification);
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return refusal;
+      }
     }
+  }
+
+  /**
+   * Remember the attempt about to be presented, when it can leave a held turn behind.
+   *
+   * Only a code submission against this conversation's own pending, unexpired challenge is
+   * recorded, and only when the browser named its submission: a renewal starts a new challenge
+   * instead of answering one, an already settled challenge is decided without a new attempt, and
+   * a challenge addressed elsewhere is not this conversation's to retry. The reference is
+   * routing metadata — never the proof — and carries no case, verification or resource grant.
+   */
+  private async rememberPendingProofRetry(
+    input: VerifyChatInput,
+    serviceCase: ServiceCase,
+    latest: VerificationRecord,
+  ): Promise<PendingProofRetry | null> {
+    if (!('code' in input) || input.submissionId === undefined) return null;
+    if (latest.verification.status !== 'pending') return null;
+    if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== input.session.address) {
+      return null;
+    }
+    const now = this.options.clock.now();
+    if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) return null;
+    try {
+      return await this.options.sessions.recordPendingProofRetry({
+        sessionId: input.session.sessionId,
+        address: input.session.address,
+        caseId: serviceCase.caseId,
+        action: ACTION,
+        submissionId: input.submissionId,
+        verificationId: latest.verification.verificationId,
+        expiresAt: latest.verification.expiresAt,
+        recordedAt: now,
+      });
+    } catch {
+      // Without the record the settled attempt could strand its held turn, so the attempt is not
+      // presented at all: the customer gets the same fixed retryable outage.
+      throw new ChatIntakeUnavailableError();
+    }
+  }
+
+  /**
+   * Drop the remembered retry once its exact attempt reached a deterministic end.
+   *
+   * Both references must match: a decision about a different submission or a different
+   * challenge never clears the attempt still in progress.
+   */
+  private async forgetPendingProofRetry(
+    session: ChatSession,
+    verificationId: string,
+    submissionId: string | undefined,
+  ): Promise<void> {
+    if (submissionId === undefined) return;
+    await this.options.sessions.settlePendingProofRetry({
+      sessionId: session.sessionId,
+      verificationId,
+      submissionId,
+    });
   }
 
   private async finishVerification(
@@ -528,10 +693,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     } else if (serviceCase.status !== 'resolved' && serviceCase.status !== 'closed' && verification.completedAt) {
       // The original channel link keeps the first challenge ID across renewals. It
       // identifies first-verification retries even after the participant was linked.
-      const firstLink = serviceCase.linkedChannels.find((link) =>
-        link.channelAddress.channel === 'web_chat' && link.channelAddress.address === session.address,
-      );
-      if (firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase)) {
+      if (this.legacyHeldApplies(session, serviceCase, verification)) {
         const legacy = await this.repositories.messages.findLegacyHeldInbound(companyId, caseId, session.address, verification.completedAt);
         if (legacy !== null) {
           const admitted = await this.reviewHeldInbound(serviceCase, session, legacy);
@@ -621,6 +783,19 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       participant.channelAddress.address === session.address &&
       isVerifiedParticipant(participant),
     );
+  }
+
+  /**
+   * Whether this session may still be offered a legacy held turn for this verification.
+   *
+   * The original channel link keeps the first challenge ID across renewals. It identifies
+   * first-verification retries even after the participant was linked.
+   */
+  private legacyHeldApplies(session: ChatSession, serviceCase: ServiceCase, verification: Verification): boolean {
+    const firstLink = serviceCase.linkedChannels.find((link) =>
+      link.channelAddress.channel === 'web_chat' && link.channelAddress.address === session.address,
+    );
+    return firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase);
   }
 
   private canRenewVerification(

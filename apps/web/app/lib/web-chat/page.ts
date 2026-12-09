@@ -19,12 +19,6 @@ import type { ChatRouteData } from './route.server';
  * - A notice is only rendered when the conversation does not already say the same thing.
  *   `recordRefusalReply` in the API writes a refused confirmation onto the transcript, so the
  *   same sentence would otherwise appear twice: once as the alert and once as the reply.
- *
- * The same rule carries the retry of a verification whose outcome is unknown: it belongs to the
- * submission for one session and is only used while that conversation is on screen, so a retry
- * never outlives the loader refresh that answers it. The refreshed view may already say the check
- * passed or that the service is unavailable, so the retry is kept either way and the route decides
- * what to render.
  */
 export function resolveChatPage(page: ChatRouteData, submitted: ChatRouteData | null): ChatRouteData {
   if (submitted === null || submitted.sessionFingerprint !== page.sessionFingerprint) return page;
@@ -38,7 +32,6 @@ export function resolveChatPage(page: ChatRouteData, submitted: ChatRouteData | 
   return {
     ...page,
     retryMessage: submitted.retryMessage,
-    ...(submitted.retryVerification === undefined ? {} : { retryVerification: submitted.retryVerification }),
     text: submitted.text === '' ? page.text : submitted.text,
     clientMessageId: submitted.clientMessageId,
     errors: submitted.errors,

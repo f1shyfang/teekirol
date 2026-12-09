@@ -98,6 +98,36 @@ export const chatLockedCaseSchema = z
 
 export type ChatLockedCase = z.infer<typeof chatLockedCaseSchema>;
 
+/**
+ * The opaque reference a verification submission is identified by, when the caller has one.
+ *
+ * It names one submission, not the conversation: a browser that resends the same reference is
+ * retrying that submission, while a caller that omits it gets a fresh server-side reference.
+ * It is routing metadata only and is never derived from, or compared with, the proof, so the
+ * shape is deliberately loose and bounded.
+ */
+export const verificationSubmissionRefSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/);
+
+/**
+ * The customer's own retry of a proof whose held turn the API could not finish yet.
+ *
+ * It repeats the submission the browser already made — never the proof — so a fresh page load
+ * can offer the same idempotent retry. The API sends it only for the case, conversation,
+ * address and challenge that are current at that moment, and never after the turn is complete,
+ * the challenge expired or the scope was lost. `requestNewCode` is fixed to false because a
+ * retry finishes the attempt already settled; it is not a renewal.
+ */
+export const chatRetryVerificationSchema = z
+  .object({
+    caseId: uuidSchema,
+    action: actionKindSchema,
+    submissionId: verificationSubmissionRefSchema,
+    requestNewCode: z.literal(false),
+  })
+  .strict();
+
+export type ChatRetryVerification = z.infer<typeof chatRetryVerificationSchema>;
+
 export const chatSessionResponseSchema = z
   .object({
     session: chatSessionViewSchema,
@@ -106,6 +136,8 @@ export const chatSessionResponseSchema = z
     lockedCase: chatLockedCaseSchema.nullable(),
     /** The transcript this browser session may read, ordered by time. */
     transcript: z.array(chatMessageSchema).max(200),
+    /** The same customer retry this authorized conversation may still present, if any. */
+    retryVerification: chatRetryVerificationSchema.optional(),
   })
   .strict();
 
@@ -133,16 +165,6 @@ const verificationScopeSchema = z.object({
   /** Optional: the API resolves the scoped resource from the case, and refuses a mismatch. */
   resourceId: uuidSchema.optional(),
 });
-
-/**
- * The opaque reference a verification submission is identified by, when the caller has one.
- *
- * It names one submission, not the conversation: a browser that resends the same reference is
- * retrying that submission, while a caller that omits it gets a fresh server-side reference.
- * It is routing metadata only and is never derived from, or compared with, the proof, so the
- * shape is deliberately loose and bounded.
- */
-export const verificationSubmissionRefSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,120}$/);
 
 export const verificationRequestSchema = z.union([
   verificationScopeSchema

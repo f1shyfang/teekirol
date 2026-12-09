@@ -41,8 +41,29 @@ export type ChatConversationState =
       };
       readonly detail: string;
       readonly canRequestNewCode?: boolean;
+      readonly retryVerification?: ChatRetryVerification;
     }
-  | { readonly kind: 'visible'; readonly snapshot: CaseSnapshot; readonly options: readonly ChatOption[] };
+  | {
+      readonly kind: 'visible';
+      readonly snapshot: CaseSnapshot;
+      readonly options: readonly ChatOption[];
+      readonly retryVerification?: ChatRetryVerification;
+    };
+
+/**
+ * The customer's own retry of one proof attempt, when this conversation may still present it.
+ *
+ * It repeats the opaque submission the browser already made, never the proof, and the gateway
+ * answers it only for the challenge, case, conversation and address that are current right now.
+ * It carries no resource authority of its own: a pending challenge is retried without one, and a
+ * settled one is offered only while the session still reads the case and the held turn is
+ * unfinished.
+ */
+export interface ChatRetryVerification {
+  readonly caseId: string;
+  readonly action: ActionKind;
+  readonly submissionId: string;
+}
 
 export interface ChatVerificationResult {
   readonly outcome: 'verified' | 'failed' | 'locked' | 'expired' | 'not_available';

@@ -646,6 +646,17 @@ export class WebChatController {
     if (state.kind === 'no_case') {
       return { session: sessionView(session), view: null, lockedCase: null, transcript: [] };
     }
+
+    const retryVerification =
+      'retryVerification' in state && state.retryVerification
+        ? {
+            caseId: state.retryVerification.caseId,
+            action: state.retryVerification.action,
+            submissionId: state.retryVerification.submissionId,
+            requestNewCode: false as const,
+          }
+        : undefined;
+
     if (state.kind === 'locked') {
       return {
         session: sessionView(session),
@@ -662,6 +673,7 @@ export class WebChatController {
           ...(state.canRequestNewCode ? { canRequestNewCode: true } : {}),
         },
         transcript: [],
+        ...(retryVerification ? { retryVerification } : {}),
       };
     }
     const materialized = await this.materialize(
@@ -675,6 +687,7 @@ export class WebChatController {
       view: materialized.view,
       lockedCase: null,
       transcript: [...materialized.transcript],
+      ...(retryVerification ? { retryVerification } : {}),
     };
   }
 

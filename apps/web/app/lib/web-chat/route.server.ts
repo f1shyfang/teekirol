@@ -108,6 +108,7 @@ function pageData(
     notice: null,
     errors: {},
     loadError: null,
+    ...(conversation.retryVerification ? { retryVerification: conversation.retryVerification } : {}),
     ...overrides,
   };
 }
@@ -280,6 +281,44 @@ async function handleSubmissionFailure(
   } satisfies ChatRouteData, { status: 502, headers: { 'Cache-Control': 'no-store' } });
 }
 
+/** Fixed copy for a verification submission the page refuses before any proof is submitted. */
+const VERIFICATION_CODE_BLANK_NOTICE = 'Enter the code we sent you';
+const VERIFICATION_CODE_REFUSED_NOTICE = 'Check the code we sent you and try again.';
+const VERIFICATION_SCOPE_RELOAD_NOTICE = 'Reload the page and try again.';
+
+type VerificationRefusal = { code: string } | { message: string };
+
+/**
+ * A local refusal that never carries proof text.
+ *
+ * The authenticated conversation is reloaded so the page keeps the trusted API's own durable
+ * retry reference, and the customer's field or notice is the only thing the response adds. When
+ * that reload itself fails the answer is still a fixed, no-store 400 that promotes no unknown
+ * metadata; a field refusal stays a field refusal so a blank code is still shown against the
+ * input, and only a 401 escapes, to the existing outer catch. No form text is ever echoed.
+ */
+async function safeVerificationRefusal(
+  api: WebChatApi,
+  sessionId: string,
+  refusal: VerificationRefusal,
+): Promise<Response> {
+  try {
+    const conversation = await api.loadConversation({ sessionId });
+    return json(
+      'code' in refusal
+        ? pageData(conversation, { errors: { code: refusal.code } })
+        : pageData(conversation, { notice: { tone: 'warning', message: refusal.message } }),
+      { status: 400, headers: { 'Cache-Control': 'no-store' } },
+    );
+  } catch (error) {
+    if (error instanceof WebChatApiError && error.status === 401) throw error;
+    return json('code' in refusal ? { ...errorData(null, sessionId), errors: { code: refusal.code } } : errorData(refusal.message, sessionId), {
+      status: 400,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+}
+
 async function submitVerification(
   api: WebChatApi,
   sessionId: string,
@@ -288,38 +327,82 @@ async function submitVerification(
 ): Promise<Response> {
   const caseId = String(form.get('caseId') ?? '');
   const action = String(form.get('action') ?? '');
-  const code = String(form.get('code') ?? '').trim();
+  const rawCode = String(form.get('code') ?? '');
   // The rendered form names its own submission, so a resent form retries that submission and
   // the API keeps one decision for it. The value is an opaque reference the form rendered, so it
   // is reproduced exactly as sent: trimming it would name a different submission. A form that
   // carries none is answered with a fresh server-side reference by the trusted API.
   const submissionId = String(form.get('submissionId') ?? '');
 
-  if (!caseId || !action) {
-    return json(errorData('Reload the page and try again.', sessionId), { status: 400 });
+  if (caseId.length === 0 || action.length === 0) {
+    return safeVerificationRefusal(api, sessionId, { message: VERIFICATION_SCOPE_RELOAD_NOTICE });
   }
-  if (!requestNewCode && code.length === 0) {
-    const conversation = await api.loadConversation({ sessionId });
-    return json(pageData(conversation, { errors: { code: 'Enter the code we sent you' } }), { status: 400 });
+
+  const scopeFields = {
+    caseId,
+    action,
+    ...(submissionId.length === 0 ? {} : { submissionId }),
+  };
+
+  // The original raw input is bounded by the shared request schema before anything else, so a
+  // blank or overlong proof or a malformed scope never reaches the proof API.
+  const scope = verificationRequestSchema.safeParse({
+    ...scopeFields,
+    ...(requestNewCode ? { requestNewCode: true } : { code: rawCode }),
+  });
+  if (!scope.success) {
+    // The same scope, minus the proof, decides on its own whether the failure was the code at
+    // all: nested union issues on an overlong or blank proof would otherwise be reported as a
+    // broken scope. A scope the schema still refuses there is a reload; anything else refused
+    // only because of the proof is a field refusal for the code input.
+    const scopeOnly = verificationRequestSchema.safeParse({ ...scopeFields, requestNewCode: true });
+    if (!scopeOnly.success) {
+      return safeVerificationRefusal(api, sessionId, { message: VERIFICATION_SCOPE_RELOAD_NOTICE });
+    }
+    return safeVerificationRefusal(api, sessionId, {
+      code: rawCode.trim().length === 0 ? VERIFICATION_CODE_BLANK_NOTICE : VERIFICATION_CODE_REFUSED_NOTICE,
+    });
+  }
+
+  const parsed = scope.data;
+  // Only a schema-valid code is trimmed: whitespace around a real code is presentation, while
+  // whitespace alone is no code at all and is refused here instead of being sent as a proof.
+  const code = requestNewCode ? undefined : rawCode.trim();
+  if (code !== undefined && code.length === 0) {
+    return safeVerificationRefusal(api, sessionId, { code: VERIFICATION_CODE_BLANK_NOTICE });
   }
 
   let result: VerificationResponse;
   try {
     result = await api.submitVerification({
       sessionId,
-      caseId,
-      action: action as ActionKind,
+      caseId: parsed.caseId,
+      action: parsed.action as ActionKind,
       ...(submissionId.length === 0 ? {} : { submissionId }),
-      ...(requestNewCode ? { requestNewCode: true } : { code }),
+      ...(code === undefined ? { requestNewCode: true as const } : { code }),
     });
   } catch (error) {
+    // An expired session keeps its existing handling and leaves through the outer catch.
+    if (error instanceof WebChatApiError && error.status === 401) throw error;
+    // Any typed upstream 4xx is a refusal the customer can act on: fixed copy only, never the
+    // upstream detail, with the retry the trusted API now holds loaded back rather than invented.
+    if (error instanceof WebChatApiError && error.status >= 400 && error.status < 500) {
+      return safeVerificationRefusal(api, sessionId, requestNewCode ? { message: VERIFICATION_CODE_REFUSED_NOTICE } : { code: VERIFICATION_CODE_REFUSED_NOTICE });
+    }
     // The trusted API has already turned a proof repository or identity outage into its own
-    // fixed `chat_unavailable` 503, and a transport failure means the outcome is unknown. Both
-    // are answered here: the conversation is not reloaded, because it may be unavailable for the
-    // same reason, and the page keeps the same submission so the customer can retry it. An
-    // expired session, a scoped refusal and a terminal outcome keep their existing handling.
-    if (error instanceof WebChatApiError && error.status < 500) throw error;
-    const retryVerification = verificationRetry(caseId, action, code, submissionId, requestNewCode);
+    // fixed `chat_unavailable` 503, and a transport failure or unknown outcome means the same
+    // thing to the customer. The conversation is not reloaded, because it may be unavailable for
+    // the same reason, and only the scope just parsed and a named submission reference travel
+    // back so the same submission can be retried immediately with its exact reference.
+    const retryVerification: ChatRouteData['retryVerification'] =
+      submissionId.length === 0
+        ? undefined
+        : {
+            caseId: parsed.caseId,
+            action: parsed.action as ActionKind,
+            submissionId,
+            requestNewCode,
+          };
     return json(
       {
         ...errorData(null, sessionId),
@@ -335,43 +418,13 @@ async function submitVerification(
   const newCodeSent = requestNewCode && result.outcome === 'expired';
   return json(
     pageData(conversation, {
-      notice: { tone: newCodeSent ? 'info' : result.outcome === 'failed' ? 'error' : 'warning', message: result.detail },
+      notice: {
+        tone: newCodeSent ? 'info' : result.outcome === 'failed' ? 'error' : 'warning',
+        message: result.detail,
+      },
     }),
-    { status: newCodeSent ? 200 : 400 },
+    { status: newCodeSent ? 200 : 400, headers: { 'Cache-Control': 'no-store' } },
   );
-}
-
-/**
- * The retry a verification outage may offer, or nothing.
- *
- * The original submission is rebuilt from the form and checked against the shared request
- * schema, so the scope the page would resend is exactly a scope the API accepts. Only the
- * fields that schema parsed travel back, and the submission reference must be present: an
- * attempt the page did not name has no reference to resume, so no retry is offered rather than
- * inventing one. A refusal yields nothing at all, so no form text reaches the response. The
- * proof is never part of the result.
- */
-function verificationRetry(
-  caseId: string,
-  action: string,
-  code: string,
-  submissionId: string,
-  requestNewCode: boolean,
-): ChatRouteData['retryVerification'] {
-  const request = verificationRequestSchema.safeParse({
-    caseId,
-    action,
-    ...(submissionId.length === 0 ? {} : { submissionId }),
-    ...(requestNewCode ? { requestNewCode: true } : { code }),
-  });
-  if (!request.success) return undefined;
-  if (request.data.submissionId === undefined) return undefined;
-  return {
-    caseId: request.data.caseId,
-    action: request.data.action,
-    submissionId: request.data.submissionId,
-    requestNewCode,
-  };
 }
 
 async function submitConfirmation(api: WebChatApi, sessionId: string, form: FormData): Promise<Response> {
