@@ -529,6 +529,13 @@ export default function CoachCaseRoute() {
                 <p className="operator-field-help">
                   Revision {review.revision} · evidence generation {review.evidenceGeneration}
                 </p>
+                {review.publication === undefined ? null : (
+                  <p className="operator-field-help">
+                    {review.publication.state === 'published' ? 'Replacement published'
+                      : review.publication.state === 'queued' ? 'Replacement queued'
+                        : review.publication.state === 'exhausted' ? 'Replacement needs a redrive' : 'Replacement authorization is stale'}
+                  </p>
+                )}
                 {review.evidenceGeneration !== subject.evidenceGeneration ? (
                   <p className="operator-field-help">The case evidence has changed since this review.</p>
                 ) : null}

@@ -270,7 +270,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
   // -------------------------------------------------------------------------
 
   type QaTicketState =
-    | { readonly kind: 'scored'; readonly tenths: number; readonly rubricVersion: string }
+    | { readonly kind: 'scored'; readonly tenths: number; readonly rubricId: string; readonly rubricVersion: string }
     | { readonly kind: 'pending' }
     | { readonly kind: 'unscored'; readonly reason: QaUnscoredReason };
 
@@ -282,6 +282,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
     readonly totalState: string | null;
     readonly totalTenths: number | null;
     readonly unscoredReason: string | null;
+    readonly rubricId: string | null;
     readonly rubricVersion: string | null;
     readonly workState: string | null;
     readonly lastError: string | null;
@@ -304,6 +305,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
         return {
           kind: 'scored',
           tenths: ticket.totalTenths,
+          rubricId: ticket.rubricId ?? '',
           rubricVersion: ticket.rubricVersion ?? '',
         };
       }
@@ -329,7 +331,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
 
   function summarise(
     tickets: readonly CoveredTicket[],
-    pinnedVersion: string | null,
+    pinnedRubric: { id: string; version: string } | null,
   ): {
     readonly count: CoverageCountRecord;
     readonly mean: CoverageRecord['cases']['meanScore'];
@@ -370,7 +372,9 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
       scored += 1;
       // Only results pinned to the same rubric version are averaged, so a population graded under
       // two rubrics is shown as the population it is.
-      if (pinnedVersion !== null && state.rubricVersion === pinnedVersion) tenths.push(state.tenths);
+      if (pinnedRubric !== null && state.rubricId === pinnedRubric.id && state.rubricVersion === pinnedRubric.version) {
+        tenths.push(state.tenths);
+      }
     }
 
     return {
@@ -385,12 +389,12 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
           ),
       },
       mean:
-        tenths.length === 0 || pinnedVersion === null
+        tenths.length === 0 || pinnedRubric === null
           ? null
           : {
               score: Math.round(tenths.reduce((sum, value) => sum + value, 0) / tenths.length) / 10,
               sampleSize: tenths.length,
-              rubricVersion: pinnedVersion,
+              rubricVersion: pinnedRubric.version,
             },
       byChannel,
       handling,
@@ -413,6 +417,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
         totalState: string | null;
         totalTenths: number | null;
         unscoredReason: string | null;
+        rubricId: string | null;
         rubricVersion: string | null;
         workState: string | null;
         lastError: string | null;
@@ -420,13 +425,13 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
     >`
       SELECT c."caseId", c."primaryChannel"::text AS "primaryChannel",
              a."state"::text AS "assessmentState", a."totalState"::text AS "totalState",
-             a."totalTenths", a."unscoredReason", a."rubricVersion",
+             a."totalTenths", a."unscoredReason", a."rubricId", a."rubricVersion",
              w."state"::text AS "workState", w."lastError"
       FROM "ServiceCase" c
       LEFT JOIN "AnalyticsSubject" s
         ON s."companyId" = c."companyId" AND s."caseId" = c."caseId" AND s."retiredAt" IS NULL
       LEFT JOIN LATERAL (
-        SELECT x."state", x."totalState", x."totalTenths", x."unscoredReason", x."rubricVersion"
+        SELECT x."state", x."totalState", x."totalTenths", x."unscoredReason", x."rubricId", x."rubricVersion"
         FROM "AnalyticsAssessment" x
         WHERE x."companyId" = c."companyId" AND x."subjectId" = s."subjectId"
           AND x."state" = 'published'
@@ -448,6 +453,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
         totalState: string | null;
         totalTenths: number | null;
         unscoredReason: string | null;
+        rubricId: string | null;
         rubricVersion: string | null;
         workState: string | null;
         lastError: string | null;
@@ -455,11 +461,11 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
     >`
       SELECT s."subjectId", s."channel"::text AS "channel",
              a."state"::text AS "assessmentState", a."totalState"::text AS "totalState",
-             a."totalTenths", a."unscoredReason", a."rubricVersion",
+             a."totalTenths", a."unscoredReason", a."rubricId", a."rubricVersion",
              w."state"::text AS "workState", w."lastError"
       FROM "AnalyticsSubject" s
       LEFT JOIN LATERAL (
-        SELECT x."state", x."totalState", x."totalTenths", x."unscoredReason", x."rubricVersion"
+        SELECT x."state", x."totalState", x."totalTenths", x."unscoredReason", x."rubricId", x."rubricVersion"
         FROM "AnalyticsAssessment" x
         WHERE x."companyId" = s."companyId" AND x."subjectId" = s."subjectId"
           AND x."state" = 'published'
@@ -505,7 +511,6 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
       ) channels
     `;
 
-    const pinnedVersion = pinnedRubric === null ? null : pinnedRubric.version;
     const caseSummary = summarise(
       cases.map((row) => ({
         caseId: row.caseId,
@@ -515,11 +520,12 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
         totalState: row.totalState,
         totalTenths: row.totalTenths,
         unscoredReason: row.unscoredReason,
+        rubricId: row.rubricId,
         rubricVersion: row.rubricVersion,
         workState: row.workState,
         lastError: row.lastError,
       })),
-      pinnedVersion,
+      pinnedRubric,
     );
     const provisionalSummary = summarise(
       provisional.map((row) => ({
@@ -530,11 +536,12 @@ export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwn
         totalState: row.totalState,
         totalTenths: row.totalTenths,
         unscoredReason: row.unscoredReason,
+        rubricId: row.rubricId,
         rubricVersion: row.rubricVersion,
         workState: row.workState,
         lastError: row.lastError,
       })),
-      pinnedVersion,
+      pinnedRubric,
     );
     const wiredChannels = new Set(wired.map((row) => row.channel));
     return {

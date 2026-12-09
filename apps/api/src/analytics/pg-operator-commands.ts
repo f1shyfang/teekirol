@@ -112,6 +112,14 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
       if (replayed !== null) return replayed;
       const subject = await context.subjectOfCase(tx, command.companyId, command.caseId);
       if (gate === null || subject === null) return staleOutcome(0, 'This case has no analytics ticket yet.');
+      const [lockedSubject] = await tx.$queryRaw<{ sourceGeneration: number; deletionEpoch: number }[]>`
+        SELECT "sourceGeneration", "deletionEpoch" FROM "AnalyticsSubject"
+        WHERE "companyId" = ${command.companyId}::uuid AND "subjectId" = ${subject.subjectId}::uuid
+        FOR UPDATE
+      `;
+      if (lockedSubject === undefined || lockedSubject.sourceGeneration !== command.evidenceGeneration) {
+        return staleOutcome(0, 'The assessment evidence has changed.');
+      }
       const scope = await context.scopeOfCase(tx, command.companyId, command.caseId, clock().toISOString());
       const fence = await analytics.retention.readSubjectFence({ subjectId: subject.subjectId });
       if (scope === null || fence?.tombstoneEpoch != null) return staleOutcome(0, 'The assessment source is no longer available.');
@@ -128,10 +136,19 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
         where: { companyId: command.companyId, assessmentId: assessment.assessmentId },
         orderBy: { revision: 'desc' },
       });
-      if (latest?.disposition === 'regrade_requested') {
-        return { kind: 'conflict', detail: 'This assessment already has a queued versioned regrade.' };
+      const queued = await tx.analyticsWorkItem.findFirst({
+        where: { companyId: command.companyId, subjectId: subject.subjectId, component: 'qa' },
+        select: { authorizationReviewId: true, generation: true },
+      });
+      if (latest?.reviewId === queued?.authorizationReviewId && queued?.generation === lockedSubject.sourceGeneration &&
+          latest?.publicationDeletionEpoch === lockedSubject.deletionEpoch) {
+        return { kind: 'conflict', detail: 'This assessment already has a queued authorized replacement.' };
       }
       const unresolved = latest?.disposition === 'disputed' ? latest : null;
+      const corrected = command.disposition === 'corrected';
+      if (corrected && unresolved === null) {
+        return { kind: 'conflict', detail: 'A correction must adjudicate an open dispute.' };
+      }
       const target = command.targetRubric;
       const regrade = command.disposition === 'regrade_requested';
       if (regrade && (target === undefined || unresolved !== null)) {
@@ -175,13 +192,17 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
         INSERT INTO "AnalyticsAssessmentReview" (
           "reviewId", "companyId", "assessmentId", "subjectId", "revision", "disposition",
           "reviewerActorId", "reason", "evidenceGeneration", "evidence", "requestKey", "requestDigest",
-          "supersedesReviewId", "targetRubricId", "targetRubricVersion", "targetRubricDigest", "decidedAt"
+          "supersedesReviewId", "targetRubricId", "targetRubricVersion", "targetRubricDigest",
+          "publicationDeletionEpoch", "decidedAt"
         ) VALUES (
           ${reviewId}::uuid, ${command.companyId}::uuid, ${assessment.assessmentId}::uuid, ${subject.subjectId}::uuid,
           ${command.revision + 1}, ${command.disposition}::"AnalyticsQaReviewDisposition", ${command.actorId}::uuid,
           ${boundedReason(command.reason)}, ${command.evidenceGeneration}, ${JSON.stringify(evidence)}::jsonb,
           ${command.requestKey}, ${digest}, ${unresolved?.reviewId ?? null}::uuid,
-          ${rubric?.rubricId ?? null}, ${rubric?.version ?? null}, ${rubric?.definitionDigest ?? null}, ${decidedAt}::timestamptz
+          ${rubric?.rubricId ?? (corrected ? assessment.rubricId : null)},
+          ${rubric?.version ?? (corrected ? assessment.rubricVersion : null)},
+          ${rubric?.definitionDigest ?? (corrected ? assessment.rubricDigest : null)},
+          ${corrected || regrade ? lockedSubject.deletionEpoch : null}, ${decidedAt}::timestamptz
         )
         ON CONFLICT DO NOTHING RETURNING "reviewId"
       `;
@@ -193,11 +214,11 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
         data: { reviewRevision: { increment: 1 } },
       });
       if (advanced.count !== 1) throw new ConflictRace();
-      if (command.disposition === 'corrected' || regrade) {
+      if (corrected || regrade) {
         await context.enqueueComponent(tx, command.companyId, subject.subjectId, 'qa', subject.sourceGeneration);
         await tx.analyticsWorkItem.updateMany({
           where: { companyId: command.companyId, subjectId: subject.subjectId, component: 'qa' },
-          data: { attemptCount: 0, lastError: null },
+          data: { authorizationReviewId: reviewId, attemptCount: 0, lastError: null },
         });
       }
       return {

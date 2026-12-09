@@ -1357,6 +1357,7 @@ model AnalyticsWorkItem {
   state         AnalyticsWorkState
   /// The input generation a worker must still hold when it publishes.
   generation    Int
+  authorizationReviewId String? @db.Uuid
   attemptCount  Int                @default(0)
   maxAttempts   Int                @default(5)
   leaseToken    String?            @db.Uuid
@@ -1370,6 +1371,8 @@ model AnalyticsWorkItem {
   updatedAt     DateTime           @db.Timestamptz(3)
 
   subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
+
+  authorizationReview AnalyticsAssessmentReview? @relation("AuthorizedQaWork", fields: [companyId, subjectId, authorizationReviewId], references: [companyId, subjectId, reviewId], onDelete: NoAction, onUpdate: NoAction, map: "AnalyticsWorkItem_qa_authorization_fkey")
 
   @@unique([companyId, workItemId])
   @@unique([companyId, subjectId, component])
@@ -1578,6 +1581,7 @@ model AnalyticsAssessment {
   totalTenths            Int?
   unscoredReason         String?                 @db.VarChar(64)
   reviewRevision         Int                     @default(0)
+  authorizationReviewId  String?                  @db.Uuid
   regradeRequestId       String?                  @db.Uuid
   createdAt              DateTime                @default(now()) @db.Timestamptz(3)
   publishedAt            DateTime?               @db.Timestamptz(3)
@@ -1586,10 +1590,13 @@ model AnalyticsAssessment {
   subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
   reviews AnalyticsAssessmentReview[]
 
+  authorizationReview AnalyticsAssessmentReview? @relation("AuthorizedQaReplacement", fields: [companyId, subjectId, supersedesAssessmentId, authorizationReviewId], references: [companyId, subjectId, assessmentId, reviewId], onDelete: NoAction, onUpdate: NoAction, map: "AnalyticsAssessment_qa_authorization_fkey")
+
   @@unique([companyId, assessmentId])
+  @@unique([companyId, authorizationReviewId], map: "AnalyticsAssessment_qa_authorization_key")
   @@unique([companyId, regradeRequestId])
   @@unique([companyId, subjectId, revision])
-  @@unique([companyId, subjectId, generation, rubricId, rubricVersion, evaluatorBuild, rulesVersion], map: "AnalyticsAssessment_subject_generation_key")
+  // PostgreSQL maintains the ordinary source/definition/evaluator identity with a partial unique index.
   @@index([companyId, subjectId, evaluatedAt])
 }
 
@@ -1611,6 +1618,7 @@ model AnalyticsAssessmentReview {
   targetRubricId      String?                      @db.VarChar(64)
   targetRubricVersion String?                      @db.VarChar(20)
   targetRubricDigest  String?                      @db.VarChar(71)
+  publicationDeletionEpoch Int?
   supersedesReviewId  String?                      @db.Uuid
   decidedAt          DateTime                     @db.Timestamptz(3)
   createdAt          DateTime                     @default(now()) @db.Timestamptz(3)
@@ -1618,7 +1626,12 @@ model AnalyticsAssessmentReview {
   subject    AnalyticsSubject    @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
   assessment AnalyticsAssessment @relation(fields: [companyId, assessmentId], references: [companyId, assessmentId], onDelete: Cascade)
 
+  authorizedWork AnalyticsWorkItem[] @relation("AuthorizedQaWork")
+  replacements AnalyticsAssessment[] @relation("AuthorizedQaReplacement")
+
   @@unique([companyId, reviewId])
+  @@unique([companyId, subjectId, reviewId], map: "AnalyticsAssessmentReview_qa_work_scope_key")
+  @@unique([companyId, subjectId, assessmentId, reviewId], map: "AnalyticsAssessmentReview_qa_parent_scope_key")
   @@unique([companyId, requestKey])
   @@unique([companyId, assessmentId, revision])
 }

@@ -161,12 +161,32 @@ export function createPgSubjectReaders(
             });
 
       const reviewRows = await tx.$queryRaw<AssessmentReviewRow[]>`
-        SELECT "reviewId", "companyId", "assessmentId", "revision",
-               "disposition"::text AS "disposition", "reviewerActorId", "reason",
-               "evidenceGeneration", "evidence", "requestKey", "supersedesReviewId", "decidedAt"
-        FROM "AnalyticsAssessmentReview"
-        WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${subjectRow.subjectId}::uuid
-        ORDER BY "decidedAt", "reviewId"
+        SELECT r."reviewId", r."companyId", r."assessmentId", r."revision",
+               r."disposition"::text AS "disposition", r."reviewerActorId", r."reason",
+               r."evidenceGeneration", r."evidence", r."requestKey", r."supersedesReviewId", r."decidedAt",
+               replacement."assessmentId" AS "publishedAssessmentId",
+               CASE
+                 WHEN replacement."assessmentId" IS NOT NULL THEN 'published'
+                 WHEN r."disposition" NOT IN ('corrected', 'regrade_requested') THEN NULL
+                 WHEN w."authorizationReviewId" = r."reviewId"
+                   AND r."assessmentId" = ${assessmentRow?.assessmentId ?? null}::uuid
+                   AND r."revision" = ${assessmentRow?.reviewRevision ?? null}::int
+                   AND r."publicationDeletionEpoch" = ${subjectRow.deletionEpoch}::int
+                   AND r."evidenceGeneration" = ${subjectRow.sourceGeneration}::int
+                   AND w."generation" = r."evidenceGeneration"
+                   AND ${tombstone === null}
+                   THEN CASE WHEN w."state" = 'exhausted' THEN 'exhausted' ELSE 'queued' END
+                 ELSE 'stale'
+               END AS "publicationState"
+        FROM "AnalyticsAssessmentReview" r
+        JOIN "AnalyticsAssessment" parent
+          ON parent."companyId" = r."companyId" AND parent."assessmentId" = r."assessmentId" AND parent."subjectId" = r."subjectId"
+        LEFT JOIN "AnalyticsWorkItem" w ON w."companyId" = r."companyId" AND w."subjectId" = r."subjectId"
+          AND w."component" = 'qa'
+        LEFT JOIN "AnalyticsAssessment" replacement ON replacement."companyId" = r."companyId"
+          AND replacement."subjectId" = r."subjectId" AND replacement."authorizationReviewId" = r."reviewId"
+        WHERE r."companyId" = ${companyId}::uuid AND r."subjectId" = ${subjectRow.subjectId}::uuid
+        ORDER BY parent."revision" DESC, r."revision" DESC
         LIMIT 50
       `;
       const reviews = reviewRows.map((row) => toAssessmentReview(row, scope));

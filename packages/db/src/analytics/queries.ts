@@ -97,6 +97,7 @@ export interface TranscriptPage {
 
 export interface WorkClaim {
   readonly workItem: AnalyticsWorkItem;
+  readonly authorizationReviewId?: string;
   readonly subject: AnalyticsSubject;
   /** The generation the claimant must still hold when it publishes. */
   readonly generation: number;
@@ -356,7 +357,7 @@ export function createQueries(context: RepositoryContext): AnalyticsQueries {
       const now = context.clock();
       const leaseExpiresAt = new Date(now.getTime() + input.leaseMs);
       const leaseToken = randomUUID();
-      const claimed = await context.tx.$queryRaw<WorkRow[]>`
+      const claimed = await context.tx.$queryRaw<(WorkRow & { authorizationReviewId: string | null })[]>`
         WITH candidate AS (
           SELECT w."workItemId"
           FROM "AnalyticsWorkItem" w
@@ -383,7 +384,8 @@ export function createQueries(context: RepositoryContext): AnalyticsQueries {
         WHERE w."workItemId" = candidate."workItemId"
         RETURNING w."workItemId", w."companyId", w."subjectId", w."component"::text AS "component",
                   w."state"::text AS "state", w."generation", w."attemptCount", w."maxAttempts",
-                  w."leaseToken", w."leaseExpiresAt", w."nextEligibleAt", w."lastError", w."updatedAt"
+                  w."leaseToken", w."leaseExpiresAt", w."nextEligibleAt", w."lastError", w."updatedAt",
+                  w."authorizationReviewId"
       `;
       const row = claimed[0];
       if (row === undefined) return null;
@@ -398,7 +400,12 @@ export function createQueries(context: RepositoryContext): AnalyticsQueries {
       if (subjectRow === undefined) {
         throw notFound('the claimed work item has no subject', { workItemId: row.workItemId });
       }
-      return { workItem: toWorkItem(row, toAnalyticsSubject(subjectRow)), subject: toAnalyticsSubject(subjectRow), generation: row.generation };
+      return {
+        workItem: toWorkItem(row, toAnalyticsSubject(subjectRow)),
+        subject: toAnalyticsSubject(subjectRow),
+        generation: row.generation,
+        ...(row.authorizationReviewId === null ? {} : { authorizationReviewId: row.authorizationReviewId }),
+      };
     },
 
     async settle(input): Promise<AnalyticsWorkItem> {

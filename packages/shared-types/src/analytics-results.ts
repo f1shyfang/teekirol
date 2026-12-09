@@ -204,6 +204,12 @@ export const qaAssessmentReviewSchema = z
     requestKey: z.string().regex(/^[A-Za-z0-9_.:-]{8,120}$/),
     decidedAt: timestampSchema,
     supersedesReviewId: uuidSchema.optional(),
+    publication: z.discriminatedUnion('state', [
+      z.object({ state: z.literal('published'), assessmentId: uuidSchema }).strict(),
+      z.object({ state: z.literal('queued') }).strict(),
+      z.object({ state: z.literal('exhausted') }).strict(),
+      z.object({ state: z.literal('stale') }).strict(),
+    ]).optional(),
   })
   .strict()
   .superRefine((value, context) => {

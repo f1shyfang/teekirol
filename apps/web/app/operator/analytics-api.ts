@@ -277,6 +277,9 @@ export interface SubjectView {
     readonly reviewerActorId: string;
     readonly evidenceGeneration: number;
     readonly decidedAt: string;
+    readonly publication?:
+      | { readonly state: 'published'; readonly assessmentId: string }
+      | { readonly state: 'queued' | 'exhausted' | 'stale' };
   }[];
   readonly versions: readonly VersionView[];
   readonly truncated: boolean;

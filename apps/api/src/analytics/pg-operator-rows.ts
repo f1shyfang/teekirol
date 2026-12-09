@@ -313,6 +313,8 @@ export interface AssessmentReviewRow {
   readonly evidence: unknown;
   readonly requestKey: string;
   readonly supersedesReviewId: string | null;
+  readonly publicationState: 'queued' | 'exhausted' | 'stale' | 'published' | null;
+  readonly publishedAssessmentId: string | null;
   readonly decidedAt: Date;
 }
 
@@ -345,6 +347,12 @@ export function toAssessmentReview(
     requestKey: row.requestKey,
     decidedAt: row.decidedAt.toISOString(),
     ...(row.supersedesReviewId === null ? {} : { supersedesReviewId: row.supersedesReviewId }),
+    ...(row.publicationState === null ? {} : {
+      publication: row.publicationState === 'published'
+        ? { state: 'published', assessmentId: row.publishedAssessmentId }
+        : { state: row.publicationState === 'exhausted' && !withheld ? 'exhausted'
+          : row.publicationState === 'queued' && !withheld && evidence.length > 0 ? 'queued' : 'stale' },
+    }),
   });
   return { record, withheld };
 }

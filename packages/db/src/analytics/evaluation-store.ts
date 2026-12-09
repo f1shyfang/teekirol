@@ -24,7 +24,7 @@
  */
 import { randomUUID } from 'node:crypto';
 
-import type { PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 
 import type {
   AnalyticsComponent,
@@ -67,7 +67,7 @@ import {
 
 import { DEFAULT_CLAIM_LEASE_MS, assertCompany, type RepositoryContext } from '../context.js';
 import { toIso } from '../contract.js';
-import { contractViolation, notFound, stale } from '../errors.js';
+import { ConciergePersistenceError, contractViolation, notFound, stale } from '../errors.js';
 import { createCoordinationCaseRepository } from '../coordination/case.js';
 import { createCoordinationRepositories, type CoordinationRepositories } from '../coordination/scope.js';
 import {
@@ -125,6 +125,7 @@ export interface EvaluationClaim {
   readonly leaseToken: string;
   readonly leaseExpiresAt: string;
   readonly claimedAt: string;
+  readonly authorizationReviewId?: string;
 }
 
 export interface ClaimWorkInput {
@@ -304,7 +305,7 @@ export interface EvaluationSnapshot {
   /** The coordination module's own refusal sentence, when it named one. */
   readonly merchantBlocker: string | null;
   readonly incomplete: readonly SnapshotIncomplete[];
-  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly requestId?: string };
+  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly authorization?: { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'correction' | 'regrade' } };
   readonly definitions: {
     readonly rubrics: readonly RubricVersion[];
     readonly taxonomies: readonly TaxonomyVersion[];
@@ -476,6 +477,7 @@ export interface AnalyticsEvaluationStore {
     created: boolean;
   }>;
   settleFailure(input: SettleFailureInput): Promise<{ state: 'retrying' | 'exhausted' }>;
+  discardStaleQaAuthorization(claim: EvaluationClaim): Promise<void>;
   settleWithoutResult(input: SettleWithoutResultInput): Promise<void>;
   sweepExpiredLeases(input?: { readonly at?: string; readonly limit?: number }): Promise<{
     retrying: number;
@@ -711,6 +713,8 @@ export function createAnalyticsEvaluationStore(
     readonly error: string | null;
     readonly nextEligibleAt: string | null;
     readonly at: string;
+    readonly releaseAuthorization?: boolean;
+    readonly resetAttempts?: boolean;
   }): Promise<void> {
     const at = new Date(input.at);
     const rows = await context.tx.$queryRaw<{ workItemId: string }[]>`
@@ -719,6 +723,9 @@ export function createAnalyticsEvaluationStore(
           "leaseToken" = NULL,
           "leaseExpiresAt" = NULL,
           "claimedBy" = NULL,
+          "authorizationReviewId" = CASE WHEN ${input.releaseAuthorization ?? false}
+            THEN NULL ELSE w."authorizationReviewId" END,
+          "attemptCount" = CASE WHEN ${input.resetAttempts ?? false} THEN 0 ELSE w."attemptCount" END,
           "lastError" = ${input.error},
           "nextEligibleAt" = ${input.nextEligibleAt === null ? null : new Date(input.nextEligibleAt)}::timestamptz,
           "completedAt" = ${input.outcome === 'done' || input.outcome === 'unscored' || input.outcome === 'exhausted' ? at : null}::timestamptz,
@@ -729,6 +736,9 @@ export function createAnalyticsEvaluationStore(
         AND w."leaseToken" = ${input.claim.leaseToken}::uuid
         AND w."leaseExpiresAt" > ${context.clock()}::timestamptz
         AND w."generation" = ${input.claim.generation}
+        AND w."authorizationReviewId" IS NOT DISTINCT FROM ${input.claim.authorizationReviewId ?? null}::uuid
+        AND w."subjectId" = ${input.claim.subjectId}::uuid
+        AND w."component" = ${input.claim.component}::"AnalyticsComponent"
         AND w."state" = 'claimed'
         AND s."companyId" = w."companyId"
         AND s."subjectId" = w."subjectId"
@@ -1273,28 +1283,94 @@ export function createAnalyticsEvaluationStore(
     });
   }
 
-  async function qaRubricPin(
-    claim: EvaluationClaim,
-  ): Promise<EvaluationSnapshot['qaRubricPin']> {
+  function staleQaAuthorization(claim: EvaluationClaim) {
+    return stale('the authorized QA review, parent, rubric or evidence is no longer current', {
+      qaAuthorizationReviewId: claim.authorizationReviewId,
+    });
+  }
+
+  async function assertQaLease(claim: EvaluationClaim, lock: boolean): Promise<void> {
+    if (claim.component !== 'qa') {
+      throw contractViolation('an assessment publication requires a QA claim', { workItemId: claim.workItemId });
+    }
+    const now = context.clock();
+    const [work] = await context.tx.$queryRaw<{ workItemId: string }[]>(Prisma.sql`
+      SELECT w."workItemId" FROM "AnalyticsWorkItem" w
+      JOIN "AnalyticsSubject" s ON s."companyId" = w."companyId" AND s."subjectId" = w."subjectId"
+      WHERE w."companyId" = ${companyId}::uuid AND w."workItemId" = ${claim.workItemId}::uuid
+        AND w."subjectId" = ${claim.subjectId}::uuid AND w."component" = 'qa'
+        AND w."authorizationReviewId" IS NOT DISTINCT FROM ${claim.authorizationReviewId ?? null}::uuid
+        AND w."leaseToken" = ${claim.leaseToken}::uuid AND w."leaseExpiresAt" > ${now}::timestamptz
+        AND w."state" = 'claimed' AND w."generation" = ${claim.generation}
+        AND s."sourceGeneration" = w."generation" AND s."deletionEpoch" = ${claim.deletionEpoch}
+        AND s."retiredAt" IS NULL
+      ${lock ? Prisma.sql`FOR UPDATE OF w` : Prisma.empty}
+    `);
+    if (work === undefined) throw stale('the QA claim no longer owns this input', { workItemId: claim.workItemId });
+  }
+
+  async function qaRubricPin(claim: EvaluationClaim): Promise<EvaluationSnapshot['qaRubricPin']> {
     if (claim.component !== 'qa') return undefined;
     const assessment = await context.tx.analyticsAssessment.findFirst({
       where: { companyId, subjectId: claim.subjectId, state: 'published' },
       orderBy: { revision: 'desc' },
-      select: { assessmentId: true, rubricId: true, rubricVersion: true, rubricDigest: true, reviewRevision: true },
+      select: { assessmentId: true, generation: true, rubricId: true, rubricVersion: true,
+        rubricDigest: true, reviewRevision: true, language: true },
     });
-    if (assessment === null) return undefined;
-    const request = await context.tx.analyticsAssessmentReview.findFirst({
-      where: {
-        companyId, assessmentId: assessment.assessmentId, evidenceGeneration: claim.generation,
-        revision: assessment.reviewRevision, disposition: 'regrade_requested',
-      },
-    });
-    if (request?.targetRubricId != null && request.targetRubricVersion !== null && request.targetRubricDigest !== null) {
-      return { id: request.targetRubricId, version: request.targetRubricVersion, digest: request.targetRubricDigest, requestId: request.reviewId };
+    if (claim.authorizationReviewId === undefined) {
+      if (assessment === null || assessment.rubricDigest.length === 0) return undefined;
+      return { id: assessment.rubricId, version: assessment.rubricVersion, digest: assessment.rubricDigest };
     }
-    return assessment.rubricDigest.length === 0 ? undefined : {
-      id: assessment.rubricId, version: assessment.rubricVersion, digest: assessment.rubricDigest,
-    };
+    const request = await context.tx.analyticsAssessmentReview.findFirst({
+      where: { companyId, subjectId: claim.subjectId, reviewId: claim.authorizationReviewId },
+    });
+    if (request === null || assessment === null || assessment.assessmentId !== request.assessmentId ||
+        assessment.generation !== claim.generation || request.revision !== assessment.reviewRevision ||
+        request.evidenceGeneration !== claim.generation || request.publicationDeletionEpoch !== claim.deletionEpoch ||
+        claim.subject.kind !== 'case' || request.targetRubricId === null || request.targetRubricVersion === null ||
+        request.targetRubricDigest === null ||
+        (request.disposition !== 'corrected' && request.disposition !== 'regrade_requested')) {
+      throw staleQaAuthorization(claim);
+    }
+    const { targetRubricId: id, targetRubricVersion: version, targetRubricDigest: digest } = request;
+    const kind = request.disposition === 'corrected' ? 'correction' : 'regrade';
+    const sameRubric = id === assessment.rubricId && version === assessment.rubricVersion && digest === assessment.rubricDigest;
+    if ((kind === 'correction') !== sameRubric) throw staleQaAuthorization(claim);
+    if (kind === 'correction') {
+      const dispute = await context.tx.analyticsAssessmentReview.findFirst({
+        where: {
+          companyId, subjectId: claim.subjectId, assessmentId: assessment.assessmentId,
+          reviewId: request.supersedesReviewId ?? '00000000-0000-0000-0000-000000000000',
+          disposition: 'disputed', revision: request.revision - 1, evidenceGeneration: claim.generation,
+        },
+      });
+      if (dispute === null || dispute.reviewerActorId === request.reviewerActorId) throw staleQaAuthorization(claim);
+    }
+    if (!Array.isArray(request.evidence) || request.evidence.length === 0) throw staleQaAuthorization(claim);
+    const proof = await context.tx.$queryRaw<{ allowed: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM "AnalyticsRubricVersion" r JOIN "ServiceCase" c ON c."companyId" = r."companyId"
+        WHERE r."companyId" = ${companyId}::uuid AND c."caseId" = ${claim.subject.caseId}::uuid
+          AND r."rubricId" = ${id} AND r."version" = ${version} AND r."definitionDigest" = ${digest}
+          AND r."status" = 'published' AND r."publishedAt" <= ${context.clock()}::timestamptz
+          AND c."workflow"::text = ANY(r."workflows") AND ${assessment.language} = ANY(r."languages")
+      ) AND NOT EXISTS (
+        SELECT 1 FROM jsonb_array_elements(${JSON.stringify(request.evidence)}::jsonb) p
+        WHERE NOT EXISTS (
+          SELECT 1 FROM "AnalyticsEvidenceLink" l
+          WHERE l."companyId" = ${companyId}::uuid AND l."subjectId" = ${claim.subjectId}::uuid
+            AND l."source" = p->>'source' AND l."sourceId" = p->>'sourceId' AND l."sourceVersion" = p->>'sourceVersion'
+            AND l."deletedAt" IS NULL AND l."expiresAt" > ${context.clock()}::timestamptz
+        ) OR EXISTS (
+          SELECT 1 FROM "AnalyticsEvidenceLink" l
+          WHERE l."companyId" = ${companyId}::uuid AND l."subjectId" = ${claim.subjectId}::uuid
+            AND l."source" = p->>'source' AND l."sourceId" = p->>'sourceId' AND l."sourceVersion" = p->>'sourceVersion'
+            AND (l."deletedAt" IS NOT NULL OR l."expiresAt" <= ${context.clock()}::timestamptz)
+        )
+      ) AS "allowed"
+    `;
+    if (!proof[0]?.allowed) throw staleQaAuthorization(claim);
+    return { id, version, digest, authorization: { reviewId: request.reviewId, parentAssessmentId: request.assessmentId, kind } };
   }
 
   return {
@@ -1355,6 +1431,7 @@ export function createAnalyticsEvaluationStore(
         leaseToken: due.workItem.leaseToken,
         leaseExpiresAt: due.workItem.leaseExpiresAt,
         claimedAt: context.clock().toISOString(),
+        ...(due.authorizationReviewId === undefined ? {} : { authorizationReviewId: due.authorizationReviewId }),
       };
     },
 
@@ -1530,6 +1607,7 @@ export function createAnalyticsEvaluationStore(
       }
       turns = retainedTurns;
 
+      if (input.claim.authorizationReviewId !== undefined) await assertQaLease(input.claim, false);
       const qaPin = await qaRubricPin(input.claim);
       const rubricRows = await context.tx.$queryRaw<RubricRow[]>`
         SELECT "companyId", "rubricId", "version", "status"::text AS "status", "ownerActorId",
@@ -1612,7 +1690,20 @@ export function createAnalyticsEvaluationStore(
     // ------------------------------------------------------------------ assess
     async publishAssessment(input: AssessmentPublicationInput) {
       assertClaim(input.claim);
+      if (input.claim.subject.kind !== 'case' ||
+          await createCoordinationCaseRepository(context).lock(companyId, input.claim.subject.caseId) === null) {
+        throw stale('the assessment case is unavailable', { subjectId: input.claim.subjectId });
+      }
+      const [subject] = await context.tx.$queryRaw<{ caseId: string | null }[]>`
+        SELECT "caseId" FROM "AnalyticsSubject"
+        WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${input.claim.subjectId}::uuid
+        FOR UPDATE
+      `;
+      if (subject?.caseId !== input.claim.subject.caseId) {
+        throw stale('the assessment claim is no longer scoped to the same case', { subjectId: input.claim.subjectId });
+      }
       await requireRetainedSource(input.claim);
+      await assertQaLease(input.claim, true);
       if (input.definitions.rubricId === undefined || input.definitions.rubricVersion === undefined) {
         throw contractViolation('an assessment pins the rubric version it was produced under', {
           subjectId: input.claim.subjectId,
@@ -1623,24 +1714,45 @@ export function createAnalyticsEvaluationStore(
         throw contractViolation('the assessment total does not match its findings', { issues });
       }
 
-      const previous = await context.tx.$queryRaw<{ assessmentId: string; revision: number }[]>`
-        SELECT "assessmentId", "revision" FROM "AnalyticsAssessment"
-        WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${input.claim.subjectId}::uuid
-          AND "state" = 'published'
-        ORDER BY "revision" DESC
-        LIMIT 1
-      `;
-      const priorId = previous[0]?.assessmentId;
-      const revision = (previous[0]?.revision ?? 0) + 1;
+      const previous = await context.tx.analyticsAssessment.findFirst({
+        where: { companyId, subjectId: input.claim.subjectId, state: 'published' },
+        orderBy: { revision: 'desc' },
+        select: { assessmentId: true },
+      });
+      const priorId = previous?.assessmentId;
       const qaPin = await qaRubricPin(input.claim);
-      const regradeRequestId = qaPin?.requestId;
-      const publicationIsRegrade = publicationReason(input.audit.reasonCode) === 'regrade';
-      if (publicationIsRegrade !== (regradeRequestId !== undefined) || (qaPin !== undefined &&
-          (qaPin.id !== input.definitions.rubricId || qaPin.version !== input.definitions.rubricVersion ||
-            qaPin.digest !== input.definitions.rubricDigest))) {
-        throw stale('the assessment rubric pin no longer matches the scheduled work', { subjectId: input.claim.subjectId });
+      const authorization = qaPin?.authorization;
+      if (qaPin !== undefined && (qaPin.id !== input.definitions.rubricId || qaPin.version !== input.definitions.rubricVersion ||
+          qaPin.digest !== input.definitions.rubricDigest)) {
+        throw authorization === undefined
+          ? stale('the assessment rubric pin no longer matches the scheduled work', { subjectId: input.claim.subjectId })
+          : staleQaAuthorization(input.claim);
       }
-      const kind = priorId === undefined ? 'initial' : regradeRequestId === undefined ? 'correction' : 'regrade';
+      if (authorization !== undefined && authorization.parentAssessmentId !== priorId) throw staleQaAuthorization(input.claim);
+      if (authorization === undefined) {
+        const duplicate = await context.tx.analyticsAssessment.findFirst({
+          where: {
+            companyId, subjectId: input.claim.subjectId, generation: input.claim.generation,
+            rubricId: input.definitions.rubricId, rubricVersion: input.definitions.rubricVersion,
+            evaluatorBuild: input.evaluator.build, rulesVersion: input.evaluator.rulesVersion,
+            OR: [{ authorizationReviewId: null }, { state: 'published' }],
+          },
+          orderBy: { revision: 'desc' },
+          select: { assessmentId: true, revision: true, totalState: true },
+        });
+        if (duplicate !== null) {
+          await settleClaim({
+            claim: input.claim, outcome: duplicate.totalState === 'scored' ? 'done' : 'unscored',
+            error: null, nextEligibleAt: null, at: toIso(context.clock()),
+          });
+          return { assessmentId: duplicate.assessmentId, revision: duplicate.revision };
+        }
+      }
+      const latest = await context.tx.analyticsAssessment.aggregate({
+        where: { companyId, subjectId: input.claim.subjectId }, _max: { revision: true },
+      });
+      const revision = (latest._max.revision ?? 0) + 1;
+      const kind = authorization?.kind ?? (priorId === undefined ? 'initial' : 'correction');
       const assessmentId = randomUUID();
       const evaluatedAt = new Date(input.evaluatedAt);
       const asOf = new Date(input.asOf);
@@ -1675,6 +1787,11 @@ export function createAnalyticsEvaluationStore(
         at: toIso(evaluatedAt),
         schedule: await retention.getSchedule(),
         onDeleted: 'refuse',
+      }).catch((error: unknown) => {
+        if (authorization !== undefined && error instanceof ConciergePersistenceError && error.code === 'stale') {
+          throw staleQaAuthorization(input.claim);
+        }
+        throw error;
       });
 
       if (priorId !== undefined) {
@@ -1693,7 +1810,7 @@ export function createAnalyticsEvaluationStore(
           "supersedesAssessmentId", "definitions", "rubricId", "rubricVersion", "rubricDigest",
           "evaluatorBuild", "rulesVersion", "promptVersion", "projectionVersion", "language", "inputDigest",
           "asOf", "evaluatedAt", "findings", "totalState", "totalTenths", "unscoredReason",
-          "reviewRevision", "publishedAt", "regradeRequestId"
+          "reviewRevision", "publishedAt", "regradeRequestId", "authorizationReviewId"
         ) VALUES (
           ${assessmentId}::uuid, ${companyId}::uuid, ${input.claim.subjectId}::uuid,
           ${input.claim.generation}, ${revision}, ${kind}::"AnalyticsAssessmentKind", 'published',
@@ -1707,7 +1824,8 @@ export function createAnalyticsEvaluationStore(
           ${total.kind}::"AnalyticsTotalState",
           ${total.kind === 'scored' ? Math.round(total.score * 10) : null},
           ${total.kind === 'unscored' ? total.reason : null},
-          0, ${now}::timestamptz, ${regradeRequestId ?? null}::uuid
+          0, ${now}::timestamptz, ${authorization?.kind === 'regrade' ? authorization.reviewId : null}::uuid,
+          ${authorization?.reviewId ?? null}::uuid
         )
       `;
 
@@ -1716,6 +1834,7 @@ export function createAnalyticsEvaluationStore(
       await settleClaim({
         claim: input.claim,
         outcome: total.kind === 'scored' ? 'done' : 'unscored',
+        releaseAuthorization: authorization !== undefined,
         error: null,
         nextEligibleAt: null,
         at: toIso(now),
@@ -2088,10 +2207,19 @@ export function createAnalyticsEvaluationStore(
       return { state: 'retrying' as const };
     },
 
+    async discardStaleQaAuthorization(claim: EvaluationClaim) {
+      if (claim.authorizationReviewId === undefined) return;
+      await settleClaim({
+        claim, outcome: 'pending', releaseAuthorization: true, resetAttempts: true,
+        error: 'qa_authorization_stale', nextEligibleAt: toIso(context.clock()), at: toIso(context.clock()),
+      });
+    },
+
     async settleWithoutResult(input: SettleWithoutResultInput) {
       await settleClaim({
         claim: input.claim,
         outcome: input.outcome,
+        releaseAuthorization: input.claim.authorizationReviewId !== undefined,
         error: input.reason.slice(0, 500),
         nextEligibleAt: null,
         at: toIso(context.clock()),
@@ -2242,6 +2370,24 @@ export function createAnalyticsEvaluationStore(
     },
 
     async redrive(input: RedriveInput) {
+      const work = await context.tx.analyticsWorkItem.findFirst({
+        where: { companyId, workItemId: input.workItemId },
+        select: { subjectId: true },
+      });
+      const previous = work === null ? null : await readSubjectRow(work.subjectId);
+      if (previous?.caseId == null ||
+          await createCoordinationCaseRepository(context).lock(companyId, previous.caseId) === null) {
+        throw notFound('the work item is not in a case a redrive can restart', { workItemId: input.workItemId });
+      }
+      await context.tx.$queryRaw`
+        SELECT "subjectId" FROM "AnalyticsSubject"
+        WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${previous.subjectId}::uuid
+        FOR UPDATE
+      `;
+      const fence = await retention.readSubjectFence({ subjectId: previous.subjectId });
+      if (fence?.tombstoneEpoch != null) {
+        throw stale('the work item cannot be restarted after source deletion', { workItemId: input.workItemId });
+      }
       const rows = await context.tx.$queryRaw<
         { workItemId: string; subjectId: string }[]
       >`

@@ -10,6 +10,7 @@ import type {
   QaAssessmentKind,
   QaAssessmentState,
   QaCriterionFinding,
+  QaAssessmentReview,
   QaReviewDisposition,
   QaUnscoredReason,
   ShadowDecisionState,
@@ -628,6 +629,7 @@ export interface SubjectView {
     readonly reviewerActorId: string;
     readonly evidenceGeneration: number;
     readonly decidedAt: string;
+    readonly publication?: QaAssessmentReview['publication'];
   }[];
   readonly versions: readonly VersionView[];
   readonly truncated: boolean;
@@ -786,6 +788,7 @@ export function toSubjectView(viewer: AnalyticsViewer, record: SubjectAnalyticsR
       reviewerActorId: review.reviewerActorId,
       evidenceGeneration: review.evidenceGeneration,
       decidedAt: review.decidedAt,
+      ...(review.publication === undefined ? {} : { publication: review.publication }),
     })),
     versions: record.versions.map(toVersionView),
     truncated: record.truncated,

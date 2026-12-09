@@ -38,6 +38,7 @@ import { join } from 'node:path';
 import { API_DIR, ROOT, WEB_DIR, databaseUrl, withSchema } from './env.mjs';
 import { businessCounts, migrate, prismaClient } from './db.mjs';
 import { check, pending, section } from './report.mjs';
+import { QA_AUTHORIZATION_CASES, runQaAuthorizations } from './persisted-qa-authorizations.mjs';
 import { sleep, start, stop, waitFor } from '../../team/lib/harness.mjs';
 
 const apiRequire = createRequire(join(API_DIR, 'package.json'));
@@ -774,13 +775,13 @@ function analyticsEnv(scopedUrl, fixtureDir, feeProofFile) {
     CONCIERGE_ANALYTICS_READER_ID: READER_ACTOR,
     CONCIERGE_ANALYTICS_READER_NAME: 'Synthetic reader',
     CONCIERGE_ANALYTICS_READER_CAPABILITIES: 'aggregate_read,coaching_review,provisional_evidence,qa_dispute,qa_adjudication',
-    CONCIERGE_ANALYTICS_READER_CASES: PERMITTED_CASE,
+    CONCIERGE_ANALYTICS_READER_CASES: [PERMITTED_CASE, QA_AUTHORIZATION_CASES[0]].join(','),
     CONCIERGE_ANALYTICS_READER_PROVISIONAL: PROVISIONAL_MESSAGE,
     CONCIERGE_ANALYTICS_REVIEWER_TOKEN: REVIEWER_TOKEN,
     CONCIERGE_ANALYTICS_REVIEWER_ID: REVIEWER_ACTOR,
     CONCIERGE_ANALYTICS_REVIEWER_NAME: 'Synthetic reviewer',
     CONCIERGE_ANALYTICS_REVIEWER_CAPABILITIES: 'aggregate_read,coaching_review,taxonomy_adjudication,qa_adjudication,qa_regrade,rubric_publication',
-    CONCIERGE_ANALYTICS_REVIEWER_CASES: [...currentFeeCases, ...currentOtherCases, priorFeeCase, ...REPLY_PROBE_CASES].join(','),
+    CONCIERGE_ANALYTICS_REVIEWER_CASES: [...currentFeeCases, ...currentOtherCases, priorFeeCase, ...REPLY_PROBE_CASES, ...QA_AUTHORIZATION_CASES].join(','),
     CONCIERGE_ANALYTICS_AUTHOR_TOKEN: AUTHOR_TOKEN,
     CONCIERGE_ANALYTICS_AUTHOR_ID: AUTHOR_ACTOR,
     CONCIERGE_ANALYTICS_AUTHOR_NAME: 'Synthetic coaching author',
@@ -789,14 +790,21 @@ function analyticsEnv(scopedUrl, fixtureDir, feeProofFile) {
   };
 }
 
-async function bootApi(scopedUrl, fixtureDir, feeProofFile) {
+async function bootApi(scopedUrl, fixtureDir, feeProofFile, analyticsEnabled = true) {
   apiRequire('reflect-metadata');
   const configModule = apiRequire(join(API_DIR, 'dist/concierge/config.js'));
   const compositionModule = apiRequire(join(API_DIR, 'dist/concierge/composition.js'));
   const moduleModule = apiRequire(join(API_DIR, 'dist/concierge/module.js'));
   const { NestFactory } = apiRequire('@nestjs/core');
 
-  const config = configModule.loadConciergeConfig(analyticsEnv(scopedUrl, fixtureDir, feeProofFile));
+  const env = analyticsEnv(scopedUrl, fixtureDir, feeProofFile);
+  if (!analyticsEnabled) {
+    env.CONCIERGE_ANALYTICS_ENABLED = '0';
+    for (const name of Object.keys(env)) {
+      if (/^CONCIERGE_ANALYTICS_(?:READER|REVIEWER|AUTHOR)_/.test(name)) delete env[name];
+    }
+  }
+  const config = configModule.loadConciergeConfig(env);
   const clock = { now: () => COACH_REVIEW_CLOCK };
   const composition = await compositionModule.createConciergeComposition({ config: { ...config, recoveryIntervalMs: 0 }, clock, log: () => undefined });
   const app = await NestFactory.create(moduleModule.ConciergeModule.register(composition), { logger: false });
@@ -2605,6 +2613,26 @@ export async function persistedReviewSections(options = {}) {
       apiUrl: api.apiUrl, webUrl: web.webUrl, composition: api.composition, client,
     }).catch((error) => [check('coach.retention.persisted-deletion', { completed: true },
       { completed: false }, error instanceof Error ? error.message : String(error))]);
+    const dbRuntime = apiRequire('@teekirol/db');
+    const { createAnalyticsWorker } = apiRequire(join(API_DIR, 'dist/analytics/worker.js'));
+    const qaAuthorizationChecks = await runQaAuthorizations({
+      client, apiUrl: api.apiUrl, webUrl: web.webUrl, outDir, companyId: COMPANY_A,
+      clock: () => COACH_REVIEW_CLOCK, caseRow, request, sessionCookie, settle, composition: api.composition,
+      createConciergeStore: dbRuntime.createConciergeStore, createAnalyticsEvaluationRunner: dbRuntime.createAnalyticsEvaluationRunner,
+      createAnalyticsWorker, reviewerToken: REVIEWER_TOKEN, operatorToken: READER_TOKEN,
+      reviewerActor: REVIEWER_ACTOR, operatorActor: READER_ACTOR,
+      pause: async () => {
+        const paused = await bootApi(scopedUrl, fixtureDir, feeProofFile, false);
+        try {
+          const readiness = await request(paused.apiUrl, '/analytics/readiness', { token: REVIEWER_TOKEN });
+          return readiness.status === 404 && (await paused.composition.runMaintenance()).analytics === null;
+        } finally {
+          await paused.app.close();
+          await paused.composition.stop();
+        }
+      },
+    }).catch((error) => [check('coach.qa.authorization.fixtures', { completed: true },
+      { completed: false }, error instanceof Error ? error.stack ?? error.message : String(error))]);
     const environment = {
       schema,
       clock: COACH_REVIEW_CLOCK,
@@ -2620,7 +2648,7 @@ export async function persistedReviewSections(options = {}) {
     return [
       section('coach-topics', 'Persisted Topics analytics (10+10 weeks)', [...topicChecks, ...snapshotChecks], environment),
       section('coach-reviews', 'Persisted coaching review', [...reviewChecks, ...revisionChecks], environment),
-      section('coach-governance', 'Persisted QA and Topic governance', [...governanceChecks, ...replyChecks], environment),
+      section('coach-governance', 'Persisted QA and Topic governance', [...governanceChecks, ...replyChecks, ...qaAuthorizationChecks], environment),
       section('coach-scope', 'Scoped permission and the indivisible draft', scopeChecks, environment),
       section('coach-fee', 'Pinned fee proof and independent receipts', feeChecks, environment),
       section('coach-deletion', 'Persisted deletion and stale publication', deletionChecks, environment),

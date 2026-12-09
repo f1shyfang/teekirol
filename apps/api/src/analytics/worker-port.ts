@@ -57,6 +57,7 @@ export interface WorkerClaim {
   readonly leaseToken: string;
   readonly leaseExpiresAt: string;
   readonly claimedAt: string;
+  readonly authorizationReviewId?: string;
 }
 
 export interface WorkerTurn {
@@ -205,7 +206,7 @@ export interface WorkerSnapshot {
   readonly merchantOutstanding: number | null;
   readonly merchantBlocker: string | null;
   readonly incomplete: readonly WorkerSnapshotIncomplete[];
-  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly requestId?: string };
+  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly authorization?: { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'correction' | 'regrade' } };
   readonly definitions: {
     readonly rubrics: readonly RubricVersion[];
     readonly taxonomies: readonly TaxonomyVersion[];
@@ -331,6 +332,7 @@ export interface AnalyticsWorkerStore {
   settleFailure(input: { readonly claim: WorkerClaim; readonly error: string }): Promise<{
     state: 'retrying' | 'exhausted';
   }>;
+  discardStaleQaAuthorization?(claim: WorkerClaim): Promise<void>;
   settleWithoutResult(input: {
     readonly claim: WorkerClaim;
     readonly outcome: 'unscored' | 'exhausted';

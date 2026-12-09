@@ -260,7 +260,7 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
         citations: citationsOf(evaluation.findings),
         audit: {
           authority: 'analytics_worker',
-          reasonCode: pin?.requestId === undefined ? 'evaluation_completed' : 'regrade',
+          reasonCode: pin?.authorization?.kind === 'regrade' ? 'regrade' : 'evaluation_completed',
           reason: `graded under ${rubric.rubricId}@${rubric.version}`,
         },
       },
@@ -501,11 +501,22 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
    */
   async function fail(claim: WorkerClaim, error: unknown): Promise<AnalyticsPassResult> {
     if (isLostLease(error)) {
+      const invalidAuthorization = claim.authorizationReviewId !== undefined &&
+          typeof error === 'object' && error !== null && 'details' in error &&
+          typeof error.details === 'object' && error.details !== null &&
+          'qaAuthorizationReviewId' in error.details && error.details.qaAuthorizationReviewId === claim.authorizationReviewId;
+      if (invalidAuthorization) {
+        try {
+          await options.runtime.transaction(async (store) => store.discardStaleQaAuthorization?.(claim));
+        } catch (discardError) {
+          if (!isLostLease(discardError)) throw discardError;
+        }
+      }
       return {
         component: claim.component,
         outcome: 'lost',
         workItemId: claim.workItemId,
-        detail: 'another worker owns this input now',
+        detail: invalidAuthorization ? 'the authorized review is no longer current' : 'another worker owns this input now',
       };
     }
     const detail = describe(error);
