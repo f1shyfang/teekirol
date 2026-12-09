@@ -404,9 +404,17 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   async verify(input: VerifyChatInput): Promise<ChatVerificationResult> {
     if (input.session.companyId !== this.config.companyId) return this.notAvailable();
-    return this.repositories.messages.withChatSession(this.config.companyId, input.session.address, () =>
-      this.verifySession(input),
-    );
+    // The verification read, the held request and the settlement commit share one session
+    // scope. A failure anywhere in that scope is a retryable service failure, never a verdict
+    // about the customer's answer and never an error detail the browser can read. The refusal
+    // outcomes this path decides are returned, so they pass through untouched.
+    try {
+      return await this.repositories.messages.withChatSession(this.config.companyId, input.session.address, () =>
+        this.verifySession(input),
+      );
+    } catch {
+      throw new ChatIntakeUnavailableError();
+    }
   }
 
   private async verifySession(input: VerifyChatInput): Promise<ChatVerificationResult> {
@@ -446,7 +454,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
         });
       } catch {
-        return { ...this.notAvailable(), detail: 'Verification is temporarily unavailable. Try again.' };
+        throw new ChatIntakeUnavailableError();
       }
       const now = this.options.clock.now();
       if (exact && Date.parse(now) < Date.parse(latest.verification.expiresAt)) {
@@ -493,14 +501,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           expiresAt: result.verification.expiresAt,
         };
       case 'retry':
-        return {
-          outcome: 'not_available',
-          detail: result.recovery,
-          verification: latest.verification,
-          attemptsUsed: result.verification.attemptsUsed,
-          attemptsLimit: this.config.verification.attemptLimit,
-          expiresAt: result.verification.expiresAt,
-        };
+        throw new ChatIntakeUnavailableError();
       case 'denied':
         return this.verificationFailure(result.reason, result.recovery, latest.verification);
     }
@@ -559,8 +560,10 @@ export class ConciergeChatGateway implements ChatCaseGateway {
    * message the guarded intake recorded under the revision of that moment. Neither carries
    * authority now. The review is keyed by the message's own identity, so an unchanged
    * revision replays the decision it recorded and a tightened one decides the text again.
-   * A refusal or a guard fault means the stored text is not given to the model; the caller
-   * tells the customer instead, without repeating what they wrote.
+   * A refusal means the stored text is not given to the model; the caller tells the customer
+   * instead, without repeating what they wrote. A guard fault (`unavailable`) is different: it
+   * says nothing about the text, so it is raised as a retryable intake fault and the held turn
+   * is left untouched for a later attempt. Without a configured guard the message is withheld.
    */
   private async reviewHeldInbound(
     serviceCase: ServiceCase,
@@ -583,6 +586,9 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       at: this.options.clock.now(),
     });
     if (verdict.kind === 'keep') return { ...message, text: verdict.text };
+    // A fault while deciding the held turn is retryable: surfacing it keeps the turn held, so a
+    // temporary ledger problem neither publishes a replacement turn nor finishes the held one.
+    if (verdict.kind === 'unavailable') throw new ChatIntakeUnavailableError();
     // The reason code is a bounded contract value; the message text is never logged.
     this.log(
       `concierge chat: the held message in case ${serviceCase.caseId} was not processed (${verdict.kind})`,
@@ -647,7 +653,15 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       presentedAddress: this.address(session),
       correlationId: `chat-verify-${serviceCase.caseId}`,
     });
-    if (started.kind !== 'started') return this.verificationFailure(started.reason, started.recovery);
+    if (started.kind !== 'started') {
+      // An unavailable verification provider or an unreadable tenant verification setting is a
+      // retryable outage, not a refusal the customer can act on: the adapter names it so the
+      // caller can tell the customer to try again shortly instead of record a failed decision.
+      if (started.reason === 'provider_unavailable' || started.reason === 'settings_unavailable') {
+        throw new ChatIntakeUnavailableError();
+      }
+      return this.verificationFailure(started.reason, started.recovery);
+    }
     return {
       outcome,
       detail: started.deliveryHint

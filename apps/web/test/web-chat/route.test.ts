@@ -28,6 +28,23 @@ const LOCKED_CASE = {
   detail: 'This request is already in progress. Confirm it is you to continue.',
 } satisfies NonNullable<ChatSessionResponse['lockedCase']>;
 
+/** The opaque reference the rendered verification form names its own submission by. */
+const SUBMISSION_ID = 'wc-submission-2026-03-04-0001';
+/** The API's own fixed refusal when its proof repository or identity check is down. */
+const CHAT_UNAVAILABLE = new WebChatApiError(
+  503,
+  'chat_unavailable',
+  'Chat is unavailable right now. Try again shortly.',
+);
+const VERIFIED: VerificationResponse = {
+  outcome: 'verified',
+  detail: 'Verified for this booking.',
+  verification: null,
+  attemptsUsed: 1,
+  attemptsLimit: 3,
+  expiresAt: '2026-03-04T03:15:00.000Z',
+};
+
 interface Calls {
   started: number;
   loaded: string[];
@@ -124,6 +141,36 @@ const actionArgs = (request: Request, api: WebChatApi): ActionFunctionArgs => ({
   params: {},
   context: { webChatApi: api },
 });
+
+/**
+ * The retry a verification outage offers the page, read through a local shape.
+ *
+ * The scope and the opaque submission are the values the rendered form would resend, so the
+ * route publishes them beside the page rather than reloading a conversation that may be
+ * unavailable for the same reason. Reading the field structurally keeps these tests about the
+ * values the route answers with, not about the declaration it uses.
+ */
+interface RetryVerification {
+  readonly caseId: string;
+  readonly action: string;
+  readonly submissionId: string;
+  readonly requestNewCode: boolean;
+}
+
+function retryVerification(data: ChatRouteData): RetryVerification | undefined {
+  return (data as ChatRouteData & { readonly retryVerification?: RetryVerification }).retryVerification;
+}
+
+/** The form a retried verification posts: the retry's own fields, plus a freshly typed code. */
+function retryFields(retry: RetryVerification, code?: string): Record<string, string> {
+  return {
+    intent: retry.requestNewCode ? 'renew-verification' : 'verify',
+    caseId: retry.caseId,
+    action: retry.action,
+    submissionId: retry.submissionId,
+    ...(code === undefined ? {} : { code }),
+  };
+}
 
 async function readChatData(response: Response, sessionId = SESSION_ID): Promise<ChatRouteData> {
   const body = await response.text();
@@ -706,4 +753,70 @@ test('a submission answered for another conversation is not attached to this pag
 
   assert.deepEqual(resolveChatPage(loaded, stale), loaded);
   assert.deepEqual(resolveChatPage(loaded, null), loaded);
+});
+
+test('a verification outage keeps the proof off the page and retries the same submission', async () => {
+  const url = 'http://localhost/concierge/chat';
+  const cookie = `teekirol_chat=${SESSION_ID}`;
+  const expectedRetry: RetryVerification = {
+    caseId: CASE_ID,
+    action: 'booking.update',
+    submissionId: SUBMISSION_ID,
+    requestNewCode: false,
+  };
+  const outage = fakeApi({ verify: CHAT_UNAVAILABLE });
+
+  const failed = await chatAction(
+    actionArgs(
+      post(
+        url,
+        {
+          intent: 'verify',
+          caseId: CASE_ID,
+          action: 'booking.update',
+          submissionId: SUBMISSION_ID,
+          code: '482013',
+        },
+        cookie,
+      ),
+      outage.api,
+    ),
+  );
+
+  assert.equal(failed.status, 503);
+  assert.equal(failed.headers.get('Cache-Control'), 'no-store');
+  const unavailable = await readChatData(failed);
+  assert.equal(JSON.stringify(unavailable).includes('482013'), false, 'the typed proof is not echoed back');
+  assert.deepEqual(retryVerification(unavailable), expectedRetry, 'the original scope and submission are offered');
+  assert.deepEqual(
+    outage.calls.verified,
+    [{ caseId: CASE_ID, action: 'booking.update', submissionId: SUBMISSION_ID, code: '482013' }],
+    'the first attempt named the rendered submission',
+  );
+  assert.deepEqual(outage.calls.loaded, [], 'the action does not reload a conversation that may be down');
+
+  const loaded = await chatLoader(loaderArgs(get(url, cookie), outage.api));
+  const merged = resolveChatPage(await readChatData(loaded), unavailable);
+  assert.deepEqual(
+    retryVerification(merged),
+    expectedRetry,
+    'the retry survives the loader refresh of the same conversation',
+  );
+
+  const retry = retryVerification(merged);
+  if (retry === undefined) assert.fail('the outage offers no retry');
+  const recovered = fakeApi({ verify: VERIFIED });
+  const accepted = await chatAction(
+    actionArgs(post(url, retryFields(retry, '482013'), cookie), recovered.api),
+  );
+
+  assert.equal(accepted.status, 302);
+  assert.equal(accepted.headers.get('Location'), '/concierge/chat');
+  assert.equal(recovered.calls.verified.length, 1);
+  assert.deepEqual(
+    recovered.calls.verified[0],
+    { caseId: CASE_ID, action: 'booking.update', submissionId: SUBMISSION_ID, code: '482013' },
+    'the retry resends the original submission id',
+  );
+  assert.deepEqual(recovered.calls.loaded, []);
 });

@@ -546,6 +546,27 @@ export const guardVoiceProviderRoutingSchema = z
     serviceNumber: z.string().regex(/^\+[1-9][0-9]{7,14}$/),
     /** The authenticated provider call the reply is spoken into. Opaque, bounded, log-safe. */
     callId: z.string().regex(/^[A-Za-z0-9_.:-]{6,200}$/),
+    /**
+     * The verified case and verification this call was linked to, when the reply is spoken for
+     * one.
+     *
+     * The pair travels beside the call and number so the route a transport dispatches is the
+     * exact authority the decision was taken under: a reply for one case can never be spoken on
+     * a call whose verified link is another case, or on a call that has no link at all. It is
+     * restricted routing material like the rest of the route — never part of a decision, an
+     * audit document or a detector input.
+     *
+     * It is optional and paired: a route written before this member existed, or a fixed
+     * pre-case prompt spoken before any link, carries none and keeps exactly the document and
+     * keyed digest it had.
+     */
+    authority: z
+      .object({
+        caseId: uuidSchema,
+        verificationId: uuidSchema,
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 

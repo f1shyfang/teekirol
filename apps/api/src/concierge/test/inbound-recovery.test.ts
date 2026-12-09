@@ -200,10 +200,23 @@ test('long chats resume the latest legacy held request and return the newest 200
     { caseId, action: 'booking.update', code: verificationCode, submissionId },
     sessionId,
   );
+  // An identity retry that cannot read the tenant's challenge limits spends no slot: the
+  // browser is told the proof service is unavailable and the same submission is still open.
+  const reserveAttempt = running.composition.repositories.verifications.reserveAttempt;
+  running.composition.repositories.verifications.reserveAttempt = async () => ({
+    kind: 'settings_unavailable' as const,
+  });
+  assert.equal((await verify()).status, 503);
+  running.composition.repositories.verifications.reserveAttempt = reserveAttempt;
+  const untouched = await prisma.verificationRecord.findFirstOrThrow({ where: { companyId, caseId } });
+  assert.equal(untouched.status, 'pending');
+  assert.equal(untouched.attemptsUsed, 0, 'the unavailable identity read spends no attempt');
+
   running.composition.repositories.messages.findLegacyHeldInbound = async () => {
     throw new Error('interrupted after committing successful verification');
   };
-  assert.equal((await verify()).status, 500);
+  // A repository outage is a retryable service failure, not a verdict on the customer's answer.
+  assert.equal((await verify()).status, 503);
   const settled = await prisma.verificationRecord.findFirstOrThrow({ where: { companyId, caseId } });
   assert.equal(settled.status, 'succeeded');
   assert.equal(settled.attemptsUsed, 1);

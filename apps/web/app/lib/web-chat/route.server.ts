@@ -3,11 +3,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { json, redirect, type ActionFunctionArgs, type LoaderFunctionArgs } from '@remix-run/node';
 import {
   WebChatApiError,
+  verificationRequestSchema,
   type ActionKind,
   type ChatLockedCase,
   type ChatMessageView,
   type ChatSessionResponse,
   type CustomerChatView,
+  type VerificationResponse,
   type WebChatApi,
 } from '@teekirol/integrations';
 
@@ -32,6 +34,14 @@ export interface ChatFieldErrors {
   readonly acknowledge?: string;
 }
 
+/**
+ * The fixed notice for an identity or proof outage.
+ *
+ * It is the same sentence the API publishes with `chat_unavailable` and is never built from the
+ * failure, so nothing the customer sent can reach the page through it.
+ */
+const CHAT_UNAVAILABLE_NOTICE = 'Chat is unavailable right now. Try again shortly.';
+
 export interface ChatRouteData {
   /**
    * An opaque id for a submission whose outcome is unknown.
@@ -41,6 +51,21 @@ export interface ChatRouteData {
    * replaying content from the page.
    */
   readonly retryMessage?: { readonly clientMessageId: string };
+  /**
+   * A verification whose outcome the browser never learned, ready to be asked again.
+   *
+   * The trusted API answers a proof repository or identity outage with its own fixed
+   * `chat_unavailable` 503, so the page keeps the scope and the opaque reference of the same
+   * submission rather than reloading a conversation that may be unavailable for the same reason.
+   * The proof is deliberately absent: the customer enters the code again, and only a reference
+   * the shared request schema accepts can travel back here.
+   */
+  readonly retryVerification?: {
+    readonly caseId: string;
+    readonly action: ActionKind;
+    readonly submissionId: string;
+    readonly requestNewCode: boolean;
+  };
   /** Public identifier for matching loader and action data for the same browser session. */
   readonly sessionFingerprint: string | null;
   readonly view: CustomerChatView | null;
@@ -265,9 +290,10 @@ async function submitVerification(
   const action = String(form.get('action') ?? '');
   const code = String(form.get('code') ?? '').trim();
   // The rendered form names its own submission, so a resent form retries that submission and
-  // the API keeps one decision for it. A form that carries none is answered with a fresh
-  // server-side reference by the trusted API.
-  const submissionId = String(form.get('submissionId') ?? '').trim();
+  // the API keeps one decision for it. The value is an opaque reference the form rendered, so it
+  // is reproduced exactly as sent: trimming it would name a different submission. A form that
+  // carries none is answered with a fresh server-side reference by the trusted API.
+  const submissionId = String(form.get('submissionId') ?? '');
 
   if (!caseId || !action) {
     return json(errorData('Reload the page and try again.', sessionId), { status: 400 });
@@ -277,13 +303,32 @@ async function submitVerification(
     return json(pageData(conversation, { errors: { code: 'Enter the code we sent you' } }), { status: 400 });
   }
 
-  const result = await api.submitVerification({
-    sessionId,
-    caseId,
-    action: action as ActionKind,
-    ...(submissionId.length === 0 ? {} : { submissionId }),
-    ...(requestNewCode ? { requestNewCode: true } : { code }),
-  });
+  let result: VerificationResponse;
+  try {
+    result = await api.submitVerification({
+      sessionId,
+      caseId,
+      action: action as ActionKind,
+      ...(submissionId.length === 0 ? {} : { submissionId }),
+      ...(requestNewCode ? { requestNewCode: true } : { code }),
+    });
+  } catch (error) {
+    // The trusted API has already turned a proof repository or identity outage into its own
+    // fixed `chat_unavailable` 503, and a transport failure means the outcome is unknown. Both
+    // are answered here: the conversation is not reloaded, because it may be unavailable for the
+    // same reason, and the page keeps the same submission so the customer can retry it. An
+    // expired session, a scoped refusal and a terminal outcome keep their existing handling.
+    if (error instanceof WebChatApiError && error.status < 500) throw error;
+    const retryVerification = verificationRetry(caseId, action, code, submissionId, requestNewCode);
+    return json(
+      {
+        ...errorData(null, sessionId),
+        notice: { tone: 'warning', message: CHAT_UNAVAILABLE_NOTICE },
+        ...(retryVerification === undefined ? {} : { retryVerification }),
+      } satisfies ChatRouteData,
+      { status: 503, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
   if (result.outcome === 'verified') return redirect('/concierge/chat');
 
   const conversation = await api.loadConversation({ sessionId });
@@ -294,6 +339,39 @@ async function submitVerification(
     }),
     { status: newCodeSent ? 200 : 400 },
   );
+}
+
+/**
+ * The retry a verification outage may offer, or nothing.
+ *
+ * The original submission is rebuilt from the form and checked against the shared request
+ * schema, so the scope the page would resend is exactly a scope the API accepts. Only the
+ * fields that schema parsed travel back, and the submission reference must be present: an
+ * attempt the page did not name has no reference to resume, so no retry is offered rather than
+ * inventing one. A refusal yields nothing at all, so no form text reaches the response. The
+ * proof is never part of the result.
+ */
+function verificationRetry(
+  caseId: string,
+  action: string,
+  code: string,
+  submissionId: string,
+  requestNewCode: boolean,
+): ChatRouteData['retryVerification'] {
+  const request = verificationRequestSchema.safeParse({
+    caseId,
+    action,
+    ...(submissionId.length === 0 ? {} : { submissionId }),
+    ...(requestNewCode ? { requestNewCode: true } : { code }),
+  });
+  if (!request.success) return undefined;
+  if (request.data.submissionId === undefined) return undefined;
+  return {
+    caseId: request.data.caseId,
+    action: request.data.action,
+    submissionId: request.data.submissionId,
+    requestNewCode,
+  };
 }
 
 async function submitConfirmation(api: WebChatApi, sessionId: string, form: FormData): Promise<Response> {

@@ -509,6 +509,27 @@ export interface VerifiedCaseLink {
   readonly linkedAt: string;
 }
 
+/**
+ * The verified case and verification one call carries.
+ *
+ * It is the pair C's verification wrote with `linkVerifiedCase`, read back from the persisted
+ * session. Nothing else establishes it: a phone number, a transcript or the caller's own
+ * document never supplies one.
+ */
+export interface VoiceCaseAuthority {
+  readonly caseId: string;
+  readonly verificationId: string;
+}
+
+/**
+ * A fixed prompt this channel may speak before a call is linked to a case.
+ *
+ * A pre-case turn is one of these named instructions and nothing else: it carries no text, case,
+ * claim or record detail of its own, so it is a separate, narrower operation than a case-bearing
+ * reply rather than a reply with its case field left out.
+ */
+export type VoiceNeutralPrompt = 'greeting' | 'verification_instruction';
+
 /** The only place voice call state is written. */
 export interface VoiceCallSessionRepository {
   /**

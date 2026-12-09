@@ -1928,8 +1928,14 @@ export class GuardDecisionService {
       const intent = await scope.outbox.find(request.companyId, request.logicalRequestId);
       if (intent === null) return { kind: 'not_found' };
       const now = this.deps.clock.now();
-      const fence = (reason: GuardReasonCode, settingsRevision: number): Promise<ClaimIntentResult> =>
-        this.fenceClaim(scope, intent, reason, settingsRevision, now);
+      const fence = (
+        reason: GuardReasonCode,
+        settingsRevision: number,
+        // The preparation decision, once it has been read, so a later fence reuses it rather
+        // than reading the same row twice. Fences taken before that read resolve it themselves.
+        preparation?: GuardDecision | null,
+      ): Promise<ClaimIntentResult> =>
+        this.fenceClaim(scope, intent, reason, settingsRevision, now, preparation);
 
       // No key means the binding cannot be verified, and an unverifiable intent is never sent.
       if (request.key === undefined) return fence('guard_key_missing', intent.settingsRevision);
@@ -1959,7 +1965,7 @@ export class GuardDecisionService {
         (cited.outcome !== 'allow' && cited.outcome !== 'redact') ||
         cited.settingsRevision !== intent.settingsRevision
       ) {
-        return fence('authority_missing', intent.settingsRevision);
+        return fence('authority_missing', intent.settingsRevision, cited);
       }
 
       // Read the revision that governs this attempt under the publication lock. The fence is
@@ -1968,7 +1974,7 @@ export class GuardDecisionService {
       await scope.settings.fence(request.companyId);
       const settings = resolveGuardSettings(await scope.settings.readActive(request.companyId));
       if (settings.revision !== intent.settingsRevision) {
-        return fence('authority_missing', settings.revision);
+        return fence('authority_missing', settings.revision, cited);
       }
 
       const result = await scope.outbox.claim({
@@ -2001,8 +2007,17 @@ export class GuardDecisionService {
     reason: GuardReasonCode,
     settingsRevision: number,
     now: string,
+    preparation?: GuardDecision | null,
   ): Promise<ClaimIntentResult> {
     const latest = await scope.decisions.latest(intent.companyId, intent.logicalRequestId, 'effect_claim');
+    // The refusal carries the case of the preparation decision it contradicts, resolved from the
+    // exact cited decision when the caller did not already read it. A preparation the ledger no
+    // longer holds leaves the refusal unscoped: no case is invented for a missing decision, and
+    // none is taken from the candidate or the attempt.
+    const citedPreparation =
+      preparation === undefined
+        ? await scope.decisions.findById(intent.companyId, intent.decisionId)
+        : preparation;
     const decision = buildGuardDecision({
       companyId: intent.companyId,
       logicalRequestId: intent.logicalRequestId,
@@ -2010,6 +2025,7 @@ export class GuardDecisionService {
       stage: 'effect_claim',
       channel: intent.channel,
       actor: { kind: 'automation' },
+      ...(citedPreparation?.caseId === undefined ? {} : { caseId: citedPreparation.caseId }),
       previousDecisionId: intent.decisionId,
       settingsRevision,
       outcome: 'block',
@@ -2047,6 +2063,9 @@ export class GuardDecisionService {
       stage: 'effect_claim',
       channel: intent.channel,
       actor: { kind: 'automation' },
+      // The admitted claim stays scoped to the case the trusted preparation decision was scoped
+      // to. A preparation with no case leaves the claim unscoped, exactly as before.
+      ...(cited.caseId === undefined ? {} : { caseId: cited.caseId }),
       previousDecisionId: intent.decisionId,
       settingsRevision,
       outcome: cited.outcome,

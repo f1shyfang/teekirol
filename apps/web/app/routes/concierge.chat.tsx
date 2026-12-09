@@ -52,6 +52,7 @@ export default function ConciergeChat() {
   const busy = navigation.state !== 'idle';
   const startingChat = busy && navigation.formData?.get('intent') === 'start-new-chat';
   const { view, lockedCase } = data;
+  const retryVerification = data.retryVerification;
   const finished = view?.status === 'resolved' || view?.status === 'closed';
 
   return (
@@ -169,26 +170,49 @@ export default function ConciergeChat() {
           <aside className="chat-panel chat-panel-case" aria-labelledby="request-heading">
             <h2 id="request-heading">Your request</h2>
 
+            {retryVerification ? (
+              // A verification whose outcome the browser never learned keeps its own form with the
+              // scope and the opaque reference it was submitted with, so a retry resumes that
+              // submission instead of starting a new one. The proof field stays blank: the code is
+              // never repeated back, and the refreshed view cannot stand in for this form even when
+              // it already reports the check as verified or the service as unavailable.
+              <VerificationForm
+                caseId={retryVerification.caseId}
+                action={retryVerification.action}
+                description={
+                  retryVerification.requestNewCode
+                    ? `We could not send a new code for ${ACTION_LABELS[retryVerification.action]} just now. Try again and we will resume the same request.`
+                    : `We could not confirm the code for ${ACTION_LABELS[retryVerification.action]} just now. Enter it again and we will resume the same check.`
+                }
+                submissionId={retryVerification.submissionId}
+                errors={{}}
+                busy={busy}
+                requestNewCode={retryVerification.requestNewCode}
+              />
+            ) : null}
+
             {lockedCase ? (
               <>
                 <p className="chat-summary">{lockedCase.detail}</p>
-                <VerificationForm
-                  caseId={lockedCase.caseId}
-                  action={lockedCase.scope.actions[0] ?? 'booking.update'}
-                  description={`Confirming it is you covers ${ACTION_LABELS[lockedCase.scope.actions[0] ?? 'booking.update']} on record ${
-                    lockedCase.scope.resourceSuffix
-                  }.`}
-                  submissionId={data.submissionId}
-                  errors={data.errors}
-                  busy={busy}
-                  requestNewCode={lockedCase.canRequestNewCode}
-                />
+                {retryVerification ? null : (
+                  <VerificationForm
+                    caseId={lockedCase.caseId}
+                    action={lockedCase.scope.actions[0] ?? 'booking.update'}
+                    description={`Confirming it is you covers ${ACTION_LABELS[lockedCase.scope.actions[0] ?? 'booking.update']} on record ${
+                      lockedCase.scope.resourceSuffix
+                    }.`}
+                    submissionId={data.submissionId}
+                    errors={data.errors}
+                    busy={busy}
+                    requestNewCode={lockedCase.canRequestNewCode}
+                  />
+                )}
               </>
             ) : null}
 
             {view ? <CasePanel data={data} busy={busy} /> : null}
 
-            {!view && !lockedCase && !data.loadError ? (
+            {!view && !lockedCase && !data.loadError && !retryVerification ? (
               <p className="chat-empty">
                 No request yet. Details and any fee appear here before anything is submitted.
               </p>
@@ -232,7 +256,7 @@ function CasePanel({ data, busy }: { data: ChatRouteData; busy: boolean }) {
 
       <p className="chat-note">{action.note}</p>
 
-      {view.verificationRequired && view.verificationScope ? (
+      {view.verificationRequired && view.verificationScope && data.retryVerification === undefined ? (
         <VerificationForm
           caseId={view.caseId}
           action={view.verificationScope.actions[0] ?? 'booking.update'}

@@ -838,6 +838,13 @@ test('the exact spoken reply is decided, and only its projection is synthesised'
     ...pendingUpdateReply(),
     content: { kind: 'text' as const, text: `We have moved your booking. Call ${PHONE_SENTINEL} to change it.` },
   };
+  await channel.sessions.linkVerifiedCase({
+    companyId: FIXTURE_COMPANY_ID,
+    callId: 'voice-call-fixture01',
+    caseId: reply.caseId,
+    verificationId: '11111111-1111-4111-8111-000000000001',
+    linkedAt: FIXTURE_NOW,
+  });
   const receipt = await channel.adapter.sendReply(reply, 'voice-call-fixture01');
 
   assert.equal(receipt.status, 'spoken');
@@ -855,13 +862,43 @@ test('the exact spoken reply is decided, and only its projection is synthesised'
     channel: 'voice',
     serviceNumber: FIXTURE_NUMBER,
     callId: 'voice-call-fixture01',
+    authority: {
+      caseId: reply.caseId,
+      verificationId: '11111111-1111-4111-8111-000000000001',
+    },
   });
+
+  // Both production-scoped steps of the effect are audited against the case, and the verification
+  // identifier used to authorise them stays out of the audit trail.
+  const audited = channel.guard.decisions();
+  const preparation = audited.find(
+    (entry) => entry.stage === 'preparation' && entry.direction === 'outbound',
+  );
+  assert.ok(preparation, 'production preparation is audited');
+  assert.equal(preparation.caseId, reply.caseId);
+  const effectClaim = audited.find(
+    (entry) => entry.stage === 'effect_claim' && entry.caseId === reply.caseId,
+  );
+  assert.ok(effectClaim, 'the production effect claim is audited');
+  assert.equal(effectClaim.caseId, reply.caseId);
+  assert.equal(
+    JSON.stringify(audited).includes('11111111-1111-4111-8111-000000000001'),
+    false,
+    'the verification id never reaches the audit trail',
+  );
 
   // A second, legitimate call exists on the same provisioned number pair. The same message
   // identity cannot be spoken a second time on it: the one dispatch attempt is already recorded.
   await channel.adapter.acceptCallback(
     await callback(answeredEvent({ eventId: 'voice-event-0002', callId: 'voice-call-fixture02' })),
   );
+  await channel.sessions.linkVerifiedCase({
+    companyId: FIXTURE_COMPANY_ID,
+    callId: 'voice-call-fixture02',
+    caseId: reply.caseId,
+    verificationId: '11111111-1111-4111-8111-000000000001',
+    linkedAt: FIXTURE_NOW,
+  });
   const second = await channel.adapter.sendReply(reply, 'voice-call-fixture02');
 
   assert.equal(second.status, 'withheld');
@@ -879,6 +916,13 @@ test('a reply carrying a card number is withheld before synthesis', async () => 
     ...pendingUpdateReply(),
     content: { kind: 'text' as const, text: `We charged ${CARD_SENTINEL} for the change.` },
   };
+  await channel.sessions.linkVerifiedCase({
+    companyId: FIXTURE_COMPANY_ID,
+    callId: 'voice-call-fixture01',
+    caseId: reply.caseId,
+    verificationId: '11111111-1111-4111-8111-000000000001',
+    linkedAt: FIXTURE_NOW,
+  });
   const receipt = await channel.adapter.sendReply(reply, 'voice-call-fixture01');
 
   assert.equal(receipt.status, 'withheld');

@@ -494,15 +494,42 @@ export class WebChatController {
   ): Promise<VerificationResponse> {
     // The session is authenticated before the body is read, so a malformed submission with no
     // session is refused as unauthenticated and never reaches a content decision.
-    const session = await this.requireSession(sessionId);
+    let session: ChatSession;
+    try {
+      session = await this.requireSession(sessionId);
+    } catch (error) {
+      // Missing or invalid auth is an HttpException and keeps its 401. A native read failure in
+      // the session store is not an auth verdict: report the same fixed retryable outage as a
+      // gateway fault instead of a 500.
+      if (error instanceof HttpException) throw error;
+      throw new HttpException(
+        { code: 'chat_unavailable', detail: 'Chat is unavailable right now. Try again shortly.' },
+        503,
+      );
+    }
     const request = await this.parseScopedBody('verification', verificationRequestSchema, body, session);
     const now = this.clock.now();
 
-    const result = await this.gateway.verify({
-      ...request,
-      session,
-      now,
-    });
+    let result;
+    try {
+      result = await this.gateway.verify({
+        ...request,
+        session,
+        now,
+      });
+    } catch (error) {
+      // Starting a verification or settling a submitted code can fail on the provider or on the
+      // tenant's verification settings. That is the same retryable outage the message path
+      // reports: a fixed 503 body, never a "not available" verdict the customer could mistake
+      // for a decision about their code. Any other error still propagates unchanged.
+      if (error instanceof ChatIntakeUnavailableError) {
+        throw new HttpException(
+          { code: 'chat_unavailable', detail: 'Chat is unavailable right now. Try again shortly.' },
+          503,
+        );
+      }
+      throw error;
+    }
 
     return {
       outcome: result.outcome,

@@ -626,9 +626,12 @@ const outbound = {
   },
 };
 
-async function admittedIntent() {
+async function admittedIntent(over: { caseId?: string } = {}) {
   const helpers = service();
-  const evaluation = await helpers.decisions.evaluateContent(outbound);
+  const evaluation = await helpers.decisions.evaluateContent({
+    ...outbound,
+    ...(over.caseId === undefined ? {} : { caseId: over.caseId }),
+  });
   assert.equal(evaluation.decision.outcome, 'allow');
   assert.ok(evaluation.intentId !== undefined);
   return { ...helpers, evaluation };
@@ -711,7 +714,7 @@ test('a claim under a different key does not match the recorded binding', async 
 });
 
 test('a claim after the active revision changed is fenced and sends nothing', async () => {
-  const { decisions, store, evaluation } = await admittedIntent();
+  const { decisions, store, evaluation } = await admittedIntent({ caseId: CASE });
   store.seedRevision({ ...revision, revision: 2, previousRevision: 1 });
   const result = await decisions.claimIntent(claim());
 
@@ -724,6 +727,7 @@ test('a claim after the active revision changed is fenced and sends nothing', as
   assert.ok(fence !== undefined);
   assert.equal(fence.outcome, 'block');
   assert.equal(fence.winningRule, 'authority_missing');
+  assert.equal(fence.caseId, CASE);
   assert.equal(fence.previousDecisionId, evaluation.decision.decisionId);
   assert.equal(fence.settingsRevision, 2);
 });
@@ -733,6 +737,7 @@ test('a claim on a redacted preparation is admitted and records the effect decis
   store.seedRevision(revision);
   const prepared = await decisions.evaluateContent({
     ...outbound,
+    caseId: CASE,
     text: 'The change is booked. We will write to guest@example.invalid.',
   });
   assert.equal(prepared.decision.outcome, 'redact');
@@ -749,6 +754,7 @@ test('a claim on a redacted preparation is admitted and records the effect decis
   assert.equal(effect.decisionId, result.decisionId);
   assert.equal(effect.outcome, 'redact');
   assert.equal(effect.winningRule, 'pii_email');
+  assert.equal(effect.caseId, CASE);
   assert.equal(effect.previousDecisionId, prepared.decision.decisionId);
   assert.equal(effect.settingsRevision, 1);
   assert.equal(effect.channel, 'web_chat');

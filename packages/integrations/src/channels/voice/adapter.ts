@@ -22,7 +22,15 @@ import {
 import { authorizeSmsConfirmation, validateConsentCapture } from './consent.js';
 import { resolveAndAuthorizeCallback } from './authorization.js';
 import { normalizeVoiceTranscript } from './normalize.js';
-import { assertVoiceReplyScope, speakOutboundMessage, type VoiceReplyReceipt } from './reply.js';
+import {
+  assertVoiceReplyScope,
+  sameVoiceCaseAuthority,
+  speakOutboundMessage,
+  voiceCaseAuthority,
+  type VoiceNeutralPromptReceipt,
+  type VoiceReplyReceipt,
+} from './reply.js';
+import { isTerminalCallState } from './session.js';
 import {
   joinSpokenCandidate,
   onlyWithheldSpans,
@@ -44,6 +52,8 @@ import type {
   VoiceCallbackRejectionReason,
   VoiceCallbackRequest,
   VoiceConsentInput,
+  VoiceCaseAuthority,
+  VoiceNeutralPrompt,
   VoiceGatewayPort,
   VoiceLanguageVariant,
   VoiceProviderCodec,
@@ -1156,154 +1166,241 @@ export class VoiceChannelAdapter {
     };
   }
 
-  /**
-   * Speaks `outbound` on `callId`.
-   *
-   * The session is read by company and call id, so a reply for one company can never
-   * reach another company's call. A call that is persisted as ended returns
-   * `call_ended` and nothing is synthesised or played.
-   */
   async sendReply(outbound: OutboundMessage, callId: string): Promise<VoiceReplyReceipt> {
-    const session = await this.deps.sessions.findById(outbound.companyId, callId);
-    if (session === null) {
-      return { status: 'unknown_call', callId, messageId: outbound.messageId };
-    }
+    const { messageId } = outbound;
+    const session = await this.readVoiceSession(outbound.companyId, callId);
+    if (session === undefined) return { status: 'guard_unavailable', callId, messageId };
+    if (session === null) return { status: 'unknown_call', callId, messageId };
 
-    // A reply for another company, channel or number is a programming error, not a policy
-    // decision, so the scope check stays first and throws.
+    // Foreign company, channel or number stays a programming error.
     assertVoiceReplyScope(outbound, session);
 
-    // The exact text that would be synthesised and spoken is decided before either vendor is
-    // called, and the recipient is bound to the caller this session belongs to.
-    const guard = this.deps.guard;
-    if (guard === undefined) {
-      return { status: 'withheld', callId, messageId: outbound.messageId, code: 'guard_scope_missing' };
-    }
-    // The resolution claim the reply asserts reaches the customer in the spoken text and on the
-    // receipt, so it is a candidate of this decision rather than a raw field carried through.
-    const projectionFields = outboundProjectionFields(outbound);
-    // The exact route this reply is spoken on, taken from the persisted call and not from the
-    // caller's document: the provisioned number the call was dialled on and the call itself. It is
-    // decided and stored with the intent, so the same effect cannot be dispatched on another
-    // number or into another call without the binding refusing it.
-    const providerRouting = {
-      channel: 'voice' as const,
-      serviceNumber: session.toNumber,
-      callId: session.callId,
-    };
-    const verdict = await guard.authorizeOutbound({
-      companyId: session.companyId,
-      channel: 'voice',
-      endpointRef: session.numberId,
-      effectId: outbound.messageId,
-      recipient: { channel: 'voice', address: session.callerNumber },
-      text: outbound.content.text,
-      // Every other value the reply delivers is decided with the spoken text: the resolution
-      // claim a receipt carries is the one this decision took, not a raw field of the caller's
-      // document.
-      ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
-      providerRouting,
-      at: this.deps.clock(),
-    });
-    if (verdict.kind === 'unavailable') {
-      return { status: 'guard_unavailable', callId, messageId: outbound.messageId };
-    }
-    if (verdict.kind === 'withhold') {
-      return {
-        status: 'withheld',
-        callId,
-        messageId: outbound.messageId,
-        code: verdict.code,
-        ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
-      };
-    }
-    if (verdict.kind === 'in_flight') {
-      // One dispatch attempt was already recorded for this reply: never speak a second copy.
-      return {
-        status: 'withheld',
-        callId,
-        messageId: outbound.messageId,
-        code: 'replay_conflict',
-        decisionId: verdict.decisionId,
-      };
+    if (isTerminalCallState(session.state)) {
+      return { status: 'call_ended', callId, messageId, endedAt: session.disconnect?.at ?? session.updatedAt };
     }
 
-    // The stored route is recovered before anything is spoken or settled, and it has to be the
-    // route of the call in hand: an intent with no recorded route (one written before routes were
-    // bound) or a route for another call or another number is not dispatched, and no vendor is
-    // called on the strength of a route this attempt resolved for itself.
-    const claimedRouting = verdict.providerRouting;
-    const routeDrift =
-      claimedRouting === undefined ||
-      claimedRouting.channel !== 'voice' ||
-      claimedRouting.callId !== session.callId ||
-      claimedRouting.serviceNumber !== session.toNumber;
-    if (routeDrift) {
-      // The route this reply is bound to cannot be read back, so nothing is spoken: the effect is
-      // withheld and nothing is settled on the strength of the preparation allow. The refusal is
-      // recorded in the scope this attempt already trusts, and the terminal answer carries the
-      // decision that refused it rather than the allow it was claimed under. A refusal that
-      // cannot be recorded is not a refusal the platform can stand behind, so the reply answers
-      // as an unavailable guard instead of a terminal withholding.
-      const recorded = await guard.recordRefusal({
-        companyId: session.companyId,
-        channel: 'voice',
-        endpointRef: session.numberId,
-        subjectRef: outbound.messageId,
-        reason: 'routing_material_missing',
-        direction: 'outbound',
-        at: this.deps.clock(),
-      });
-      if (recorded.kind === 'unavailable') {
-        return { status: 'guard_unavailable', callId: session.callId, messageId: outbound.messageId };
-      }
-      return {
-        status: 'withheld',
-        callId: session.callId,
-        messageId: outbound.messageId,
-        code: 'routing_material_missing',
-        decisionId: recorded.decisionId,
-      };
+    const guard = this.deps.guard;
+    if (guard === undefined) return { status: 'withheld', callId, messageId, code: 'guard_scope_missing' };
+
+    // A case reply may only use the complete pair the call itself stored, and the document must
+    // name that same case: absent, untyped and foreign case ids all refuse.
+    const stored = voiceCaseAuthority(session);
+    const authority = stored !== null && stored.caseId !== '' && stored.verificationId !== '' ? stored : null;
+    // The refusal goes to the trusted stored case when there is one: there is no fallback case.
+    const refusalCaseId = authority === null ? null : authority.caseId;
+    const requested = outbound.caseId;
+    if (authority === null || typeof requested !== 'string' || requested === '' || requested !== authority.caseId) {
+      return this.refuseReply(session, messageId, 'authority_missing', refusalCaseId);
     }
-    // The claim decides what is spoken: the stored body, the stored destination, the stored
-    // template identity and the decided claim fields this session's reply was bound to.
+
+    const projectionFields = outboundProjectionFields(outbound);
+    const verdict = await guard.authorizeOutbound({
+      companyId: session.companyId, channel: 'voice', endpointRef: session.numberId, effectId: messageId,
+      recipient: { channel: 'voice', address: session.callerNumber }, text: outbound.content.text,
+      caseId: authority.caseId, ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
+      providerRouting: {
+        channel: 'voice' as const, serviceNumber: session.toNumber, callId: session.callId,
+        authority: { caseId: authority.caseId, verificationId: authority.verificationId },
+      },
+      at: this.deps.clock(),
+    });
+    if (verdict.kind === 'unavailable') return { status: 'guard_unavailable', callId, messageId };
+    if (verdict.kind === 'in_flight') {
+      return { status: 'withheld', callId, messageId, code: 'replay_conflict', decisionId: verdict.decisionId };
+    }
+    if (verdict.kind === 'withhold') {
+      const decisionId = verdict.decisionId;
+      return { status: 'withheld', callId, messageId, code: verdict.code, ...(decisionId === undefined ? {} : { decisionId }) };
+    }
+    if (!this.voiceRouteOk(session, verdict.recipient, verdict.providerRouting, authority)) {
+      return this.refuseReply(session, messageId, 'routing_material_missing', refusalCaseId);
+    }
+
+    // The claim was recorded asynchronously: re-read the call before any provider I/O.
+    const current = await this.readVoiceSession(session.companyId, session.callId);
+    if (current === undefined) return { status: 'guard_unavailable', callId, messageId };
+    if (current === null) return this.refuseReply(session, messageId, 'routing_material_missing', refusalCaseId);
+    if (isTerminalCallState(current.state)) {
+      return { status: 'call_ended', callId, messageId, endedAt: current.disconnect?.at ?? current.updatedAt };
+    }
+    if (!this.sameVoiceCall(session, current) || !this.voiceAuthorityUnchanged(current, authority)) {
+      return this.refuseReply(session, messageId, 'routing_material_missing', refusalCaseId);
+    }
+
     const prepared = projectClaimedMessage(outbound, {
-      recipient: verdict.recipient,
-      text: verdict.fields.text,
+      recipient: verdict.recipient, text: verdict.fields.text,
       ...(verdict.template === undefined ? {} : { template: verdict.template }),
       ...(verdict.fields.values === undefined ? {} : { values: verdict.fields.values }),
     });
     if (prepared.kind === 'refused') {
-      return {
-        status: 'withheld',
-        callId,
-        messageId: outbound.messageId,
-        code: prepared.code,
-        ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
-      };
+      const decisionId = verdict.decisionId;
+      return { status: 'withheld', callId, messageId, code: prepared.code, ...(decisionId === undefined ? {} : { decisionId }) };
     }
+
     const receipt = await speakOutboundMessage({
-      outbound: prepared.message,
-      session,
-      speechOutput: this.deps.speechOutput,
-      gateway: this.deps.gateway,
-      language: this.language,
+      outbound: prepared.message, session: current, speechOutput: this.deps.speechOutput,
+      gateway: this.deps.gateway, language: this.language,
       ...(this.deps.voiceId === undefined ? {} : { voiceId: this.deps.voiceId }),
     });
+    // Only a known spoken outcome settles; call_ended and failed are reported as they came back.
     if (receipt.status === 'spoken') {
-      // The provider played the reply, so the recorded claim is settled as sent instead of being
-      // read later as an attempt with no known outcome. A synthesis or playback failure is not
-      // settled: the provider's answer for it is not a delivered reply.
       await guard.settleOutbound({
-        companyId: session.companyId,
-        channel: 'voice',
-        endpointRef: session.numberId,
-        effectId: outbound.messageId,
-        claimToken: verdict.claimToken,
-        outcome: 'sent',
+        companyId: session.companyId, channel: 'voice', endpointRef: session.numberId,
+        effectId: messageId, claimToken: verdict.claimToken, outcome: 'sent',
       });
     }
     return receipt;
+  }
+
+  /** One fixed pre-case prompt: no case, no claim, no caller content, re-read before speech. */
+  async sendNeutralPrompt(companyId: string, callId: string, prompt: VoiceNeutralPrompt): Promise<VoiceNeutralPromptReceipt> {
+    const session = await this.readVoiceSession(companyId, callId);
+    if (session === undefined) return { status: 'guard_unavailable', callId, prompt };
+    if (session === null) return { status: 'unknown_call', callId, prompt };
+    if (isTerminalCallState(session.state)) {
+      return { status: 'call_ended', callId, prompt, endedAt: session.disconnect?.at ?? session.updatedAt };
+    }
+
+    const guard = this.deps.guard;
+    if (guard === undefined) return { status: 'withheld', callId, prompt, code: 'guard_scope_missing' };
+
+    // A fully or partially linked call owns its own speech, so no neutral prompt goes out on it.
+    if (this.voiceLinked(session)) return this.refusePrompt(session, prompt, 'authority_missing');
+    const text = this.neutralPromptText(prompt);
+    if (text === null) return this.refusePrompt(session, prompt, 'authority_missing');
+
+    const effectId = deterministicGuardId('voice-neutral-prompt', [companyId, session.callId, prompt]);
+    const verdict = await guard.authorizeOutbound({
+      companyId: session.companyId, channel: 'voice', endpointRef: session.numberId, effectId,
+      recipient: { channel: 'voice', address: session.callerNumber }, text,
+      providerRouting: { channel: 'voice' as const, serviceNumber: session.toNumber, callId: session.callId },
+      at: this.deps.clock(),
+    });
+    if (verdict.kind === 'unavailable') return { status: 'guard_unavailable', callId, prompt };
+    if (verdict.kind === 'in_flight') {
+      // One attempt per prompt: an in-flight effect is never dispatched a second time.
+      return { status: 'withheld', callId, prompt, code: 'replay_conflict', decisionId: verdict.decisionId };
+    }
+    if (verdict.kind === 'withhold') {
+      const decisionId = verdict.decisionId;
+      return { status: 'withheld', callId, prompt, code: verdict.code, ...(decisionId === undefined ? {} : { decisionId }) };
+    }
+    // Exact call, number and recipient, no authority on the route, and the stored projection is
+    // exactly the fixed copy this channel wrote.
+    if (!this.voiceRouteOk(session, verdict.recipient, verdict.providerRouting, null) || verdict.fields.text !== text) {
+      return this.refusePrompt(session, prompt, 'routing_material_missing');
+    }
+
+    const current = await this.readVoiceSession(session.companyId, session.callId);
+    if (current === undefined) return { status: 'guard_unavailable', callId, prompt };
+    if (current === null) return this.refusePrompt(session, prompt, 'routing_material_missing');
+    if (isTerminalCallState(current.state)) {
+      return { status: 'call_ended', callId, prompt, endedAt: current.disconnect?.at ?? current.updatedAt };
+    }
+    if (!this.sameVoiceCall(session, current) || this.voiceLinked(current)) {
+      return this.refusePrompt(session, prompt, 'routing_material_missing');
+    }
+
+    const synthesis = await this.deps.speechOutput.synthesize({
+      companyId: session.companyId, callId: session.callId, text: verdict.fields.text,
+      language: this.language, format: 'audio/mpeg',
+      ...(this.deps.voiceId === undefined ? {} : { voiceId: this.deps.voiceId }),
+    });
+    if (synthesis.status === 'failed') {
+      return { status: 'synthesis_failed', callId, prompt, detail: synthesis.detail };
+    }
+
+    const played = await this.deps.gateway.speak({
+      companyId: session.companyId, callId: session.callId, audio: synthesis.audio, text: verdict.fields.text,
+    });
+    if (played.status === 'call_ended') {
+      return { status: 'call_ended', callId, prompt, endedAt: played.endedAt };
+    }
+    if (played.status !== 'spoken') {
+      return { status: 'speak_failed', callId, prompt, detail: played.detail };
+    }
+    await guard.settleOutbound({
+      companyId: session.companyId, channel: 'voice', endpointRef: session.numberId,
+      effectId, claimToken: verdict.claimToken, outcome: 'sent',
+    });
+    return {
+      status: 'spoken', companyId: session.companyId, callId: session.callId, prompt,
+      spokenAt: played.spokenAt, audio: synthesis.audio,
+    };
+  }
+
+  /** Reads a call, reporting a failed read separately from a call that is not there. */
+  private async readVoiceSession(companyId: string, callId: string): Promise<VoiceCallSession | null | undefined> {
+    try {
+      return await this.deps.sessions.findById(companyId, callId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Whether the call carries a full or partial case link, which owns its own speech. */
+  private voiceLinked(session: VoiceCallSession): boolean {
+    return session.caseId !== null || session.verificationId !== null || voiceCaseAuthority(session) !== null;
+  }
+
+  private sameVoiceCall(a: VoiceCallSession, b: VoiceCallSession): boolean {
+    return a.companyId === b.companyId && a.callId === b.callId && a.numberId === b.numberId &&
+      a.toNumber === b.toNumber && a.callerNumber === b.callerNumber;
+  }
+
+  /** Whether the re-read call still stores the authority pair the decision was bound to. */
+  private voiceAuthorityUnchanged(session: VoiceCallSession, authority: VoiceCaseAuthority | null): boolean {
+    const stored = voiceCaseAuthority(session);
+    return authority === null ? stored === null : stored !== null && sameVoiceCaseAuthority(stored, authority);
+  }
+
+  /** Whether the won route is exactly this call, this recipient and the expected authority pair. */
+  private voiceRouteOk(
+    session: VoiceCallSession,
+    recipient: { readonly channel: string; readonly address: string },
+    claimed: import('@teekirol/shared-types').GuardOutboundProviderRouting | undefined,
+    authority: VoiceCaseAuthority | null,
+  ): boolean {
+    if (recipient.channel !== 'voice' || recipient.address !== session.callerNumber) return false;
+    if (claimed === undefined || claimed.channel !== 'voice') return false;
+    if (claimed.callId !== session.callId || claimed.serviceNumber !== session.toNumber) return false;
+    const routed = claimed.authority;
+    if (authority === null) return routed === undefined;
+    return routed !== undefined && sameVoiceCaseAuthority(routed, authority);
+  }
+
+  /** The fixed copied text of an allowlisted prompt; neither asks for personal details. */
+  private neutralPromptText(prompt: VoiceNeutralPrompt): string | null {
+    switch (prompt) {
+      case 'greeting': return 'Thanks for calling. Please hold while we connect you with an agent.';
+      case 'verification_instruction': return 'An agent will be with you shortly. Please stay on the line.';
+      default: return null;
+    }
+  }
+
+  /** Records a durable refusal; null means the guard could not record it. */
+  private async recordRefusal(session: VoiceCallSession, subjectRef: string, reason: GuardReasonCode, caseId: string | null): Promise<string | null> {
+    const guard = this.deps.guard;
+    if (guard === undefined) return null;
+    const recorded = await guard.recordRefusal({
+      companyId: session.companyId, channel: 'voice', endpointRef: session.numberId, subjectRef,
+      reason, direction: 'outbound', ...(caseId === null ? {} : { caseId }), at: this.deps.clock(),
+    });
+    return recorded.kind === 'unavailable' ? null : recorded.decisionId;
+  }
+
+  /** Durable reply refusal: the trusted stored case only, never the document's case. */
+  private async refuseReply(session: VoiceCallSession, messageId: string, reason: GuardReasonCode, caseId: string | null): Promise<VoiceReplyReceipt> {
+    const decisionId = await this.recordRefusal(session, messageId, reason, caseId);
+    if (decisionId === null) return { status: 'guard_unavailable', callId: session.callId, messageId };
+    return { status: 'withheld', callId: session.callId, messageId, code: reason, decisionId };
+  }
+
+  /** Durable prompt refusal: prompts carry no case and no caller content. */
+  private async refusePrompt(session: VoiceCallSession, prompt: VoiceNeutralPrompt, reason: GuardReasonCode): Promise<VoiceNeutralPromptReceipt> {
+    const decisionId = await this.recordRefusal(session, session.callId, reason, voiceCaseAuthority(session)?.caseId ?? null);
+    if (decisionId === null) return { status: 'guard_unavailable', callId: session.callId, prompt };
+    return { status: 'withheld', callId: session.callId, prompt, code: reason, decisionId };
   }
 
   /**

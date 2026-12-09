@@ -7,6 +7,7 @@ import { VoiceChannelScopeError } from '../types.js';
 import {
   FIXTURE_CALLER,
   FIXTURE_COMPANY_ID,
+  FIXTURE_NOW,
   answeredEvent,
   disconnectedEvent,
   fixtureChannel,
@@ -44,9 +45,26 @@ function replyFor(address: string, companyId = FIXTURE_COMPANY_ID): OutboundMess
   };
 }
 
+/**
+ * Links the answered call to the published case the way C's verification does.
+ *
+ * A case reply is only spoken to a call whose case and verification were established by
+ * verification, so the fixture writes that pair before the reply is attempted.
+ */
+async function linkFixtureReplyCase(channel: ReturnType<typeof fixtureChannel>): Promise<void> {
+  await channel.sessions.linkVerifiedCase({
+    companyId: FIXTURE_COMPANY_ID,
+    callId: 'voice-call-fixture01',
+    caseId: pendingUpdateReply().caseId,
+    verificationId: '11111111-1111-4111-8111-000000000001',
+    linkedAt: FIXTURE_NOW,
+  });
+}
+
 test('speaks a published voice reply and reports what was played', async () => {
   const channel = fixtureChannel();
   await channel.adapter.acceptCallback(await channel.transport.callback(answeredEvent()));
+  await linkFixtureReplyCase(channel);
 
   const receipt = await channel.adapter.sendReply(pendingUpdateReply(), 'voice-call-fixture01');
   assert.equal(receipt.status, 'spoken');
@@ -68,6 +86,7 @@ test('speaks a published voice reply and reports what was played', async () => {
 test('reports the call as ended instead of claiming the customer heard the reply', async () => {
   const channel = fixtureChannel();
   await channel.adapter.acceptCallback(await channel.transport.callback(answeredEvent()));
+  await linkFixtureReplyCase(channel);
   await channel.adapter.acceptCallback(
     await channel.transport.callback(disconnectedEvent({ sequence: 2, reason: 'caller_hangup' })),
   );
@@ -81,6 +100,7 @@ test('reports the call as ended instead of claiming the customer heard the reply
 test('reports the call as ended when the transport says the caller hung up', async () => {
   const channel = fixtureChannel();
   await channel.adapter.acceptCallback(await channel.transport.callback(answeredEvent()));
+  await linkFixtureReplyCase(channel);
   channel.gateway.markEnded('voice-call-fixture01');
 
   const receipt = await channel.adapter.sendReply(pendingUpdateReply(), 'voice-call-fixture01');
@@ -91,6 +111,7 @@ test('reports the call as ended when the transport says the caller hung up', asy
 test('refuses to speak a reply for another company, channel or number', async () => {
   const channel = fixtureChannel();
   await channel.adapter.acceptCallback(await channel.transport.callback(answeredEvent()));
+  await linkFixtureReplyCase(channel);
 
   const otherCompany = replyFor(FIXTURE_CALLER, '11111111-1111-4111-8111-111111111111');
   const unknown = await channel.adapter.sendReply(otherCompany, 'voice-call-fixture01');
@@ -115,6 +136,7 @@ test('refuses to speak a reply for another company, channel or number', async ()
 test('reports a speech synthesis or transport failure as a failure', async () => {
   const channel = fixtureChannel();
   await channel.adapter.acceptCallback(await channel.transport.callback(answeredEvent()));
+  await linkFixtureReplyCase(channel);
 
   channel.speechOutput.failWith('speech vendor unavailable');
   const synthesisFailed = await channel.adapter.sendReply(pendingUpdateReply(), 'voice-call-fixture01');

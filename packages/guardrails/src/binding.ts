@@ -101,6 +101,18 @@ function providerRoutingSlot(routing: GuardOutboundProviderRouting): Record<stri
         channel: 'voice',
         serviceNumber: routing.serviceNumber,
         callId: routing.callId,
+        // A route that carries the verified case and verification pair is bound with it, so the
+        // same reply cannot be dispatched for another case on the same call. A route without one
+        // — every route written before the pair existed, and a fixed pre-case prompt — keeps the
+        // digest it was stored with.
+        ...(routing.authority === undefined
+          ? {}
+          : {
+              authority: {
+                caseId: routing.authority.caseId,
+                verificationId: routing.authority.verificationId,
+              },
+            }),
       };
     case 'email':
       return {
