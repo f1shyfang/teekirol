@@ -1,19 +1,86 @@
 import 'reflect-metadata';
-import { Controller, Get, Module } from '@nestjs/common';
+
 import { NestFactory } from '@nestjs/core';
 
-@Controller()
-class AppController {
-  @Get('health')
-  health() { return { status: 'ok' }; }
+import { createConciergeComposition } from './concierge/composition.js';
+import {
+  ConciergeConfigError,
+  loadConciergeConfig,
+  readConciergeMode,
+} from './concierge/config.js';
+import { ConciergeModule } from './concierge/module.js';
+import { HealthModule } from './health.js';
+
+/**
+ * API entry point.
+ *
+ * Two startup modes, and the pilot is never entered by accident:
+ *
+ * - `CONCIERGE_MODE` absent: the baseline application, `GET /health` only, on the starter's
+ *   own `PORT` behaviour. Nothing is configured, so nothing is composed and no database or
+ *   AI client is created. This is what keeps a plain `pnpm start` working.
+ * - `CONCIERGE_MODE=fixture`: the concierge pilot. It refuses to start unless its
+ *   configuration is deliberate and complete: a company, a database, a verification answer
+ *   and an operator token. An unsupported mode fails closed at boot rather than silently
+ *   falling back to a simulator.
+ *
+ * In pilot mode the listener binds to loopback by default. The pilot is a local process and
+ * the AI service it calls is loopback too; `CONCIERGE_HOST` exists only for a deliberate
+ * override.
+ */
+async function bootstrap(): Promise<void> {
+  if (readConciergeMode() === null) {
+    await startBaseline();
+    return;
+  }
+
+  let config;
+  try {
+    config = loadConciergeConfig();
+  } catch (error) {
+    if (error instanceof ConciergeConfigError) {
+      console.error(error.message);
+      process.exitCode = 1;
+      return;
+    }
+    throw error;
+  }
+
+  const composition = await createConciergeComposition({ config });
+  const app = await NestFactory.create(ConciergeModule.register(composition), {
+    logger: ['error', 'warn', 'log'],
+  });
+  app.enableShutdownHooks();
+
+  const port = Number(process.env.PORT ?? 3001);
+  const host = process.env.CONCIERGE_HOST ?? '127.0.0.1';
+  await app.listen(port, host);
+
+  console.log(
+    `concierge api: listening on http://${host}:${port} (company ${config.companyId}, mode ${config.mode}, booking simulator ${config.files.bookingFixture})`,
+  );
+
+  const shutdown = async (signal: string): Promise<void> => {
+    console.log(`concierge api: ${signal} received, shutting down`);
+    await app.close();
+    await composition.stop();
+  };
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.once('SIGINT', () => void shutdown('SIGINT'));
 }
 
-@Module({ controllers: [AppController] })
-class AppModule {}
-
-async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+/**
+ * The starter's application, unchanged: `GET /health` and the same `PORT` fallback.
+ *
+ * It is a separate module rather than a degraded pilot so a boot without configuration
+ * cannot reach the case store, the connectors or the AI service.
+ */
+async function startBaseline(): Promise<void> {
+  const app = await NestFactory.create(HealthModule);
   await app.listen(process.env.PORT ?? 3001);
+  console.log(
+    `api: listening on port ${process.env.PORT ?? 3001} (concierge pilot disabled: CONCIERGE_MODE is not set)`,
+  );
 }
 
 void bootstrap();

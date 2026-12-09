@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/confirmation.schema.json",
+  "title": "Confirmed parameters",
+  "description": "The customer's or operator's confirmation, bound to the exact action parameters by digest. Changing any parameter changes the digest, so a prior confirmation or approval no longer authorises the action.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "confirmationId",
+    "proposalId",
+    "parametersDigest",
+    "confirmedBy",
+    "confirmedAt",
+    "channel",
+    "materialEffects"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "confirmationId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "proposalId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "parametersDigest": { "$ref": "common.schema.json#/$defs/digest" },
+    "confirmedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "kind"],
+      "properties": {
+        "actorId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "kind": { "type": "string", "enum": ["customer", "operator"] }
+      }
+    },
+    "confirmedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "channel": { "$ref": "common.schema.json#/$defs/channel" },
+    "materialEffects": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": { "$ref": "common.schema.json#/$defs/explanation" },
+      "description": "The effects explained to the customer before they confirmed, such as a fee or the old card being cancelled."
+    }
+  }
+}

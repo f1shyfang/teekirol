@@ -1,0 +1,44 @@
+{
+  "contractVersion": "1.0",
+  "proposalId": "cccccccc-0000-4000-8000-000000000001",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "workflow": "update_booking",
+  "action": "booking.update",
+  "proposedBy": {
+    "kind": "ai"
+  },
+  "proposedAt": "2026-03-04T02:16:00.000Z",
+  "parameters": {
+    "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+    "serviceId": "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d",
+    "fromSlot": {
+      "date": "2026-03-05",
+      "startTime": "09:00"
+    },
+    "toSlot": {
+      "date": "2026-03-06",
+      "startTime": "10:00"
+    },
+    "feeMinor": 1500,
+    "currency": "AUD"
+  },
+  "parametersDigest": "sha256:92a122e1ca4ad69a46c4ebbacba34c21bba39176e908d613d66f91348a69a332",
+  "status": "confirmed",
+  "confirmation": {
+    "contractVersion": "1.0",
+    "confirmationId": "cccccccc-0000-4000-8000-000000000002",
+    "proposalId": "cccccccc-0000-4000-8000-000000000001",
+    "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+    "confirmedBy": {
+      "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "kind": "customer"
+    },
+    "confirmedAt": "2026-03-04T02:17:00.000Z",
+    "channel": "voice",
+    "materialEffects": [
+      "A change fee of AUD 15.00 applies.",
+      "The existing slot on Thursday 5 March at 09:00 is released."
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "contractVersion": "1.0",
+  "receivedAt": "2026-03-04T02:21:00.000Z",
+  "messages": [
+    {
+      "contractVersion": "1.0",
+      "messageId": "22222222-0000-4000-8000-000000000002",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "delivery": {
+        "channel": "voice",
+        "deliveryId": "voice-call-3f9a12-0001",
+        "receivedAt": "2026-03-04T02:15:00.000Z",
+        "provider": "au-voice",
+        "authenticated": true,
+        "attempts": 1
+      },
+      "from": {
+        "channel": "voice",
+        "address": "+61412345678"
+      },
+      "contentType": "audio_transcript",
+      "text": "I need to move my booking to Friday please, and send me a text message to confirm.",
+      "consent": {
+        "status": "granted",
+        "capturedAt": "2026-03-04T02:17:00.000Z",
+        "consentId": "33333333-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "contractVersion": "1.0",
+      "messageId": "22222222-0000-4000-8000-000000000002",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "delivery": {
+        "channel": "voice",
+        "deliveryId": "voice-call-3f9a12-0001",
+        "receivedAt": "2026-03-04T02:15:00.000Z",
+        "provider": "au-voice",
+        "authenticated": true,
+        "attempts": 1
+      },
+      "from": {
+        "channel": "voice",
+        "address": "+61412345678"
+      },
+      "contentType": "audio_transcript",
+      "text": "I need to move my booking to Friday please, and send me a text message to confirm.",
+      "consent": {
+        "status": "granted",
+        "capturedAt": "2026-03-04T02:17:00.000Z",
+        "consentId": "33333333-0000-4000-8000-000000000001"
+      }
+    }
+  ]
+}

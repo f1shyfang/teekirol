@@ -1,0 +1,382 @@
+/**
+ * Inbound delivery deduplication and transcript storage.
+ *
+ * The unique key `(companyId, channel, address, deliveryId)` gives a delivery one
+ * receipt and one transcript message. Web chat uses its outbound reply to tell
+ * whether processing finished.
+ */
+import type {
+  DeliveryOutcome,
+  InboundDeliveryRepository,
+  InboundMessage,
+  OutboundMessage,
+  RecordInboundDeliveryInput,
+} from '@teekirol/shared-types';
+import { channelAddressSchema, deliveryIdSchema, inboundMessageSchema, outboundMessageSchema } from '@teekirol/shared-types';
+
+import { assertCompany, type RepositoryContext } from '../context.js';
+import { parseContract, toDate } from '../contract.js';
+import { conflict, contractViolation } from '../errors.js';
+import { translatePrismaError } from '../prisma-errors.js';
+import { toInboundMessage, toOutboundMessage } from '../serialize.js';
+
+export interface CaseMessageRepository {
+  /** Deduplicate the delivery, then append the message. Nothing is appended twice. */
+  recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
+  /** Append a customer-facing reply. Replaying the same message id is a no-op. */
+  recordOutbound(message: OutboundMessage): Promise<OutboundMessage>;
+  hasReplyTo(companyId: string, address: string, messageId: string): Promise<boolean>;
+  recordConfirmationLink(message: InboundMessage, proposalId: string): Promise<void>;
+  findConfirmationLink(message: InboundMessage): Promise<string | null>;
+  findVerificationLink(message: InboundMessage): Promise<string | null>;
+  setVerificationLink(reply: OutboundMessage, verificationId: string | null): Promise<void>;
+  findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
+  /** Recover the last request before verification for chats that lack a verification link. */
+  findLegacyHeldInbound(companyId: string, caseId: string, address: string, verifiedAt: string): Promise<InboundMessage | null>;
+  /**
+   * Attach a message that was recorded before its case existed.
+   *
+   * The first message of a conversation has to be deduplicated before a case can be opened,
+   * so it is stored without a case. Opening the case then claims it. Only a message that is
+   * still unassigned can be claimed, so a message never moves between cases and a repeated
+   * claim is a no-op.
+   */
+  attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
+  /** Return the selected window in chronological order. */
+  listForCase(
+    companyId: string,
+    caseId: string,
+    limit?: number,
+    window?: 'earliest' | 'latest',
+  ): Promise<(InboundMessage | OutboundMessage)[]>;
+  findById(companyId: string, messageId: string): Promise<InboundMessage | OutboundMessage | null>;
+}
+
+interface DeliveryInsert {
+  readonly firstReceivedAt: Date;
+  readonly messageId: string;
+  readonly receivedAt: Date;
+}
+
+function deliveryKey(message: InboundMessage) {
+  return {
+    companyId: message.companyId,
+    channel: message.delivery.channel,
+    address: message.from.address,
+    deliveryId: message.delivery.deliveryId,
+  };
+}
+
+export function createDeliveryRepository(context: RepositoryContext): InboundDeliveryRepository {
+  return {
+    async recordDelivery(input: RecordInboundDeliveryInput): Promise<DeliveryOutcome> {
+      assertCompany(context, input.companyId);
+      const address = parseContract(
+        channelAddressSchema,
+        { channel: input.subscription.channel, address: input.subscription.address },
+        'delivery address',
+      );
+      parseContract(deliveryIdSchema, input.subscription.deliveryId, 'delivery id');
+
+      const inserted = await context.tx.$queryRaw<DeliveryInsert[]>`
+        INSERT INTO "InboundDelivery" ("companyId", "channel", "address", "deliveryId", "messageId", "receivedAt")
+        VALUES (
+          ${context.companyId}::uuid,
+          ${address.channel}::"Channel",
+          ${address.address},
+          ${input.subscription.deliveryId},
+          ${input.messageId}::uuid,
+          ${input.subscription.receivedAt}::timestamptz
+        )
+        ON CONFLICT ("companyId", "channel", "address", "deliveryId") DO NOTHING
+        RETURNING "firstReceivedAt", "messageId", "receivedAt"
+      `;
+
+      if (inserted.length === 1) {
+        return { kind: 'accepted', messageId: inserted[0].messageId };
+      }
+
+      const existing = await context.tx.inboundDelivery.findUnique({
+        where: {
+          companyId_channel_address_deliveryId: {
+            companyId: context.companyId,
+            channel: address.channel,
+            address: address.address,
+            deliveryId: input.subscription.deliveryId,
+          },
+        },
+      });
+      if (existing === null) {
+        throw conflict('the delivery conflicted with a row that is no longer visible', {
+          deliveryId: input.subscription.deliveryId,
+        });
+      }
+      return {
+        kind: 'duplicate',
+        messageId: existing.messageId,
+        firstReceivedAt: existing.firstReceivedAt.toISOString(),
+      };
+    },
+  };
+}
+
+export function createMessageRepository(context: RepositoryContext): CaseMessageRepository {
+  return {
+    async recordInbound(input: InboundMessage): Promise<DeliveryOutcome> {
+      let message = parseContract(inboundMessageSchema, input, 'inbound message');
+      assertCompany(context, message.companyId);
+
+      const inserted = await context.tx.$queryRaw<DeliveryInsert[]>`
+        INSERT INTO "InboundDelivery" ("companyId", "channel", "address", "deliveryId", "messageId", "receivedAt")
+        VALUES (
+          ${context.companyId}::uuid,
+          ${message.delivery.channel}::"Channel",
+          ${message.from.address},
+          ${message.delivery.deliveryId},
+          ${message.messageId}::uuid,
+          ${message.delivery.receivedAt}::timestamptz
+        )
+        ON CONFLICT ("companyId", "channel", "address", "deliveryId") DO NOTHING
+        RETURNING "firstReceivedAt", "messageId", "receivedAt"
+      `;
+
+      let receipt = inserted[0];
+      if (receipt === undefined) {
+        const existing = await context.tx.inboundDelivery.findUnique({
+          where: { companyId_channel_address_deliveryId: deliveryKey(message) },
+        });
+        if (existing === null) {
+          throw conflict('the delivery conflicted with a row that is no longer visible', {
+            deliveryId: message.delivery.deliveryId,
+          });
+        }
+        receipt = existing;
+        // A receipt written by an adapter may predate the transcript. Preserve its identity
+        // and arrival time when the message is appended.
+        message = {
+          ...message,
+          messageId: receipt.messageId,
+          delivery: { ...message.delivery, receivedAt: receipt.receivedAt.toISOString() },
+        };
+      }
+
+      const appended = await context.tx.$queryRaw<{ messageId: string }[]>`
+        INSERT INTO "CaseMessage" (
+          "messageId", "companyId", "caseId", "direction", "channel", "address",
+          "senderActorId", "deliveryId", "deliveryProvider", "deliveryAuthenticated",
+          "deliveryAttempts", "receivedAt", "contentKind", "text",
+          "consentStatus", "consentCapturedAt", "consentId", "createdAt"
+        )
+        VALUES (
+          ${message.messageId}::uuid,
+          ${context.companyId}::uuid,
+          ${message.caseId ?? null}::uuid,
+          'inbound',
+          ${message.delivery.channel}::"Channel",
+          ${message.from.address},
+          ${message.senderActorId ?? null}::uuid,
+          ${message.delivery.deliveryId},
+          ${message.delivery.provider ?? null},
+          ${message.delivery.authenticated},
+          ${message.delivery.attempts},
+          ${message.delivery.receivedAt}::timestamptz,
+          ${message.contentType},
+          ${message.text},
+          ${message.consent?.status ?? null},
+          ${message.consent?.capturedAt ?? null}::timestamptz,
+          ${message.consent?.consentId ?? null}::uuid,
+          ${message.delivery.receivedAt}::timestamptz
+        )
+        ON CONFLICT ("messageId") DO NOTHING
+        RETURNING "messageId"
+      `;
+
+      if (appended.length === 0) {
+        const stored = await context.tx.caseMessage.findUnique({ where: { messageId: message.messageId } });
+        if (
+          stored === null ||
+          stored.companyId !== context.companyId ||
+          stored.direction !== 'inbound' ||
+          stored.channel !== message.delivery.channel ||
+          stored.address !== message.from.address
+        ) {
+          throw contractViolation('the message id is already used by another conversation', {
+            messageId: message.messageId,
+          });
+        }
+        return {
+          kind: 'duplicate',
+          messageId: stored.messageId,
+          firstReceivedAt: receipt.firstReceivedAt.toISOString(),
+        };
+      }
+
+      return { kind: 'accepted', messageId: message.messageId };
+    },
+
+    async hasReplyTo(companyId: string, address: string, messageId: string): Promise<boolean> {
+      assertCompany(context, companyId);
+      const row = await context.tx.caseMessage.findFirst({
+        where: { companyId, channel: 'web_chat', address, direction: 'outbound', inReplyToMessageId: messageId },
+        select: { messageId: true },
+      });
+      return row !== null;
+    },
+
+    async recordConfirmationLink(message: InboundMessage, proposalId: string): Promise<void> {
+      assertCompany(context, message.companyId);
+      await context.tx.inboundDelivery.update({
+        where: { companyId_channel_address_deliveryId: deliveryKey(message), messageId: message.messageId },
+        data: { confirmationProposalId: proposalId },
+      });
+    },
+
+    async findConfirmationLink(message: InboundMessage): Promise<string | null> {
+      assertCompany(context, message.companyId);
+      const receipt = await context.tx.inboundDelivery.findUnique({
+        where: { companyId_channel_address_deliveryId: deliveryKey(message), messageId: message.messageId },
+        select: { confirmationProposalId: true },
+      });
+      return receipt?.confirmationProposalId ?? null;
+    },
+
+    async findVerificationLink(message: InboundMessage): Promise<string | null> {
+      assertCompany(context, message.companyId);
+      const receipt = await context.tx.inboundDelivery.findUnique({
+        where: { companyId_channel_address_deliveryId: deliveryKey(message), messageId: message.messageId },
+        select: { heldVerificationId: true },
+      });
+      return receipt?.heldVerificationId ?? null;
+    },
+
+    async setVerificationLink(reply: OutboundMessage, verificationId: string | null): Promise<void> {
+      assertCompany(context, reply.companyId);
+      if (reply.inReplyToMessageId === undefined) return;
+      const delivery = { companyId: reply.companyId, channel: reply.to.channel, address: reply.to.address };
+      if (verificationId !== null) {
+        // As with the initial verification, the most recent customer request is the one
+        // held while the challenge is pending. Earlier prompts stay in the transcript.
+        await context.tx.inboundDelivery.updateMany({
+          where: { ...delivery, heldVerificationId: { not: null } },
+          data: { heldVerificationId: null },
+        });
+      }
+      await context.tx.inboundDelivery.updateMany({
+        where: {
+          ...delivery,
+          messageId: reply.inReplyToMessageId,
+          ...(verificationId === null ? { heldVerificationId: { not: null } } : {}),
+        },
+        data: { heldVerificationId: verificationId },
+      });
+    },
+
+    async findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null> {
+      assertCompany(context, companyId);
+      const receipt = await context.tx.inboundDelivery.findFirst({
+        where: { companyId, channel: 'web_chat', address, heldVerificationId: verificationId },
+        select: { messageId: true },
+      });
+      if (receipt === null) return null;
+      const row = await context.tx.caseMessage.findFirst({
+        where: { companyId, channel: 'web_chat', address, messageId: receipt.messageId, direction: 'inbound' },
+      });
+      return row === null ? null : toInboundMessage(row);
+    },
+
+    async findLegacyHeldInbound(companyId, caseId, address, verifiedAt) {
+      assertCompany(context, companyId);
+      const conversation = { channel: 'web_chat', address } as const;
+      const completedAt = toDate(verifiedAt);
+      const row = await context.tx.caseMessage.findFirst({
+        where: {
+          companyId,
+          caseId,
+          ...conversation,
+          direction: 'inbound',
+          receivedAt: { lte: completedAt },
+          serviceCase: {
+            messages: {
+              none: { ...conversation, direction: 'outbound', createdAt: { gte: completedAt } },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { messageId: 'desc' }],
+      });
+      return row === null ? null : toInboundMessage(row);
+    },
+
+    async recordOutbound(input: OutboundMessage): Promise<OutboundMessage> {
+      const message = parseContract(outboundMessageSchema, input, 'outbound message');
+      assertCompany(context, message.companyId);
+
+      // A replay of the same message id is a no-op rather than a driver error: an
+      // error inside the transaction would abort the caller's whole unit of work.
+      try {
+        await context.tx.caseMessage.createMany({
+          data: [
+            {
+              messageId: message.messageId,
+              companyId: message.companyId,
+              caseId: message.caseId,
+              direction: 'outbound',
+              channel: message.to.channel,
+              address: message.to.address,
+              inReplyToMessageId: message.inReplyToMessageId ?? null,
+              contentKind: message.content.kind,
+              text: message.content.text,
+              templateId: message.content.templateId ?? null,
+              status: message.status,
+              resolutionClaimKind: message.resolutionClaim.kind,
+              resolutionClaim: message.resolutionClaim,
+              createdAt: toDate(message.createdAt),
+            },
+          ],
+          skipDuplicates: true,
+        });
+      } catch (error) {
+        translatePrismaError(error, 'the outbound message could not be appended', {
+          messageId: message.messageId,
+        });
+      }
+
+      const stored = await context.tx.caseMessage.findFirst({
+        where: { companyId: context.companyId, messageId: message.messageId },
+      });
+      if (stored === null) {
+        throw contractViolation('the message id is already used by a different company', {
+          messageId: message.messageId,
+        });
+      }
+      return toOutboundMessage(stored);
+    },
+
+    async attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean> {
+      assertCompany(context, companyId);
+      const result = await context.tx.caseMessage.updateMany({
+        where: { companyId, messageId, caseId: null },
+        data: { caseId },
+      });
+      return result.count === 1;
+    },
+
+    async listForCase(companyId, caseId, limit = 200, window = 'earliest') {
+      assertCompany(context, companyId);
+      const direction = window === 'latest' ? 'desc' : 'asc';
+      const rows = await context.tx.caseMessage.findMany({
+        where: { companyId, caseId },
+        orderBy: [{ createdAt: direction }, { messageId: direction }],
+        take: limit,
+      });
+      if (window === 'latest') rows.reverse();
+      return rows.map((row) => (row.direction === 'inbound' ? toInboundMessage(row) : toOutboundMessage(row)));
+    },
+
+    async findById(companyId: string, messageId: string): Promise<InboundMessage | OutboundMessage | null> {
+      assertCompany(context, companyId);
+      const row = await context.tx.caseMessage.findFirst({ where: { companyId, messageId } });
+      if (row === null) return null;
+      return row.direction === 'inbound' ? toInboundMessage(row) : toOutboundMessage(row);
+    },
+  };
+}

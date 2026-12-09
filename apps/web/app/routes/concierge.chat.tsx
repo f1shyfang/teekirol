@@ -1,0 +1,423 @@
+import type { ReactNode } from 'react';
+
+import type { ActionFunctionArgs, HeadersFunction, LinksFunction, LoaderFunctionArgs, MetaFunction } from '@remix-run/node';
+import { Form, Link, useActionData, useLoaderData, useNavigation } from '@remix-run/react';
+
+import {
+  ACTION_LABELS,
+  ACTION_STATE_LABELS,
+  CHANNEL_LABELS,
+  RESOLUTION_TONES,
+  VERIFICATION_STATUS_LABELS,
+  actionStateTone,
+  formatTimestamp,
+  operationDetailLabel,
+  type Tone,
+} from '../lib/web-chat/format';
+import { resolveChatPage } from '../lib/web-chat/page';
+import type { ChatFieldErrors, ChatNotice, ChatRouteData } from '../lib/web-chat/route.server';
+import { chatAction, chatLoader } from '../lib/web-chat/route.server';
+
+import chatStylesUrl from '../lib/web-chat/chat.css?url';
+
+export const meta: MetaFunction = () => [
+  { title: 'Talk to us · teekirol' },
+  {
+    name: 'description',
+    content: 'Ask about a booking, a refund or a card. Every change shows its details and any fee before you confirm it.',
+  },
+];
+
+export const links: LinksFunction = () => [{ rel: 'stylesheet', href: chatStylesUrl }];
+
+export const headers: HeadersFunction = () => ({ 'Cache-Control': 'no-store' });
+export const loader = (args: LoaderFunctionArgs) => chatLoader(args);
+export const action = (args: ActionFunctionArgs) => chatAction(args);
+
+/**
+ * The customer chat route.
+ *
+ * The screen has two jobs: keep the conversation readable, and show one request at a time
+ * with the exact details, the fee, the current verification scope and the state of the
+ * booking-system operation. The conversation comes from the loader; the outcome of the
+ * customer's last submission — a field error, the text they typed, a refusal — comes from
+ * the action, and `resolveChatPage` merges the two. The loader and action in
+ * `app/lib/web-chat/route.server.ts` own the session and the API calls.
+ */
+export default function ConciergeChat() {
+  const loaded = useLoaderData() as ChatRouteData;
+  const submitted = useActionData() as ChatRouteData | undefined;
+  const data = resolveChatPage(loaded, submitted ?? null);
+  const navigation = useNavigation();
+  const busy = navigation.state !== 'idle';
+  const startingChat = busy && navigation.formData?.get('intent') === 'start-new-chat';
+  const { view, lockedCase } = data;
+  const finished = view?.status === 'resolved' || view?.status === 'closed';
+
+  return (
+    <>
+      <header className="app-header">
+        <div className="app-frame">
+          <Link className="wordmark" to="/">
+            teekirol
+          </Link>
+        </div>
+      </header>
+      <main className="app-frame chat">
+        <div className="chat-intro">
+          <h1>Talk to us</h1>
+          <p className="chat-lede">
+            Ask about a booking, a refund or a card. Anything that changes your account is shown here in full,
+            with any fee, before you confirm it.
+          </p>
+        </div>
+
+        {data.loadError ? (
+          <Alert tone="error" title="Conversation unavailable" message={data.loadError}>
+            <Link className="chat-button-secondary" to="/concierge/chat">
+              Try again
+            </Link>
+          </Alert>
+        ) : null}
+
+        {data.notice ? <Notice notice={data.notice} /> : null}
+        {data.retryMessage ? (
+          <Alert tone="warning" title="Message delivery unconfirmed" message={data.retryMessage.text}>
+            <Form method="post" replace>
+              <input type="hidden" name="intent" value="send" />
+              <input type="hidden" name="clientMessageId" value={data.retryMessage.clientMessageId} />
+              <input type="hidden" name="text" value={data.retryMessage.text} />
+              <button className="chat-button-secondary" type="submit" disabled={busy}>Retry message</button>
+            </Form>
+          </Alert>
+        ) : null}
+
+        <div className="chat-layout">
+          <section className="chat-panel chat-panel-transcript" aria-labelledby="conversation-heading">
+            <h2 id="conversation-heading">Conversation</h2>
+            {data.transcript.length === 0 ? (
+              <p className="chat-empty">
+                {lockedCase
+                  ? 'Confirm it is you to see your conversation.'
+                  : 'No messages yet. Tell us what you need and we will check it.'}
+              </p>
+            ) : (
+              <ol className="chat-messages">
+                {data.transcript.map((message) => (
+                  <li key={message.messageId} className={`chat-message chat-message-${message.role}`}>
+                    <div className="chat-message-meta">
+                      <span className="chat-message-role">
+                        {message.role === 'customer' ? 'You' : 'Concierge'}
+                      </span>
+                      <span className="chat-message-channel">{CHANNEL_LABELS[message.channel]}</span>
+                      <time dateTime={message.at}>{formatTimestamp(message.at)}</time>
+                    </div>
+                    <p className="chat-message-text">{message.text}</p>
+                    {message.resolution ? (
+                      <Status tone={RESOLUTION_TONES[message.resolution.kind]} label={message.resolution.label} />
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+            )}
+
+            {!finished ? (
+              <Form method="post" className="chat-composer" replace>
+                <input type="hidden" name="intent" value="send" />
+                <input type="hidden" name="clientMessageId" value={data.clientMessageId} />
+                <div className="chat-field">
+                  <label htmlFor="chat-message">Your message</label>
+                  <textarea
+                    id="chat-message"
+                    name="text"
+                    rows={3}
+                    defaultValue={data.text}
+                    aria-invalid={data.errors.text ? true : undefined}
+                    aria-describedby={data.errors.text ? 'chat-message-error' : undefined}
+                    required
+                  />
+                  {data.errors.text ? (
+                    <p className="chat-field-error" id="chat-message-error">
+                      {data.errors.text}
+                    </p>
+                  ) : null}
+                </div>
+                <button type="submit" className="chat-button-primary" disabled={busy || !data.sessionFingerprint}>
+                  {busy ? 'Sending…' : 'Send message'}
+                </button>
+              </Form>
+            ) : null}
+            {data.sessionFingerprint && (finished || lockedCase) ? (
+              <Form method="post" className="chat-composer" replace>
+                <input type="hidden" name="intent" value="start-new-chat" />
+                <p className="chat-hint" id="new-chat-hint">Starting a new chat replaces the conversation shown here.</p>
+                <button type="submit" className="chat-button-secondary" disabled={busy} aria-describedby="new-chat-hint">
+                  {startingChat ? 'Starting…' : 'Start a new chat'}
+                </button>
+              </Form>
+            ) : null}
+          </section>
+
+          <aside className="chat-panel chat-panel-case" aria-labelledby="request-heading">
+            <h2 id="request-heading">Your request</h2>
+
+            {lockedCase ? (
+              <>
+                <p className="chat-summary">{lockedCase.detail}</p>
+                <VerificationForm
+                  caseId={lockedCase.caseId}
+                  action={lockedCase.scope.actions[0] ?? 'booking.update'}
+                  description={`Confirming it is you covers ${ACTION_LABELS[lockedCase.scope.actions[0] ?? 'booking.update']} on record ${
+                    lockedCase.scope.resourceSuffix
+                  }.`}
+                  errors={data.errors}
+                  busy={busy}
+                  requestNewCode={lockedCase.canRequestNewCode}
+                />
+              </>
+            ) : null}
+
+            {view ? <CasePanel data={data} busy={busy} /> : null}
+
+            {!view && !lockedCase && !data.loadError ? (
+              <p className="chat-empty">
+                No request yet. Details and any fee appear here before anything is submitted.
+              </p>
+            ) : null}
+          </aside>
+        </div>
+      </main>
+    </>
+  );
+}
+
+function CasePanel({ data, busy }: { data: ChatRouteData; busy: boolean }) {
+  const view = data.view;
+  if (!view) return null;
+  const action = view.action;
+
+  return (
+    <div className="chat-case">
+      <p className="chat-summary">{view.requestSummary}</p>
+      <div className="chat-meta">
+        <Status tone={actionStateTone(action.state)} label={ACTION_STATE_LABELS[action.state]} />
+        <span className="chat-meta-text">Updated {formatTimestamp(view.updatedAt)}</span>
+      </div>
+
+      {view.resume.resumable ? <p className="chat-resume">{view.resume.summary}</p> : null}
+
+      {view.verification ? (
+        <p className="chat-verification">
+          <span className="chat-verification-label">Identity</span>
+          <span>
+            {VERIFICATION_STATUS_LABELS[view.verification.status]} for{' '}
+            {view.verification.actions.map((actionKind) => ACTION_LABELS[actionKind]).join(', ')} on record{' '}
+            {view.verification.resourceSuffix}
+            {view.verification.verified
+              ? `, valid until ${formatTimestamp(view.verification.expiresAt)}`
+              : ''}
+            .
+          </span>
+        </p>
+      ) : null}
+
+      <p className="chat-note">{action.note}</p>
+
+      {view.verificationRequired && view.verificationScope ? (
+        <VerificationForm
+          caseId={view.caseId}
+          action={view.verificationScope.actions[0] ?? 'booking.update'}
+          description={`${ACTION_LABELS[view.verificationScope.actions[0] ?? 'booking.update']} on record ${
+            view.verificationScope.resourceSuffix
+          } needs a fresh check before it is submitted.`}
+          errors={data.errors}
+          busy={busy}
+        />
+      ) : null}
+
+      {action.details.length > 0 ? (
+        <dl className="chat-details">
+          {action.details.map((detail) => (
+            <div key={detail.label}>
+              <dt>{detail.label}</dt>
+              <dd>{detail.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+
+      {action.fee ? (
+        <p className="chat-fee">
+          <span>Change fee</span>
+          <strong>{action.fee.text}</strong>
+        </p>
+      ) : null}
+
+      {action.effects.length > 0 ? (
+        <ul className="chat-effects">
+          {action.effects.map((effect) => (
+            <li key={effect}>{effect}</li>
+          ))}
+        </ul>
+      ) : null}
+
+      {action.operation ? (
+        <dl className="chat-details chat-details-operation">
+          <div>
+            <dt>Booking system</dt>
+            <dd>{operationDetailLabel(action.operation.statusDetail)}</dd>
+          </div>
+          {action.operation.externalReference ? (
+            <div>
+              <dt>Reference</dt>
+              <dd>
+                <code>{action.operation.externalReference}</code>
+              </dd>
+            </div>
+          ) : null}
+        </dl>
+      ) : null}
+
+      {action.blockedReason ? (
+        <p className="chat-blocked">{action.blockedReason.detail}</p>
+      ) : null}
+
+      {action.options.length > 0 ? (
+        <div className="chat-options">
+          <h3>{action.state === 'failed' ? 'Times still available' : 'Times available'}</h3>
+          <ul>
+            {action.options.map((option) => (
+              <li key={option.optionId}>
+                <Form method="post" replace>
+                  <input type="hidden" name="intent" value="send" />
+                  <input type="hidden" name="clientMessageId" value={data.clientMessageId} />
+                  <input type="hidden" name="text" value={`${option.label} suits me, please change it.`} />
+                  <button type="submit" className="chat-button-secondary" disabled={busy}>
+                    {option.label}
+                    {option.fee ? ` · ${option.fee.text}` : ''}
+                  </button>
+                </Form>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {action.canConfirm ? (
+        <Form method="post" className="chat-confirm">
+          <input type="hidden" name="intent" value="confirm" />
+          <input type="hidden" name="caseId" value={view.caseId} />
+          <input type="hidden" name="proposalId" value={action.proposalId ?? ''} />
+          <input type="hidden" name="parametersDigest" value={action.parametersDigest ?? ''} />
+          <div className="chat-ack">
+            <input
+              type="checkbox"
+              id="chat-acknowledge"
+              name="acknowledge"
+              aria-invalid={data.errors.acknowledge ? true : undefined}
+              aria-describedby={data.errors.acknowledge ? 'chat-acknowledge-error' : undefined}
+            />
+            <label htmlFor="chat-acknowledge">
+              I accept these effects{action.fee ? ` and the fee of ${action.fee.text}` : ''}.
+            </label>
+          </div>
+          {data.errors.acknowledge ? (
+            <p className="chat-field-error" id="chat-acknowledge-error">
+              {data.errors.acknowledge}
+            </p>
+          ) : null}
+          <button type="submit" className="chat-button-primary" disabled={busy}>
+            {busy ? 'Confirming…' : 'Confirm change'}
+          </button>
+        </Form>
+      ) : null}
+    </div>
+  );
+}
+
+function VerificationForm({
+  caseId,
+  action,
+  description,
+  errors,
+  busy,
+  requestNewCode = false,
+}: {
+  caseId: string;
+  action: keyof typeof ACTION_LABELS;
+  description: string;
+  errors: ChatFieldErrors;
+  busy: boolean;
+  requestNewCode?: boolean;
+}) {
+  return (
+    <section className="chat-verify" aria-labelledby="verify-heading">
+      <h3 id="verify-heading">Confirm it is you</h3>
+      <p>{description}</p>
+      <Form method="post">
+        <input type="hidden" name="intent" value={requestNewCode ? 'renew-verification' : 'verify'} />
+        <input type="hidden" name="caseId" value={caseId} />
+        <input type="hidden" name="action" value={action} />
+        {requestNewCode ? null : (
+          <div className="chat-field">
+            <label htmlFor="chat-code">Code we sent you</label>
+            <input
+              id="chat-code"
+              name="code"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              aria-invalid={errors.code ? true : undefined}
+              aria-describedby={errors.code ? 'chat-code-error' : 'chat-code-hint'}
+              required
+            />
+            {errors.code ? (
+              <p className="chat-field-error" id="chat-code-error">
+                {errors.code}
+              </p>
+            ) : (
+              <p className="chat-hint" id="chat-code-hint">
+                The code is checked, then discarded. It is never added to the conversation.
+              </p>
+            )}
+          </div>
+        )}
+        <button type="submit" className="chat-button-primary" disabled={busy}>
+          {requestNewCode ? (busy ? 'Sending…' : 'Send a new code') : (busy ? 'Verifying…' : 'Verify')}
+        </button>
+      </Form>
+    </section>
+  );
+}
+
+function Status({ tone, label }: { tone: Tone; label: string }) {
+  return <span className={`chat-status chat-status-${tone}`}>{label}</span>;
+}
+
+function Alert({
+  tone,
+  title,
+  message,
+  children,
+}: {
+  tone: Tone | 'error';
+  title: string;
+  message: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className={`chat-alert chat-alert-${tone}`} role="alert">
+      <p className="chat-alert-title">{title}</p>
+      <p>{message}</p>
+      {children}
+    </div>
+  );
+}
+
+function Notice({ notice }: { notice: ChatNotice }) {
+  const tone: Tone = notice.tone === 'error' || notice.tone === 'warning' ? 'danger' : 'info';
+  return (
+    <div className={`chat-alert chat-alert-${notice.tone === 'warning' ? 'warning' : tone}`} role="status">
+      <p>{notice.message}</p>
+    </div>
+  );
+}

@@ -1,0 +1,223 @@
+import type { AuthenticatedActor } from './actor.js';
+import type { AuditEvent } from './audit.js';
+import type { ActionProposal, Confirmation } from './action.js';
+import type { CaseOwner, CaseStatus, ServiceCase } from './case.js';
+import type { Operation, OperationStatus } from './operation.js';
+import type { Approval, PolicyDecision } from './policy.js';
+import type { Channel, ChannelAddress } from './primitives.js';
+import type { Handoff } from './handoff.js';
+import type { Verification } from './verification.js';
+
+/**
+ * Transaction-safe repository boundaries.
+ *
+ * Every write that must be all-or-nothing runs inside one `TransactionalRepository`
+ * transaction for one company. Ownership changes, operation claims and inbound
+ * delivery records are decided by the database (unique keys and conditional updates),
+ * not by a read followed by a write, so two channels confirming at the same time can
+ * produce at most one dispatch.
+ *
+ * The booking pilot is the first user of these boundaries; the other workflows need
+ * the same guarantees and no additional methods.
+ */
+
+export interface UnitOfWorkContext {
+  readonly transactionId: string;
+  readonly companyId: string;
+  readonly startedAt: string;
+}
+
+export interface RecordInboundDeliveryInput {
+  readonly companyId: string;
+  readonly messageId: string;
+  readonly subscription: {
+    readonly channel: Channel;
+    readonly address: string;
+    readonly deliveryId: string;
+    readonly receivedAt: string;
+  };
+}
+
+export type DeliveryOutcome =
+  | { readonly kind: 'accepted'; readonly messageId: string }
+  | { readonly kind: 'duplicate'; readonly messageId: string; readonly firstReceivedAt: string };
+
+/**
+ * Deduplicates inbound delivery. The insert is unique on
+ * (companyId, channel, address, deliveryId); a repeat returns `duplicate` and must not
+ * append a case event or trigger a reply.
+ */
+export interface InboundDeliveryRepository {
+  recordDelivery(input: RecordInboundDeliveryInput): Promise<DeliveryOutcome>;
+}
+
+export interface ClaimOperationDispatchInput {
+  readonly companyId: string;
+  readonly operationId: string;
+  readonly claimedBy: string;
+  readonly claimedAt: string;
+  /** The status the caller observed; the claim only succeeds if it still holds. */
+  readonly expectedStatus: OperationStatus;
+}
+
+export type DispatchBlockReason =
+  | 'company_mismatch'
+  | 'ownership_handoff'
+  | 'authority_missing'
+  | 'verification_expired'
+  | 'policy_not_allowing'
+  | 'awaiting_approval'
+  | 'confirmation_stale'
+  | 'terminal_operation'
+  | 'requires_reconciliation';
+
+export type DispatchClaim =
+  | {
+      readonly kind: 'claimed';
+      readonly operation: Operation;
+      readonly claimToken: string;
+      readonly claimedAt: string;
+    }
+  | {
+      readonly kind: 'already_claimed';
+      readonly operationId: string;
+      readonly claimedAt: string;
+      readonly claimedBy: string;
+    }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'blocked'; readonly reason: DispatchBlockReason; readonly detail: string };
+
+export interface RecordAttemptResultInput {
+  readonly companyId: string;
+  readonly operationId: string;
+  readonly claimToken: string;
+  readonly attempt: {
+    readonly attemptNumber: number;
+    readonly operationKey: string;
+    readonly startedAt: string;
+    readonly finishedAt?: string;
+    readonly outcome: 'succeeded' | 'rejected' | 'failed' | 'unknown';
+  };
+  readonly status: OperationStatus;
+  readonly statusDetail: Operation['statusDetail'];
+  readonly externalReference?: string;
+  readonly requiresReconciliation: boolean;
+}
+
+export interface RecordLookupInput {
+  readonly companyId: string;
+  readonly operationId: string;
+  readonly observedAt: string;
+  readonly found: boolean;
+  readonly status: OperationStatus;
+  readonly externalReference?: string;
+}
+
+/**
+ * Operations are claimed atomically by operation key. The claim is the single place
+ * that decides which channel wins a concurrent confirmation, and the operation key is
+ * reused for every retry so the provider can deduplicate a repeat.
+ */
+export interface OperationRepository {
+  findById(companyId: string, operationId: string): Promise<Operation | null>;
+  findByOperationKey(companyId: string, operationKey: string): Promise<Operation | null>;
+  claimDispatch(input: ClaimOperationDispatchInput): Promise<DispatchClaim>;
+  recordAttemptResult(input: RecordAttemptResultInput): Promise<Operation>;
+  recordLookup(input: RecordLookupInput): Promise<Operation>;
+}
+
+export interface ClaimCaseOwnershipInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  /** The version the caller last read; a stale version loses the transition. */
+  readonly expectedClaimVersion: number;
+  readonly ownerId: string;
+  readonly claimedAt: string;
+}
+
+export type OwnershipTransition =
+  | { readonly kind: 'changed'; readonly owner: CaseOwner }
+  | { readonly kind: 'stale'; readonly currentOwner: CaseOwner }
+  | { readonly kind: 'forbidden'; readonly reason: string };
+
+/**
+ * Ownership moves between automation and an operator. The transition is conditional on
+ * `expectedClaimVersion`, so an operator claim and an automated dispatch cannot both
+ * win. Pausing automation is part of the same transition.
+ */
+export interface CaseOwnershipRepository {
+  claim(input: ClaimCaseOwnershipInput): Promise<OwnershipTransition>;
+  release(input: {
+    readonly companyId: string;
+    readonly caseId: string;
+    readonly expectedClaimVersion: number;
+    readonly releasedAt: string;
+  }): Promise<OwnershipTransition>;
+}
+
+export interface CaseRepository {
+  findById(companyId: string, caseId: string): Promise<ServiceCase | null>;
+  insert(serviceCase: ServiceCase): Promise<ServiceCase>;
+  updateStatus(companyId: string, caseId: string, status: CaseStatus, updatedAt: string): Promise<ServiceCase>;
+  linkChannel(input: {
+    readonly companyId: string;
+    readonly caseId: string;
+    readonly channelAddress: ChannelAddress;
+    readonly verificationId: string;
+    readonly linkedAt: string;
+  }): Promise<ServiceCase>;
+  recordProposal(proposal: ActionProposal): Promise<ActionProposal>;
+  recordConfirmation(confirmation: Confirmation): Promise<Confirmation>;
+  recordDecision(decision: PolicyDecision): Promise<PolicyDecision>;
+  recordApproval(approval: Approval): Promise<Approval>;
+  recordHandoff(handoff: Handoff): Promise<Handoff>;
+  recordConfirmedStep(input: {
+    readonly companyId: string;
+    readonly caseId: string;
+    readonly stepId: string;
+    readonly step: ServiceCase['lastConfirmedStep']['step'];
+    readonly recordedAt: string;
+    readonly operationId?: string;
+  }): Promise<ServiceCase>;
+}
+
+export interface AuditRepository {
+  append(event: AuditEvent): Promise<void>;
+  listForCase(companyId: string, caseId: string): Promise<AuditEvent[]>;
+}
+
+/** The repositories available inside one transaction. */
+export interface TransactionScope {
+  readonly context: UnitOfWorkContext;
+  readonly cases: CaseRepository;
+  readonly deliveries: InboundDeliveryRepository;
+  readonly ownership: CaseOwnershipRepository;
+  readonly operations: OperationRepository;
+  readonly audit: AuditRepository;
+}
+
+/**
+ * Runs `work` in one database transaction scoped to one company. Implementations must
+ * take a row lock or conditional update for ownership and dispatch claims rather than
+ * reading and then writing.
+ */
+export interface TransactionalRepository {
+  transaction<T>(companyId: string, work: (scope: TransactionScope) => Promise<T>): Promise<T>;
+}
+
+/**
+ * The records one dispatch needs, all read inside the transaction that claims the
+ * operation. `verification` is the scoped record, not the case summary: a summary
+ * cannot authorise an action.
+ */
+export interface DispatchContext {
+  readonly actor: AuthenticatedActor;
+  readonly serviceCase: ServiceCase;
+  readonly verification: Verification | null;
+  readonly proposal: ActionProposal;
+  readonly operation: Operation;
+  readonly decision: PolicyDecision | null;
+  readonly approval: Approval | null;
+  readonly handoff: Handoff | null;
+  readonly now: string;
+}

@@ -1,0 +1,161 @@
+import {
+  CanActivate,
+  Inject,
+  Injectable,
+  Module,
+  UnauthorizedException,
+  type DynamicModule,
+  type ExecutionContext,
+  type OnApplicationShutdown,
+} from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+
+import { ApprovalsModule } from '../approvals/approvals.module.js';
+import { HealthController } from '../health.js';
+import { OperatorHandoffsModule } from '../handoffs/handoffs.module.js';
+import { bearerToken } from '../handoffs/http/operator-session.js';
+import { OperationsController } from '../operations/operations.controller.js';
+import { OPERATIONS_SERVICE } from '../operations/operations.service.js';
+import { WebChatModule } from '../channels/web-chat/module.js';
+import type { ConciergeComposition } from './composition.js';
+
+/**
+ * The NestJS composition root for the concierge pilot.
+ *
+ * Everything reachable over HTTP is registered here, and nothing registers itself at
+ * import time:
+ *
+ * | Route | Owner | Guard |
+ * | --- | --- | --- |
+ * | `GET /health` | starter, preserved | none |
+ * | `/channels/web-chat/*` | H-chat | session header, resolved server-side |
+ * | `/operator/cases/*` | I | operator bearer session, company-scoped |
+ * | `/approvals/*`, `/policies/*` | D | operator bearer session |
+ * | `/operations/*` | E | operator bearer session (this module) |
+ * | `/v1/*` (AI service) | F | service token when configured, loopback otherwise |
+ *
+ * The AI service is a separate process: this module never exposes its turn endpoint.
+ */
+
+export const CONCIERGE_OPERATIONS_ACTOR = 'teekirol.concierge.operationsActor';
+
+interface GuardedRequest {
+  headers?: { readonly authorization?: string | string[] };
+  originalUrl?: string;
+  url?: string;
+  route?: { path?: string };
+  actor?: unknown;
+}
+
+/**
+ * Authenticates the operator routes E owns.
+ *
+ * The merged operations controller reads `request.actor` and documents that J supplies the
+ * guard. A global guard is used so the controller is not edited: it acts only on
+ * `/operations` paths and allows every other route through untouched. Without a valid
+ * bearer token it answers 401 rather than defaulting to any actor.
+ */
+@Injectable()
+export class OperationsActorGuard implements CanActivate {
+  constructor(
+    @Inject(CONCIERGE_OPERATIONS_ACTOR)
+    private readonly resolve: (token: string | null) => unknown,
+  ) {}
+
+  canActivate(context: ExecutionContext): boolean {
+    const request = context.switchToHttp().getRequest<GuardedRequest>();
+    const path = request.route?.path ?? request.originalUrl ?? request.url ?? '';
+    if (!path.startsWith('/operations')) return true;
+
+    const token = bearerToken(request.headers?.authorization);
+    const actor = this.resolve(token);
+    if (actor === null || actor === undefined) {
+      throw new UnauthorizedException({
+        error: { code: 'unauthenticated', message: 'Sign in to the operator console.' },
+      });
+    }
+    request.actor = actor;
+    return true;
+  }
+}
+
+/**
+ * Runs the expiry and recovery sweeps: once at startup, then on an interval.
+ *
+ * A restart is exactly when these matter — a claim left behind by the crashed process and a
+ * verification that expired while the process was down both have to be resolved before the
+ * next customer turn. The interval is unref'd so it never keeps the process alive on its
+ * own.
+ */
+@Injectable()
+export class ConciergeMaintenance implements OnApplicationShutdown {
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly run: () => Promise<void>,
+    private readonly intervalMs: number,
+  ) {}
+
+  start(): void {
+    if (this.intervalMs <= 0) return;
+    void this.run();
+    this.timer = setInterval(() => void this.run(), this.intervalMs);
+    this.timer.unref();
+  }
+
+  onApplicationShutdown(): void {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+  }
+}
+
+@Module({})
+export class ConciergeModule {
+  static register(composition: ConciergeComposition): DynamicModule {
+    const maintenance = new ConciergeMaintenance(async () => {
+      try {
+        const report = await composition.runMaintenance();
+        for (const error of report.errors) console.error(`concierge maintenance: ${error}`);
+      } catch (error) {
+        console.error(
+          `concierge maintenance failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }, composition.config.recoveryIntervalMs);
+    maintenance.start();
+
+    return {
+      module: ConciergeModule,
+      imports: [
+        WebChatModule.forRoot({
+          sessions: composition.sessions,
+          deliveries: null,
+          transport: composition.chat.transport,
+          replies: composition.chat.replies,
+          clock: composition.clock,
+          companyId: composition.config.companyId,
+          gateway: composition.gateway,
+        }),
+        ApprovalsModule.forRoot({
+          policies: composition.policyRepository,
+          approvals: composition.operator.approvalsModule.approvals,
+          cases: composition.operator.approvalsModule.cases,
+          audit: composition.operator.approvalsModule.audit,
+          operatorSessions: composition.operator.sessions,
+        }),
+        OperatorHandoffsModule.register(composition.operator.ports),
+      ],
+      controllers: [HealthController, OperationsController],
+      providers: [
+        { provide: OPERATIONS_SERVICE, useValue: composition.operator.operations },
+        {
+          provide: CONCIERGE_OPERATIONS_ACTOR,
+          useValue: (token: string | null) => composition.operator.operationsActorFor(token),
+        },
+        { provide: APP_GUARD, useClass: OperationsActorGuard },
+        { provide: ConciergeMaintenance, useValue: maintenance },
+        { provide: 'TEEKIROL_CONCIERGE_SHUTDOWN', useValue: () => composition.stop() },
+      ],
+    };
+  }
+}

@@ -1,0 +1,211 @@
+import { randomUUID } from 'node:crypto';
+
+import { bookingChangeParametersSchema, type BookingConnector } from '@teekirol/integrations';
+import type {
+  ActionKind,
+  AuthenticatedActor,
+  CaseRepository,
+  ConnectorExecutionResult,
+  ConnectorLookupResult,
+} from '@teekirol/shared-types';
+import {
+  ExecutionService,
+  HandoffService,
+  RecoveryService,
+  type DispatchContextRecord,
+  type DispatchOutcome,
+  type ExecutionCall,
+  type ExecutionClock,
+  type ExecutionConnectorPort,
+  type ExecutionConnectorResolver,
+  type ExecutionScope,
+  type ExecutionStorePort,
+  type IdSource,
+  type LeaseState,
+} from '@teekirol/workflow-engine';
+
+import { mintVerifiedActor } from '../cases/authorization.js';
+import type { ConciergeRepositories } from './repositories.js';
+
+/**
+ * Adapts the company-scoped store for execution, recovery and handoffs. Policy and lease
+ * operations share the transaction used for the dispatch claim or handoff.
+ */
+
+export interface ExecutionWiring {
+  readonly store: ExecutionStorePort;
+  readonly execution: ExecutionService;
+  readonly recovery: RecoveryService;
+  readonly handoffs: HandoffService;
+}
+
+export interface ExecutionWiringOptions {
+  readonly repositories: ConciergeRepositories;
+  readonly connector: BookingConnector;
+  readonly clock: ExecutionClock;
+  readonly ids: IdSource;
+  readonly claimLeaseMs: number;
+}
+
+function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
+  return {
+    connectorId: connector.connectorId,
+    guarantees: connector.guarantees,
+    execute(
+      request: ExecutionCall,
+      context,
+    ): Promise<ConnectorExecutionResult<unknown>> {
+      const parameters = bookingChangeParametersSchema.parse(request.parameters);
+      return connector.execute(
+        { parameters, parametersDigest: request.parametersDigest },
+        context,
+      );
+    },
+    lookupByOperationKey(operationKey, context): Promise<ConnectorLookupResult> {
+      return connector.lookupByOperationKey(operationKey, context);
+    },
+  };
+}
+
+export function createExecutionWiring(options: ExecutionWiringOptions): ExecutionWiring {
+  const { repositories, connector, clock, ids, claimLeaseMs } = options;
+  const booking = connectorPort(connector);
+
+  const connectors: ExecutionConnectorResolver = {
+    forAction(action: ActionKind): ExecutionConnectorPort {
+      if (action !== 'booking.update') {
+        // No refund or card connector is wired: the pilot has one workflow. Refusing here
+        // is deliberate; the composition root never improvises a connector.
+        throw new Error(`no connector is configured for ${action}`);
+      }
+      return booking;
+    },
+  };
+
+  const store: ExecutionStorePort = {
+    transaction<T>(companyId: string, work: (scope: ExecutionScope) => Promise<T>): Promise<T> {
+      return repositories.store.transaction(companyId, async (scope) => {
+        const executionScope: ExecutionScope = {
+          context: scope.context,
+          deliveries: scope.deliveries,
+          ownership: scope.ownership,
+          audit: scope.audit,
+          policy: {
+            async current(input) {
+              const rows = await scope.policies.listEffective(input.companyId, clock.now(), input.action);
+              if (rows.length !== 1) return null;
+              return { policyId: rows[0].policyId, version: rows[0].version };
+            },
+          },
+          cases: {
+            ...(scope.cases as CaseRepository),
+            async findProposal(callCompanyId, caseId, proposalId) {
+              const proposal = await scope.proposals.findById(callCompanyId, proposalId);
+              if (proposal === null || proposal.caseId !== caseId) return null;
+              return proposal;
+            },
+            async recordPendingAction(input) {
+              // The case's `pendingActions` projection is derived from the operation rows in
+              // @teekirol/db, and the execution layer has just written one inside this same
+              // transaction. Re-read the case so its projection reflects the write.
+              const serviceCase = await scope.cases.findById(input.companyId, input.caseId);
+              if (serviceCase === null) {
+                throw new Error(`case ${input.caseId} is not in company ${input.companyId}`);
+              }
+              return serviceCase;
+            },
+          },
+          operations: {
+            findById: (callCompanyId, operationId) => scope.operations.findById(callCompanyId, operationId),
+            findByOperationKey: (callCompanyId, operationKey) =>
+              scope.operations.findByOperationKey(callCompanyId, operationKey),
+            createOperation: (operation) => scope.operations.create(operation),
+            claimDispatch: (input) =>
+              scope.operations.claimDispatch({
+                companyId: input.companyId,
+                operationId: input.operationId,
+                claimedBy: input.claimedBy,
+                claimedAt: input.claimedAt,
+                expectedStatus: input.expectedStatus,
+              }),
+            reclaimDispatch: (input) => scope.operations.claimDispatch(input),
+            readLease: async ({ companyId, operationId }): Promise<LeaseState> => {
+              const row = await scope.operations.readLease(companyId, operationId);
+              if (row === null || row.claimToken === null || row.claimExpiresAt === null) {
+                return { kind: 'none' };
+              }
+              const held = row.claimExpiresAt.getTime() > Date.parse(clock.now());
+              return {
+                kind: held ? 'held' : 'expired',
+                claimToken: row.claimToken,
+                expiresAt: row.claimExpiresAt.toISOString(),
+                claimedBy: row.claimedBy ?? 'unknown',
+              };
+            },
+            // Keep the token so an already-issued request can still record its result.
+            cancelLease: (input) => scope.operations.expireLease({
+              companyId: input.companyId,
+              operationId: input.operationId,
+              cancelledAt: input.cancelledAt,
+              claimedBy: `handoff:${input.handoffId ?? input.reason}`.slice(0, 200),
+            }),
+            recordAttemptResult: (input) => scope.operations.recordAttemptResult(input),
+            recordLookup: (input) => scope.operations.recordLookup(input),
+          },
+          async loadDispatchContext(input): Promise<DispatchContextRecord> {
+            let records;
+            try {
+              records = await scope.operations.loadDispatchRecords(input.companyId, input.operationId);
+            } catch {
+              return { kind: 'operation_not_found' };
+            }
+            if (records.verification === null) return { kind: 'actor_not_found' };
+            if (records.verification.subjectActorId !== input.actorId) {
+              return { kind: 'actor_not_found' };
+            }
+            const actor: AuthenticatedActor = mintVerifiedActor({
+              verification: records.verification,
+              authenticatedAt: records.verification.completedAt ?? input.now,
+            });
+            return {
+              kind: 'found',
+              context: {
+                actor,
+                serviceCase: records.serviceCase,
+                verification: records.verification,
+                proposal: records.proposal,
+                operation: records.operation,
+                decision: records.decision,
+                approval: records.approval,
+                handoff: records.handoff,
+                now: input.now,
+              },
+            };
+          },
+        };
+        return work(executionScope);
+      });
+    },
+
+    listRecoverableOperations: (input) => repositories.operations.findRecoverable(input),
+  };
+
+  const execution = new ExecutionService({
+    store,
+    connectors,
+    clock,
+    ids,
+    leaseTtlMs: claimLeaseMs,
+  });
+  const recovery = new RecoveryService({ store, execution, clock });
+  const handoffs = new HandoffService({ store, clock, ids });
+
+  return { store, execution, recovery, handoffs };
+}
+
+/** Stable id source: operation ids and claim tokens come from one generator. */
+export const systemIds: IdSource = { uuid: () => randomUUID() };
+
+export const systemClock: ExecutionClock = { now: () => new Date().toISOString() };
+
+export type { DispatchOutcome };

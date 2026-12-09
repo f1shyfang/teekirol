@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/verification.schema.json",
+  "title": "Scoped verification",
+  "description": "One company-approved identity verification attempt for a specific action on a specific resource. Verification secrets are never recorded: no response values, one-time codes or document images may appear in a message, a trace or this record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "verificationId",
+    "companyId",
+    "subjectActorId",
+    "workflow",
+    "scope",
+    "level",
+    "status",
+    "attempts",
+    "startedAt",
+    "expiresAt",
+    "secretsRecorded"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "verificationId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "subjectActorId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "workflow": { "$ref": "common.schema.json#/$defs/workflow" },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resourceType", "resourceId", "actions"],
+      "properties": {
+        "resourceType": { "$ref": "common.schema.json#/$defs/resourceType" },
+        "resourceId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "actions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": { "$ref": "common.schema.json#/$defs/actionKind" }
+        }
+      }
+    },
+    "level": {
+      "type": "string",
+      "enum": ["contact_evidence", "challenge", "document", "in_person", "operator_assisted"]
+    },
+    "status": { "type": "string", "enum": ["pending", "succeeded", "failed", "expired", "locked", "abandoned"] },
+    "attempts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["used", "limit"],
+      "properties": {
+        "used": { "type": "integer", "minimum": 0 },
+        "limit": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "startedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "expiresAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "completedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "failureReason": {
+      "type": "string",
+      "enum": [
+        "incorrect_response",
+        "attempts_exhausted",
+        "timed_out",
+        "expired",
+        "subject_mismatch",
+        "provider_error"
+      ]
+    },
+    "secretsRecorded": {
+      "const": false,
+      "description": "Always false. Present so a record that stores a verification secret fails validation."
+    }
+  }
+}

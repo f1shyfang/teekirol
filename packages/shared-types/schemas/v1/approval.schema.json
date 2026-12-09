@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/approval.schema.json",
+  "title": "Approval",
+  "description": "An approval request for a policy decision that requires one, bound to the same parameter digest as the proposal. No payment or other write instruction may be released until status is approved.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "approvalId",
+    "companyId",
+    "caseId",
+    "proposalId",
+    "decisionId",
+    "parametersDigest",
+    "requestedAt",
+    "requestedBy",
+    "requirement",
+    "status"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "approvalId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "proposalId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "decisionId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "parametersDigest": { "$ref": "common.schema.json#/$defs/digest" },
+    "requestedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "requestedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["automation", "operator"] },
+        "actorId": { "$ref": "common.schema.json#/$defs/uuid" }
+      }
+    },
+    "requirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approverRole"],
+      "properties": {
+        "approverRole": { "$ref": "common.schema.json#/$defs/shortText" },
+        "threshold": { "$ref": "common.schema.json#/$defs/money" }
+      }
+    },
+    "status": { "type": "string", "enum": ["pending", "approved", "rejected", "expired"] },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decidedBy", "decidedAt"],
+      "properties": {
+        "decidedBy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["actorId", "role"],
+          "properties": {
+            "actorId": { "$ref": "common.schema.json#/$defs/uuid" },
+            "role": { "$ref": "common.schema.json#/$defs/shortText" }
+          }
+        },
+        "decidedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+        "note": { "$ref": "common.schema.json#/$defs/explanation" }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "validUntil": { "$ref": "common.schema.json#/$defs/timestamp" }
+      }
+    }
+  }
+}

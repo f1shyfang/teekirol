@@ -1,0 +1,27 @@
+{
+  "contractVersion": "1.0",
+  "invocationId": "55555555-0000-4000-8000-000000000002",
+  "connectorId": "booking-sandbox",
+  "operation": "execute",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "action": "booking.update",
+  "operationId": "ffffffff-0000-4000-8000-000000000001",
+  "parametersDigest": "sha256:f31f3137c793f923e0247c2cb5902fd2d34f22a5aa789efb4820edad39f4ba6a",
+  "requestedAt": "2026-03-04T02:19:00.000Z",
+  "correlationId": "case-6b6a5f4e-dispatch-1",
+  "payload": {
+    "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+    "serviceId": "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d",
+    "fromSlot": {
+      "date": "2026-03-05",
+      "startTime": "09:00"
+    },
+    "toSlot": {
+      "date": "2026-03-06",
+      "startTime": "10:00"
+    },
+    "feeMinor": 1500,
+    "currency": "AUD"
+  }
+}

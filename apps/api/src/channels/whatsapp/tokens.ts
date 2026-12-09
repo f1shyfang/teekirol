@@ -1,0 +1,5 @@
+/** Injection tokens for the WhatsApp channel module. */
+export const WHATSAPP_CHANNEL_OPTIONS = 'WHATSAPP_CHANNEL_OPTIONS';
+export const WHATSAPP_INBOUND_SERVICE = 'WHATSAPP_INBOUND_SERVICE';
+export const WHATSAPP_REPLY_SERVICE = 'WHATSAPP_REPLY_SERVICE';
+export const WHATSAPP_CLOCK = 'WHATSAPP_CLOCK';

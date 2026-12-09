@@ -9,10 +9,14 @@
     "dev": "turbo dev",
     "build": "turbo build",
     "typecheck": "turbo typecheck",
-    "test": "turbo test",
+    "test": "turbo test && pnpm test:acceptance",
+    "test:acceptance": "node tests/acceptance/run.mjs --quiet",
+    "verify": "pnpm build && pnpm typecheck && pnpm test",
     "db:generate": "pnpm --filter @teekirol/db db:generate",
     "db:migrate": "dotenv -e .env -- pnpm --filter @teekirol/db db:migrate",
-    "db:seed": "dotenv -e .env -- pnpm --filter @teekirol/db db:seed"
+    "db:seed": "dotenv -e .env -- pnpm --filter @teekirol/db db:seed",
+    "test:pilot": "node tests/acceptance/pilot/run-pilot.mjs",
+    "db:migrate:deploy": "dotenv -e .env -- pnpm --filter @teekirol/db db:migrate:deploy"
   },
   "devDependencies": {
     "turbo": "^2.5.0",

@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node10",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "declaration": false,
+    "types": [
+      "node"
+    ],
+    "rootDir": "..",
+    "outDir": "../node_modules/.verify-web"
+  },
+  "include": [
+    ".",
+    "../app/lib/web-chat"
+  ]
+}

@@ -7,6 +7,12 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// ---------------------------------------------------------------------------
+// Workflow engine storage. These models, tables and existing records are
+// unchanged by the concierge case store: the only edit is the inverse relation
+// `Execution.operations`, which adds no column to "Execution".
+// ---------------------------------------------------------------------------
+
 enum ExecutionStatus {
   PENDING
   RUNNING
@@ -38,6 +44,7 @@ model Execution {
   startedAt          DateTime?       @db.Timestamptz(3)
   finishedAt         DateTime?       @db.Timestamptz(3)
   traces             Trace[]
+  operations         Operation[]
 
   @@index([workflowId, createdAt])
   @@index([status, createdAt])
@@ -53,4 +60,563 @@ model Trace {
   createdAt   DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([executionId, createdAt, id])
+}
+
+// ---------------------------------------------------------------------------
+// Concierge case store.
+//
+// Contract enum domains come from @teekirol/shared-types. Prisma enums are
+// used for the values the repository filters, locks or compares in SQL, so the
+// database can reject a status the contracts do not define. Free-form kinds
+// (proposal authors, approval requesters, message content types) stay text and
+// are validated by the contract schemas on write and on read.
+//
+// Company scoping is structural: every case child references the parent case by
+// (companyId, caseId), so a row for another company cannot be attached to this
+// company's case even by direct SQL.
+// ---------------------------------------------------------------------------
+
+model Company {
+  companyId String   @id @db.Uuid
+  name      String   @db.VarChar(200)
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  cases      ServiceCase[]
+  policies   PolicyVersionRecord[]
+  deliveries InboundDelivery[]
+}
+
+enum Channel {
+  web_chat
+  email
+  voice
+  sms
+  whatsapp
+}
+
+enum CaseStatus {
+  open
+  awaiting_customer
+  awaiting_operator
+  awaiting_approval
+  awaiting_backend
+  resolved
+  closed
+  handed_off
+}
+
+/// The contract's `workflow` field. Named WorkflowKind because `Workflow`
+/// already names the existing engine model.
+enum WorkflowKind {
+  update_booking
+  issue_refund
+  replace_card
+  verify_identity
+}
+
+/// Action kinds contain a dot in the contract, so the Prisma identifier is
+/// mapped onto the contract value stored in PostgreSQL.
+enum ActionKind {
+  booking_update  @map("booking.update")
+  refund_issue    @map("refund.issue")
+  card_replace    @map("card.replace")
+  identity_verify @map("identity.verify")
+}
+
+enum ResourceType {
+  company
+  account
+  booking
+  payment
+  card
+  case
+}
+
+enum OwnerKind {
+  automation
+  operator
+}
+
+enum ParticipantRole {
+  customer
+  operator
+  observer
+}
+
+enum ProposalStatus {
+  proposed
+  awaiting_confirmation
+  confirmed
+  superseded
+  rejected
+  expired
+}
+
+enum VerificationStatus {
+  pending
+  succeeded
+  failed
+  expired
+  locked
+  abandoned
+}
+
+enum VerificationLevel {
+  contact_evidence
+  challenge
+  document
+  in_person
+  operator_assisted
+}
+
+enum PolicyOutcome {
+  allow
+  deny
+  require_approval
+  review
+}
+
+enum PolicyReasonCode {
+  policy_allowed
+  policy_denied
+  approval_required
+  missing_rule
+  conflicting_rules
+  limit_exceeded
+  ineligible_resource
+  authority_missing
+}
+
+enum ApprovalStatus {
+  pending
+  approved
+  rejected
+  expired
+}
+
+enum OperationStatus {
+  pending
+  in_flight
+  confirmed
+  rejected
+  failed
+  unknown
+}
+
+enum OperationStatusDetail {
+  awaiting_approval
+  awaiting_dispatch
+  dispatched
+  retrying
+  timeout_after_write
+  provider_error
+  policy_denied
+  validation_failed
+  reconciled
+}
+
+enum OperationAttemptOutcome {
+  succeeded
+  rejected
+  failed
+  unknown
+}
+
+enum HandoffReason {
+  customer_request
+  approval_required
+  identity_unresolved
+  cannot_complete
+  uncertain_operation
+  policy_review
+}
+
+enum HandoffStatus {
+  requested
+  accepted
+  in_progress
+  completed
+  cancelled
+}
+
+enum ConfirmedStep {
+  request_opened
+  identity_verified
+  options_presented
+  parameters_confirmed
+  dispatched
+  outcome_confirmed
+  handoff
+}
+
+enum AuditEventKind {
+  message_received
+  message_sent
+  delivery_deduplicated
+  identity_verified
+  policy_evaluated
+  confirmation_captured
+  approval_decided
+  operation_claimed
+  operation_dispatched
+  operation_result_recorded
+  operation_reconciled
+  handoff_started
+  handoff_completed
+}
+
+enum MessageDirection {
+  inbound
+  outbound
+}
+
+enum ResolutionClaimKind {
+  none
+  answer_from_record
+  action_confirmed
+  pending_update
+  next_step
+}
+
+model ServiceCase {
+  caseId                 String             @id @db.Uuid
+  companyId              String             @db.Uuid
+  company                Company            @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  status                 CaseStatus         @default(open)
+  workflow               WorkflowKind
+  requestSummary         String             @db.VarChar(500)
+  requestDetails         Json?
+  primaryChannel         Channel
+  ownerKind              OwnerKind          @default(automation)
+  ownerId                String?            @db.Uuid
+  ownerClaimedAt         DateTime?          @db.Timestamptz(3)
+  /// Optimistic concurrency token for ownership transitions.
+  claimVersion           Int                @default(1)
+  automationPaused       Boolean            @default(false)
+  verificationId         String             @db.Uuid
+  verificationStatus     VerificationStatus
+  verificationExpiresAt  DateTime           @db.Timestamptz(3)
+  lastStepId             String             @db.VarChar(200)
+  lastStep               ConfirmedStep
+  lastStepRecordedAt     DateTime           @db.Timestamptz(3)
+  lastStepOperationId    String?            @db.Uuid
+  createdAt              DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime           @updatedAt @db.Timestamptz(3)
+
+  participants   CaseParticipant[]
+  linkedChannels CaseLinkedChannel[]
+  messages       CaseMessage[]
+  verifications  VerificationRecord[]
+  proposals      ActionProposalRecord[]
+  decisions      PolicyDecisionRecord[]
+  approvals      ApprovalRecord[]
+  operations     Operation[]
+  handoffs       HandoffRecord[]
+  auditEvents    AuditEventRecord[]
+
+  @@unique([companyId, caseId])
+  @@index([companyId, status, updatedAt])
+}
+
+model CaseParticipant {
+  participantId  String      @id @db.Uuid
+  companyId      String      @db.Uuid
+  caseId         String      @db.Uuid
+  serviceCase    ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  actorId        String?     @db.Uuid
+  role           ParticipantRole
+  channel        Channel
+  address        String      @db.VarChar(320)
+  verifiedAt     DateTime?   @db.Timestamptz(3)
+  verificationId String?     @db.Uuid
+
+  @@index([companyId, caseId])
+}
+
+model CaseLinkedChannel {
+  companyId      String      @db.Uuid
+  caseId         String      @db.Uuid
+  channel        Channel
+  address        String      @db.VarChar(320)
+  linkedAt       DateTime    @db.Timestamptz(3)
+  verificationId String      @db.Uuid
+  serviceCase    ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+
+  @@id([caseId, channel, address])
+  @@index([companyId])
+}
+
+model CaseMessage {
+  messageId              String               @id @db.Uuid
+  companyId              String               @db.Uuid
+  caseId                 String?              @db.Uuid
+  serviceCase            ServiceCase?         @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  direction              MessageDirection
+  channel                Channel
+  /// `from.address` for inbound, `to.address` for outbound.
+  address                String               @db.VarChar(320)
+  inReplyToMessageId     String?              @db.Uuid
+  senderActorId          String?              @db.Uuid
+  deliveryId             String?              @db.VarChar(200)
+  deliveryProvider       String?              @db.VarChar(200)
+  deliveryAuthenticated  Boolean?
+  deliveryAttempts       Int?
+  receivedAt             DateTime?            @db.Timestamptz(3)
+  contentKind            String               @db.VarChar(32)
+  text                   String               @db.VarChar(8000)
+  templateId             String?              @db.VarChar(200)
+  status                 String?              @db.VarChar(32)
+  consentStatus          String?              @db.VarChar(32)
+  consentCapturedAt      DateTime?            @db.Timestamptz(3)
+  consentId              String?              @db.Uuid
+  resolutionClaimKind    ResolutionClaimKind?
+  resolutionClaim        Json?
+  createdAt              DateTime             @db.Timestamptz(3)
+  recordedAt             DateTime             @default(now()) @db.Timestamptz(3)
+
+  @@unique([companyId, messageId])
+  @@index([companyId, caseId, createdAt])
+  @@index([companyId, inReplyToMessageId])
+}
+
+model VerificationRecord {
+  verificationId   String          @id @db.Uuid
+  companyId        String          @db.Uuid
+  caseId           String?         @db.Uuid
+  serviceCase      ServiceCase?    @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  subjectActorId   String          @db.Uuid
+  workflow         WorkflowKind
+  scopeResourceType ResourceType
+  scopeResourceId  String          @db.Uuid
+  scopeActions     ActionKind[]
+  level            VerificationLevel
+  status           VerificationStatus
+  attemptsUsed     Int
+  attemptsLimit    Int
+  startedAt        DateTime        @db.Timestamptz(3)
+  expiresAt        DateTime        @db.Timestamptz(3)
+  completedAt      DateTime?       @db.Timestamptz(3)
+  failureReason    String?         @db.VarChar(40)
+  secretsRecorded  Boolean         @default(false)
+
+  @@unique([companyId, verificationId])
+  @@index([companyId, caseId, startedAt])
+}
+
+model ActionProposalRecord {
+  proposalId         String                @id @db.Uuid
+  companyId          String                @db.Uuid
+  caseId             String                @db.Uuid
+  serviceCase        ServiceCase           @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  workflow           WorkflowKind
+  action             ActionKind
+  proposedByKind     String                @db.VarChar(32)
+  proposedByActorId  String?               @db.Uuid
+  proposedAt         DateTime              @db.Timestamptz(3)
+  parameters         Json
+  parametersDigest   String                @db.VarChar(71)
+  status             ProposalStatus
+  confirmationId     String?               @db.Uuid
+
+  confirmations ConfirmationRecord[]
+  decisions     PolicyDecisionRecord[]
+  approvals     ApprovalRecord[]
+  operations    Operation[]
+
+  @@unique([companyId, proposalId])
+  @@index([companyId, caseId, proposedAt])
+}
+
+model ConfirmationRecord {
+  confirmationId      String               @id @db.Uuid
+  companyId           String               @db.Uuid
+  caseId              String               @db.Uuid
+  proposalId          String               @db.Uuid
+  proposal            ActionProposalRecord @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
+  parametersDigest    String               @db.VarChar(71)
+  confirmedByActorId  String               @db.Uuid
+  confirmedByKind     String               @db.VarChar(32)
+  confirmedAt         DateTime             @db.Timestamptz(3)
+  channel             Channel
+  materialEffects     Json
+
+  @@unique([companyId, proposalId, parametersDigest])
+  @@index([companyId, caseId])
+}
+
+model PolicyDecisionRecord {
+  decisionId             String               @id @db.Uuid
+  companyId              String               @db.Uuid
+  caseId                 String               @db.Uuid
+  serviceCase            ServiceCase          @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  proposalId             String               @db.Uuid
+  proposal               ActionProposalRecord @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
+  action                 ActionKind
+  evaluatedAt            DateTime             @db.Timestamptz(3)
+  policyId               String               @db.VarChar(200)
+  policyVersion          String               @db.VarChar(20)
+  policyEffectiveFrom    DateTime?            @db.Timestamptz(3)
+  outcome                PolicyOutcome
+  reasonCode             PolicyReasonCode
+  reasonDetail           String               @db.VarChar(500)
+  parametersDigest       String               @db.VarChar(71)
+  approvalRequirement    Json?
+  conflicts              Json?
+
+  @@unique([companyId, decisionId])
+  @@index([companyId, caseId, evaluatedAt])
+}
+
+model ApprovalRecord {
+  approvalId              String               @id @db.Uuid
+  companyId               String               @db.Uuid
+  caseId                  String               @db.Uuid
+  serviceCase             ServiceCase          @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  proposalId              String               @db.Uuid
+  proposal                ActionProposalRecord @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
+  decisionId              String               @db.Uuid
+  parametersDigest        String               @db.VarChar(71)
+  requestedAt             DateTime             @db.Timestamptz(3)
+  requestedByKind         String               @db.VarChar(32)
+  requestedByActorId      String?              @db.Uuid
+  requirement             Json
+  status                  ApprovalStatus
+  decidedByActorId        String?              @db.Uuid
+  decidedByRole           String?              @db.VarChar(200)
+  decidedAt               DateTime?            @db.Timestamptz(3)
+  decisionNote            String?              @db.VarChar(500)
+  authorizationValidUntil DateTime?            @db.Timestamptz(3)
+
+  @@unique([companyId, proposalId])
+  @@index([companyId, status, requestedAt])
+}
+
+model Operation {
+  operationId              String                @id @db.Uuid
+  companyId                String                @db.Uuid
+  caseId                   String                @db.Uuid
+  serviceCase              ServiceCase           @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  proposalId               String                @db.Uuid
+  proposal                 ActionProposalRecord @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
+  action                   ActionKind
+  parametersDigest         String                @db.VarChar(71)
+  /// Reused by every attempt and by the connector lookup that resolves an
+  /// unknown outcome. Unique per company, so one logical write cannot fork.
+  operationKey             String                @db.VarChar(128)
+  requestedAt              DateTime              @db.Timestamptz(3)
+  status                   OperationStatus
+  statusDetail             OperationStatusDetail
+  externalReference        String?               @db.VarChar(200)
+  requiresReconciliation   Boolean               @default(false)
+  connectorId              String                @db.VarChar(200)
+  connectorIdempotentWrite Boolean
+  connectorLookupSupported Boolean
+  lastReconciledAt         DateTime?             @db.Timestamptz(3)
+  claimedBy                String?               @db.VarChar(200)
+  claimedAt                DateTime?             @db.Timestamptz(3)
+  claimToken               String?               @db.Uuid
+  claimExpiresAt           DateTime?             @db.Timestamptz(3)
+  executionId              String?               @db.Uuid
+  execution                Execution?            @relation(fields: [executionId], references: [id], onDelete: SetNull)
+  createdAt                DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt                DateTime              @updatedAt @db.Timestamptz(3)
+
+  attempts OperationAttempt[]
+
+  @@unique([companyId, operationKey])
+  @@unique([companyId, operationId])
+  @@index([companyId, status, updatedAt])
+  @@index([executionId])
+}
+
+model OperationAttempt {
+  operationId   String                 @db.Uuid
+  attemptNumber Int
+  operation     Operation              @relation(fields: [operationId], references: [operationId], onDelete: Cascade)
+  operationKey  String                 @db.VarChar(128)
+  startedAt     DateTime               @db.Timestamptz(3)
+  finishedAt    DateTime?              @db.Timestamptz(3)
+  outcome       OperationAttemptOutcome
+
+  @@id([operationId, attemptNumber])
+}
+
+model HandoffRecord {
+  handoffId                    String       @id @db.Uuid
+  companyId                    String       @db.Uuid
+  caseId                       String       @db.Uuid
+  serviceCase                  ServiceCase  @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  createdAt                    DateTime     @db.Timestamptz(3)
+  reason                       HandoffReason
+  status                       HandoffStatus
+  requestedByKind              String       @db.VarChar(32)
+  requestedByActorId           String?      @db.Uuid
+  assignedOperatorId           String?      @db.Uuid
+  assignedQueueId              String?      @db.VarChar(200)
+  summaryRequest               String       @db.VarChar(8000)
+  summaryVerificationStatus    String       @db.VarChar(32)
+  summaryPolicyDecisionId      String?      @db.Uuid
+  summaryAttemptedOperationIds Json
+  summaryNextStep              String       @db.VarChar(500)
+  automationPaused             Boolean
+  acceptedAt                   DateTime?    @db.Timestamptz(3)
+  completedAt                  DateTime?    @db.Timestamptz(3)
+
+  @@unique([companyId, handoffId])
+  @@index([companyId, caseId, createdAt])
+  @@index([companyId, status, createdAt])
+}
+
+model PolicyVersionRecord {
+  companyId              String   @db.Uuid
+  company                Company  @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+  policyId               String    @db.VarChar(200)
+  version                String    @db.VarChar(20)
+  /// Null when the rule applies to every action.
+  action                 ActionKind?
+  enabled                Boolean   @default(true)
+  effectiveFrom          DateTime  @db.Timestamptz(3)
+  effectiveTo            DateTime? @db.Timestamptz(3)
+  config                 Json
+  approvalRequirement    Json?
+  createdByActorId       String?   @db.Uuid
+  createdAt              DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@id([companyId, policyId, version])
+  @@index([companyId, action, effectiveFrom])
+}
+
+model InboundDelivery {
+  companyId              String    @db.Uuid
+  company                Company   @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+  channel                Channel
+  address                String   @db.VarChar(320)
+  deliveryId             String   @db.VarChar(200)
+  messageId              String   @db.Uuid
+  receivedAt             DateTime @db.Timestamptz(3)
+  firstReceivedAt        DateTime @default(now()) @db.Timestamptz(3)
+  /// A typed confirmation was recorded for this web chat delivery.
+  confirmationProposalId String? @db.Uuid
+  /// The challenge holding this delivery until the customer verifies.
+  heldVerificationId     String? @db.Uuid
+
+  @@id([companyId, channel, address, deliveryId])
+  @@index([companyId, messageId])
+  @@index([companyId, heldVerificationId])
+}
+
+model AuditEventRecord {
+  eventId     String      @id @db.Uuid
+  companyId   String      @db.Uuid
+  caseId      String      @db.Uuid
+  serviceCase ServiceCase @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Cascade)
+  occurredAt  DateTime    @db.Timestamptz(3)
+  kind        AuditEventKind
+  actorId     String?     @db.Uuid
+  operationId String?     @db.Uuid
+  details     Json?
+
+  @@unique([companyId, eventId])
+  @@index([companyId, caseId, occurredAt, eventId])
 }

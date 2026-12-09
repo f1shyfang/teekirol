@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/outbound-message.schema.json",
+  "title": "Outbound message",
+  "description": "A customer-facing reply and the claim it makes. resolutionClaim records whether the reply answers from a current record, reports a confirmed action, or reports work still pending, so a reply cannot imply success that the backend has not confirmed.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "messageId",
+    "companyId",
+    "caseId",
+    "to",
+    "createdAt",
+    "status",
+    "content",
+    "resolutionClaim"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "messageId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "inReplyToMessageId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "to": { "$ref": "common.schema.json#/$defs/channelAddress" },
+    "createdAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "status": { "type": "string", "enum": ["queued", "sent", "delivered", "failed"] },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "text"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["text", "template", "readback"] },
+        "text": { "$ref": "common.schema.json#/$defs/bodyText" },
+        "templateId": { "$ref": "common.schema.json#/$defs/shortText" }
+      }
+    },
+    "resolutionClaim": { "$ref": "#/$defs/resolutionClaim" }
+  },
+  "$defs": {
+    "resolutionClaim": {
+      "description": "What the reply asserts about the customer's requested outcome.",
+      "oneOf": [
+        { "$ref": "#/$defs/claimNone" },
+        { "$ref": "#/$defs/claimAnswerFromRecord" },
+        { "$ref": "#/$defs/claimActionConfirmed" },
+        { "$ref": "#/$defs/claimPendingUpdate" },
+        { "$ref": "#/$defs/claimNextStep" }
+      ]
+    },
+    "claimNone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": { "kind": { "const": "none" } }
+    },
+    "claimAnswerFromRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "sourceRecord", "readAt"],
+      "properties": {
+        "kind": { "const": "answer_from_record" },
+        "sourceRecord": { "$ref": "common.schema.json#/$defs/shortText" },
+        "readAt": { "$ref": "common.schema.json#/$defs/timestamp" }
+      }
+    },
+    "claimActionConfirmed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "operationId", "externalReference"],
+      "properties": {
+        "kind": { "const": "action_confirmed" },
+        "operationId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "externalReference": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The reference returned by the backend. A reply without one cannot claim the change happened."
+        }
+      }
+    },
+    "claimPendingUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "operationId", "reason"],
+      "properties": {
+        "kind": { "const": "pending_update" },
+        "operationId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "reason": { "type": "string", "enum": ["backend_pending", "outcome_unknown", "awaiting_approval"] }
+      }
+    },
+    "claimNextStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "summary"],
+      "properties": {
+        "kind": { "const": "next_step" },
+        "summary": { "$ref": "common.schema.json#/$defs/explanation" }
+      }
+    }
+  }
+}

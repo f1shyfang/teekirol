@@ -1,1 +1,64 @@
-{"name":"@teekirol/integrations","version":"0.0.0","private":true,"main":"./dist/index.js","types":"./dist/index.d.ts","scripts":{"build":"tsc -p tsconfig.json","typecheck":"tsc -p tsconfig.json --noEmit"}}
+{
+  "name": "@teekirol/integrations",
+  "version": "0.0.0",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./booking": {
+      "types": "./dist/booking/index.d.ts",
+      "default": "./dist/booking/index.js"
+    },
+    "./card-replacement": {
+      "types": "./dist/card-replacement/index.d.ts",
+      "default": "./dist/card-replacement/index.js"
+    },
+    "./channels/email": {
+      "types": "./dist/channels/email/index.d.ts",
+      "default": "./dist/channels/email/index.js"
+    },
+    "./channels/sms": {
+      "types": "./dist/channels/sms/index.d.ts",
+      "default": "./dist/channels/sms/index.js"
+    },
+    "./channels/voice": {
+      "types": "./dist/channels/voice/index.d.ts",
+      "default": "./dist/channels/voice/index.js"
+    },
+    "./channels/web-chat": {
+      "types": "./dist/channels/web-chat/index.d.ts",
+      "default": "./dist/channels/web-chat/index.js"
+    },
+    "./channels/whatsapp": {
+      "types": "./dist/channels/whatsapp/index.d.ts",
+      "default": "./dist/channels/whatsapp/index.js"
+    },
+    "./identity": {
+      "types": "./dist/identity/index.d.ts",
+      "default": "./dist/identity/index.js"
+    },
+    "./refund": {
+      "types": "./dist/refund/index.d.ts",
+      "default": "./dist/refund/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -p tsconfig.test.json && tsc -p test/tsconfig.json && node --test dist-test node_modules/.verify/test"
+  },
+  "dependencies": {
+    "@teekirol/shared-types": "workspace:*",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0"
+  }
+}

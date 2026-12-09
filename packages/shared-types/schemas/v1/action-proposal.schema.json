@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/action-proposal.schema.json",
+  "title": "Action proposal",
+  "description": "A typed action the concierge proposes for a case, with the exact parameters a customer would confirm. parametersDigest is sha256 over the canonical JSON encoding of parameters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "proposalId",
+    "caseId",
+    "companyId",
+    "workflow",
+    "action",
+    "proposedBy",
+    "proposedAt",
+    "parameters",
+    "parametersDigest",
+    "status"
+  ],
+  "properties": {
+    "contractVersion": { "$ref": "common.schema.json#/$defs/contractVersion" },
+    "proposalId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "caseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "companyId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "workflow": { "$ref": "common.schema.json#/$defs/workflow" },
+    "action": { "$ref": "common.schema.json#/$defs/actionKind" },
+    "proposedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["ai", "operator", "customer"] },
+        "actorId": { "$ref": "common.schema.json#/$defs/uuid" }
+      }
+    },
+    "proposedAt": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "parameters": { "$ref": "common.schema.json#/$defs/parameters" },
+    "parametersDigest": { "$ref": "common.schema.json#/$defs/digest" },
+    "status": {
+      "type": "string",
+      "enum": ["proposed", "awaiting_confirmation", "confirmed", "superseded", "rejected", "expired"]
+    },
+    "confirmation": { "$ref": "confirmation.schema.json" }
+  }
+}

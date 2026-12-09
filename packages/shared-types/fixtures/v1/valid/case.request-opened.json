@@ -1,0 +1,44 @@
+{
+  "contractVersion": "1.0",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "status": "open",
+  "createdAt": "2026-03-04T02:15:00.000Z",
+  "updatedAt": "2026-03-04T02:15:00.000Z",
+  "workflow": "update_booking",
+  "request": {
+    "summary": "Customer asked to move booking BK-88213 to Friday 6 March at 10:00.",
+    "details": {
+      "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051"
+    }
+  },
+  "primaryChannel": "web_chat",
+  "owner": {
+    "kind": "automation",
+    "claimVersion": 1,
+    "automationPaused": false
+  },
+  "participants": [
+    {
+      "participantId": "77777777-0000-4000-8000-000000000002",
+      "role": "customer",
+      "channelAddress": {
+        "channel": "web_chat",
+        "address": "chat-session-8f21a0"
+      }
+    }
+  ],
+  "linkedChannels": [],
+  "verification": {
+    "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+    "status": "pending",
+    "expiresAt": "2026-03-04T03:15:00.000Z"
+  },
+  "decisions": [],
+  "pendingActions": [],
+  "lastConfirmedStep": {
+    "stepId": "case-opened",
+    "step": "request_opened",
+    "recordedAt": "2026-03-04T02:15:00.000Z"
+  }
+}

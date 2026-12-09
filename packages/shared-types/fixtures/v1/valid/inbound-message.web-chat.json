@@ -1,0 +1,22 @@
+{
+  "contractVersion": "1.0",
+  "messageId": "22222222-0000-4000-8000-000000000001",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "delivery": {
+    "channel": "web_chat",
+    "deliveryId": "wc-2026-03-04-0001",
+    "receivedAt": "2026-03-04T02:15:00.000Z",
+    "provider": "web-chat",
+    "authenticated": true,
+    "attempts": 1
+  },
+  "from": {
+    "channel": "web_chat",
+    "address": "chat-session-8f21a0"
+  },
+  "contentType": "text",
+  "text": "I need to move my booking to Friday.",
+  "consent": {
+    "status": "not_requested"
+  }
+}

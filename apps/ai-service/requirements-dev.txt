@@ -1,0 +1,4 @@
+# Test-only dependencies for the AI service. The runtime image installs requirements.txt.
+-r requirements.txt
+pytest==8.3.5
+httpx==0.28.1

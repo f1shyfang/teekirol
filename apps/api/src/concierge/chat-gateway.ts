@@ -1,0 +1,1498 @@
+import { randomUUID } from 'node:crypto';
+
+import { isConciergePersistenceError } from '@teekirol/db';
+import {
+  buildConciergeReply,
+  deterministicUuid,
+  maskResourceId,
+  resolutionClaimForOperation,
+  type BookingConnector,
+  type ChatIntakeResult,
+  type ChatSession,
+  type ChatOption,
+} from '@teekirol/integrations';
+import type {
+  ActionKind,
+  ActionProposal,
+  AuthenticatedActor,
+  CaseSnapshot,
+  ChannelAddress,
+  Confirmation,
+  InboundMessage,
+  Operation,
+  OutboundMessage,
+  PolicyDecision,
+  ResolutionClaim,
+  ServiceCase,
+  Verification,
+} from '@teekirol/shared-types';
+import { createActionProposal, isVerifiedParticipant, parametersDigest } from '@teekirol/shared-types';
+import { createApprovalRequest, ExecutionConflictError, ExecutionStateError, type PolicyRegistry } from '@teekirol/workflow-engine';
+
+import { mintVerifiedActor } from '../cases/authorization.js';
+import type { CaseIdentityService } from '../cases/identity-service.js';
+import type { VerificationRecord } from '../cases/ports.js';
+import type { HandoffIntakeService, RequestHandoffInput } from '../handoffs/handoff-intake.service.js';
+import type {
+  ChatCaseGateway,
+  ChatConfirmationResult,
+  ChatConversationState,
+  ChatVerificationResult,
+} from '../channels/web-chat/ports.js';
+import { AssistantRejectedError, AssistantUnavailableError, type AssistantClient, type AssistantTurnResult } from './assistant.js';
+import { availabilityWindow, readBookingFacts, type LiveBookingFacts } from './booking-facts.js';
+import type { DurableChatSessionStore } from './chat-session-store.js';
+import type { ConciergeConfig } from './config.js';
+import { currentProposalForCase, type ConciergeRepositories } from './repositories.js';
+import type { ExecutionWiring } from './execution.js';
+
+/**
+ * The real case gateway behind the customer web chat channel.
+ *
+ * One message walks the slice the pilot has to prove:
+ *
+ *   inbound delivery (deduplicated) → case + scoped verification → authorised live read
+ *   → AI proposal grounded in the read → versioned policy decision → exact confirmation
+ *   → one conditional, idempotent backend write → reply from the operation record
+ *
+ * The rules it does not own and does not re-implement:
+ * - identity and authority: `CaseIdentityService` (C) mints the actor, links the channel,
+ *   enforces attempts, expiry and resource scope, and answers whether this conversation may
+ *   read or write this booking;
+ * - policy: `PolicyRegistry` (D) decides allow/deny/require_approval for the confirmed
+ *   parameters;
+ * - dispatch: `ExecutionService` (E) revalidates everything inside the claim transaction and
+ *   owns retries, leases and reconciliation;
+ * - conversation: `apps/ai-service` (F) interprets the message and phrases replies, and is
+ *   given only the authorised context assembled here.
+ *
+ * Nothing here reads an environment variable, and no reply is written before the record it
+ * cites exists: a confirmation reply always cites the operation the database holds.
+ */
+
+export interface ConciergeChatGatewayOptions {
+  readonly config: ConciergeConfig;
+  readonly repositories: ConciergeRepositories;
+  readonly identity: CaseIdentityService;
+  readonly execution: ExecutionWiring;
+  readonly policy: PolicyRegistry;
+  readonly connector: BookingConnector;
+  readonly assistant: AssistantClient;
+  readonly sessions: DurableChatSessionStore;
+  readonly handoffs: HandoffIntakeService;
+  readonly clock: { now(): string };
+  readonly log?: (line: string) => void;
+}
+
+const WORKFLOW = 'update_booking' as const;
+const ACTION: ActionKind = 'booking.update';
+type VerifyChatInput = Parameters<ChatCaseGateway['verify']>[0];
+
+interface Resumed {
+  readonly kind: 'resumed';
+  readonly serviceCase: ServiceCase;
+  readonly actor: AuthenticatedActor;
+  readonly verification: Verification;
+}
+
+export class ConciergeChatGateway implements ChatCaseGateway {
+  private readonly options: ConciergeChatGatewayOptions;
+  private readonly log: (line: string) => void;
+
+  constructor(options: ConciergeChatGatewayOptions) {
+    this.options = options;
+    this.log = options.log ?? ((line) => console.log(line));
+  }
+
+  private get config(): ConciergeConfig {
+    return this.options.config;
+  }
+
+  private get repositories(): ConciergeRepositories {
+    return this.options.repositories;
+  }
+
+  private address(session: ChatSession): ChannelAddress {
+    return { channel: 'web_chat', address: session.address };
+  }
+
+  // ---------------------------------------------------------------- conversation state
+
+  async load(input: { session: ChatSession; now: string }): Promise<ChatConversationState> {
+    const caseId = await this.caseIdFor(input.session);
+    if (caseId === null) return { kind: 'no_case' };
+
+    const serviceCase = await this.repositories.readCase(this.config.companyId, caseId);
+    if (serviceCase === null) return { kind: 'no_case' };
+
+    const resumed = await this.resume(input.session, caseId, input.now, 'read');
+    if (resumed.kind !== 'resumed') {
+      const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
+      const canRequestNewCode = this.canRenewVerification(latest, input.session, serviceCase, input.now);
+      return {
+        kind: 'locked',
+        caseId,
+        workflow: serviceCase.workflow,
+        scope: {
+          resourceType: 'booking',
+          resourceSuffix: maskResourceId(this.bookingIdOf(serviceCase)),
+          actions: [ACTION],
+        },
+        ...(canRequestNewCode ? { canRequestNewCode } : {}),
+        detail: canRequestNewCode
+          ? 'Your verification expired. Request a new code to see your conversation.'
+          : resumed.kind === 'verification_required'
+            ? 'This request is already in progress. Confirm it is you before I can show the details.'
+            : 'This request is not available in this conversation. Confirm it is you, or ask for an adviser.',
+      };
+    }
+
+    const snapshot = await this.repositories.readCaseSnapshot(this.config.companyId, caseId, input.now, 'latest');
+    if (snapshot === null) return { kind: 'no_case' };
+    return {
+      kind: 'visible',
+      snapshot,
+      options: this.optionsFor(snapshot),
+    };
+  }
+
+  // ------------------------------------------------------------------------ inbound
+
+  async accept(input: InboundMessage): Promise<ChatIntakeResult> {
+    return this.repositories.messages.withChatSession(input.companyId, input.from.address, async () => {
+      const session = await this.options.sessions.findByAddress(input.from.address);
+      if (session === null || session.companyId !== input.companyId || session.companyId !== this.config.companyId) {
+        throw new Error('The inbound message has no matching chat session');
+      }
+
+      const delivery = await this.repositories.messages.recordInbound(input);
+      const message = await this.repositories.messages.findInbound(input.companyId, delivery.messageId);
+      if (message === null) throw new Error('The inbound message could not be read back');
+      if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(message)) {
+        const held = await this.repositories.messages.findInboundVerificationId(message);
+        if (held === null) return delivery;
+        if (message.caseId !== undefined) {
+          const latest = await this.repositories.latestVerification(message.companyId, message.caseId);
+          if (latest?.verification.verificationId === held && latest.verification.status === 'pending' &&
+            Date.parse(latest.verification.expiresAt) >= Date.parse(this.options.clock.now())) {
+            return delivery;
+          }
+        }
+      }
+
+      const caseId = message.caseId ?? await this.caseIdFor(session);
+      const serviceCase = caseId === null
+        ? await this.openCase(message, session)
+        : await this.repositories.readCase(input.companyId, caseId);
+      if (serviceCase === null) throw new Error('The inbound message has no matching case');
+
+      await this.repositories.messages.attachToCase(input.companyId, serviceCase.caseId, message.messageId);
+      const reply = await this.processInbound(session, serviceCase, message);
+      return { messageId: message.messageId, reply };
+    });
+  }
+
+  private async processInbound(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    message: InboundMessage,
+  ): Promise<OutboundMessage | undefined> {
+    const { caseId } = serviceCase;
+    const companyId = this.config.companyId;
+    const finished = serviceCase.status === 'resolved' || serviceCase.status === 'closed';
+
+    // A person taking over stops automated writes for the whole conversation, whether the
+    // handoff has been accepted yet or only requested. The case owner is the other signal:
+    // an operator-claimed case must not be changed by the concierge behind their back.
+    const handoffs = await this.repositories.handoffs.listForCase(companyId, caseId);
+    const activeHandoff = handoffs.find((handoff) =>
+      handoff.status === 'requested' || handoff.status === 'accepted' || handoff.status === 'in_progress',
+    );
+    const operatorOwned =
+      serviceCase.owner.kind === 'operator' || serviceCase.owner.automationPaused;
+    if (!finished && (activeHandoff !== undefined || operatorOwned || serviceCase.status === 'awaiting_operator')) {
+      if (activeHandoff?.status === 'requested' && !operatorOwned && serviceCase.status !== 'awaiting_operator') {
+        await this.repositories.cases.updateStatus(companyId, caseId, 'awaiting_operator', this.options.clock.now());
+      }
+      return this.reply(caseId, session, message, {
+        text: 'An adviser is looking after this request and will reply here. Nothing else will be changed automatically.',
+        claim: { kind: 'next_step', summary: 'An operator owns this case.' },
+        kind: 'text',
+      });
+    }
+
+    const proposalId = await this.repositories.messages.findInboundConfirmationProposalId(message);
+    if (finished && proposalId === null) {
+      return this.reply(caseId, session, message, {
+        text: 'This request is finished. Choose Start a new chat to make another request.',
+        claim: { kind: 'next_step', summary: 'The case is resolved.' },
+        kind: 'text',
+      });
+    }
+
+    const authorized = await this.resume(session, caseId, this.options.clock.now(), 'write');
+    if (authorized.kind !== 'resumed') {
+      return this.ensureVerification(session, serviceCase, message);
+    }
+
+    if (proposalId !== null) {
+      const proposal = await this.repositories.proposals.findById(companyId, proposalId);
+      if (proposal?.caseId !== caseId || proposal.confirmation === undefined) {
+        throw new Error('The inbound confirmation could not be read back');
+      }
+      return this.dispatchInboundConfirmation(session, authorized, message, proposal, proposal.confirmation, true);
+    }
+
+    return this.runTurn(session, authorized, message);
+  }
+
+  // --------------------------------------------------------------------- verification
+
+  async verify(input: VerifyChatInput): Promise<ChatVerificationResult> {
+    if (input.session.companyId !== this.config.companyId) return this.notAvailable();
+    return this.repositories.messages.withChatSession(this.config.companyId, input.session.address, () =>
+      this.verifySession(input),
+    );
+  }
+
+  private async verifySession(input: VerifyChatInput): Promise<ChatVerificationResult> {
+    const caseId = await this.caseIdFor(input.session);
+    if (caseId === null || caseId !== input.caseId || input.action !== ACTION) return this.notAvailable();
+
+    const serviceCase = await this.repositories.readCase(this.config.companyId, caseId);
+    if (serviceCase === null) return this.notAvailable();
+    if (input.resourceId !== undefined && input.resourceId !== this.bookingIdOf(serviceCase)) {
+      return this.notAvailable();
+    }
+
+    const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
+    if ('requestNewCode' in input) {
+      if (!this.canRenewVerification(latest, input.session, serviceCase, this.options.clock.now())) {
+        return this.notAvailable();
+      }
+      return this.startChatVerification(input.session, serviceCase, 'expired');
+    }
+    if (latest === null) {
+      // A verification is started when the first message arrives; if it is missing, start
+      // one for the held request instead of failing the customer's attempt.
+      return this.startChatVerification(input.session, serviceCase, 'failed');
+    }
+
+    // Settlement and the held turn commit separately. A retry by the same currently
+    // authorized browser can finish the turn without spending another code attempt.
+    if (latest.verification.status === 'succeeded') {
+      if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== input.session.address) {
+        return this.notAvailable();
+      }
+      const now = this.options.clock.now();
+      if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) {
+        return this.verificationFailure('expired', 'Request a new code to continue.', latest.verification);
+      }
+      const authorized = await this.resume(input.session, caseId, now, 'read');
+      if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
+        return this.notAvailable();
+      }
+      return this.finishVerification(input.session, authorized.serviceCase, latest.verification);
+    }
+
+    const result = await this.options.identity.submitVerificationResult({
+      companyId: this.config.companyId,
+      verificationId: latest.verification.verificationId,
+      response: input.code,
+      presentedAddress: this.address(input.session),
+      correlationId: `chat-verify-${caseId}`,
+    });
+
+    switch (result.kind) {
+      case 'verified':
+        return this.finishVerification(input.session, serviceCase, {
+          ...latest.verification,
+          status: 'succeeded',
+          completedAt: result.verification.completedAt,
+          attempts: { ...latest.verification.attempts, used: result.verification.attemptsUsed },
+        });
+      case 'incorrect_response':
+        return {
+          outcome: result.attemptsRemaining <= 0 ? 'locked' : 'failed',
+          detail: result.recovery,
+          verification: latest.verification,
+          attemptsUsed: result.verification.attemptsUsed,
+          attemptsLimit: this.config.verification.attemptLimit,
+          expiresAt: result.verification.expiresAt,
+        };
+      case 'retry':
+        return {
+          outcome: 'not_available',
+          detail: result.recovery,
+          verification: latest.verification,
+          attemptsUsed: result.verification.attemptsUsed,
+          attemptsLimit: this.config.verification.attemptLimit,
+          expiresAt: result.verification.expiresAt,
+        };
+      case 'denied':
+        return this.verificationFailure(result.reason, result.recovery, latest.verification);
+    }
+  }
+
+  private async finishVerification(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    verification: Verification,
+  ): Promise<ChatVerificationResult> {
+    const { companyId, caseId } = serviceCase;
+    await this.options.sessions.attachCase(session.sessionId, caseId);
+    const held = await this.repositories.messages.findHeldInbound(companyId, session.address, verification.verificationId);
+    if (held?.caseId === caseId) {
+      await this.processInbound(session, serviceCase, held);
+    } else if (serviceCase.status !== 'resolved' && serviceCase.status !== 'closed' && verification.completedAt) {
+      // The original channel link keeps the first challenge ID across renewals. It
+      // identifies first-verification retries even after the participant was linked.
+      const firstLink = serviceCase.linkedChannels.find((link) =>
+        link.channelAddress.channel === 'web_chat' && link.channelAddress.address === session.address,
+      );
+      if (firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase)) {
+        const legacy = await this.repositories.messages.findLegacyHeldInbound(companyId, caseId, session.address, verification.completedAt);
+        if (legacy !== null) await this.processInbound(session, serviceCase, legacy);
+      }
+    }
+    return {
+      outcome: 'verified',
+      detail: 'Thanks. You can see your conversation now.',
+      verification,
+      attemptsUsed: verification.attempts.used,
+      attemptsLimit: verification.attempts.limit,
+      expiresAt: verification.expiresAt,
+    };
+  }
+
+  private hasVerifiedParticipant(session: ChatSession, serviceCase: ServiceCase): boolean {
+    return serviceCase.participants.some((participant) =>
+      participant.channelAddress.channel === 'web_chat' &&
+      participant.channelAddress.address === session.address &&
+      isVerifiedParticipant(participant),
+    );
+  }
+
+  private canRenewVerification(
+    latest: VerificationRecord | null,
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    now: string,
+  ): boolean {
+    if (latest === null || latest.channelAddress.channel !== 'web_chat' ||
+      latest.channelAddress.address !== session.address || Date.parse(now) < Date.parse(latest.verification.expiresAt)) {
+      return false;
+    }
+    const { status, attempts } = latest.verification;
+    return status === 'succeeded' ||
+      ((status === 'pending' || status === 'expired') && attempts.used === 0 && this.hasVerifiedParticipant(session, serviceCase));
+  }
+
+  private async startChatVerification(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    outcome: 'expired' | 'failed',
+  ): Promise<ChatVerificationResult> {
+    const started = await this.options.identity.startVerification({
+      companyId: this.config.companyId,
+      caseId: serviceCase.caseId,
+      workflow: WORKFLOW,
+      resourceType: 'booking',
+      resourceId: this.bookingIdOf(serviceCase),
+      actions: [ACTION],
+      presentedAddress: this.address(session),
+      correlationId: `chat-verify-${serviceCase.caseId}`,
+    });
+    if (started.kind !== 'started') return this.verificationFailure(started.reason, started.recovery);
+    return {
+      outcome,
+      detail: started.deliveryHint
+        ? `I sent a new code to ${started.deliveryHint}. Enter it to continue.`
+        : 'I sent a new code. Enter it to continue.',
+      verification: null,
+      attemptsUsed: 0,
+      attemptsLimit: this.config.verification.attemptLimit,
+      expiresAt: started.verification.expiresAt,
+    };
+  }
+
+  // ------------------------------------------------------------------------ confirmation
+
+  async confirm(input: {
+    session: ChatSession;
+    caseId: string;
+    proposalId: string;
+    parametersDigest: string;
+    now: string;
+  }): Promise<ChatConfirmationResult> {
+    const caseId = await this.caseIdFor(input.session);
+    if (caseId === null || caseId !== input.caseId) {
+      return this.blocked('request_unavailable', 'That request is not available in this conversation.');
+    }
+
+    const proposal = await this.repositories.proposals.findById(this.config.companyId, input.proposalId);
+    if (proposal === null || proposal.caseId !== caseId) {
+      return this.blocked('request_unavailable', 'That request is not available in this conversation.');
+    }
+    if (
+      (proposal.status !== 'awaiting_confirmation' && proposal.status !== 'proposed' && proposal.status !== 'confirmed') ||
+      proposal.parametersDigest !== input.parametersDigest ||
+      parametersDigest(proposal.parameters) !== input.parametersDigest
+    ) {
+      return {
+        outcome: 'parameters_changed',
+        detail: 'The details changed since you looked. Check the current details and confirm again.',
+        operation: null,
+        blockedReason: { code: 'parameters_changed', detail: 'The confirmed parameters are out of date.' },
+      };
+    }
+
+    const resumed = await this.resume(input.session, caseId, input.now, 'write');
+    if (resumed.kind !== 'resumed') {
+      return this.blocked('verification_required', 'Confirm it is you before this change is submitted.');
+    }
+
+    const decision = await this.repositories.latestDecision(this.config.companyId, proposal.proposalId);
+    if (decision === null) {
+      return this.blocked('policy_not_allowing', 'This change has no current policy decision. Reload and try again.');
+    }
+    if (decision.outcome === 'deny' || decision.outcome === 'review') {
+      return this.blocked('policy_not_allowing', 'Company policy does not allow this change automatically.');
+    }
+    if (decision.outcome === 'require_approval') {
+      const existing = await this.repositories.approvals.findForProposal(this.config.companyId, proposal.proposalId);
+      if (existing === null || existing.status !== 'approved') {
+        return {
+          outcome: 'blocked',
+          detail: 'This change needs approval from an adviser before it can be made.',
+          operation: null,
+          blockedReason: { code: 'awaiting_approval', detail: 'The change is waiting for approval.' },
+        };
+      }
+    }
+
+    let confirmation =
+      proposal.confirmation ??
+      {
+        contractVersion: '1.0' as const,
+        confirmationId: deterministicUuid(`confirmation:${proposal.proposalId}:${proposal.parametersDigest}`),
+        proposalId: proposal.proposalId,
+        parametersDigest: proposal.parametersDigest,
+        confirmedBy: { actorId: resumed.actor.actorId, kind: 'customer' as const },
+        confirmedAt: input.now,
+        channel: 'web_chat' as const,
+        materialEffects: this.materialEffects(proposal),
+      };
+
+    try {
+      confirmation = await this.repositories.cases.recordConfirmation(confirmation);
+    } catch (error) {
+      this.log(`concierge chat: confirmation was refused for ${proposal.proposalId}: ${describe(error)}`);
+      return this.blocked('confirmation_refused', 'The details changed. Reload and confirm the current details.');
+    }
+
+    const result = await this.dispatch(input.session, resumed, proposal, confirmation, input.now);
+    if (result.outcome === 'blocked') await this.recordRefusalReply(caseId, input.session, result);
+    return result;
+  }
+
+  // ------------------------------------------------------------------------------ reads
+
+  private async caseIdFor(session: ChatSession): Promise<string | null> {
+    if (session.companyId !== this.config.companyId) return null;
+    const stored = await this.options.sessions.find(session.sessionId);
+    if (stored === null || stored.companyId !== session.companyId || stored.address !== session.address) return null;
+    if (stored.caseId !== undefined) return stored.caseId;
+    const found = await this.repositories.findCaseIdByAddress(
+      this.config.companyId,
+      'web_chat',
+      stored.address,
+    );
+    if (found === null) return null;
+    const attached = await this.options.sessions.attachCase(stored.sessionId, found);
+    return attached?.caseId ?? null;
+  }
+
+  private bookingIdOf(serviceCase: ServiceCase): string {
+    const details = serviceCase.request.details as Record<string, unknown> | undefined;
+    const value = details?.bookingId;
+    return typeof value === 'string' ? value : this.config.booking.bookingId;
+  }
+
+  private async resume(
+    session: ChatSession,
+    caseId: string,
+    now: string,
+    permission: 'read' | 'write',
+  ): Promise<Resumed | { kind: 'verification_required' } | { kind: 'denied' }> {
+    const serviceCase = await this.repositories.readCase(this.config.companyId, caseId);
+    if (serviceCase === null) return { kind: 'denied' };
+    const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
+    if (latest === null) return { kind: 'verification_required' };
+
+    const outcome = await this.options.identity.resumeCase({
+      companyId: this.config.companyId,
+      caseId,
+      resourceType: 'booking',
+      resourceId: this.bookingIdOf(serviceCase),
+      action: ACTION,
+      presentedAddress: this.address(session),
+      verificationId: latest.verification.verificationId,
+      at: now,
+    });
+    if (outcome.kind === 'verification_required') return { kind: 'verification_required' };
+    if (outcome.kind === 'denied') {
+      // Never say why: a sibling booking, another company and an expired challenge all
+      // answer the same way.
+      return { kind: 'denied' };
+    }
+
+    const verification = latest.verification;
+    const actor = mintVerifiedActor({ verification, authenticatedAt: verification.completedAt ?? now });
+    const access = await this.options.identity.authorizeResourceAccess({
+      companyId: this.config.companyId,
+      caseId,
+      workflow: WORKFLOW,
+      resourceType: 'booking',
+      resourceId: this.bookingIdOf(serviceCase),
+      action: ACTION,
+      permission,
+      actor,
+      verificationId: verification.verificationId,
+      at: now,
+    });
+    if (!access.decision.allowed) {
+      this.log(`concierge chat: access denied (${access.decision.reason}) for ${permission} on case ${caseId}: ${access.decision.detail}`);
+      return { kind: 'denied' };
+    }
+    return { kind: 'resumed', serviceCase, actor, verification };
+  }
+
+  // ------------------------------------------------------------------------ the turn
+
+  private async runTurn(
+    session: ChatSession,
+    resumed: Resumed,
+    message: InboundMessage,
+  ): Promise<OutboundMessage | undefined> {
+    const { serviceCase, actor, verification } = resumed;
+    const caseId = serviceCase.caseId;
+    const now = message.delivery.receivedAt;
+
+    const read = await readBookingFacts(this.options.connector, {
+      companyId: this.config.companyId,
+      caseId,
+      bookingId: this.bookingIdOf(serviceCase),
+      ...availabilityWindow(await this.bookingDate(serviceCase)),
+      correlationId: `chat-turn-${message.messageId}`,
+      policyVersion: this.config.policy.version,
+    });
+
+    if (read.kind !== 'read') {
+      await this.handOff({
+        caseId,
+        requestedBy: { kind: 'automation' },
+        reason: 'cannot_complete',
+        nextStep:
+          read.kind === 'not_found'
+            ? 'The booking could not be found in the booking system. Check the booking id with the customer.'
+            : `The booking system could not be read (${read.code}). Check availability and try the change manually.`,
+      });
+      return this.reply(caseId, session, message, {
+        text: 'I cannot reach the booking system just now, so I have not changed anything. An adviser will pick this up and check it before anything happens.',
+        claim: { kind: 'next_step', summary: 'The booking read was unavailable; an adviser will continue.' },
+        kind: 'text',
+      });
+    }
+
+    const proposalRows = await this.repositories.proposals.findForCase(this.config.companyId, caseId);
+    const currentProposal = currentProposalForCase(proposalRows);
+    const operations = await this.repositories.operations.listForCase(this.config.companyId, caseId);
+    const handoff = await this.repositories.handoffs.findActive(this.config.companyId, caseId);
+
+    let turn: AssistantTurnResult;
+    try {
+      turn = await this.options.assistant.turn({
+        contractVersion: '1.0',
+        companyId: this.config.companyId,
+        caseId,
+        messageId: message.messageId,
+        channel: 'web_chat',
+        sender: { channel: 'web_chat', address: session.address },
+        text: message.text,
+        requestedAt: now,
+        actor,
+        case: serviceCase,
+        verification,
+        ...(currentProposal === undefined ? {} : { proposal: currentProposal }),
+        operations: operations.slice(-20),
+        ...(handoff === null ? {} : { handoff }),
+        live: read.facts,
+      });
+    } catch (error) {
+      if (error instanceof AssistantRejectedError && error.code === 'reference_not_authorized') {
+        return this.reply(caseId, session, message, {
+          text: 'I can only help with the booking on this request. I have not changed anything.',
+          claim: { kind: 'next_step', summary: 'The message cited a reference outside this case.' },
+          kind: 'text',
+        });
+      }
+      this.log(`concierge chat: the conversation service failed: ${describe(error)}`);
+      if (turnFailureNeedsHandoff(error)) {
+        await this.handOff({
+          caseId,
+          requestedBy: { kind: 'automation' },
+          reason: 'cannot_complete',
+          nextStep: 'The concierge could not draft a reply. Read the transcript and continue the request.',
+        });
+      }
+      return this.reply(caseId, session, message, {
+        text: 'I could not finish checking that just now, and nothing has been changed. An adviser can continue from here.',
+        claim: { kind: 'next_step', summary: 'The conversation service was unavailable; the case needs a person.' },
+        kind: 'text',
+      });
+    }
+
+    // A handoff request is the customer asking for a person, or the service deciding that it
+    // cannot continue. Either way no write happens.
+    if (turn.intent.kind === 'request_handoff' || turn.kind === 'handoff') {
+      await this.handOff({
+        caseId,
+        requestedBy:
+          turn.intent.kind === 'request_handoff'
+            ? { kind: 'customer', actorId: actor.actorId }
+            : { kind: 'automation' },
+        reason: turn.intent.kind === 'request_handoff' ? 'customer_request' : 'cannot_complete',
+        requestSummary:
+          (turn.customerMessage as { content?: { text?: string } } | null)?.content?.text ??
+          serviceCase.request.summary,
+      });
+      const reply = await this.sendAssistantMessage(session, message, turn, serviceCase, {
+        fallbackText: 'I have passed this to an adviser, who will reply here. Nothing has been changed.',
+        fallbackClaim: { kind: 'next_step', summary: 'The customer asked for an adviser.' },
+        now,
+      });
+      return reply;
+    }
+
+    // Record the proposal and its policy decision before any confirmation is accepted.
+    let proposal = currentProposal;
+    if (turn.proposal !== null) {
+      const recorded = await this.recordProposal(turn, serviceCase, now, currentProposal);
+      if (recorded === null) {
+        return this.blockedReply(session, message, serviceCase, now, 'This change is no longer available. Check the current details before confirming.');
+      }
+      proposal = recorded;
+    }
+
+    if (turn.proposal !== null && proposal?.status === 'awaiting_confirmation') {
+      const decision = await this.evaluate(proposal, now);
+      if (decision === null) {
+        return this.policyBlockedReply(session, message, serviceCase, now);
+      }
+      if (decision.outcome === 'deny' || decision.outcome === 'review') {
+        await this.handOff({
+          caseId,
+          requestedBy: { kind: 'automation' },
+          reason: decision.outcome === 'review' ? 'policy_review' : 'cannot_complete',
+          nextStep: `Policy ${decision.policy.policyId} ${decision.policy.version} answered ${decision.outcome}. Review the request before any change.`,
+        });
+        return this.reply(caseId, session, message, {
+          text: 'I cannot make this change automatically. An adviser will review it and continue with you here.',
+          claim: { kind: 'next_step', summary: 'Company policy does not allow this change automatically.' },
+          kind: 'text',
+        });
+      }
+      if (decision.outcome === 'require_approval') {
+        const approval = createApprovalRequest({
+          decision,
+          proposal,
+          serviceCase: { companyId: this.config.companyId, caseId },
+          now,
+        });
+        await this.repositories.cases.recordApproval(approval);
+        await this.repositories.cases.updateStatus(this.config.companyId, caseId, 'awaiting_approval', now);
+        return this.reply(caseId, session, message, {
+          text: 'This change needs approval from a supervisor. I have sent it for approval and nothing has been charged yet.',
+          claim: {
+            kind: 'next_step',
+            summary: 'The change is waiting for supervisor approval; nothing has been changed.',
+          },
+          kind: 'text',
+        });
+      }
+    }
+
+    // The service records an explicit confirmation only when the customer affirmed or the
+    // browser confirmed. That confirmation is bound to the proposal digest.
+    if (turn.confirmation !== null) {
+      const confirmation = proposal === undefined ? null : this.confirmationFor(turn, proposal, actor, now);
+      if (confirmation === null || proposal === undefined) {
+        return this.blockedReply(session, message, serviceCase, now, 'The details changed. Check the new details and confirm again.');
+      }
+      try {
+        await this.repositories.messages.recordInboundConfirmation(message, confirmation);
+      } catch (error) {
+        if (!isConciergePersistenceError(error)) throw error;
+        this.log(`concierge chat: the confirmation was refused: ${describe(error)}`);
+        return this.blockedReply(session, message, serviceCase, now, 'The details changed. Check the new details and confirm again.');
+      }
+      return this.dispatchInboundConfirmation(session, resumed, message, proposal, confirmation);
+    }
+
+    // Everything else is the service's own reply, which is already an outbound-message.
+    return this.sendAssistantMessage(session, message, turn, serviceCase, {
+      fallbackText: 'I have your request. Tell me which time you want and I will check it before changing anything.',
+      fallbackClaim: { kind: 'answer_from_record', sourceRecord: read.facts.sourceRecord, readAt: read.facts.readAt },
+      now,
+    });
+  }
+
+  private async dispatchInboundConfirmation(
+    session: ChatSession,
+    resumed: Resumed,
+    message: InboundMessage,
+    proposal: ActionProposal,
+    confirmation: Confirmation,
+    recovering = false,
+  ): Promise<OutboundMessage> {
+    const { companyId, caseId } = proposal;
+    const now = this.options.clock.now();
+    if (recovering) {
+      const operations = await this.repositories.operations.listForCase(companyId, caseId);
+      const operation = operations.find((row) => row.proposalId === proposal.proposalId);
+      if (operation !== undefined && operation.status !== 'pending') {
+        const status = operation.status;
+        const text = status === 'in_flight'
+          ? 'I am waiting for the booking system to confirm the change.'
+          : await this.replyForOperation(session, resumed, operation, proposal, now, status);
+        const nextStatus = status === 'confirmed'
+          ? 'resolved'
+          : status === 'rejected' || status === 'failed' ? 'awaiting_customer' : 'awaiting_backend';
+        if (resumed.serviceCase.status !== nextStatus) {
+          await this.repositories.recoverInboundCaseStatus(resumed.serviceCase, nextStatus, now);
+        }
+        const claim = resolutionClaimForOperation(operation);
+        return this.reply(caseId, session, message, {
+          text,
+          claim,
+          kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
+        });
+      }
+    }
+
+    const outcome = await this.dispatch(session, resumed, proposal, confirmation, now);
+    const stored = outcome.operation === null
+      ? null
+      : await this.repositories.operations.findById(companyId, outcome.operation.operationId);
+    const claim: ResolutionClaim = stored === null
+      ? { kind: 'next_step', summary: outcome.detail }
+      : resolutionClaimForOperation(stored);
+    return this.reply(caseId, session, message, {
+      text: outcome.detail,
+      claim,
+      kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
+    });
+  }
+
+  private async recordProposal(
+    turn: AssistantTurnResult,
+    serviceCase: ServiceCase,
+    now: string,
+    current: ActionProposal | undefined,
+  ): Promise<ActionProposal | null> {
+    const raw = turn.proposal;
+    if (raw === null) return null;
+    const parsed = raw as Record<string, unknown>;
+    if (
+      parsed.companyId !== this.config.companyId ||
+      parsed.caseId !== serviceCase.caseId ||
+      parsed.action !== ACTION ||
+      parsed.workflow !== WORKFLOW
+    ) {
+      this.log('concierge chat: the service proposed an action outside this case; it was refused');
+      return null;
+    }
+
+    const status = parsed.status;
+    if (status !== 'awaiting_confirmation') {
+      if (current?.proposalId !== parsed.proposalId || current?.parametersDigest !== parsed.parametersDigest) {
+        return null;
+      }
+      if (status === 'confirmed') {
+        return turn.confirmation !== null && (current?.status === 'awaiting_confirmation' || current?.status === 'confirmed')
+          ? current
+          : null;
+      }
+      if (status !== 'rejected' && status !== 'expired') return null;
+    }
+
+    const proposal = createActionProposal({
+      proposalId: String(parsed.proposalId),
+      caseId: serviceCase.caseId,
+      companyId: this.config.companyId,
+      workflow: WORKFLOW,
+      action: ACTION,
+      proposedBy: { kind: 'ai' },
+      proposedAt: String(parsed.proposedAt ?? now),
+      parameters: parsed.parameters as Record<string, unknown>,
+      status,
+    });
+    if (proposal.parametersDigest !== parsed.parametersDigest) {
+      this.log('concierge chat: the proposal digest did not match its parameters; it was refused');
+      return null;
+    }
+
+    try {
+      const recorded = await this.repositories.cases.recordProposal(proposal);
+      return recorded.status === status ? recorded : null;
+    } catch (error) {
+      this.log(`concierge chat: the proposal could not be recorded: ${describe(error)}`);
+      return null;
+    }
+  }
+
+  private async evaluate(proposal: ActionProposal, now: string): Promise<PolicyDecision | null> {
+    try {
+      const decision = await this.options.policy.evaluateProposal({ proposal, now });
+      return await this.repositories.cases.recordDecision(decision);
+    } catch (error) {
+      this.log(`concierge chat: policy evaluation failed: ${describe(error)}`);
+      return null;
+    }
+  }
+
+  private confirmationFor(
+    turn: AssistantTurnResult,
+    proposal: ActionProposal,
+    actor: AuthenticatedActor,
+    now: string,
+  ): Confirmation | null {
+    if (turn.confirmation !== null) {
+      const raw = turn.confirmation as Record<string, unknown>;
+      const confirmedBy = raw.confirmedBy as { actorId?: unknown } | undefined;
+      if (
+        raw.proposalId !== proposal.proposalId ||
+        raw.parametersDigest !== proposal.parametersDigest ||
+        confirmedBy?.actorId !== actor.actorId
+      ) {
+        return null;
+      }
+    }
+    return {
+      contractVersion: '1.0',
+      confirmationId:
+        turn.confirmation !== null
+          ? String((turn.confirmation as Record<string, unknown>).confirmationId)
+          : deterministicUuid(`confirmation:${proposal.proposalId}:${proposal.parametersDigest}`),
+      proposalId: proposal.proposalId,
+      parametersDigest: proposal.parametersDigest,
+      confirmedBy: { actorId: actor.actorId, kind: 'customer' },
+      confirmedAt:
+        turn.confirmation !== null
+          ? String((turn.confirmation as Record<string, unknown>).confirmedAt ?? now)
+          : now,
+      channel: 'web_chat',
+      materialEffects:
+        turn.confirmation !== null &&
+        Array.isArray((turn.confirmation as Record<string, unknown>).materialEffects)
+          ? ((turn.confirmation as Record<string, unknown>).materialEffects as string[])
+          : this.materialEffects(proposal),
+    };
+  }
+
+  private async dispatch(
+    session: ChatSession,
+    resumed: Resumed,
+    proposal: ActionProposal,
+    confirmation: Confirmation,
+    now: string,
+  ): Promise<ChatConfirmationResult> {
+    const caseId = proposal.caseId;
+    let operation: Operation;
+    try {
+      operation = await this.options.execution.execution.prepare({
+        companyId: this.config.companyId,
+        caseId,
+        proposalId: proposal.proposalId,
+        action: proposal.action,
+        parametersDigest: confirmation.parametersDigest,
+        connectorId: this.options.connector.connectorId,
+        guarantees: {
+          idempotentWrite: this.options.connector.guarantees.idempotentWrite,
+          lookupSupported: this.options.connector.guarantees.lookupSupported,
+        },
+      });
+    } catch (error) {
+      if (!(error instanceof ExecutionConflictError || error instanceof ExecutionStateError || isConciergePersistenceError(error))) {
+        throw error;
+      }
+      this.log(`concierge chat: the operation could not be prepared: ${describe(error)}`);
+      return this.blocked('operation_refused', 'The change could not be recorded. Reload and confirm again.');
+    }
+
+    const outcome = await this.options.execution.execution.dispatch({
+      companyId: this.config.companyId,
+      operationId: operation.operationId,
+      actorId: resumed.actor.actorId,
+      correlationId: `chat-confirm-${operation.operationId}`,
+    });
+
+    return this.outcomeForOperation(session, resumed, outcome, operation, proposal, now);
+  }
+
+  private async outcomeForOperation(
+    session: ChatSession,
+    resumed: Resumed,
+    outcome: import('@teekirol/workflow-engine').DispatchOutcome,
+    prepared: Operation,
+    proposal: ActionProposal,
+    now: string,
+  ): Promise<ChatConfirmationResult> {
+    const caseId = proposal.caseId;
+    const operationId = 'operation' in outcome ? outcome.operation.operationId : prepared.operationId;
+    const operation = await this.repositories.operations.findById(this.config.companyId, operationId);
+    const current = operation ?? prepared;
+
+    switch (outcome.kind) {
+      case 'confirmed':
+      case 'rejected':
+      case 'failed':
+      case 'unknown': {
+        await this.repositories.cases.updateStatus(
+          this.config.companyId,
+          caseId,
+          outcome.kind === 'confirmed'
+            ? 'resolved'
+            : outcome.kind === 'unknown'
+              ? 'awaiting_backend'
+              : 'awaiting_customer',
+          now,
+        );
+        const replyText = await this.replyForOperation(session, resumed, current, proposal, now, outcome.kind);
+        return {
+          outcome:
+            outcome.kind === 'confirmed' ? 'confirmed' : outcome.kind === 'unknown' ? 'pending' : 'blocked',
+          detail: replyText,
+          operation: {
+            operationId: current.operationId,
+            status: current.status,
+            statusDetail: current.statusDetail,
+            ...(current.externalReference === undefined ? {} : { externalReference: current.externalReference }),
+            requiresReconciliation: current.requiresReconciliation,
+          },
+          blockedReason:
+            outcome.kind === 'confirmed' || outcome.kind === 'unknown'
+              ? null
+              : { code: outcome.kind, detail: 'The booking system refused the change; nothing was charged.' },
+        };
+      }
+      case 'blocked':
+      case 're_evaluate': {
+        // A repeat confirmation is refused by dispatch, but the record it was refused
+        // against is the truth. A change that is already confirmed stays confirmed: the case
+        // goes back to resolved and the customer is shown the reference they already have,
+        // never a reopened request and never a second write.
+        if (current.status === 'confirmed' && current.externalReference !== undefined) {
+          await this.repositories.cases.updateStatus(this.config.companyId, caseId, 'resolved', now);
+          return {
+            outcome: 'confirmed',
+            detail: await this.replyForOperation(session, resumed, current, proposal, now, 'confirmed'),
+            operation: {
+              operationId: current.operationId,
+              status: current.status,
+              statusDetail: current.statusDetail,
+              externalReference: current.externalReference,
+              requiresReconciliation: current.requiresReconciliation,
+            },
+            blockedReason: null,
+          };
+        }
+        const detail =
+          outcome.kind === 'blocked'
+            ? `I have not changed the booking: ${outcome.block.detail}`
+            : 'The company rules changed while you were confirming. Check the current details and confirm again.';
+        await this.repositories.cases.updateStatus(this.config.companyId, caseId, 'awaiting_customer', now);
+        return {
+          outcome: 'blocked',
+          detail,
+          operation: {
+            operationId: current.operationId,
+            status: current.status,
+            statusDetail: current.statusDetail,
+            ...(current.externalReference === undefined ? {} : { externalReference: current.externalReference }),
+            requiresReconciliation: current.requiresReconciliation,
+          },
+          blockedReason: {
+            code: outcome.kind === 'blocked' ? outcome.block.code : outcome.code,
+            detail,
+          },
+        };
+      }
+      case 'concurrent_dispatch': {
+        const settled = await this.repositories.operations.findById(this.config.companyId, operationId);
+        return {
+          outcome: 'pending',
+          detail: 'Another confirmation for this change is already being processed. Nothing was charged twice.',
+          operation:
+            settled === null
+              ? null
+              : {
+                  operationId: settled.operationId,
+                  status: settled.status,
+                  statusDetail: settled.statusDetail,
+                  ...(settled.externalReference === undefined
+                    ? {}
+                    : { externalReference: settled.externalReference }),
+                  requiresReconciliation: settled.requiresReconciliation,
+                },
+          blockedReason: null,
+        };
+      }
+      case 'handoff_interrupted':
+      case 'lease_lost': {
+        await this.repositories.cases.updateStatus(this.config.companyId, caseId, 'awaiting_operator', now);
+        return {
+          outcome: 'pending',
+          detail: 'An adviser took over this case while the change was being submitted. They will confirm what happened to the booking.',
+          operation: {
+            operationId: current.operationId,
+            status: current.status,
+            statusDetail: current.statusDetail,
+            ...(current.externalReference === undefined ? {} : { externalReference: current.externalReference }),
+            requiresReconciliation: current.requiresReconciliation,
+          },
+          blockedReason: null,
+        };
+      }
+      case 'not_found':
+        return this.blocked('operation_missing', 'The change could not be found. Reload and try again.');
+    }
+  }
+
+  /**
+   * Ask an operator to take the case.
+   *
+   * Requesting is not accepting: the handoff record stays `requested`, so automation is not
+   * paused by dispatch. The case itself moves to `awaiting_operator`, which is what puts it
+   * in the operator queue and stops the concierge from starting another write while someone
+   * is picking it up.
+   */
+  private async handOff(input: Omit<RequestHandoffInput, 'companyId'>): Promise<void> {
+    await this.options.handoffs.requestHandoff({ ...input, companyId: this.config.companyId });
+    await this.repositories.cases.updateStatus(
+      this.config.companyId,
+      input.caseId,
+      'awaiting_operator',
+      this.options.clock.now(),
+    );
+  }
+
+  // ------------------------------------------------------------------------ replies
+
+  private materialEffects(proposal: ActionProposal): string[] {
+    const parameters = proposal.parameters as Record<string, unknown>;
+    const feeMinor = typeof parameters.feeMinor === 'number' ? parameters.feeMinor : 0;
+    const currency = typeof parameters.currency === 'string' ? parameters.currency : 'AUD';
+    const from = parameters.fromSlot as { date?: string; startTime?: string } | undefined;
+    const to = parameters.toSlot as { date?: string; startTime?: string } | undefined;
+    const effects = [
+      feeMinor > 0
+        ? `A change fee of ${currency} ${(feeMinor / 100).toFixed(2)} applies.`
+        : 'No change fee applies.',
+    ];
+    if (from?.date !== undefined && from.startTime !== undefined) {
+      effects.push(`The current slot on ${from.date} at ${from.startTime} is released.`);
+    }
+    if (to?.date !== undefined && to.startTime !== undefined) {
+      effects.push(`The booking moves to ${to.date} at ${to.startTime}.`);
+    }
+    return effects;
+  }
+
+  private async replyForOperation(
+    session: ChatSession,
+    resumed: Resumed,
+    operation: Operation,
+    proposal: ActionProposal,
+    now: string,
+    outcomeKind: 'confirmed' | 'rejected' | 'failed' | 'unknown',
+  ): Promise<string> {
+    const parameters = proposal.parameters as { toSlot?: { date?: string; startTime?: string } };
+    const target =
+      parameters.toSlot?.date === undefined
+        ? 'the new time'
+        : `${parameters.toSlot.date} at ${parameters.toSlot.startTime}`;
+
+    if (outcomeKind === 'confirmed' && operation.externalReference !== undefined) {
+      return `Your booking is moved to ${target}. Reference ${operation.externalReference}. ${this.materialEffects(proposal).join(' ')}`;
+    }
+    if (outcomeKind === 'unknown') {
+      return `I sent the change to ${target} and could not confirm the result. It may have been applied, so I will not send it again; an adviser will check the booking and confirm with you.`;
+    }
+
+    // Rejected or failed: read the live options again so the customer can choose without
+    // repeating the request, and say plainly that nothing was charged.
+    const alternatives = await readBookingFacts(this.options.connector, {
+      companyId: this.config.companyId,
+      caseId: proposal.caseId,
+      bookingId: this.bookingIdOf(resumed.serviceCase),
+      ...availabilityWindow(await this.bookingDate(resumed.serviceCase)),
+      correlationId: `chat-outcome-${operation.operationId}`,
+    });
+    if (alternatives.kind === 'read') {
+      const offered = alternatives.facts.availability
+        .slice(0, 3)
+        .map((slot) => `${slot.slot.date} at ${slot.slot.startTime} (${slot.currency} ${(slot.feeMinor / 100).toFixed(2)})`);
+      if (offered.length > 0) {
+        return `That time is no longer available, and nothing was charged. The times I can still move you to are ${offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
+      }
+      return 'That time is no longer available and there is nothing else in the next week. Nothing was charged. I can pass this to an adviser to find another option.';
+    }
+    return 'The booking system refused the change and nothing was charged. I can pass this to an adviser to check the current times.';
+  }
+
+  private async bookingDate(serviceCase: ServiceCase): Promise<string> {
+    const read = await this.options.connector.read(
+      { kind: 'booking', bookingId: this.bookingIdOf(serviceCase) },
+      { companyId: this.config.companyId, caseId: serviceCase.caseId, correlationId: 'chat-window' },
+    );
+    if (read.status === 'ok' && read.data.kind === 'booking') return read.data.booking.slot.date;
+    return this.options.clock.now().slice(0, 10);
+  }
+
+  private async sendAssistantMessage(
+    session: ChatSession,
+    message: InboundMessage,
+    turn: AssistantTurnResult,
+    serviceCase: ServiceCase,
+    fallback: { fallbackText: string; fallbackClaim: ResolutionClaim; now: string },
+  ): Promise<OutboundMessage | undefined> {
+    const candidate = turn.customerMessage as
+      | { companyId?: unknown; caseId?: unknown; to?: { channel?: unknown; address?: unknown }; content?: { text?: unknown } }
+      | null;
+    const content = candidate?.content as { text?: unknown } | undefined;
+    const text = content !== undefined && typeof content.text === 'string' ? content.text : null;
+    const sameCase =
+      candidate !== null &&
+      candidate.companyId === this.config.companyId &&
+      candidate.caseId === serviceCase.caseId &&
+      candidate.to?.channel === 'web_chat' &&
+      candidate.to?.address === session.address;
+
+    if (text !== null && sameCase) {
+      const reply = await this.reply(serviceCase.caseId, session, message, {
+        text,
+        claim: claimForTurn(turn),
+        kind: turn.kind === 'reply' ? 'readback' : 'text',
+      });
+      return reply;
+    }
+    this.log('concierge chat: the service reply was outside this case; a grounded fallback was sent');
+    return this.reply(serviceCase.caseId, session, message, {
+      text: fallback.fallbackText,
+      claim: fallback.fallbackClaim,
+      kind: 'text',
+    });
+  }
+
+  private async reply(
+    caseId: string,
+    session: ChatSession,
+    message: InboundMessage | null,
+    input: { text: string; claim: ResolutionClaim; kind: 'text' | 'template' | 'readback'; heldVerificationId?: string },
+  ): Promise<OutboundMessage> {
+    const sentAt = this.options.clock.now();
+    const reply = buildConciergeReply({
+      companyId: this.config.companyId,
+      caseId,
+      to: this.address(session),
+      text: input.text,
+      claim: input.claim,
+      createdAt: sentAt,
+      kind: input.kind,
+      ...(message === null ? {} : { inReplyToMessageId: message.messageId }),
+    });
+    return this.repositories.messages.recordOutbound(reply, input.heldVerificationId);
+  }
+
+  private async ensureVerification(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    message: InboundMessage,
+  ): Promise<OutboundMessage> {
+    const caseId = serviceCase.caseId;
+    const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
+    if (latest !== null && latest.verification.status === 'pending' &&
+      Date.parse(latest.verification.expiresAt) >= Date.parse(this.options.clock.now())) {
+      return this.reply(caseId, session, message, {
+        text: 'Enter the code I sent you and I will check the live booking.',
+        claim: { kind: 'next_step', summary: 'The customer still needs to enter the verification code.' },
+        kind: 'text',
+        heldVerificationId: latest.verification.verificationId,
+      });
+    }
+    if (latest !== null && (latest.verification.status === 'locked' || latest.verification.status === 'failed')) {
+      await this.handOff({
+        caseId,
+        requestedBy: { kind: 'automation' },
+        reason: 'identity_unresolved',
+        nextStep: 'Identity verification could not be completed. Verify the customer another way, then continue the booking change.',
+      });
+      return this.reply(caseId, session, message, {
+        text: 'I could not verify you here. I have passed this to an adviser who can verify you another way.',
+        claim: { kind: 'next_step', summary: 'Identity verification failed; an adviser will continue.' },
+        kind: 'text',
+      });
+    }
+
+    const started = await this.options.identity.startVerification({
+      companyId: this.config.companyId,
+      caseId,
+      workflow: WORKFLOW,
+      resourceType: 'booking',
+      resourceId: this.bookingIdOf(serviceCase),
+      actions: [ACTION],
+      presentedAddress: this.address(session),
+      correlationId: `chat-start-${message.messageId}`,
+    });
+    if (started.kind !== 'started') {
+      await this.handOff({
+        caseId,
+        requestedBy: { kind: 'automation' },
+        reason: 'identity_unresolved',
+        nextStep: started.recovery,
+      });
+      return this.reply(caseId, session, message, {
+        text: started.recovery,
+        claim: { kind: 'next_step', summary: 'Verification could not start; an adviser will continue.' },
+        kind: 'text',
+      });
+    }
+    return this.reply(caseId, session, message, {
+      text: `Before I show or change anything, I need to confirm it is you. I sent a code to ${started.deliveryHint}; enter it here and I will check the live booking.`,
+      claim: { kind: 'next_step', summary: 'A verification code was sent.' },
+      kind: 'text',
+      heldVerificationId: started.verification.verificationId,
+    });
+  }
+
+  private async openCase(
+    message: InboundMessage,
+    session: ChatSession,
+  ): Promise<ServiceCase> {
+    const now = message.delivery.receivedAt;
+    const caseId = randomUUID();
+    const bookingId = this.config.booking.bookingId;
+    const serviceCase: ServiceCase = {
+      contractVersion: '1.0',
+      caseId,
+      companyId: this.config.companyId,
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+      workflow: WORKFLOW,
+      request: {
+        summary: message.text.slice(0, 200),
+        details: { bookingId },
+      },
+      primaryChannel: 'web_chat',
+      owner: { kind: 'automation', claimVersion: 1, automationPaused: false },
+      participants: [
+        {
+          participantId: randomUUID(),
+          role: 'customer',
+          channelAddress: this.address(session),
+        },
+      ],
+      linkedChannels: [],
+      verification: {
+        // The case record needs a summary before a verification exists; `verifications.insert`
+        // replaces it with the real verification id and status in the same step.
+        verificationId: randomUUID(),
+        status: 'pending',
+        expiresAt: new Date(Date.parse(now) + this.config.verification.ttlSeconds * 1000).toISOString(),
+      },
+      decisions: [],
+      pendingActions: [],
+      lastConfirmedStep: {
+        stepId: 'case-opened',
+        step: 'request_opened',
+        recordedAt: now,
+      },
+    };
+
+    const created = await this.repositories.cases.insert(serviceCase);
+    await this.options.sessions.attachCase(session.sessionId, caseId);
+    return created;
+  }
+
+  private async policyBlockedReply(
+    session: ChatSession,
+    message: InboundMessage,
+    serviceCase: ServiceCase,
+    now: string,
+  ): Promise<OutboundMessage | undefined> {
+    await this.handOff({
+      caseId: serviceCase.caseId,
+      requestedBy: { kind: 'automation' },
+      reason: 'policy_review',
+      nextStep: 'The proposed change could not be matched to a current policy decision. Review it before any change.',
+    });
+    return this.reply(serviceCase.caseId, session, message, {
+      text: 'I cannot make this change automatically. I have passed it to an adviser who will review it and continue with you here.',
+      claim: { kind: 'next_step', summary: 'The change could not proceed under the current policy.' },
+      kind: 'text',
+    });
+  }
+
+  private async blockedReply(
+    session: ChatSession,
+    message: InboundMessage,
+    serviceCase: ServiceCase,
+    _now: string,
+    text: string,
+  ): Promise<OutboundMessage> {
+    return this.reply(serviceCase.caseId, session, message, {
+      text,
+      claim: { kind: 'next_step', summary: text },
+      kind: 'text',
+    });
+  }
+
+  /**
+   * A refused confirmation is a customer-facing reply, not only a response body: it is
+   * recorded on the transcript so the conversation the customer is returned to says what
+   * happened, that nothing was charged, and what is still available. The claim comes from
+   * the stored operation, so the reply cannot claim a change the record does not hold.
+   */
+  private async recordRefusalReply(
+    caseId: string,
+    session: ChatSession,
+    result: ChatConfirmationResult,
+  ): Promise<void> {
+    const stored =
+      result.operation === null
+        ? null
+        : await this.repositories.operations.findById(
+            this.config.companyId,
+            result.operation.operationId,
+          );
+    await this.reply(caseId, session, null, {
+      text: result.detail,
+      claim:
+        stored === null ? { kind: 'next_step', summary: result.detail } : resolutionClaimForOperation(stored),
+      kind: 'text',
+    });
+  }
+
+  private optionsFor(snapshot: CaseSnapshot): ChatOption[] {
+    const proposal = snapshot.proposal;
+    if (proposal?.status !== 'awaiting_confirmation' && proposal?.status !== 'proposed') return [];
+    const parameters = proposal.parameters as {
+      toSlot?: { date?: string; startTime?: string };
+      feeMinor?: number;
+      currency?: string;
+    };
+    if (parameters.toSlot?.date === undefined || parameters.toSlot.startTime === undefined) return [];
+    const feeMinor = parameters.feeMinor ?? 0;
+    const currency = parameters.currency ?? 'AUD';
+    return [
+      {
+        optionId: proposal.proposalId,
+        label: `${parameters.toSlot.date} at ${parameters.toSlot.startTime}`,
+        ...(feeMinor > 0
+          ? { fee: { amountMinor: feeMinor, currency, text: `${currency} ${(feeMinor / 100).toFixed(2)}` } }
+          : {}),
+        slot: { date: parameters.toSlot.date, startTime: parameters.toSlot.startTime },
+      },
+    ];
+  }
+
+  private notAvailable(): ChatVerificationResult {
+    return {
+      outcome: 'not_available',
+      detail: 'That request is not available in this conversation.',
+      verification: null,
+      attemptsUsed: 0,
+      attemptsLimit: this.config.verification.attemptLimit,
+      expiresAt: null,
+    };
+  }
+
+  private verificationFailure(
+    reason: string,
+    recovery: string,
+    verification: Verification | null = null,
+  ): ChatVerificationResult {
+    const outcome =
+      reason === 'attempts_exhausted'
+        ? 'locked'
+        : reason === 'verification_expired' || reason === 'expired'
+          ? 'expired'
+          : 'failed';
+    return {
+      outcome,
+      detail: recovery,
+      verification,
+      attemptsUsed: verification?.attempts.used ?? 0,
+      attemptsLimit: verification?.attempts.limit ?? this.config.verification.attemptLimit,
+      expiresAt: verification?.expiresAt ?? null,
+    };
+  }
+
+  private blocked(code: string, detail: string): ChatConfirmationResult {
+    return { outcome: 'blocked', detail, operation: null, blockedReason: { code, detail } };
+  }
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function turnFailureNeedsHandoff(error: unknown): boolean {
+  if (error instanceof AssistantUnavailableError) return true;
+  if (error instanceof AssistantRejectedError) return error.status >= 500;
+  return true;
+}
+
+function claimForTurn(turn: AssistantTurnResult): ResolutionClaim {
+  switch (turn.resolutionClaimKind) {
+    case 'action_confirmed': {
+      // A claim from the service is not evidence by itself; the caller compares it with the
+      // operation record. When the service cannot name the operation, no claim is made.
+      const message = turn.customerMessage as { resolutionClaim?: { operationId?: unknown; externalReference?: unknown } } | null;
+      const operationId = message?.resolutionClaim?.operationId;
+      const externalReference = message?.resolutionClaim?.externalReference;
+      if (typeof operationId === 'string' && typeof externalReference === 'string') {
+        return { kind: 'action_confirmed', operationId, externalReference };
+      }
+      return { kind: 'next_step', summary: 'The change needs to be checked before it is reported.' };
+    }
+    case 'pending_update': {
+      const message = turn.customerMessage as { resolutionClaim?: { operationId?: unknown; reason?: unknown } } | null;
+      const operationId = message?.resolutionClaim?.operationId;
+      const reason = message?.resolutionClaim?.reason;
+      if (typeof operationId === 'string' && (reason === 'backend_pending' || reason === 'outcome_unknown' || reason === 'awaiting_approval')) {
+        return { kind: 'pending_update', operationId, reason };
+      }
+      return { kind: 'next_step', summary: 'The change is still being checked.' };
+    }
+    case 'answer_from_record': {
+      const message = turn.customerMessage as {
+        resolutionClaim?: { sourceRecord?: unknown; readAt?: unknown };
+      } | null;
+      const sourceRecord = message?.resolutionClaim?.sourceRecord;
+      const readAt = message?.resolutionClaim?.readAt;
+      if (typeof sourceRecord === 'string' && typeof readAt === 'string') {
+        return { kind: 'answer_from_record', sourceRecord, readAt };
+      }
+      return { kind: 'next_step', summary: 'The answer needs to be checked against the record.' };
+    }
+    default:
+      return {
+        kind: 'next_step',
+        summary: 'The request continues; nothing has been changed yet.',
+      };
+  }
+}

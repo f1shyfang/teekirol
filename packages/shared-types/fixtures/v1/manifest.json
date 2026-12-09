@@ -1,0 +1,454 @@
+{
+  "contractVersion": "1.0",
+  "description": "Shared fixtures for the teekirol concierge contracts. Every entry is validated by the TypeScript tests and by tools/verify_fixtures.py; an invalid entry names the check it trips.",
+  "fixtures": [
+    {
+      "id": "invalid/action-proposal.digest-mismatch",
+      "schema": "action-proposal",
+      "path": "invalid/action-proposal.digest-mismatch.json",
+      "expect": {
+        "valid": false,
+        "code": "parameter_binding"
+      },
+      "note": "The digest must match the canonical encoding of the proposal's own parameters."
+    },
+    {
+      "id": "invalid/action-proposal.secret-in-parameters",
+      "schema": "action-proposal",
+      "path": "invalid/action-proposal.secret-in-parameters.json",
+      "expect": {
+        "valid": false,
+        "code": "forbidden_verification_secrets"
+      },
+      "note": "A verification secret must never be recorded in the action parameters."
+    },
+    {
+      "id": "invalid/case-snapshot.changed-refund-amount",
+      "schema": "case-snapshot",
+      "path": "invalid/case-snapshot.changed-refund-amount.json",
+      "expect": {
+        "valid": false,
+        "code": "approval_binding"
+      },
+      "note": "The amount changed after approval, so the approval no longer authorises the refund."
+    },
+    {
+      "id": "invalid/case-snapshot.duplicate-confirmation",
+      "schema": "case-snapshot",
+      "path": "invalid/case-snapshot.duplicate-confirmation.json",
+      "expect": {
+        "valid": false,
+        "code": "idempotent_operation_key"
+      },
+      "note": "Two channels confirmed the same change; both attempts must share one operation key."
+    },
+    {
+      "id": "invalid/case-snapshot.expired-verification",
+      "schema": "case-snapshot",
+      "path": "invalid/case-snapshot.expired-verification.json",
+      "expect": {
+        "valid": false,
+        "code": "verification_freshness"
+      },
+      "note": "The verification expired before the write was requested."
+    },
+    {
+      "id": "invalid/case-snapshot.handoff-without-pause",
+      "schema": "case-snapshot",
+      "path": "invalid/case-snapshot.handoff-without-pause.json",
+      "expect": {
+        "valid": false,
+        "code": "handoff_pauses_automation"
+      },
+      "note": "An accepted handoff must pause automated writes and give the case to the operator."
+    },
+    {
+      "id": "invalid/case-snapshot.unauthorized-approval",
+      "schema": "case-snapshot",
+      "path": "invalid/case-snapshot.unauthorized-approval.json",
+      "expect": {
+        "valid": false,
+        "code": "approval_authority"
+      },
+      "note": "An approval given by the customer, who has no approval authority, must be rejected."
+    },
+    {
+      "id": "invalid/case.channel-without-verification",
+      "schema": "case",
+      "path": "invalid/case.channel-without-verification.json",
+      "expect": {
+        "valid": false,
+        "code": "case_channel_continuity"
+      },
+      "note": "A shared inbox cannot be linked to the case without a verified participant."
+    },
+    {
+      "id": "invalid/connector-request.execute-without-key",
+      "schema": "connector-request",
+      "path": "invalid/connector-request.execute-without-key.json",
+      "expect": {
+        "valid": false,
+        "code": "connector_request_shape"
+      },
+      "note": "An execute without an operation key cannot be deduplicated or looked up."
+    },
+    {
+      "id": "invalid/connector-response.unknown-retryable",
+      "schema": "connector-response",
+      "path": "invalid/connector-response.unknown-retryable.json",
+      "expect": {
+        "valid": false,
+        "code": "connector_response_consistency"
+      },
+      "note": "An unknown outcome is resolved by lookup, so it must not be marked retryable."
+    },
+    {
+      "id": "invalid/inbound-message-batch.duplicate-delivery",
+      "schema": "inbound-message-batch",
+      "path": "invalid/inbound-message-batch.duplicate-delivery.json",
+      "expect": {
+        "valid": false,
+        "code": "unique_channel_delivery"
+      },
+      "note": "A repeated delivery must not create a second event or a second reply."
+    },
+    {
+      "id": "invalid/inbound-message.missing-delivery",
+      "schema": "inbound-message",
+      "path": "invalid/inbound-message.missing-delivery.json",
+      "expect": {
+        "valid": false,
+        "code": "schema"
+      },
+      "note": "A message without a delivery record cannot be deduplicated."
+    },
+    {
+      "id": "invalid/operation.rejected-with-reference",
+      "schema": "operation",
+      "path": "invalid/operation.rejected-with-reference.json",
+      "expect": {
+        "valid": false,
+        "code": "operation_outcome_consistency"
+      },
+      "note": "A rejection means nothing was written, so it cannot carry a backend reference."
+    },
+    {
+      "id": "invalid/operation.unknown-not-reconcilable",
+      "schema": "operation",
+      "path": "invalid/operation.unknown-not-reconcilable.json",
+      "expect": {
+        "valid": false,
+        "code": "operation_outcome_consistency"
+      },
+      "note": "An unknown outcome always requires reconciliation."
+    },
+    {
+      "id": "invalid/outbound-message.invented-reference",
+      "schema": "outbound-message",
+      "path": "invalid/outbound-message.invented-reference.json",
+      "expect": {
+        "valid": false,
+        "code": "schema"
+      },
+      "note": "A reply may not claim a confirmed change without the backend reference."
+    },
+    {
+      "id": "invalid/policy-decision.review-without-conflicts",
+      "schema": "policy-decision",
+      "path": "invalid/policy-decision.review-without-conflicts.json",
+      "expect": {
+        "valid": false,
+        "code": "policy_outcome_consistency"
+      },
+      "note": "A review outcome without a recorded conflict cannot be audited."
+    },
+    {
+      "id": "valid/action-proposal.confirmed-booking",
+      "schema": "action-proposal",
+      "path": "valid/action-proposal.confirmed-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A booking change proposal whose confirmation is bound to its parameter digest."
+    },
+    {
+      "id": "valid/actor.customer-booking",
+      "schema": "actor",
+      "path": "valid/actor.customer-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A verified customer with authority over one booking and payment."
+    },
+    {
+      "id": "valid/actor.operator-approver",
+      "schema": "actor",
+      "path": "valid/actor.operator-approver.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An operator authenticated by SSO with approval authority on the case."
+    },
+    {
+      "id": "valid/approval.approved-refund",
+      "schema": "approval",
+      "path": "valid/approval.approved-refund.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An approval granted by an operator holding the required role."
+    },
+    {
+      "id": "valid/approval.pending-refund",
+      "schema": "approval",
+      "path": "valid/approval.pending-refund.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An approval request awaiting an operator."
+    },
+    {
+      "id": "valid/audit-event.operation-result",
+      "schema": "audit-event",
+      "path": "valid/audit-event.operation-result.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "The audit record that ties the confirmed write to its policy and reference."
+    },
+    {
+      "id": "valid/case-snapshot.booking-confirmed",
+      "schema": "case-snapshot",
+      "path": "valid/case-snapshot.booking-confirmed.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A completed booking change: verification, confirmation, decision and confirmed operation agree."
+    },
+    {
+      "id": "valid/case-snapshot.refund-awaiting-approval",
+      "schema": "case-snapshot",
+      "path": "valid/case-snapshot.refund-awaiting-approval.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A refund above the threshold: confirmation captured, approval pending, no payment instruction yet."
+    },
+    {
+      "id": "valid/case-snapshot.unknown-outcome-handoff",
+      "schema": "case-snapshot",
+      "path": "valid/case-snapshot.unknown-outcome-handoff.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "The call dropped after the write timed out: the case is with an operator and the outcome is uncertain."
+    },
+    {
+      "id": "valid/case.booking-change-open",
+      "schema": "case",
+      "path": "valid/case.booking-change-open.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A booking change case with a verified cross-channel participant."
+    },
+    {
+      "id": "valid/case.request-opened",
+      "schema": "case",
+      "path": "valid/case.request-opened.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A newly opened booking request awaiting identity verification."
+    },
+    {
+      "id": "valid/confirmation.booking-change",
+      "schema": "confirmation",
+      "path": "valid/confirmation.booking-change.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "Confirmed parameters for the booking change, with the material effects explained first."
+    },
+    {
+      "id": "valid/connector-request.execute-booking",
+      "schema": "connector-request",
+      "path": "valid/connector-request.execute-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An approved write carrying the idempotency key."
+    },
+    {
+      "id": "valid/connector-request.lookup-booking",
+      "schema": "connector-request",
+      "path": "valid/connector-request.lookup-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A status lookup for an operation whose outcome is unknown."
+    },
+    {
+      "id": "valid/connector-request.read-booking",
+      "schema": "connector-request",
+      "path": "valid/connector-request.read-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A scoped read of the booking and its availability."
+    },
+    {
+      "id": "valid/connector-response.execute-confirmed",
+      "schema": "connector-response",
+      "path": "valid/connector-response.execute-confirmed.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "The backend applied the change and returned its reference."
+    },
+    {
+      "id": "valid/connector-response.execute-unknown",
+      "schema": "connector-response",
+      "path": "valid/connector-response.execute-unknown.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A timeout is an unknown outcome, never a rejection and never a retry."
+    },
+    {
+      "id": "valid/connector-response.lookup-found",
+      "schema": "connector-response",
+      "path": "valid/connector-response.lookup-found.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "The lookup resolves an unknown outcome without a second write."
+    },
+    {
+      "id": "valid/handoff.operator-accepted",
+      "schema": "handoff",
+      "path": "valid/handoff.operator-accepted.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An operator accepted the case, so automated writes are paused."
+    },
+    {
+      "id": "valid/inbound-message-batch.unique-deliveries",
+      "schema": "inbound-message-batch",
+      "path": "valid/inbound-message-batch.unique-deliveries.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "Three deliveries across channels with distinct delivery keys."
+    },
+    {
+      "id": "valid/inbound-message.voice-transcript",
+      "schema": "inbound-message",
+      "path": "valid/inbound-message.voice-transcript.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An inbound call transcript on an Australian number with consent to reply by SMS."
+    },
+    {
+      "id": "valid/inbound-message.web-chat",
+      "schema": "inbound-message",
+      "path": "valid/inbound-message.web-chat.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A web chat message before identity is established: no case is attached."
+    },
+    {
+      "id": "valid/operation.confirmed-booking",
+      "schema": "operation",
+      "path": "valid/operation.confirmed-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A confirmed booking change with the backend reference."
+    },
+    {
+      "id": "valid/operation.rejected-booking",
+      "schema": "operation",
+      "path": "valid/operation.rejected-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A definitive rejection: the backend refused and nothing was written."
+    },
+    {
+      "id": "valid/operation.unknown-after-timeout",
+      "schema": "operation",
+      "path": "valid/operation.unknown-after-timeout.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A timeout after the write: the outcome is unknown and must be reconciled, not retried."
+    },
+    {
+      "id": "valid/outbound-message.action-confirmed",
+      "schema": "outbound-message",
+      "path": "valid/outbound-message.action-confirmed.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A reply that reports the confirmed change with the backend reference."
+    },
+    {
+      "id": "valid/outbound-message.answer-from-record",
+      "schema": "outbound-message",
+      "path": "valid/outbound-message.answer-from-record.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A question answered from the current booking record."
+    },
+    {
+      "id": "valid/outbound-message.pending-update",
+      "schema": "outbound-message",
+      "path": "valid/outbound-message.pending-update.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A submitted refund is reported as pending, not as resolved."
+    },
+    {
+      "id": "valid/policy-decision.allow-booking",
+      "schema": "policy-decision",
+      "path": "valid/policy-decision.allow-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "Policy version 3.2.0 allows this booking change."
+    },
+    {
+      "id": "valid/policy-decision.require-approval-refund",
+      "schema": "policy-decision",
+      "path": "valid/policy-decision.require-approval-refund.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A refund above the approval threshold requires an operator approval."
+    },
+    {
+      "id": "valid/policy-decision.review-conflicting-rules",
+      "schema": "policy-decision",
+      "path": "valid/policy-decision.review-conflicting-rules.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "Conflicting rules route the decision to review instead of an automatic outcome."
+    },
+    {
+      "id": "valid/verification.succeeded-booking",
+      "schema": "verification",
+      "path": "valid/verification.succeeded-booking.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "A succeeded challenge scoped to booking.update on one booking, with no secrets recorded."
+    }
+  ]
+}

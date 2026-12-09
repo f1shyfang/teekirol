@@ -1,0 +1,81 @@
+{
+  "contractVersion": "1.0",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "status": "awaiting_backend",
+  "createdAt": "2026-03-04T02:15:00.000Z",
+  "updatedAt": "2026-03-04T02:19:00.000Z",
+  "workflow": "update_booking",
+  "request": {
+    "summary": "Customer asked to move booking BK-88213 to Friday 6 March at 10:00.",
+    "details": {
+      "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051"
+    }
+  },
+  "primaryChannel": "voice",
+  "owner": {
+    "kind": "automation",
+    "claimVersion": 1,
+    "automationPaused": false
+  },
+  "participants": [
+    {
+      "participantId": "77777777-0000-4000-8000-000000000001",
+      "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "role": "customer",
+      "channelAddress": {
+        "channel": "voice",
+        "address": "+61412345678"
+      },
+      "verifiedAt": "2026-03-04T02:15:00.000Z",
+      "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+    },
+    {
+      "participantId": "77777777-0000-4000-8000-000000000002",
+      "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+      "role": "customer",
+      "channelAddress": {
+        "channel": "web_chat",
+        "address": "chat-session-8f21a0"
+      },
+      "verifiedAt": "2026-03-04T02:19:00.000Z",
+      "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+    }
+  ],
+  "linkedChannels": [
+    {
+      "channelAddress": {
+        "channel": "web_chat",
+        "address": "chat-session-8f21a0"
+      },
+      "linkedAt": "2026-03-04T02:19:00.000Z",
+      "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+    }
+  ],
+  "verification": {
+    "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+    "status": "succeeded",
+    "expiresAt": "2026-03-04T03:15:00.000Z"
+  },
+  "decisions": [
+    {
+      "decisionId": "dddddddd-0000-4000-8000-000000000001",
+      "outcome": "allow",
+      "policyVersion": "3.2.0"
+    }
+  ],
+  "pendingActions": [
+    {
+      "operationId": "ffffffff-0000-4000-8000-000000000001",
+      "action": "booking.update",
+      "status": "confirmed",
+      "requiresReconciliation": false
+    }
+  ],
+  "lastConfirmedStep": {
+    "stepId": "booking-change-1",
+    "step": "outcome_confirmed",
+    "recordedAt": "2026-03-04T02:20:00.000Z",
+    "operationId": "ffffffff-0000-4000-8000-000000000001"
+  }
+}
