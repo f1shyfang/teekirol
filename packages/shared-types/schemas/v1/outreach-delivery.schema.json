@@ -153,6 +153,10 @@
     },
     "lastAttemptAt": {
       "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "reconciliationAttemptedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp",
+      "description": "When a receipt sweep last asked the provider about this key, before it asked. The sweep's own scheduling cursor, never the send's attempt time: it is written by the sweep and by a reconciliation that records a fact, and it is never derived from a provider's time."
     }
   }
 }

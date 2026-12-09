@@ -264,6 +264,18 @@ export interface CoordinationOperatorView {
   readonly nextStep: string;
   readonly canCancel: boolean;
   readonly canReconcile: boolean;
+  /**
+   * True only for a held inquiry this operator may re-open: nothing in flight, a review a
+   * settled receipt can answer, no published result, write authority over the case and current
+   * ownership of it.
+   */
+  readonly canResume: boolean;
+  /**
+   * Why the resume is not offered, in plain words, or null when it is offered or there is
+   * nothing to explain. It is null outside operator review, so an answered or cancelled
+   * inquiry reads without a rule restated beside it.
+   */
+  readonly resumeBlockedReason: string | null;
   readonly releaseBlockedReason: string | null;
 }
 
@@ -306,7 +318,14 @@ export interface HandoffRequestOutcome {
 
 export type ApiResult<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: string;
+      readonly message: string;
+      /** The service's own explanation, when it sent one beside the message. */
+      readonly detail?: string;
+    };
 
 export async function loadQueue(token: string, search: URLSearchParams): Promise<ApiResult<CaseQueueView>> {
   const query = search.toString();
@@ -401,6 +420,25 @@ export function reconcileCoordination(
   );
 }
 
+/**
+ * Re-open the case's held merchant inquiry.
+ *
+ * The server answers who may ask and whether the inquiry is eligible, and the coordinator
+ * re-checks every gate at the transition, so this call is the operator's request rather than a
+ * permission. The case has to be claimed by this operator first; a refusal comes back as an
+ * error message naming what still holds the case.
+ */
+export function resumeCoordination(
+  token: string,
+  caseId: string,
+): Promise<ApiResult<CoordinationOperatorView>> {
+  return request<CoordinationOperatorView>(
+    token,
+    `/operator/cases/${encodeURIComponent(caseId)}/coordination/resume`,
+    { method: 'POST' },
+  );
+}
+
 export function requestTransfer(
   token: string,
   caseId: string,
@@ -434,11 +472,13 @@ async function request<T>(token: string, path: string, init: RequestInit = {}): 
 
   const payload = (await response.json().catch(() => null)) as unknown;
   if (!response.ok) {
+    const detail = readErrorDetail(payload);
     return {
       ok: false,
       status: response.status,
       code: readErrorCode(payload),
       message: readErrorMessage(payload, response.status),
+      ...(detail === undefined ? {} : { detail }),
     };
   }
   const envelope = payload as { data?: T } | null;
@@ -459,6 +499,14 @@ function readErrorCode(payload: unknown): string {
   if (typeof error !== 'object' || error === null) return 'unknown';
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' ? code : 'unknown';
+}
+
+function readErrorDetail(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined;
+  const error = (payload as { error?: unknown }).error;
+  if (typeof error !== 'object' || error === null) return undefined;
+  const detail = (error as { detail?: unknown }).detail;
+  return typeof detail === 'string' && detail.length > 0 ? detail : undefined;
 }
 
 function readErrorMessage(payload: unknown, status: number): string {

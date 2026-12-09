@@ -27,6 +27,7 @@ import type { ConciergeConfig } from '../concierge/config.js';
 import type {
   CoordinationOperatorView,
   CoordinationReconciledView,
+  CoordinationResumeResult,
   VerifiedCaseContext,
 } from './ports.js';
 
@@ -93,6 +94,21 @@ const SOURCE_SENTENCE =
 const UNRESOLVED_SEND_DETAIL =
   'We are still confirming an earlier message to this merchant. You can ask again once it is confirmed, or an adviser can check it.';
 
+/** What an operator is told when the resume is asked about a case nothing holds. */
+const RESUME_NOT_HELD_DETAIL =
+  'The inquiry is not waiting on a person any more, so nothing was resumed. Reload the case to see its current state.';
+
+const RESUME_DISABLED_DETAIL = 'This feature is not enabled on this deployment.';
+
+const RESUME_UNSETTLED_SEND_DETAIL =
+  'A merchant send may still be in flight. Reconcile the send, then resume the inquiry.';
+
+const RESUME_NOT_A_SEND_DETAIL =
+  'The inquiry was held for review over something a receipt cannot settle. Decide the answer, then start a fresh question with the customer.';
+
+const RESUME_UNCHECKED_DETAIL =
+  'The inquiry could not be checked, so it is not offered. Reload the case and try again.';
+
 /**
  * What this case still holds potentially effective, read from the coordination records.
  *
@@ -124,6 +140,16 @@ interface CaseRecords {
   readonly outstanding: readonly OutreachDelivery[];
   readonly evidence: readonly OutreachEvidence[];
   readonly publication: OutreachPublication | null;
+}
+
+/** Whether the console may offer the resume, and why it may not. */
+export interface CoordinationResumeReadiness {
+  readonly offered: boolean;
+  /**
+   * Why the control is not offered, in an operator's words — or null when there is nothing to
+   * explain, which is every state outside operator review.
+   */
+  readonly reason: string | null;
 }
 
 /**
@@ -473,6 +499,7 @@ export class CoordinationService {
     // The send this case still holds, whether or not the run it belongs to is the latest one:
     // an inquiry raised again after a closed one must not hide the earlier effect.
     const outstanding = records.outstanding[0] ?? null;
+    const resume = await this.resumeReadiness(caseId, records);
 
     return {
       state: projection?.caseState ?? 'pending',
@@ -495,6 +522,8 @@ export class CoordinationService {
       // The check resolves whatever this case left potentially effective, so the control is
       // offered exactly when the coordinator's own query names something to settle.
       canReconcile: outstanding !== null,
+      canResume: resume.offered,
+      resumeBlockedReason: resume.reason,
       releaseBlockedReason: outstandingBlockerFor(records.outstanding),
     };
   }
@@ -563,6 +592,57 @@ export class CoordinationService {
     };
   }
 
+  /**
+   * Re-open this case's held inquiry, as a deliberate operator act.
+   *
+   * The inquiry stays stopped for everyone until an operator does this: an operator's claim
+   * on the case pauses automation, and neither a receipt nor a reply re-opens the run. What
+   * this call adds is the one transition a person may make — the coordinator's release with
+   * `resume: true`, which locks the case, re-reads every effect the case left and the run it
+   * would move, and refuses if anything is still uncertain.
+   *
+   * The API refuses first what the records already disqualify, so the control and the request
+   * share one rule; the coordinator's answer is still the decision, and its reason is what the
+   * operator is told. Re-opening this run is the whole of the act: it wakes no tenant-wide
+   * pass and projects nothing, so no other case moves because an operator resumed this one. A
+   * merchant answer that was received while the run was stopped is interpreted by the next
+   * maintenance pass or the next signed reply, and until then the inquiry waits for its reply.
+   */
+  async operatorResume(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+  }): Promise<CoordinationResumeResult> {
+    const before = await this.read(input.caseId);
+    if (before.consent === null && before.run === null) return { kind: 'not_found' };
+
+    const readiness = await this.resumeReadiness(input.caseId, before);
+    if (!readiness.offered) {
+      return { kind: 'refused', detail: readiness.reason ?? RESUME_NOT_HELD_DETAIL };
+    }
+
+    const released = await this.coordinator().release({
+      companyId: this.companyId,
+      caseId: input.caseId,
+      operatorId: input.actorId,
+      resume: true,
+    });
+    if (released.kind === 'not_found') return { kind: 'not_found' };
+    if (released.kind === 'refused') {
+      // The transition is the authority: what it read while holding the case lock outranks
+      // what this request saw before it, so its reason is reported rather than a guess.
+      this.log(`coordination: resume refused for case ${input.caseId}: ${released.reason}`);
+      return { kind: 'refused', detail: resumeRefusalDetail(released.reason) };
+    }
+
+    const view = await this.operatorView(input.caseId);
+    if (view === null) return { kind: 'not_found' };
+    this.log(
+      `coordination: operator ${input.actorId} resumed the inquiry on case ${input.caseId} ` +
+        `(run ${released.runId}: ${before.run?.status ?? 'unknown'} to ${released.state})`,
+    );
+    return { kind: 'resumed', view };
+  }
+
   /** Non-null when a send may be in flight or unresolved: operator release must wait. */
   async releaseBlocker(caseId: string): Promise<string | null> {
     return this.options.store.transaction(this.companyId, (scope) =>
@@ -628,6 +708,37 @@ export class CoordinationService {
     return this.options.store.transaction(this.companyId, (scope) =>
       scope.coordination.consents.findByProposal(this.companyId, proposalId),
     );
+  }
+
+  /**
+   * Whether the resume may be offered for this inquiry, and why not.
+   *
+   * The decision belongs to the coordinator: it reads the send gate's own facts under the case
+   * lock and writes nothing, so one gate decides both the control and the transition. This layer
+   * asks it about the case the console selected and shows its answer; it does not restate the gate
+   * itself, because a second, partial copy of the gate is how a console comes to offer what the
+   * transition refuses.
+   *
+   * Nothing is offered outside operator review, and nothing is explained there either: an
+   * answered, cancelled or waiting inquiry has no control to justify, so the section stays
+   * quiet rather than repeating a rule at every state. A preview that cannot answer withholds the
+   * control and says so, rather than assuming the inquiry is eligible.
+   */
+  private async resumeReadiness(caseId: string, records: CaseRecords): Promise<CoordinationResumeReadiness> {
+    if (!this.enabled) return { offered: false, reason: RESUME_DISABLED_DETAIL };
+    const run = records.run;
+    if (run === null || run.status !== 'needs_review') return { offered: false, reason: null };
+
+    try {
+      const blocked = await this.coordinator().resumeBlocker({ companyId: this.companyId, caseId });
+      return blocked === null
+        ? { offered: true, reason: null }
+        : { offered: false, reason: resumeRefusalDetail(blocked) };
+    } catch {
+      // A preview that cannot answer is not a reason to offer the control: the operator is
+      // told the inquiry could not be checked rather than that it is ready.
+      return { offered: false, reason: RESUME_UNCHECKED_DETAIL };
+    }
   }
 
   /**
@@ -791,14 +902,47 @@ export function outstandingBlockerFor(deliveries: readonly OutreachDelivery[]): 
   );
 }
 
+/**
+ * The coordinator's refusal of a resume, in words an operator can act on.
+ *
+ * The raw reason is logged: it names internal checks. The operator is told what still holds
+ * the case and what to do first, without an outcome the records do not support.
+ */
+export function resumeRefusalDetail(reason: string): string {
+  if (reason.startsWith('send_not_delivered:')) {
+    return 'There is no confirmed delivery for this inquiry. Check the outcome before deciding what to do next.';
+  }
+  if (reason.startsWith('not_case_owner:')) return 'The operator who owns this case can resume its inquiry.';
+  if (reason.startsWith('quarantine_unresolved:')) {
+    return 'A reply could not be verified for this inquiry. An adviser needs to review it.';
+  }
+  if (/may have been sent|reconcile/i.test(reason)) return RESUME_UNSETTLED_SEND_DETAIL;
+  if (/feature flag|not enabled|policy/i.test(reason)) return RESUME_DISABLED_DETAIL;
+  if (/run_not_in_review|not held for review/i.test(reason)) return RESUME_NOT_HELD_DETAIL;
+  if (/run changed/i.test(reason)) {
+    return 'The inquiry changed while it was being resumed. Reload the case and check its state.';
+  }
+  if (/review_not_resumable|not opened for a send outcome/i.test(reason)) {
+    return RESUME_NOT_A_SEND_DETAIL;
+  }
+  if (/reply|evidence|conflict/i.test(reason)) {
+    return 'The merchant reply is ambiguous, so a person has to decide it. Nothing was resumed.';
+  }
+  if (/consent|revoked|expired|deadline/i.test(reason)) {
+    return 'The customer approval or the inquiry deadline has passed. A fresh question needs new consent.';
+  }
+  return `The inquiry was not resumed: ${reason}.`;
+}
+
 /** The next step an operator should take, in plain words, from the records alone. */
 export function operatorNextStep(records: {
   readonly consent: OutreachConsent | null;
+  readonly delivery: OutreachDelivery | null;
   readonly outstanding: readonly OutreachDelivery[];
   readonly evidence: readonly OutreachEvidence[];
   readonly publication: OutreachPublication | null;
 }): string {
-  const { consent, evidence, publication, outstanding } = records;
+  const { consent, delivery, evidence, publication, outstanding } = records;
   if (publication !== null) {
     return publication.outcome === 'answered'
       ? 'The merchant answer is published in the customer chat with its source. Nothing further is pending.'
@@ -806,6 +950,11 @@ export function operatorNextStep(records: {
   }
   if (outstanding.length > 0) {
     return 'The send may have left and is not acknowledged. Reconcile it from the transport before releasing the case.';
+  }
+  // A refusal the provider recorded is a terminal fact, not an unknown one: the message never
+  // left and its key is spent, so nothing is waiting to be confirmed and no retry is coming.
+  if (delivery !== null && delivery.state === 'failed' && delivery.providerReceiptRef !== undefined) {
+    return 'The transport refused the merchant send: nothing left and the same message is never sent again. Decide the next step with the customer.';
   }
   if (evidence.some((entry) => entry.state === 'pending_acknowledgement')) {
     return 'A merchant reply is held until its send receipt is reconciled. Reconcile the send before acting on the answer.';

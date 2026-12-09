@@ -1287,6 +1287,292 @@ test('a revoked grant, a changed digest or a cancelled run blocks the send befor
   }
 });
 
+test('a refusal the provider recorded settles once, and its identity fences every other result', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+    const claimed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.claim({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 30_000,
+        consentDigest: grant.consentDigest,
+      }),
+    );
+    assert.equal(claimed.kind, 'claimed');
+
+    // The provider wrote a refusal down for this key: nothing left, and the receipt names it.
+    const refusal = 'receipt.fixture.refused';
+    const settled = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: 1,
+        state: 'failed',
+        recordedAt: '2026-04-02T01:22:00.000Z',
+        providerReceiptRef: refusal,
+      }),
+    );
+    assert.equal(settled.kind, 'recorded');
+    if (settled.kind !== 'recorded') return;
+    assert.equal(settled.intent.state, 'failed', 'a refusal is a failure, not an acceptance');
+    assert.equal(settled.intent.providerReceiptRef, refusal, 'the refusal keeps its identity');
+    assert.equal(settled.intent.acknowledgedAt, undefined, 'nothing claims a message left');
+    assert.equal(settled.intent.requiresReconciliation, false, 'nothing is left to reconcile');
+    assert.equal(settled.intent.attempt, 1, 'a reconciliation is not another attempt');
+
+    // The same refusal, read again, is the same fact and writes nothing.
+    const repeat = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: 1,
+        state: 'failed',
+        recordedAt: '2026-04-02T02:00:00.000Z',
+        providerReceiptRef: refusal,
+      }),
+    );
+    assert.equal(repeat.kind, 'already_recorded', 'a repeat of the refusal writes nothing');
+    assert.equal(repeat.intent?.providerReceiptRef, refusal);
+
+    // A receipt that claims the message left is a different fact for one send, and it is fenced.
+    const divergent = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: 1,
+        state: 'accepted',
+        recordedAt: '2026-04-02T02:10:00.000Z',
+        providerReceiptRef: refusal,
+      }),
+    );
+    assert.equal(divergent.kind, 'fenced', 'an acceptance cannot replace a refusal');
+    assert.equal(divergent.intent?.state, 'failed');
+    assert.equal(divergent.intent?.acknowledgedAt, undefined);
+
+    const stored = await harness.prisma.outreachDelivery.findFirst({
+      where: { companyId: COMPANY_A, intentId: intent.intentId },
+    });
+    assert.equal(stored?.state, 'failed');
+    assert.equal(stored?.providerReceiptRef, refusal);
+    // A recovered fact is recorded when it was learned. The send's own attempt time is the claim's,
+    // and a lookup that settles a send later never looks like an attempt to send it again.
+    assert.equal(
+      stored?.lastAttemptAt?.toISOString(),
+      CLAIMED_AT,
+      'reconciliation does not move the send attempt timeline',
+    );
+    assert.equal(stored?.reconciliationAttemptedAt?.toISOString(), '2026-04-02T01:22:00.000Z');
+
+    // The case's effect is settled, so it no longer holds the case open...
+    const outstanding = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.listOutstandingForCase(COMPANY_A, seeded.caseId),
+    );
+    assert.deepEqual(outstanding, [], 'a refused send is not an unresolved effect');
+    // ...it is out of the receipt queue, because there is nothing left to ask about...
+    const queue = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.listUnresolved(COMPANY_A, '2026-04-02T03:00:00.000Z'),
+    );
+    assert.deepEqual(queue, [], 'a settled refusal is not looked up again');
+
+    // ...and its key is never claimable again, however much of the attempt budget is left.
+    const retry = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.claim({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimedBy: 'worker.outreach.2',
+        claimedAt: '2026-04-02T03:10:00.000Z',
+        leaseMs: 60_000,
+        consentDigest: grant.consentDigest,
+      }),
+    );
+    assert.equal(retry.kind, 'blocked');
+    if (retry.kind !== 'blocked') return;
+    assert.equal(retry.reason, 'rejected_by_provider', 'a permanently refused key is not retried');
+  } finally {
+    await harness.close();
+  }
+});
+
+test('the receipt queue reads the least recently reconciled keys first and stamps before asking', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intents: OutreachDelivery[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      // One run holds one send, so each row is its own run: this test is about the queue's
+      // ordering, not about how a row came to be unresolved.
+      const added = await addRun(harness, {
+        caseId: seeded.caseId,
+        requestId: `coordination.request.queue-${index}`,
+      });
+      const prepared = await harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.deliveries.prepare(
+          buildDelivery({
+            run: added.run,
+            caseId: seeded.caseId,
+            taskId: added.tasks[0]!.taskId,
+            grantId: grant.consent.grantId,
+            proposalId: grant.proposalId,
+            consentDigest: grant.consentDigest,
+            sendKey: `outreach.send-queue-${index}`,
+          }),
+        ),
+      );
+      await harness.prisma.outreachDelivery.updateMany({
+        where: { companyId: COMPANY_A, intentId: prepared.intentId },
+        data: {
+          state: 'unknown',
+          requiresReconciliation: true,
+          leaseGeneration: 1,
+          lastAttemptAt: new Date('2026-04-01T00:05:00.000Z'),
+        },
+      });
+      intents.push(prepared);
+    }
+
+    // Two rows somebody already asked about, one of them longer ago than the other.
+    await harness.prisma.outreachDelivery.update({
+      where: { companyId_intentId: { companyId: COMPANY_A, intentId: intents[0]!.intentId } },
+      data: { reconciliationAttemptedAt: new Date('2026-04-02T00:30:00.000Z') },
+    });
+    await harness.prisma.outreachDelivery.update({
+      where: { companyId_intentId: { companyId: COMPANY_A, intentId: intents[1]!.intentId } },
+      data: { reconciliationAttemptedAt: new Date('2026-04-02T00:10:00.000Z') },
+    });
+
+    const page = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.listUnresolved(COMPANY_A, CLAIMED_AT, 2),
+    );
+    assert.deepEqual(
+      page.map((row) => row.intentId),
+      [intents[2]!.intentId, intents[1]!.intentId],
+      'never-tried first, then the oldest attempt, with the intent id breaking ties',
+    );
+    assert.equal(page[0]?.lastAttemptAt, '2026-04-01T00:05:00.000Z', 'the send attempt time is read, not rewritten');
+
+    // The stamp is fenced by the generation the page was read at.
+    const stale = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.markReconciliationAttempt({
+        companyId: COMPANY_A,
+        intentId: intents[2]!.intentId,
+        expectedLeaseGeneration: 99,
+        attemptedAt: CLAIMED_AT,
+      }),
+    );
+    assert.equal(stale, false, 'a stamp at another generation is refused');
+    const stamped = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.markReconciliationAttempt({
+        companyId: COMPANY_A,
+        intentId: intents[2]!.intentId,
+        expectedLeaseGeneration: 1,
+        attemptedAt: CLAIMED_AT,
+      }),
+    );
+    assert.equal(stamped, true);
+
+    // Another sweep read the same page before that stamp, so it saw no cursor at all. Its own clock
+    // is later, so time alone would let it rewrite the row: the explicit NULL it read is what
+    // refuses it, and the row stays where the sweep that won the stamp put it.
+    const secondPage = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.markReconciliationAttempt({
+        companyId: COMPANY_A,
+        intentId: intents[2]!.intentId,
+        expectedLeaseGeneration: 1,
+        attemptedAt: '2026-04-02T01:20:00.000Z',
+      }),
+    );
+    assert.equal(secondPage, false, 'a page that saw no cursor cannot stamp a row another sweep already moved');
+
+    const rotated = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.listUnresolved(COMPANY_A, CLAIMED_AT, 2),
+    );
+    assert.deepEqual(
+      rotated.map((row) => row.intentId),
+      [intents[1]!.intentId, intents[0]!.intentId],
+      'the row that was just tried moves behind the ones that were not',
+    );
+
+    // Two sweeps can read the same page before either stamps. The cursor is the fence, so the page
+    // that still holds the cursor it read cannot move the row a second time — and no stamp is ever
+    // written backwards over one another sweep already moved.
+    const raced = rotated.find((row) => row.intentId === intents[0]!.intentId)!;
+    assert.equal(
+      raced.reconciliationAttemptedAt,
+      '2026-04-02T00:30:00.000Z',
+      'the page reads the cursor this row was last stamped with',
+    );
+    const won = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.markReconciliationAttempt({
+        companyId: COMPANY_A,
+        intentId: raced.intentId,
+        expectedLeaseGeneration: raced.leaseGeneration,
+        expectedReconciliationAttemptedAt: raced.reconciliationAttemptedAt,
+        attemptedAt: '2026-04-02T02:00:00.000Z',
+      }),
+    );
+    assert.equal(won, true, 'the page that read the current cursor stamps the row');
+    const staleCursor = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.markReconciliationAttempt({
+        companyId: COMPANY_A,
+        intentId: raced.intentId,
+        expectedLeaseGeneration: raced.leaseGeneration,
+        expectedReconciliationAttemptedAt: raced.reconciliationAttemptedAt,
+        attemptedAt: '2026-04-02T03:00:00.000Z',
+      }),
+    );
+    assert.equal(staleCursor, false, 'a page whose cursor the row no longer holds cannot stamp it');
+    const backwards = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.markReconciliationAttempt({
+        companyId: COMPANY_A,
+        intentId: raced.intentId,
+        expectedLeaseGeneration: raced.leaseGeneration,
+        expectedReconciliationAttemptedAt: '2026-04-02T02:00:00.000Z',
+        attemptedAt: '2026-04-02T00:00:00.000Z',
+      }),
+    );
+    assert.equal(backwards, false, 'a stamp older than the cursor it read is refused');
+    const stampedAgain = await harness.prisma.outreachDelivery.findFirst({
+      where: { companyId: COMPANY_A, intentId: intents[0]!.intentId },
+    });
+    assert.equal(
+      stampedAgain?.reconciliationAttemptedAt?.toISOString(),
+      '2026-04-02T02:00:00.000Z',
+      'neither refused stamp moved the cursor',
+    );
+
+    const stored = await harness.prisma.outreachDelivery.findFirst({
+      where: { companyId: COMPANY_A, intentId: intents[2]!.intentId },
+    });
+    assert.equal(stored?.state, 'unknown', 'the stamp changes no outcome');
+    assert.equal(stored?.requiresReconciliation, true);
+    assert.equal(stored?.notBefore, null);
+    assert.equal(stored?.lastAttemptAt?.toISOString(), '2026-04-01T00:05:00.000Z', 'the send attempt time is untouched');
+    assert.equal(stored?.reconciliationAttemptedAt?.toISOString(), CLAIMED_AT);
+  } finally {
+    await harness.close();
+  }
+});
+
 test('an unreconciled send and a spent attempt budget are never claimable', async () => {
   const harness = await freshHarness();
   try {

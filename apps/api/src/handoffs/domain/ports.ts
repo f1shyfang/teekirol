@@ -16,6 +16,7 @@ import type { OperatorPrincipal } from './operator.js';
 import type {
   CoordinationOperatorView,
   CoordinationReconciledView,
+  CoordinationResumeResult,
 } from '../../coordination/ports.js';
 
 /** Injection tokens. J binds one provider per token; nothing has a production default. */
@@ -237,5 +238,19 @@ export interface CoordinationOperatorPort {
     readonly caseId: string;
     readonly actorId: string;
   }): Promise<CoordinationReconciledView | null>;
+  /**
+   * Re-open this case's held inquiry as the operator who asked.
+   *
+   * It is the one transition that re-opens work a person stopped, so it takes the same
+   * case-scoped actor and nothing else: the coordinator locks the case and re-checks every
+   * gate before it moves the run, refuses while any send of the case may still be in flight,
+   * and re-reads who owns the case. The caller has already required that the operator asking
+   * is the one who claimed it, so this never stands in for taking the case. A refusal is
+   * reported with its reason, never as a success.
+   */
+  resume(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+  }): Promise<CoordinationResumeResult>;
   releaseBlocker(caseId: string): Promise<string | null>;
 }

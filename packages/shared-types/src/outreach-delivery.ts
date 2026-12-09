@@ -89,7 +89,20 @@ export const outreachDeliverySchema = z
     acknowledgedAt: timestampSchema.optional(),
     providerReceiptRef: outreachRefSchema.optional(),
     requiresReconciliation: z.boolean(),
+    /**
+     * When the send attempt itself last moved this row: the claim, or the result write.
+     *
+     * It is the send's own timeline, so a receipt sweep never writes it: a lookup that
+     * settles nothing must not look like an attempt to send.
+     */
     lastAttemptAt: timestampSchema.optional(),
+    /**
+     * When a receipt sweep last asked the provider about this key, whether or not it learned
+     * anything. It exists so a bounded sweep can be fair: the queue reads the least recently
+     * reconciled rows first, so a handful of sends nobody can settle cannot occupy the page
+     * for ever and hide a newer send that does have an authoritative receipt.
+     */
+    reconciliationAttemptedAt: timestampSchema.optional(),
   })
   .strict();
 
@@ -133,7 +146,12 @@ export type OutreachDeliveryBlockReason =
    * closed inquiry does not release its unresolved effect, so no new send may start while
    * one is outstanding.
    */
-  | 'unresolved_effect';
+  | 'unresolved_effect'
+  /**
+   * The provider recorded an immutable refusal for this key: nothing left, nothing will, and
+   * the same key may never be sent again. A retry would only replay the refusal.
+   */
+  | 'rejected_by_provider';
 
 export interface RecordOutreachDeliveryResultInput {
   readonly companyId: string;
@@ -163,9 +181,18 @@ export type OutreachDeliveryResultOutcome =
  * The compare-and-set the reconciliation path uses, independent of any send claim.
  *
  * The intent is named together with the case and the run it belongs to, so a settlement
- * cannot be written against a row that has since been bound elsewhere. An `accepted`
- * reconciliation must carry the provider receipt it is asserting — a receipt is an identity,
- * and a settlement that names none would claim a fact it cannot point at.
+ * cannot be written against a row that has since been bound elsewhere. `accepted` records a
+ * receipt and must carry the provider receipt it is asserting — a receipt is an identity, and
+ * a settlement that names none would claim a fact it cannot point at.
+ *
+ * `failed` has two meanings, told apart by whether a receipt is named, and both are settled
+ * facts rather than open questions:
+ *
+ * - with `providerReceiptRef`, the provider recorded an immutable refusal for this key. The
+ *   row keeps the refusal's identity, nothing is left for reconciliation, and the key is never
+ *   sent again;
+ * - without one, the provider proved it never received the send (a transport whose absence is
+ *   final), and the bounded retry is due at `nextAttemptAt` when there is one left.
  */
 export interface ReconcileOutreachDeliveryInput {
   readonly companyId: string;
@@ -175,13 +202,27 @@ export interface ReconcileOutreachDeliveryInput {
   /** The generation the lookup was performed against. */
   readonly expectedLeaseGeneration: number;
   /**
-   * The settled state. `accepted` records a receipt; `failed` records a send the provider
-   * proved did not leave, which settles the case's effect instead of holding it open; `review`
-   * records an outcome that still needs a person and keeps the effect outstanding.
+   * The settled state. `accepted` records a receipt; `failed` records a send that provably
+   * did not leave — a refusal the provider wrote down, or an absence it proved — which
+   * settles the case's effect instead of holding it open; `review` records an outcome that
+   * still needs a person and keeps the effect outstanding.
    */
   readonly state: Extract<OutreachDeliveryState, 'accepted' | 'failed' | 'review'>;
+  /**
+   * When this reconciliation observed the fact, read after the lookup answered.
+   *
+   * It is the reconciliation's own time, and it is the only time a reconciliation writes: a
+   * recovered receipt is recorded when it was learned, never when the send was attempted. The
+   * send's `lastAttemptAt` is its own timeline — the claim and the result write move it — and a
+   * lookup that settles a send days later must not look like an attempt to send it again. A
+   * provider's own time (`acceptedAt`, `rejectedAt`) is a separate fact and is never read as
+   * this one.
+   */
   readonly recordedAt: string;
-  /** The receipt the provider named. Required, and non-empty, for an `accepted` result. */
+  /**
+   * The receipt the provider named. Required, and non-empty, for an `accepted` result, and the
+   * identity of a refusal for a `failed` one.
+   */
   readonly providerReceiptRef?: string;
   /** The not-before time of a bounded retry, for a send proved not to have left. */
   readonly nextAttemptAt?: string;
@@ -208,7 +249,9 @@ export interface ReconcileOutreachDeliveryInput {
  * is exact: a stored row with no receipt reference is not a wildcard that matches a new one,
  * so only the same reference settles twice and a different one for the same send is fenced.
  * A send the provider proves it never received settles as `failed`; that row no longer asks
- * for reconciliation, so it stops holding the case open.
+ * for reconciliation, so it stops holding the case open. A refusal the provider wrote down is
+ * the same kind of settled fact: `failed` with the refusal's own receipt reference, recorded
+ * once, never rewritten and never retried.
  */
 export interface OutreachDeliveryRepository {
   prepare(intent: OutreachDelivery): Promise<OutreachDelivery>;
@@ -239,12 +282,46 @@ export interface OutreachDeliveryRepository {
    * Intents a restart must look up: unknown, in review, in flight with an expired lease, and
    * a failed row that still asks for reconciliation.
    *
-   * A known failure — a definitive provider rejection, on any attempt including the last —
-   * asks for no reconciliation and is excluded: looking it up again would turn a recorded fact
-   * into an unknown review. Its bounded retry, when policy allows one, is due work for the
-   * claim, not a lookup.
+   * A known failure — a definitive provider refusal or a send the provider proved absent — asks
+   * for no reconciliation and is excluded: looking it up again would turn a recorded fact into
+   * an unknown review. Its bounded retry, when the provider proved the message did not leave and
+   * policy allows one, is due work for the claim, not a lookup.
+   *
+   * The page is bounded and fair. Rows are read by when this sweep — or any sweep before it —
+   * last asked about them, falling back to the send's own attempt time and then to when the
+   * intent was prepared, with the intent id breaking every tie. A persistent unknown that no
+   * lookup can settle therefore moves behind the rows that were asked about later instead of
+   * holding the head of the queue, and a row whose stamp keeps losing its fence is ordered by
+   * the age of the send it belongs to rather than in front of everything. The ordering is total
+   * and deterministic, so two sweeps reading the same rows take them in the same order.
    */
   listUnresolved(companyId: string, now: string, limit?: number): Promise<readonly OutreachDelivery[]>;
+  /**
+   * Stamp the moment a sweep asked the provider about one key, before it asks.
+   *
+   * It is the sweep's own cursor, fenced by the page it was read under. The row must still be
+   * this company's intent, still unacknowledged, still unresolved (so a settlement or a
+   * cancellation that landed in the meantime answers for the send), still at the generation the
+   * sweep read, and still holding the cursor that page saw. `expectedReconciliationAttemptedAt`
+   * is that cursor, and leaving it out says the page read *no* cursor: the row must therefore
+   * still hold none. Two pages of never-tried rows read before either stamped therefore take
+   * each row once between them, however their clocks differ, and a page processed late cannot
+   * drag a row another sweep already rotated back to the front of the queue.
+   *
+   * It writes nothing else — not the send's attempt time, not the state, not the not-before time
+   * — so stamping can never turn a scheduling hint into a provider fact. A stamp that loses its
+   * fence costs one sweep cycle and nothing else: the caller must honour the answer and leave
+   * this key to whoever moved it, and a sweep that dies after stamping leaves a row that is still
+   * outstanding and is looked at again after the rest of the page.
+   */
+  markReconciliationAttempt(input: {
+    readonly companyId: string;
+    readonly intentId: string;
+    readonly expectedLeaseGeneration: number;
+    /** The cursor the page was read with; absent only when that row held no cursor at all. */
+    readonly expectedReconciliationAttemptedAt?: string;
+    readonly attemptedAt: string;
+  }): Promise<boolean>;
   /**
    * Every delivery of one case whose effect is not demonstrably accounted for, across all of
    * its runs — the live run, a closed run, and a superseded inquiry.
@@ -544,6 +621,82 @@ export const coordinationAuditKindSchema = z.enum([
 export type CoordinationAuditKind = z.infer<typeof coordinationAuditKindSchema>;
 
 /**
+ * Why the coordinator put a run into operator review, as a fixed code.
+ *
+ * The code is written into the `operator_review_opened` audit row's detail. The audit trail is
+ * append-only and is never purged, so the cause stays readable after retention deletes the
+ * evidence and after the send row that caused it has been settled. That is what makes it a
+ * durable basis for a later decision: an explicit operator resume reads it instead of guessing
+ * from whatever happens to be left in the case.
+ */
+export const coordinationReviewCauses = {
+  /** A send whose outcome nobody knows yet: a receipt may still settle it. */
+  sendUnsettled: 'send_unsettled',
+  /** A send that was never acknowledged before the deadline: the same question as above. */
+  sendUnacknowledged: 'send_unacknowledged',
+  /** The provider refused the send, so nothing left and nothing may be retried under the key. */
+  sendRefused: 'send_refused',
+  /** The provider proved the message never left and the bounded attempts are spent. */
+  sendAbsent: 'send_absent',
+  /** Two authenticated answers contradicted each other. Only a person can choose. */
+  evidenceConflict: 'evidence_conflict',
+  /** An authenticated reply was outside the allowed vocabulary. Nobody has read it yet. */
+  unsupportedReply: 'unsupported_reply',
+  /** A reply that failed correlation, ownership or window checks. It is not an answer. */
+  replyQuarantined: 'reply_quarantined',
+} as const;
+
+export type CoordinationReviewCause =
+  (typeof coordinationReviewCauses)[keyof typeof coordinationReviewCauses];
+
+/**
+ * The review causes an operator may clear by resuming, once their facts are settled.
+ *
+ * They are the causes whose only open question is a send's effect *that happened*:
+ * `send_unsettled` and `send_unacknowledged` become resumable when the receipt sweep or a scoped
+ * reconciliation accounted for the send, because the inquiry then has a delivery to wait on.
+ *
+ * `send_refused` and `send_absent` are deliberately absent. The provider settled those sends the
+ * other way — nothing left the building — so re-opening the inquiry would wait for a reply to a
+ * message that was never sent, or present a key the provider already refused. The record is
+ * settled; what such a case needs is a person's decision, and it can be handed back without
+ * resuming the inquiry. An evidence conflict, an unread reply and a quarantined reply are not on
+ * this list either: a receipt cannot answer them, so a delivery alone must not release them.
+ */
+export const RESUME_REVIEW_CAUSES: readonly CoordinationReviewCause[] = [
+  coordinationReviewCauses.sendUnsettled,
+  coordinationReviewCauses.sendUnacknowledged,
+];
+
+/**
+ * The review sentences the coordinator wrote before causes were recorded, and what they prove.
+ *
+ * The audit trail written before `coordinationReviewCauses` existed carries only its sentence.
+ * The send-only sentences are mapped here, because each of them names a send's effect and
+ * nothing else; every other sentence stays unmapped, so a legacy review whose record does not say
+ * why it opened keeps holding the case. Nothing is inferred from case state: an unknown or
+ * unreadable reason is a null, and a null refuses.
+ */
+const LEGACY_REVIEW_REASONS: Readonly<Record<string, CoordinationReviewCause>> = {
+  'the send needs review': coordinationReviewCauses.sendUnsettled,
+  'the send outcome is unknown': coordinationReviewCauses.sendUnsettled,
+  'a previous send outcome is unknown': coordinationReviewCauses.sendUnsettled,
+  'the send outcome could not be resolved': coordinationReviewCauses.sendUnsettled,
+  'an unacknowledged send needs review': coordinationReviewCauses.sendUnacknowledged,
+};
+
+/**
+ * The cause a legacy review record proves, or null when it proves nothing.
+ *
+ * It is the narrow reading a resume needs: the audit row outlives the evidence and the send, so
+ * a review opened by the previous schema can still be released when its own sentence says a send
+ * outcome was the only question — and stays held when the sentence says anything else.
+ */
+export function reviewCauseFromLegacyReason(reason: string): CoordinationReviewCause | null {
+  return LEGACY_REVIEW_REASONS[reason] ?? null;
+}
+
+/**
  * One append-only audit event. It carries the identifiers an operator needs to
  * reconstruct who permitted a disclosure and whether it happened — never message text,
  * contact details or a reply handle.
@@ -588,6 +741,16 @@ export interface CoordinationCaseGateState {
   readonly caseId: string;
   readonly status: string;
   readonly ownerKind: 'automation' | 'operator';
+  /**
+   * The operator who owns the case right now, when one is recorded.
+   *
+   * Read with the row so a resume can check that the operator asking is still the owner it was
+   * decided for: ownership is a case fact that can change while the external releases are being
+   * resolved, and it is re-read under the lock before anything moves.
+   */
+  readonly ownerId?: string;
+  /** The case's optimistic ownership token, re-read with the owner for the same reason. */
+  readonly claimVersion?: number;
   readonly automationPaused: boolean;
   readonly verificationId: string;
   readonly verificationStatus: string;

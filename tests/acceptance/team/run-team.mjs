@@ -1448,6 +1448,36 @@ async function unsupportedReplyScenario(fixtureDir) {
   const afterReplay = await panel(client);
   assertEqual('the duplicate keeps the case in review', statusOf(afterReplay.view)?.state, 'needs_review');
   assertEqual('the duplicate still holds no answer', statusOf(afterReplay.view)?.answer, null);
+
+  // This review was opened for a reply a person has to read, not for a send whose outcome is
+  // unknown, so no receipt can answer it. Taking the case does not make the resume available,
+  // and the refusal names the decision that is actually left.
+  const reviewDetail = await operatorCase(client.caseId);
+  assertEqual('the console offers no resume for a review a receipt cannot settle', reviewDetail.detail?.coordination?.canResume, false);
+  const reviewClaim = await operatorRequest('POST', `/operator/cases/${client.caseId}/claim`, {
+    expectedClaimVersion: reviewDetail.detail.ownership.claimVersion,
+  });
+  assertEqual('the operator takes the case that needs a person', reviewClaim.status, 200);
+  assertMatches(
+    'the owned case still names what a person has to decide',
+    String((await operatorCase(client.caseId)).detail?.coordination?.resumeBlockedReason),
+    /reply is ambiguous.*person has to decide/,
+  );
+  const reviewResume = await operatorRequest('POST', `/operator/cases/${client.caseId}/coordination/resume`, {});
+  assertEqual('a review over an unread reply is not resumed', reviewResume.status, 409);
+  assertMatches(
+    'the refusal carries the decision a person has to make',
+    String(reviewResume.body?.error?.detail),
+    /reply is ambiguous.*person has to decide/,
+  );
+  const stillReviewed = await runsForCase(COMPANY_ID, client.caseId);
+  assertEqual('the refused resume left the review in place', stillReviewed[0]?.status, 'needs_review');
+  assertEqual('the refused resume sent nothing', sendsOf(fixtureDir).length, sendsBefore + 1);
+  assertEqual(
+    'the refused resume published no answer',
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
 }
 
 // ----------------------------------------------------------------- 7. operator and tenancy
@@ -2301,6 +2331,278 @@ async function receiptSettlementScenario(fixtureDir) {
   api = null;
 }
 
+// ---------------- 15. the operator entry point for a held inquiry, and a closed one
+
+/**
+ * The operator's own resume, taken through the case the console serves.
+ *
+ * One inquiry is prepared the hard way: the send reaches the fixture transport and the process
+ * dies before the acknowledgement is stored, so the case holds a message nobody can prove. The
+ * restart reads a transport directory that does not hold the record, so the sweep cannot settle
+ * the send — it holds the run for review instead, which is the review an operator may resume
+ * once the effect is accounted for. The receipt itself is untouched in the fixture ledger the
+ * killed process wrote; pointing one process at another fixture directory is a setup, not a
+ * production switch, and it is the only honest way to widen the crash window into "nobody can
+ * prove what happened".
+ *
+ * From there every step is the console's own:
+ *
+ * - the public endpoint refuses a caller with no operator session, and the case detail offers
+ *   the resume to nobody while automation still owns the case — re-opening held work is the
+ *   owning operator's decision, so it is refused until the case is claimed;
+ * - the operator claims the case, as the ownership control does, and only then is the
+ *   unresolved send itself the reason for a refusal;
+ * - the restart on the ledger that holds the receipt records the settlement, and the run stays
+ *   in review until a person acts — the operator's own check then reports that it settled
+ *   nothing, because the receipt was recorded before the click;
+ * - the resume is offered and taken, which re-opens the run and leaves the worker gated until
+ *   the handback;
+ * - the handback is a separate decision, taken after the work is settled;
+ * - the merchant's signed reply then reaches the re-opened inquiry and publishes one answer.
+ *
+ * A second inquiry is cancelled through the same endpoints and its resume is refused: a closed
+ * decision is not re-opened by an operator, and the attempt sends nothing. The review opened by
+ * a reply nobody could read is refused for its own reason too: a receipt cannot settle it.
+ */
+async function operatorResumeScenario(fixtureDir) {
+  section('15. An operator resumes an eligible inquiry, and a cancelled one stays closed');
+
+  const unseenLedger = join(fixtureDir, 'merchant-ledger-unseen');
+  mkdirSync(unseenLedger, { recursive: true });
+  const sendsBefore = sendsOf(fixtureDir).length;
+  const prepared = await pauseSendAndCrash(
+    fixtureDir,
+    join(fixtureDir, 'crash-resume'),
+    { CONCIERGE_RECOVERY_INTERVAL_MS: '1000' },
+    {
+      greeting: 'Ask the studio about step-free entry and let an adviser take it from here.',
+      label: 'the inquiry an operator resumes',
+      restartOverrides: {
+        CONCIERGE_TEAM_LEDGER_DIR: unseenLedger,
+        CONCIERGE_RECOVERY_INTERVAL_MS: '1000',
+      },
+    },
+  );
+  if (prepared === null) return;
+  const { client, receipt } = prepared;
+  assertEqual('the crash recorded one send for the inquiry', sendsOf(fixtureDir).length, sendsBefore + 1);
+
+  // The run is held for review once the dead worker's claim lapses and the lookup proves
+  // nothing. Nothing is rewritten in SQL and no clock is faked: the wait is bounded by the
+  // lease the API itself configured.
+  const reviewed = await pollUntil(
+    async () => {
+      const [run] = await runsForCase(COMPANY_ID, client.caseId);
+      return run?.status === 'needs_review' ? run : null;
+    },
+    { timeoutMs: 60_000 },
+  );
+  check('the unproven send holds the run for review', reviewed !== null, 'no run reached needs_review');
+  const heldRow = await deliveryForCase(COMPANY_ID, client.caseId);
+  assertEqual('the held send is still unacknowledged', heldRow?.acknowledgedAt, null);
+  assertEqual('the held run published nothing', (await publicationsForCase(COMPANY_ID, client.caseId)).length, 0);
+
+  const held = await operatorCase(client.caseId);
+  assertEqual('the console reads the held inquiry', held.detail?.coordination?.state, 'needs_review');
+  assertEqual('the console reports the send as a pending effect', held.detail?.coordination?.pendingEffect, true);
+  assertEqual('the console offers the case-scoped check', held.detail?.coordination?.canReconcile, true);
+  assertEqual('the console offers no resume while the send is unproven', held.detail?.coordination?.canResume, false);
+
+  // A caller with no operator session reaches nothing, and the case is unchanged.
+  const anonymous = await fetch(`${API_URL}/operator/cases/${client.caseId}/coordination/resume`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+  });
+  assertEqual('a resume with no operator session is refused', anonymous.status, 401);
+
+  // The case is still automation's, so taking it is the ownership control's job. The refusal
+  // names that, not the send, even though the send is unresolved too.
+  assertEqual(
+    'the console offers no resume for a case automation owns',
+    held.detail?.ownership?.owner?.kind,
+    'automation',
+  );
+  assertMatches(
+    'the console asks for the case first',
+    String(held.detail?.coordination?.resumeBlockedReason),
+    /Claim this case before resuming/,
+  );
+  const unclaimed = await operatorRequest('POST', `/operator/cases/${client.caseId}/coordination/resume`, {});
+  assertEqual('an unclaimed case is not resumed', unclaimed.status, 409);
+  assertMatches(
+    'the unclaimed refusal names the ownership control',
+    String(unclaimed.body?.error?.detail),
+    /Claim it first/,
+  );
+  assertEqual(
+    'the unclaimed case keeps automation as its owner',
+    (await operatorCase(client.caseId)).detail?.ownership?.owner?.kind,
+    'automation',
+  );
+
+  // The operator takes the case, as the ownership control does.
+  const claim = await operatorRequest('POST', `/operator/cases/${client.caseId}/claim`, {
+    expectedClaimVersion: held.detail.ownership.claimVersion,
+  });
+  assertEqual('the operator claims the case', claim.status, 200);
+
+  // With the case now theirs, what still holds the inquiry is the unproven send: the refusal
+  // names the check that comes first, and the run stays exactly where it was.
+  const claimedDetail = await operatorCase(client.caseId);
+  assertEqual('the claimed case is owned by the operator', claimedDetail.detail?.ownership?.isYours, true);
+  assertEqual('the claimed case still offers no resume', claimedDetail.detail?.coordination?.canResume, false);
+  assertMatches(
+    'the claimed case names the check that comes first',
+    String(claimedDetail.detail?.coordination?.resumeBlockedReason),
+    /Reconcile the send, then resume/,
+  );
+  const refused = await operatorRequest('POST', `/operator/cases/${client.caseId}/coordination/resume`, {});
+  assertEqual('an ineligible inquiry is refused rather than resumed', refused.status, 409);
+  assertMatches(
+    'the refusal carries the next step',
+    String(refused.body?.error?.detail),
+    /Reconcile the send, then resume/,
+  );
+  const stillHeld = await runsForCase(COMPANY_ID, client.caseId);
+  assertEqual('the refused resume left the run in review', stillHeld[0]?.status, 'needs_review');
+  assertEqual('the refused resume sent nothing', sendsOf(fixtureDir).length, sendsBefore + 1);
+  assertEqual(
+    'the refused resume published nothing',
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+
+  // Back on the ledger that holds the receipt: the restart's own pass records the settlement,
+  // and the run stays in review. Waiting for that write is bounded by the sweep the API runs.
+  await restartApi(fixtureDir, { CONCIERGE_RECOVERY_INTERVAL_MS: '1000' });
+  const sentPrepared = sendsOf(fixtureDir).length;
+  assertEqual('the restart sent no second message', sentPrepared, sendsBefore + 1);
+  assertEqual('the fixture still holds the one receipt', sendsForCase(fixtureDir, client.caseId).length, 1);
+  const settledRow = await pollUntil(
+    async () => {
+      const row = await deliveryForCase(COMPANY_ID, client.caseId);
+      return row?.state === 'accepted' && row?.acknowledgedAt !== null ? row : null;
+    },
+    { timeoutMs: 30_000 },
+  );
+  check('the recorded receipt settles the send', settledRow !== null, 'the durable send was never accepted');
+  assertEqual('the settled send keeps the recorded key', settledRow?.sendKey, receipt.sendKey);
+  const afterSettlement = await runsForCase(COMPANY_ID, client.caseId);
+  assertEqual('a settlement does not reopen the run on its own', afterSettlement[0]?.status, 'needs_review');
+  assertEqual(
+    'the settlement publishes nothing by itself',
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+
+  // The operator's own check on the same case: nothing is outstanding, and the receipt was
+  // recorded before the click, so the notice must not credit the click with a settlement.
+  const checked = await operatorRequest('POST', `/operator/cases/${client.caseId}/coordination/reconcile`, {});
+  assertEqual('the case-scoped check succeeds', checked.status, 200);
+  assertEqual('the check reports nothing outstanding before it', checked.body?.data?.reconciliation?.outstandingBefore, 0);
+  assertEqual('the check reports nothing outstanding after it', checked.body?.data?.reconciliation?.outstandingAfter, 0);
+  assertEqual('the check does not credit itself with the settlement', checked.body?.data?.reconciliation?.reconciled, 0);
+  assertEqual('the check keeps the run in review', checked.body?.data?.state, 'needs_review');
+
+  const ready = await operatorCase(client.caseId);
+  assertEqual('the console offers the resume once the send is settled', ready.detail?.coordination?.canResume, true);
+  assertEqual('the console offers no second check', ready.detail?.coordination?.canReconcile, false);
+
+  // Hold the worker under the existing gates: the settlement alone runs nothing.
+  const beforeResume = await panel(client);
+  assertEqual('the settled work stays held before the resume', statusOf(beforeResume.view)?.state, 'needs_review');
+  assertEqual(
+    'the settled work published nothing before the resume',
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+
+  const resumed = await operatorRequest('POST', `/operator/cases/${client.caseId}/coordination/resume`, {});
+  assertEqual('an eligible inquiry resumes', resumed.status, 200);
+  assertEqual('the resumed inquiry holds no pending effect', resumed.body?.data?.pendingEffect, false);
+  const resumedRuns = await runsForCase(COMPANY_ID, client.caseId);
+  assertEqual('the resume keeps one run for the inquiry', resumedRuns.length, 1);
+  assertOneOf('the resumed run is working again', resumedRuns[0]?.status, ['running', 'waiting']);
+  assertEqual('the resume sent no message of its own', sendsOf(fixtureDir).length, sentPrepared);
+  assertEqual(
+    'the resume published nothing before there was an answer',
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    0,
+  );
+  const owned = await operatorCase(client.caseId);
+  assertEqual('resuming the work does not hand the case back', owned.detail?.ownership?.owner?.kind, 'operator');
+  assertEqual('the operator still holds the case after the resume', owned.detail?.ownership?.isYours, true);
+
+  // The handback is its own decision, taken after the work is settled and before the reply.
+  const released = await operatorRequest('POST', `/operator/cases/${client.caseId}/release`, {
+    expectedClaimVersion: owned.detail.ownership.claimVersion,
+    note: 'Rehearsal: handing back after the resumed inquiry was re-opened.',
+  });
+  assertEqual('the operator hands the case back once the send is settled', released.status, 200);
+  assertEqual('the handed-back case returns to automation', released.body?.data?.owner?.kind, 'automation');
+  assertEqual('the handback sent no message of its own', sendsOf(fixtureDir).length, sentPrepared);
+
+  // The merchant's signed reply, on the thread of the send this case left.
+  const delivered = await deliverReply({
+    receipt,
+    label: 'resumed inquiry',
+    body: 'Yes',
+    eventId: `evt.${RUN}.resume-reply`,
+    receivedAt: new Date().toISOString(),
+  });
+  assertEqual('the reply to the resumed inquiry is accepted', delivered.response.status, 202);
+  assertEqual('the reply is recorded', delivered.response.body?.status, 'accepted');
+  await waitForPublication(client.caseId, 'resumed inquiry');
+  assertEqual(
+    'the resumed inquiry published one answer',
+    (await publicationsForCase(COMPANY_ID, client.caseId)).length,
+    1,
+  );
+  await waitForPanelState(client, 'answered', 'resumed answer');
+  const panelText = coordinationSectionText((await openChat(client.session)).body);
+  assertEqual('the customer reads one attributed answer', countOf(panelText, ANSWER_TEXT), 1);
+  assertEqual('the reply sent no second message', sendsOf(fixtureDir).length, sentPrepared);
+  assertEqual('the fixture still holds exactly one send for the case', sendsForCase(fixtureDir, client.caseId).length, 1);
+
+  // A cancelled inquiry is a closed decision: the same control must not re-open it.
+  const closedClient = await openVerifiedCustomer('Ask the studio about step-free entry but stop if it is not answered.');
+  if (!(await startInquiry(closedClient, 'the cancelled inquiry'))) return;
+  if (!(await consentViaForm(closedClient, 'the cancelled inquiry'))) return;
+  await waitForDelivery(fixtureDir, closedClient.caseId, 'the cancelled inquiry');
+  const closedBefore = sendsOf(fixtureDir).length;
+  const closedDetail = await operatorCase(closedClient.caseId);
+  const closedClaim = await operatorRequest('POST', `/operator/cases/${closedClient.caseId}/claim`, {
+    expectedClaimVersion: closedDetail.detail.ownership.claimVersion,
+  });
+  assertEqual('the operator claims the second case', closedClaim.status, 200);
+  const closedCancel = await operatorRequest('POST', `/operator/cases/${closedClient.caseId}/coordination/cancel`, {
+    reason: 'Rehearsal: the customer asked us to stop this inquiry.',
+  });
+  assertEqual('the operator cancels the second inquiry', closedCancel.status, 200);
+  assertEqual('the cancelled inquiry reads as cancelled', closedCancel.body?.data?.state, 'cancelled');
+  assertEqual(
+    'the console offers no resume for a cancelled inquiry',
+    (await operatorCase(closedClient.caseId)).detail?.coordination?.canResume,
+    false,
+  );
+
+  const resumeCancelled = await operatorRequest('POST', `/operator/cases/${closedClient.caseId}/coordination/resume`, {});
+  assertEqual('a cancelled inquiry is not resumed', resumeCancelled.status, 409);
+  const closedRuns = await runsForCase(COMPANY_ID, closedClient.caseId);
+  assertEqual('the cancelled inquiry keeps one run', closedRuns.length, 1);
+  assertEqual('the cancelled run stays cancelled', closedRuns[0]?.status, 'cancelled');
+  assertEqual(
+    'the refused resume published nothing for the cancelled inquiry',
+    (await publicationsForCase(COMPANY_ID, closedClient.caseId)).length,
+    0,
+  );
+  assertEqual('the refused resume sent nothing for the cancelled inquiry', sendsOf(fixtureDir).length, closedBefore);
+  await waitForPanelState(closedClient, 'cancelled', 'the cancelled inquiry stays closed');
+
+  await stop(api);
+  api = null;
+}
+
 /**
  * One inquiry paused after the fixture transport recorded its send, then a real crash.
  *
@@ -2308,8 +2610,13 @@ async function receiptSettlementScenario(fixtureDir) {
  * transport, the marker proves the send was recorded before the process is killed, and the
  * restart that follows is deliberately not armed, so the delivery is left exactly as the
  * crash left it: `in_flight` under the claim of the worker that died.
+ *
+ * `restartOverrides` starts that restart differently from the armed process. A scenario uses
+ * it to read a transport directory that does not hold the record — the fixture ledger is a
+ * directory of immutable receipts, and pointing one process at another is the harmless
+ * fixture setup that leaves a real send's outcome unproven instead of settled.
  */
-async function pauseSendAndCrash(fixtureDir, markerDir, overrides, { greeting, label }) {
+async function pauseSendAndCrash(fixtureDir, markerDir, overrides, { greeting, label, restartOverrides = overrides }) {
   await startApi(fixtureDir, { ...failpointEnv(markerDir, 'after_send_before_ack'), ...overrides });
   const client = await openVerifiedCustomer(greeting);
   if (!(await startInquiry(client, label))) return null;
@@ -2354,7 +2661,7 @@ async function pauseSendAndCrash(fixtureDir, markerDir, overrides, { greeting, l
     return null;
   }
 
-  await startApi(fixtureDir, overrides);
+  await startApi(fixtureDir, restartOverrides);
   assertEqual(`the restart created no second send: ${label}`, sendsForCase(fixtureDir, client.caseId).length, 1);
   const atCrash = await deliveryForCase(COMPANY_ID, client.caseId);
   assertEqual(`the crash left the send unacknowledged: ${label}`, atCrash?.acknowledgedAt, null);
@@ -2461,6 +2768,10 @@ async function main() {
     // them and the handback that follows: one fixture, two paused sends, a slow sweep and a
     // lease that outlives the scenario.
     await receiptSettlementScenario(groupE);
+
+    // The operator's own resume, from the case the console serves: an eligible inquiry is
+    // re-opened and answers through a signed reply, and a cancelled one stays closed.
+    await operatorResumeScenario(groupE);
   } finally {
     await stop(web);
     await stop(api);

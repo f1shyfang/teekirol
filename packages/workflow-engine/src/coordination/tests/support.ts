@@ -363,8 +363,12 @@ export class FakeCoordinationStore implements CoordinationStore {
   private scope(companyId: string): CoordinationScope {
     const world = this.world;
     const ids = this.ids;
-    const caseState = (caseId: string): CoordinationCaseGateState | null =>
-      world.cases.find((row) => row.companyId === companyId && row.caseId === caseId) ?? null;
+    // A read copies what it read, the way a query returns a row rather than the table: a caller
+    // that re-reads the case later must see a change, not the same object it is holding.
+    const caseState = (caseId: string): CoordinationCaseGateState | null => {
+      const row = world.cases.find((entry) => entry.companyId === companyId && entry.caseId === caseId);
+      return row === undefined ? null : { ...row };
+    };
     const outstanding = (caseId: string): OutreachDelivery[] =>
       world.deliveries.filter(
         (row) =>
@@ -441,6 +445,43 @@ export class FakeCoordinationStore implements CoordinationStore {
           world.tasks.find((row) => row.companyId === companyId && row.taskId === taskId) ?? null,
         listForRun: async (callCompanyId: string, runId: string) =>
           world.tasks.filter((row) => row.companyId === companyId && row.runId === runId),
+        failRecovered: async (input: {
+          readonly companyId: string;
+          readonly runId: string;
+          readonly stepKey: string;
+          readonly updatedAt: string;
+        }): Promise<
+          | { readonly kind: 'recorded'; readonly task: CoordinationTask }
+          | { readonly kind: 'fenced'; readonly task: CoordinationTask | null }
+        > => {
+          const index = world.tasks.findIndex(
+            (row) =>
+              row.companyId === companyId &&
+              row.runId === input.runId &&
+              row.stepKey === input.stepKey &&
+              row.role === 'outreach' &&
+              (row.state === 'ready' || row.state === 'claimed'),
+          );
+          if (index < 0) {
+            const existing =
+              world.tasks.find(
+                (row) =>
+                  row.companyId === companyId && row.runId === input.runId && row.stepKey === input.stepKey,
+              ) ?? null;
+            return { kind: 'fenced', task: existing };
+          }
+          const failed: CoordinationTask = {
+            ...world.tasks[index]!,
+            state: 'failed',
+            claimToken: undefined,
+            claimExpiresAt: undefined,
+            claimedBy: undefined,
+            nextEligibleAt: undefined,
+            updatedAt: input.updatedAt,
+          };
+          (world.tasks as CoordinationTask[])[index] = failed;
+          return { kind: 'recorded', task: failed };
+        },
         completeRecovered: async (input: {
           readonly companyId: string;
           readonly runId: string;
@@ -625,6 +666,15 @@ export class FakeCoordinationStore implements CoordinationStore {
           if (current.requiresReconciliation || current.state === 'unknown' || current.state === 'review') {
             return { kind: 'requires_reconciliation' as const, intent: current };
           }
+          // A refusal the provider recorded is settled: the key can never leave, so it is never
+          // claimed again however much of the attempt budget is left.
+          if (current.state === 'failed' && current.providerReceiptRef !== undefined) {
+            return {
+              kind: 'blocked' as const,
+              reason: 'rejected_by_provider' as const,
+              detail: 'the provider recorded a refusal for this send key',
+            };
+          }
           const claimedAt = Date.parse(input.claimedAt);
           const eligible =
             (current.state === 'prepared' || current.state === 'failed') &&
@@ -710,13 +760,75 @@ export class FakeCoordinationStore implements CoordinationStore {
         },
         findForRun: async (callCompanyId: string, runId: string) =>
           world.deliveries.find((row) => row.companyId === companyId && row.runId === runId) ?? null,
-        listUnresolved: async (callCompanyId: string) =>
-          world.deliveries.filter(
-            (row) =>
-              row.companyId === companyId &&
-              row.acknowledgedAt === undefined &&
-              (row.state === 'unknown' || row.state === 'review'),
-          ),
+        listUnresolved: async (callCompanyId: string, now: string, limit = 25) => {
+          if (callCompanyId !== companyId) return [];
+          const instant = Date.parse(now);
+          const outstanding = world.deliveries.filter((row) => {
+            if (row.companyId !== companyId) return false;
+            if (row.acknowledgedAt !== undefined) return false;
+            if (row.state === 'unknown' || row.state === 'review') return true;
+            if (row.state === 'failed' && row.requiresReconciliation) {
+              return row.notBefore === undefined || Date.parse(row.notBefore) <= instant;
+            }
+            if (row.state === 'in_flight') {
+              return row.claimExpiresAt !== undefined && Date.parse(row.claimExpiresAt) <= instant;
+            }
+            return false;
+          });
+          // The sweep's own cursor, falling back to the send's attempt time and then to when the
+          // intent was prepared, with the intent id breaking every tie: two sweeps read the same
+          // rows in the same order, and a row nobody has asked about is ordered by the age of its
+          // send rather than in front of every row that was tried.
+          const key = (row: OutreachDelivery): [number, string] => [
+            Date.parse(row.reconciliationAttemptedAt ?? row.lastAttemptAt ?? row.preparedAt),
+            row.intentId,
+          ];
+          return [...outstanding]
+            .sort((left, right) => {
+              const [leftAt, leftId] = key(left);
+              const [rightAt, rightId] = key(right);
+              return leftAt - rightAt || leftId.localeCompare(rightId);
+            })
+            .slice(0, Math.min(limit, 200));
+        },
+        markReconciliationAttempt: async (input: {
+          readonly companyId: string;
+          readonly intentId: string;
+          readonly expectedLeaseGeneration: number;
+          readonly expectedReconciliationAttemptedAt?: string;
+          readonly attemptedAt: string;
+        }) => {
+          const index = world.deliveries.findIndex((row) => {
+            if (row.companyId !== companyId || row.intentId !== input.intentId) return false;
+            if (row.leaseGeneration !== input.expectedLeaseGeneration) return false;
+            if (row.acknowledgedAt !== undefined) return false;
+            // The cursor the page read is the fence, and a page that read none saw NULL: two pages
+            // of never-tried rows take the row once between them, whatever their clocks say.
+            if ((row.reconciliationAttemptedAt ?? null) !== (input.expectedReconciliationAttemptedAt ?? null)) {
+              return false;
+            }
+            // Monotonic: a stale page cannot move the cursor backwards.
+            if (
+              row.reconciliationAttemptedAt !== undefined &&
+              Date.parse(row.reconciliationAttemptedAt) >= Date.parse(input.attemptedAt)
+            ) {
+              return false;
+            }
+            // Still the row the page was read for.
+            if (row.state === 'unknown' || row.state === 'review') return true;
+            if (row.state === 'failed') return row.requiresReconciliation;
+            if (row.state === 'in_flight') {
+              return row.claimExpiresAt !== undefined && Date.parse(row.claimExpiresAt) <= Date.parse(input.attemptedAt);
+            }
+            return false;
+          });
+          if (index < 0) return false;
+          (world.deliveries as OutreachDelivery[])[index] = {
+            ...world.deliveries[index]!,
+            reconciliationAttemptedAt: input.attemptedAt,
+          };
+          return true;
+        },
         listOutstandingForCase: async (callCompanyId: string, caseId: string) =>
           callCompanyId === companyId ? outstanding(caseId) : [],
         listStrandedContacts: async (callCompanyId: string) =>
@@ -773,8 +885,13 @@ export class FakeCoordinationStore implements CoordinationStore {
             current.providerReceiptRef !== undefined &&
             current.providerReceiptRef === input.providerReceiptRef;
           if (sameReceipt) return { kind: 'already_recorded', intent: current };
+          // A row that already carries a settlement — an acceptance, or a refusal the provider
+          // wrote down — is not settled again with another one.
+          const settledAlready =
+            current.acknowledgedAt !== undefined ||
+            (current.state === 'failed' && current.providerReceiptRef !== undefined);
           const eligible =
-            current.acknowledgedAt === undefined &&
+            !settledAlready &&
             current.leaseGeneration === input.expectedLeaseGeneration &&
             ['prepared', 'in_flight', 'failed', 'unknown', 'review'].includes(current.state);
           if (!eligible) return { kind: 'fenced', intent: current };
@@ -785,7 +902,9 @@ export class FakeCoordinationStore implements CoordinationStore {
             claimExpiresAt: undefined,
             claimedBy: undefined,
             requiresReconciliation: input.state === 'review',
-            lastAttemptAt: input.recordedAt,
+            // A recovered fact is recorded when it was learned and never moves the send's own
+            // attempt timeline: a lookup days later did not attempt to send again.
+            reconciliationAttemptedAt: input.recordedAt,
             notBefore: input.nextAttemptAt,
             ...(input.state === 'accepted' ? { acknowledgedAt: input.recordedAt } : {}),
             ...(input.providerReceiptRef === undefined
@@ -917,6 +1036,52 @@ export function testTransport(world: World, receipts: Record<string, string>): O
       return receipt === undefined
         ? { kind: 'not_found' }
         : { kind: 'found', providerReceiptRef: receipt, acceptedAt: NOW };
+    },
+  };
+}
+
+/**
+ * The audit row the coordinator writes when it puts a run into operator review.
+ *
+ * Tests that start from a run already in review seed this, because the cause is what a resume
+ * decides on: it is the durable, narrow basis that says whether a settled send could release it.
+ */
+export function reviewOpenedAudit(input: {
+  readonly run: CoordinationRun;
+  readonly cause: string;
+  readonly at?: string;
+  readonly reason?: string;
+}): CoordinationAuditEvent {
+  return {
+    contractVersion: '1.0',
+    eventId: `00000000-0000-4000-8000-00000000a${(input.cause.length % 10).toString()}a1`,
+    companyId: input.run.companyId,
+    caseId: input.run.caseId,
+    runId: input.run.runId,
+    occurredAt: input.at ?? NOW,
+    kind: 'operator_review_opened',
+    actorKind: 'service',
+    reason: input.reason ?? 'the send outcome is unknown',
+    detail: { cause: input.cause },
+  };
+}
+
+/** A transport whose lookup reports the refusals it recorded, and which refuses to send. */
+export function refusingTransport(world: World, refusals: Record<string, string>): OutreachTransportPort {
+  return {
+    transportId: 'fixture-transport',
+    // The fixture ledger records its own refusals, so a refusal is an answer that exists — and
+    // this transport still does not claim its directory accounts for every send.
+    guarantees: { idempotentSend: true, lookupSupported: true },
+    send: async () => {
+      throw new Error('these tests must not perform a send');
+    },
+    lookup: async (input: { readonly companyId: string; readonly sendKey: string }) => {
+      world.lookups.push(input.sendKey);
+      const receipt = refusals[input.sendKey];
+      return receipt === undefined
+        ? { kind: 'not_found' as const }
+        : { kind: 'rejected' as const, providerReceiptRef: receipt, rejectedAt: NOW };
     },
   };
 }

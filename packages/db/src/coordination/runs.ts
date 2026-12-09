@@ -551,6 +551,36 @@ export function createCoordinationTaskRepository(context: RepositoryContext): Co
       return result.count === 0 ? { kind: 'fenced', task: toTask(row) } : { kind: 'recorded', task: toTask(row) };
     },
 
+    async failRecovered(input): Promise<FencedTaskOutcome> {
+      assertCompany(context, input.companyId);
+      // The send step is spent from the provider's own record when that record says nothing
+      // left and never will. Only a step that has not already finished is moved: the dispatch
+      // path may have failed it, and a completed step is a send that demonstrably left.
+      const result = await tx.coordinationTask.updateMany({
+        where: {
+          companyId,
+          runId: input.runId,
+          stepKey: input.stepKey,
+          role: 'outreach',
+          state: { in: ['ready', 'claimed'] },
+        },
+        data: {
+          state: 'failed',
+          claimToken: null,
+          claimExpiresAt: null,
+          claimedBy: null,
+          // No next eligible time: the step is not waiting for a retry, it is spent.
+          nextEligibleAt: null,
+          updatedAt: toDate(input.updatedAt),
+        },
+      });
+      const row = await tx.coordinationTask.findFirst({
+        where: { companyId, runId: input.runId, stepKey: input.stepKey },
+      });
+      if (row === null) return { kind: 'fenced', task: null };
+      return result.count === 0 ? { kind: 'fenced', task: toTask(row) } : { kind: 'recorded', task: toTask(row) };
+    },
+
     async listDue(callCompanyId: string, now: string, limit = 25): Promise<readonly CoordinationTask[]> {
       assertCompany(context, callCompanyId);
       const instant = toDate(now);

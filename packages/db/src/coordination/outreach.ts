@@ -229,6 +229,16 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
     if (intent.state === 'cancelled') {
       return { kind: 'blocked', reason: 'attempts_exhausted', detail: 'the delivery was cancelled' };
     }
+    // A failed row that carries a receipt reference is the provider's refusal: nothing left,
+    // nothing will, and the same key can never leave. Presenting it again would only replay
+    // the refusal, so it is never claimable however much of the attempt budget is left.
+    if (intent.state === 'failed' && intent.providerReceiptRef !== undefined) {
+      return {
+        kind: 'blocked',
+        reason: 'rejected_by_provider',
+        detail: 'the provider recorded a refusal for this send key',
+      };
+    }
     // A closed inquiry does not release an effect that may already have happened: another
     // delivery on this case that is still unaccounted for holds every fresh send.
     const outstanding = await outstandingForCase(intent.caseId);
@@ -390,9 +400,12 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
             AND d."intentId" = ${input.intentId}::uuid
             AND d."consentDigest" = ${input.consentDigest}
             -- Only an intent that has never left, or one the provider proved it did not
-            -- receive, may be claimed. An in-flight intent is reconciled, never re-sent.
+            -- receive, may be claimed. An in-flight intent is reconciled, never re-sent, and
+            -- neither is a refusal the provider wrote down: it carries the refusal's receipt
+            -- reference, and that key can never leave.
             AND d."state" IN ('prepared', 'failed')
             AND d."requiresReconciliation" = false
+            AND NOT (d."state" = 'failed' AND d."providerReceiptRef" IS NOT NULL)
             AND (CASE WHEN d."state" = 'prepared' THEN d."attempt" ELSE d."attempt" + 1 END) <= d."maxAttempts"
             AND d."expiresAt" > ${claimedAt}::timestamptz
             AND (d."notBefore" IS NULL OR d."notBefore" <= ${claimedAt}::timestamptz)
@@ -478,7 +491,10 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
       assertCompany(context, input.companyId);
       // An accepted reconciliation asserts an identity: the provider named this receipt for
       // this send. A settlement that names none cannot be checked against a stored one, so it
-      // is refused before it can be mistaken for the receipt already on the row.
+      // is refused before it can be mistaken for the receipt already on the row. A `failed`
+      // settlement that names a receipt asserts the provider's refusal, which is the same kind
+      // of identity: the provider recorded an outcome for this key and it is not going to
+      // change. A `failed` settlement that names none asserts a proved absence instead.
       if (input.state === 'accepted' && (input.providerReceiptRef ?? '').trim() === '') {
         throw contractViolation('an accepted reconciliation must name the provider receipt it records', {
           intentId: input.intentId,
@@ -487,17 +503,24 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
       const receiptRef = input.providerReceiptRef;
 
       /**
-       * The one fact a repeat may return: the stored row already carries this exact receipt.
+       * The one fact a repeat may return: the stored row already carries this exact result.
        *
        * Missing is not a wildcard. A row acknowledged before receipt references existed has
        * no reference to compare, so a new lookup cannot be shown to be the same fact and is
-       * never read as one; only a stored reference equal to this one settles twice.
+       * never read as one; only a stored reference equal to this one settles twice. The state
+       * is part of the identity as well: the provider's reference for one key is the same
+       * whether it accepted or refused, so an accepted receipt and a refusal are only the same
+       * fact when they agree on what happened.
        */
       const identical = (row: OutreachDelivery | null): row is OutreachDelivery =>
         row !== null &&
-        input.state === 'accepted' &&
-        row.state === 'accepted' &&
-        row.acknowledgedAt !== undefined &&
+        input.state !== 'review' &&
+        row.state === input.state &&
+        (input.state === 'accepted'
+          ? row.acknowledgedAt !== undefined
+          : row.acknowledgedAt === undefined) &&
+        receiptRef !== undefined &&
+        receiptRef.trim() !== '' &&
         row.providerReceiptRef !== undefined &&
         row.providerReceiptRef === receiptRef;
 
@@ -514,8 +537,10 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
 
       // An eligible generation is settled whatever its reconciliation flag says: `unknown`
       // and `review` rows are exactly the ones a lookup exists to resolve, and an in-flight
-      // lease that expired remembers a send the process may have died on. A row that is
-      // already acknowledged is not settled again.
+      // lease that expired remembers a send the process may have died on. A row that already
+      // carries a settlement is not settled again: an accepted receipt is excluded by its
+      // acknowledgement, and a refusal the provider wrote down by its own reference. Another
+      // result for either is a different fact about one send, and it is fenced.
       const result = await tx.outreachDelivery.updateMany({
         where: {
           companyId,
@@ -525,6 +550,7 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
           leaseGeneration: input.expectedLeaseGeneration,
           acknowledgedAt: null,
           state: { in: ['prepared', 'in_flight', 'failed', 'unknown', 'review'] },
+          NOT: { state: 'failed', providerReceiptRef: { not: null } },
         },
         data: {
           state: input.state,
@@ -534,7 +560,12 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
           // Only an outcome that still needs a person keeps the case's effect outstanding. A
           // receipt is settled, and a send the provider proved did not leave is settled too.
           requiresReconciliation: input.state === 'review',
-          lastAttemptAt: toDate(input.recordedAt),
+          // A recovered fact is recorded when it was learned, and the row carries that moment so
+          // an outcome that still needs a person stays in the sweep's queue without sitting at the
+          // front of it. The send's own `lastAttemptAt` is deliberately not written: it is the
+          // attempt timeline, and a lookup that settles a send days later did not attempt to send
+          // it again.
+          reconciliationAttemptedAt: toDate(input.recordedAt),
           notBefore: input.nextAttemptAt === undefined ? null : toDate(input.nextAttemptAt),
           ...(input.state === 'accepted' ? { acknowledgedAt: toDate(input.recordedAt) } : {}),
           ...(input.providerReceiptRef === undefined ? {} : { providerReceiptRef: input.providerReceiptRef }),
@@ -561,28 +592,99 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
       return intent;
     },
 
+    /**
+     * Stamp the sweep's own cursor for one key, before it asks the provider.
+     *
+     * Only the scheduling column moves. The send's attempt time, the state, the not-before
+     * time and the provider references are untouched, because a lookup is not a send.
+     *
+     * The write is a compare-and-set on that column, not a blind overwrite. It requires the row
+     * to still be unresolved, unacknowledged and at the generation the page was read under, to
+     * still hold the cursor that page saw, and the new stamp to be strictly newer than the stored
+     * one. A caller that read no cursor is asking for the row it saw unstamped, so that page is
+     * matched against `NULL` explicitly rather than against "whatever is stored now": without it,
+     * two pages of never-tried rows read before either stamped would each rewrite the same row
+     * whenever the later one held the later clock, and the page that won would not own the
+     * rotation. The monotonic check stays, so a row whose stored cursor is in the future is never
+     * moved backwards by a page that did read it. A stamp that loses its fence costs the next
+     * sweep one row and nothing else, and a sweep that dies after stamping leaves a row that is
+     * still outstanding and is read again after the rows it has not tried.
+     */
+    async markReconciliationAttempt(input): Promise<boolean> {
+      assertCompany(context, input.companyId);
+      const attemptedAt = toDate(input.attemptedAt);
+      const result = await tx.outreachDelivery.updateMany({
+        where: {
+          companyId,
+          intentId: input.intentId,
+          leaseGeneration: input.expectedLeaseGeneration,
+          acknowledgedAt: null,
+          reconciliationAttemptedAt:
+            input.expectedReconciliationAttemptedAt === undefined
+              ? null
+              : toDate(input.expectedReconciliationAttemptedAt),
+          AND: [
+            // Monotonic: a stale page cannot move the cursor backwards.
+            { OR: [{ reconciliationAttemptedAt: null }, { reconciliationAttemptedAt: { lt: attemptedAt } }] },
+            // Still the row the page was read for: a settlement, a cancellation or a claim that
+            // landed in the meantime answers for the send, and no stamp is recorded over it.
+            {
+              OR: [
+                { state: 'unknown' },
+                { state: 'review' },
+                { state: 'failed', requiresReconciliation: true },
+                { state: 'in_flight', claimExpiresAt: { lte: attemptedAt } },
+              ],
+            },
+          ],
+        },
+        data: { reconciliationAttemptedAt: attemptedAt },
+      });
+      return result.count === 1;
+    },
+
     async listUnresolved(callCompanyId: string, now: string, limit = 25): Promise<readonly OutreachDelivery[]> {
       assertCompany(context, callCompanyId);
       const instant = toDate(now);
-      const rows = await tx.outreachDelivery.findMany({
-        where: {
-          companyId,
-          OR: [
-            { state: 'unknown' },
-            { state: 'review' },
-            // A known failure is settled: a definitive provider rejection, on any attempt
-            // including the last, asks for no reconciliation. Looking it up again would turn a
-            // recorded fact into an unknown review and hold the case open over a message that
-            // provably did not leave. Only a failed row that still asks for reconciliation is
-            // swept, and a retry of a settled failure is due work for the claim, not a lookup.
-            { state: 'failed', requiresReconciliation: true, OR: [{ notBefore: null }, { notBefore: { lte: instant } }] },
-            { state: 'in_flight', claimExpiresAt: { lte: instant } },
-          ],
-        },
-        orderBy: [{ lastAttemptAt: 'asc' }, { intentId: 'asc' }],
-        take: Math.min(limit, 200),
+      const page = Math.min(limit, 200);
+      // The page is read by a total, deterministic key: when this sweep — or any sweep before it
+      // — last asked about the row, falling back to the send's own attempt time and then to when
+      // the intent was prepared. A row nobody has asked about is therefore ordered by the age of
+      // the send it belongs to rather than ahead of every row that was tried: NULLS FIRST put a
+      // continual stream of newcomers in front of an older row that had already been asked about,
+      // and a row whose stamp keeps losing its fence stayed at the head of every page. Eligibility
+      // is applied before the page is cut, where the state and not-before filters belong; the read
+      // is a plain select, so it never sorts a tenant's rows in memory.
+      const rows = await tx.$queryRaw<{ intentId: string }[]>`
+        SELECT d."intentId" AS "intentId"
+        FROM "OutreachDelivery" d
+        WHERE d."companyId" = ${companyId}::uuid
+          AND d."acknowledgedAt" IS NULL
+          AND (
+            d."state" IN ('unknown', 'review')
+            -- A known failure is settled: a definitive provider refusal or a proved absence, on
+            -- any attempt including the last, asks for no reconciliation. Only a failed row that
+            -- still asks for reconciliation is swept, and a retry of a proved absence is due work
+            -- for the claim, not a lookup.
+            OR (
+              d."state" = 'failed'
+              AND d."requiresReconciliation"
+              AND (d."notBefore" IS NULL OR d."notBefore" <= ${instant}::timestamptz)
+            )
+            OR (d."state" = 'in_flight' AND d."claimExpiresAt" <= ${instant}::timestamptz)
+          )
+        ORDER BY COALESCE(d."reconciliationAttemptedAt", d."lastAttemptAt", d."preparedAt") ASC,
+                 d."intentId" ASC
+        LIMIT ${page}
+      `;
+      if (rows.length === 0) return [];
+      const position = new Map(rows.map((row, index) => [row.intentId, index]));
+      const stored = await tx.outreachDelivery.findMany({
+        where: { companyId, intentId: { in: rows.map((row) => row.intentId) } },
       });
-      return rows.map(toDelivery);
+      return stored
+        .sort((left, right) => (position.get(left.intentId) ?? 0) - (position.get(right.intentId) ?? 0))
+        .map(toDelivery);
     },
 
     /**

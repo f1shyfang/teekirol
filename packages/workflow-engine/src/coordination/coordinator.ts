@@ -55,7 +55,14 @@ import {
   DEFAULT_RETRY_BACKOFF_MS,
   type CoordinationDeps,
 } from './deps.js';
-import { ingestTrustedReply, reconcileCaseEffects, releaseByOperator, runAllDueWork, runMaintenance } from './dispatch.js';
+import {
+  ingestTrustedReply,
+  reconcileCaseEffects,
+  releaseByOperator,
+  resumeBlocker,
+  runAllDueWork,
+  runMaintenance,
+} from './dispatch.js';
 import { assertOutreachPlan, instantiateOutreachTasks, OUTREACH_STEP_KEYS } from './plan.js';
 import type {
   CoordinationClock,
@@ -889,9 +896,20 @@ export class CoordinationCoordinator {
     return ingestTrustedReply(this.deps, callback);
   }
 
-  /** Operator release: cancel, or resume after reconciling the effect. */
+  /** Operator release: cancel, or resume once every gate holds. */
   async release(input: OperatorReleaseInput): Promise<OperatorReleaseResult> {
     return releaseByOperator(this.deps, input);
+  }
+
+  /**
+   * Whether an operator may resume this case's held inquiry, as one line, or nothing at all.
+   *
+   * The read-only preview of `release({ resume: true })`: it takes the same decision from the
+   * same facts and writes nothing, so a console can offer the control from the coordinator's own
+   * answer instead of restating the gate.
+   */
+  async resumeBlocker(input: { readonly companyId: string; readonly caseId: string }): Promise<string | null> {
+    return resumeBlocker(this.deps, input);
   }
 
   /** The step keys the fixed template declares, for callers that render progress. */

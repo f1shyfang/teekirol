@@ -202,6 +202,9 @@ export function toDelivery(row: OutreachDeliveryRow): OutreachDelivery {
       ...(row.providerReceiptRef === null ? {} : { providerReceiptRef: row.providerReceiptRef }),
       requiresReconciliation: row.requiresReconciliation,
       ...(row.lastAttemptAt === null ? {} : { lastAttemptAt: toIso(row.lastAttemptAt) }),
+      ...(row.reconciliationAttemptedAt === null
+        ? {}
+        : { reconciliationAttemptedAt: toIso(row.reconciliationAttemptedAt) }),
     },
     'outreach delivery',
   );

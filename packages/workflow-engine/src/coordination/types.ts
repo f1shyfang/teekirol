@@ -121,10 +121,28 @@ export interface OperatorReleaseInput {
   readonly caseId: string;
   readonly operatorId: string;
   readonly releasedAt?: string;
-  /** False cancels the work; true re-opens it after reconciliation. */
+  /**
+   * False cancels the inquiry; true resumes it once every gate holds.
+   *
+   * A resume is a gated decision, not a status write. It is refused — with the reason in the
+   * result — while the case holds an effect nobody has accounted for, while a stored conflict or
+   * an unread reply is still a person's decision, and while the current policy, the customer's
+   * grant and its frozen terms, the directory release, the destination, the case verification or
+   * the inquiry's expiry say the inquiry may not continue. It is also refused when the review was
+   * not opened for a send outcome: a settled receipt answers a send, and nothing else.
+   */
   readonly resume: boolean;
 }
 
+/**
+ * The outcome of one release.
+ *
+ * A refused resume carries the coordinator's own reason, so an operator learns what still holds
+ * the case instead of learning that a button did nothing. A released run is left under the
+ * case's ownership state: while an operator or a handoff owns the case, dispatch, the claim and
+ * publication still refuse to work, so a resumed inquiry waits for the handback rather than
+ * working through it.
+ */
 export type OperatorReleaseResult =
   | { readonly kind: 'released'; readonly runId: string; readonly state: 'running' | 'cancelled' }
   | { readonly kind: 'refused'; readonly reason: string }

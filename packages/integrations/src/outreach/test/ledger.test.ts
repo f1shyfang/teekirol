@@ -32,6 +32,8 @@ const DESTINATION = {
   address: 'dest.fixture.alpha.inbox@fixture.teekirol.invalid',
 };
 const TRANSPORT_ID = 'synthetic-merchant-email';
+/** The clock of a process that sends after the approved terms expired. */
+const EXPIRED_CLOCK = '2026-04-04T00:00:00.000Z';
 
 function request(overrides: Partial<OutreachSendRequest> = {}): OutreachSendRequest {
   return {
@@ -269,8 +271,13 @@ test('a send that loses the install race reports the winning receipt, not the on
   const acceptance = transportOver(storeTakenByAnotherProcess(refusal));
   assert.deepEqual(
     await acceptance.send(request()),
-    { kind: 'rejected', reason: 'the fixture provider rejected the message' },
-    'a rejected winner is not reported as an acceptance',
+    {
+      kind: 'rejected',
+      reason: 'the fixture provider rejected the message',
+      providerReceiptRef: refusal.providerReceiptRef,
+      rejectedAt: NOON,
+    },
+    'a rejected winner is not reported as an acceptance, and it names its own receipt',
   );
 
   // The same loss with the timeout hook on: a refusal applied no effect, so there is no
@@ -282,7 +289,12 @@ test('a send that loses the install race reports the winning receipt, not the on
   });
   assert.deepEqual(
     await timedOut.send(request()),
-    { kind: 'rejected', reason: 'the fixture provider rejected the message' },
+    {
+      kind: 'rejected',
+      reason: 'the fixture provider rejected the message',
+      providerReceiptRef: refusal.providerReceiptRef,
+      rejectedAt: NOON,
+    },
     'simulated acknowledgement loss never applies to a rejected receipt',
   );
 
@@ -296,20 +308,51 @@ test('a send that loses the install race reports the winning receipt, not the on
   );
 });
 
-test('terms that expired before the send leave a refusal and no effect', async (t) => {
+test('a recorded refusal answers the lookup authoritatively while an absent key stays unresolved', async (t) => {
   const directory = ledgerDirectory(t);
-  const transport = transportOver(createLocalOutreachLedger(directory), '2026-04-04T00:00:00.000Z');
+  // The terms expired between the dispatch authorization and the send, so the provider
+  // refuses and writes that refusal down — the case the finding is about.
+  const transport = transportOver(createLocalOutreachLedger(directory), EXPIRED_CLOCK);
 
   const outcome = await transport.send(request());
   assert.equal(outcome.kind, 'rejected');
+  if (outcome.kind !== 'rejected') return;
 
   const [text] = receiptTexts(directory);
   const recorded = JSON.parse(text ?? '{}') as OutreachLedgerReceipt;
   assert.equal(recorded.state, 'rejected');
   assert.equal(recorded.effectCount, 0, 'an expired send applies no effect');
   assert.match(recorded.rejectionReason ?? '', /expired/);
-  assert.equal((await transport.lookup({ companyId: COMPANY_ID, sendKey: SEND_KEY })).kind, 'not_found');
-  assert.deepEqual(await transport.send(request()), outcome, 'the same key is refused for the same reason');
+  assert.equal(
+    outcome.providerReceiptRef,
+    recorded.providerReceiptRef,
+    'the refusal the send reports is the receipt the provider wrote',
+  );
+
+  // The same immutable receipt is an authoritative refusal, distinct from a key with no file.
+  const refused = await transport.lookup({ companyId: COMPANY_ID, sendKey: SEND_KEY });
+  assert.deepEqual(refused, {
+    kind: 'rejected',
+    providerReceiptRef: recorded.providerReceiptRef,
+    rejectedAt: EXPIRED_CLOCK,
+  });
+  assert.equal(
+    transport.guarantees.absenceIsFinal,
+    undefined,
+    'the fixture does not claim its directory accounts for every send',
+  );
+  assert.deepEqual(
+    await transport.lookup({ companyId: COMPANY_ID, sendKey: 'outreach.send-team-never-sent' }),
+    { kind: 'not_found' },
+    'a key with no file stays ambiguous rather than being read as a refusal',
+  );
+
+  // A restarted process reads the same refusal, refuses the same key for the same reason, and
+  // writes no second receipt: the ledger has one immutable outcome for this key.
+  const restarted = transportOver(createLocalOutreachLedger(directory), EXPIRED_CLOCK);
+  assert.deepEqual(await restarted.lookup({ companyId: COMPANY_ID, sendKey: SEND_KEY }), refused);
+  assert.deepEqual(await restarted.send(request()), outcome, 'the same key is refused for the same reason');
+  assert.equal(receiptNames(directory).length, 1, 'the refusal is one immutable receipt');
 });
 
 test('a message other than the approved question is refused and written nowhere', async (t) => {

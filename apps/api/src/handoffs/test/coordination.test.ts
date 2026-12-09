@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { HttpException } from '@nestjs/common';
+import { caseSnapshotSchema } from '@teekirol/shared-types';
 
 import { OperatorCasesController } from '../http/operator.controller.js';
 import { createHarness } from './harness.js';
@@ -191,5 +192,282 @@ describe('operator reconciliation of a merchant send', () => {
       () => controller.reconcileCoordination(foreign, snapshot.case.caseId),
       (error: unknown) => statusOf(error) === 404,
     );
+  });
+});
+
+/**
+ * The operator's explicit resume of a held merchant inquiry.
+ *
+ * A run a person stopped stays stopped until an operator asks for it to continue, so this
+ * decision is checked the same way the other case actions are: who may ask, which case it
+ * reaches, what the inquiry's own view offers, and what happens when the coordinator refuses.
+ */
+
+/** The operator who may change the case in these tests, and usually owns it. */
+const RESUMING_OPERATOR_ID = 'aaaaaaaa-0000-4000-8000-000000000004';
+
+/**
+ * The case as the console reads it: a run held for review with nothing in flight.
+ *
+ * `ownership` is who holds the case — the operator asking (the default), nobody yet, or
+ * another operator — so each test states the ownership the action reads.
+ */
+function resumableCase(ownership: 'claimed' | 'automation' | string = 'claimed') {
+  const base = automationOwnedBookingCase();
+  const ownerId = ownership === 'claimed' ? RESUMING_OPERATOR_ID : ownership;
+  const snapshot =
+    ownership === 'automation'
+      ? base
+      : caseSnapshotSchema.parse({
+          ...base,
+          case: {
+            ...base.case,
+            owner: {
+              kind: 'operator',
+              ownerId,
+              claimedAt: '2026-03-04T02:21:00.000Z',
+              claimVersion: 2,
+              automationPaused: true,
+            },
+          },
+        });
+  const store = new FakeOperatorCaseStore();
+  store.put(snapshot);
+  const coordination = new FakeCoordinationOperator();
+  coordination.inquiry = { state: 'needs_review', deliveryState: 'accepted', pendingEffect: false };
+  const harness = createHarness(store, coordination);
+  const principal = principalFor(
+    operatorWithoutApproval(snapshot.case.companyId, snapshot.case.caseId),
+  );
+  return { snapshot, store, coordination, harness, principal };
+}
+
+describe('operator resume of a held merchant inquiry', () => {
+  it('re-opens the inquiry for the operator who owns and may change the case', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, true);
+    if (!result.ok) return;
+    assert.equal(result.value.state, 'waiting_on_merchant');
+    assert.equal(result.value.canResume, false, 'the reopened inquiry is no longer a resume candidate');
+    assert.deepEqual(coordination.resumes, [
+      { caseId: snapshot.case.caseId, actorId: principal.actor.actorId },
+    ]);
+  });
+
+  it('asks the coordinator for the run the case holds, not for ownership', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+
+    await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    // Resuming work and handing the case back are separate acts: the claim is untouched.
+    assert.equal(harness.ownership.releases.length, 0);
+    assert.equal(harness.ownership.claims.length, 0);
+    assert.equal(coordination.resumes.length, 1);
+  });
+
+  it('makes an operator claim a case automation still owns', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase('automation');
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'blocked');
+    assert.equal(result.error.blockedReason, 'not_case_owner');
+    assert.match(result.error.message, /Claim this case/);
+    assert.deepEqual(coordination.resumes, [], 'taking the case is the ownership control');
+  });
+
+  it('never re-opens an inquiry whose send may still be in flight', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+    coordination.inquiry = { state: 'needs_review', deliveryState: 'unknown', pendingEffect: true };
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'conflict');
+    assert.match(result.error.detail ?? '', /may still be in flight/);
+    assert.deepEqual(coordination.resumes, [], 'an ineligible inquiry never reaches the coordinator');
+  });
+
+  it('never re-opens a cancelled inquiry', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+    coordination.inquiry = { state: 'cancelled', deliveryState: 'accepted', pendingEffect: false };
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'conflict');
+    assert.match(result.error.detail ?? '', /not waiting on a person|was closed/);
+    assert.deepEqual(coordination.resumes, []);
+  });
+
+  it("reports the coordinator's refusal instead of claiming the inquiry is open", async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+    coordination.resumeRefusedDetail =
+      'A merchant send on this case may still be in flight. Reconcile the send, then resume the inquiry.';
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'conflict');
+    assert.match(result.error.detail ?? '', /Reconcile the send, then resume/);
+    assert.equal(coordination.resumes.length, 1);
+  });
+
+  it('refuses a case another operator owns', async () => {
+    const { snapshot, harness, coordination } = resumableCase('aaaaaaaa-0000-4000-8000-000000000009');
+    const principal = principalFor(
+      operatorWithoutApproval(snapshot.case.companyId, snapshot.case.caseId),
+    );
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'blocked');
+    assert.equal(result.error.blockedReason, 'already_owned_by_operator');
+    assert.deepEqual(coordination.resumes, []);
+  });
+
+  it('refuses an operator with no write authority over the case', async () => {
+    const { snapshot, harness, coordination } = resumableCase();
+
+    const result = await harness.cases.resumeCoordination(
+      principalFor(operatorWithoutCaseAuthority()),
+      snapshot.case.caseId,
+    );
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'forbidden');
+    assert.deepEqual(coordination.resumes, []);
+  });
+
+  it('reaches no inquiry for a case outside the operator company', async () => {
+    const { snapshot, harness, coordination } = resumableCase();
+    const foreign = principalFor(
+      operatorAtOtherCompany('11111111-2222-4333-8444-555555555555', snapshot.case.caseId),
+    );
+
+    const result = await harness.cases.resumeCoordination(foreign, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'not_found');
+    assert.deepEqual(coordination.resumes, []);
+  });
+
+  it('reports a case with no recorded inquiry as not found', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+    coordination.inquiry = null;
+
+    const result = await harness.cases.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(result.ok, false);
+    if (result.ok) return;
+    assert.equal(result.error.code, 'not_found');
+    assert.deepEqual(coordination.resumes, []);
+  });
+
+  it('answers the operator endpoint with the reopened inquiry view', async () => {
+    const { snapshot, harness, principal } = resumableCase();
+    const controller = new OperatorCasesController(harness.cases, harness.intake);
+
+    const envelope = await controller.resumeCoordination(principal, snapshot.case.caseId);
+
+    assert.equal(envelope.data.state, 'waiting_on_merchant');
+    assert.equal(envelope.data.pendingEffect, false);
+    assert.equal(envelope.data.canResume, false);
+  });
+
+  it('answers a refused resume with the shared conflict envelope', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase();
+    coordination.inquiry = { state: 'needs_review', deliveryState: 'unknown', pendingEffect: true };
+    const controller = new OperatorCasesController(harness.cases, harness.intake);
+
+    await assert.rejects(
+      () => controller.resumeCoordination(principal, snapshot.case.caseId),
+      (error: unknown) => statusOf(error) === 409,
+    );
+  });
+});
+
+/**
+ * What the case detail offers, which is the same decision read the other way round.
+ *
+ * The inquiry view says whether the case holds work worth re-opening; the detail says whether
+ * this operator may take that decision. Ownership and write authority are the difference, and
+ * neither is guessed from the inquiry's own state.
+ */
+describe('the resume control on the operator case detail', () => {
+  it('offers the resume to the operator who owns and may write the case', async () => {
+    const { snapshot, harness, principal } = resumableCase();
+
+    const detail = await harness.cases.getCase(principal, snapshot.case.caseId);
+
+    assert.equal(detail.ok, true);
+    if (!detail.ok) return;
+    assert.equal(detail.value.coordination?.canResume, true);
+    assert.equal(detail.value.coordination?.resumeBlockedReason, null);
+  });
+
+  it('withholds the resume from a case automation still owns', async () => {
+    const { snapshot, harness, principal } = resumableCase('automation');
+
+    const detail = await harness.cases.getCase(principal, snapshot.case.caseId);
+
+    assert.equal(detail.ok, true);
+    if (!detail.ok) return;
+    assert.equal(detail.value.coordination?.canResume, false);
+    assert.match(String(detail.value.coordination?.resumeBlockedReason), /Claim this case/);
+  });
+
+  it('withholds the resume from a case another operator owns', async () => {
+    const { snapshot, harness, principal } = resumableCase('aaaaaaaa-0000-4000-8000-000000000009');
+
+    const detail = await harness.cases.getCase(principal, snapshot.case.caseId);
+
+    assert.equal(detail.ok, true);
+    if (!detail.ok) return;
+    assert.equal(detail.value.coordination?.canResume, false);
+    assert.match(String(detail.value.coordination?.resumeBlockedReason), /Another operator/);
+  });
+
+  it('withholds the resume from a read-only operator', async () => {
+    const { snapshot, harness } = resumableCase();
+    const reader = principalFor({
+      ...operatorWithoutApproval(snapshot.case.companyId, snapshot.case.caseId),
+      authorities: [
+        { resourceType: 'case', resourceId: snapshot.case.caseId, permissions: ['read'] },
+      ],
+    });
+
+    const detail = await harness.cases.getCase(reader, snapshot.case.caseId);
+
+    assert.equal(detail.ok, true);
+    if (!detail.ok) return;
+    assert.equal(detail.value.coordination?.canResume, false);
+    assert.match(String(detail.value.coordination?.resumeBlockedReason), /permission/);
+    // The check settles a fact rather than deciding anything, so a reader keeps it.
+    assert.equal(detail.value.coordination?.canReconcile, false);
+  });
+
+  it('keeps the check available to a writer who does not own the case', async () => {
+    const { snapshot, harness, coordination, principal } = resumableCase('aaaaaaaa-0000-4000-8000-000000000009');
+    coordination.inquiry = { state: 'needs_review', deliveryState: 'unknown', pendingEffect: true };
+
+    const detail = await harness.cases.getCase(principal, snapshot.case.caseId);
+
+    assert.equal(detail.ok, true);
+    if (!detail.ok) return;
+    assert.equal(detail.value.coordination?.canReconcile, true);
+    assert.equal(detail.value.coordination?.canResume, false);
   });
 });

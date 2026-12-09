@@ -16,7 +16,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  coordinationReviewCauses,
   outreachConsentDigest,
+  type CoordinationAuditEvent,
   type CoordinationRun,
   type CoordinationScope,
   type OutreachConsent,
@@ -50,6 +52,8 @@ import {
   inboxEventDocument,
   taskDocuments,
   testTransport,
+  reviewOpenedAudit,
+  refusingTransport,
   type World,
 } from './support.js';
 
@@ -131,6 +135,32 @@ function closedConsent(input: {
     consentDigest: outreachConsentDigest(terms),
     proposedAt: PROPOSED_AT,
     status: input.status,
+  };
+}
+
+/** A live grant with the identity a resume re-checks: customer, session and verification. */
+function activeConsent(input: {
+  readonly proposalId: string;
+  readonly requestId: string;
+  readonly grantId?: string;
+  readonly caseId?: string;
+}): OutreachConsent {
+  const terms = outreachTerms();
+  return {
+    contractVersion: '1.0',
+    grantId: input.grantId ?? 'cccccccc-0000-4000-8000-00000000000a',
+    proposalId: input.proposalId,
+    companyId: COMPANY,
+    caseId: input.caseId ?? CASE_ID,
+    requestId: input.requestId,
+    terms,
+    consentDigest: outreachConsentDigest(terms),
+    proposedAt: PROPOSED_AT,
+    status: 'active',
+    grantedBy: { kind: 'customer', actorId: ACTOR_ID },
+    sessionBinding: SESSION_BINDING,
+    verificationId: VERIFICATION_ID,
+    consentedAt: PROPOSED_AT,
   };
 }
 
@@ -683,7 +713,8 @@ test('a replayed initiation resolves before the open-case gate, even once the ca
 });
 
 test('an operator resume is held by an effect an older run left behind', async () => {
-  const world = emptyWorld();
+  // The review is the operator's to release, so the case is the one they claimed.
+  const world = emptyWorld({ ...openCase(), ownerKind: 'operator', ownerId: ACTOR_ID, automationPaused: true });
   const ids = new SequentialIds();
   const consent = closedConsent({ proposalId: ids.uuid(), requestId: 'chat.request.resume', status: 'revoked' });
   (world.consents as OutreachConsent[]).push(consent);
@@ -737,9 +768,10 @@ test('an operator resume is held by an effect an older run left behind', async (
 });
 
 test('a run in review keeps its status while its received answer is completed for a later resume', async () => {
-  const world = emptyWorld();
+  // A held inquiry on a case the operator holds: the resume is theirs to make.
+  const world = emptyWorld({ ...openCase(), ownerKind: 'operator', ownerId: ACTOR_ID, automationPaused: true });
   const ids = new SequentialIds();
-  const consent = closedConsent({ proposalId: ids.uuid(), requestId: 'chat.request.review', status: 'revoked' });
+  const consent = activeConsent({ proposalId: ids.uuid(), requestId: 'chat.request.review' });
   (world.consents as OutreachConsent[]).push(consent);
   const run = runDocument({
     runId: ids.uuid(),
@@ -748,6 +780,11 @@ test('a run in review keeps its status while its received answer is completed fo
     grantId: consent.grantId,
   });
   (world.runs as CoordinationRun[]).push(run);
+  // The review was opened because the send's outcome was unknown; its cause is the durable,
+  // narrow basis an operator's resume is decided on.
+  (world.audits as CoordinationAuditEvent[]).push(
+    reviewOpenedAudit({ run, cause: coordinationReviewCauses.sendUnsettled }),
+  );
   const tasks = taskDocuments({ run, outreachTaskId: ids.uuid(), evidenceTaskId: ids.uuid() });
   (world.tasks as ReturnType<typeof taskDocuments>).push(...tasks);
   const delivery = acceptedDelivery({

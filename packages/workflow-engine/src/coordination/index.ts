@@ -5,7 +5,7 @@
  * Exported for the composition root:
  *
  * - `CoordinationCoordinator` — `propose`, `consent`, `cancel`, `status`, `runDueWork`,
- *   `maintenance`, `ingestReply`, `release`.
+ *   `maintenance`, `ingestReply`, `release`, `resumeBlocker`.
  * - `evaluateOutreachGate` — the exact checks that must pass immediately before a send.
  * - `assertOutreachPlan`, `instantiateOutreachTasks` — the frozen template.
  * - the fixture specialists and the reply-handle helpers.

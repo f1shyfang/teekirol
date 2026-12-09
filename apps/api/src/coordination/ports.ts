@@ -59,6 +59,22 @@ export interface CoordinationOperatorView {
   readonly nextStep: string;
   readonly canCancel: boolean;
   readonly canReconcile: boolean;
+  /**
+   * True only when this inquiry holds work an operator may deliberately re-open.
+   *
+   * This is the inquiry's own eligibility, read from the records and from the coordinator's
+   * resume gate when it exposes one: a run a person stopped, no send this case left still in
+   * flight, a review a settled receipt can answer, no published result. Whether the operator
+   * reading the case may take that decision — write authority and current ownership — is the
+   * caller's question, so the console's case detail narrows this further.
+   */
+  readonly canResume: boolean;
+  /**
+   * Why the resume is not offered, in plain words, or null when it is offered or there is
+   * nothing to explain. Outside operator review the field stays null: an answered, cancelled
+   * or waiting inquiry has no control to justify.
+   */
+  readonly resumeBlockedReason: string | null;
   /** Release is refused while a send this case left may still be effective. */
   readonly releaseBlockedReason: string | null;
 }
@@ -89,6 +105,18 @@ export interface CoordinationReconciliation {
 export interface CoordinationReconciledView extends CoordinationOperatorView {
   readonly reconciliation: CoordinationReconciliation;
 }
+
+/**
+ * What one explicit operator resume did.
+ *
+ * `refused` carries the reason a person can act on, taken from the coordinator's own answer
+ * when it was the transition that refused, so an operator who sees the refusal learns what
+ * still holds the case rather than that a button did not work.
+ */
+export type CoordinationResumeResult =
+  | { readonly kind: 'resumed'; readonly view: CoordinationOperatorView }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'refused'; readonly detail: string };
 
 /** Injection tokens the composition root binds. */
 export const COORDINATION_SERVICE = Symbol('COORDINATION_SERVICE');

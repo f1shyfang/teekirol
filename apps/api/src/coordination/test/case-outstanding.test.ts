@@ -6,11 +6,15 @@ import { test } from 'node:test';
 
 import {
   caseSchema,
+  coordinationAuditEventSchema,
+  coordinationReviewCauses,
   coordinationRunSchema,
   outreachConsentSchema,
   outreachDeliverySchema,
   outreachEvidenceSchema,
   outreachPublicationSchema,
+  type CoordinationAuditEvent,
+  type CoordinationReviewCause,
   type CoordinationRun,
   type CoordinationScope,
   type CoordinationStore,
@@ -21,6 +25,7 @@ import {
 } from '@teekirol/shared-types';
 import type {
   CoordinationCoordinator,
+  OperatorReleaseResult,
   ProposeInquiryResult,
 } from '@teekirol/workflow-engine/coordination';
 
@@ -126,6 +131,12 @@ interface Recorded {
   readonly outstanding: readonly OutreachDelivery[];
   readonly evidence: readonly OutreachEvidence[];
   readonly publication: OutreachPublication | null;
+  /**
+   * The run's coordination audit rows. The review cause lives here and nowhere else: it is
+   * written once when the review opens and outlives the evidence and the send it was opened
+   * for, which is what makes it the durable fact a resume can be decided on.
+   */
+  readonly audits?: readonly CoordinationAuditEvent[];
 }
 
 type ProjectedState = 'pending' | 'waiting_on_merchant' | 'answered' | 'cancelled' | 'needs_review';
@@ -147,6 +158,20 @@ interface Scripts {
     readonly reconciled: number;
     readonly outstandingAfter?: readonly OutreachDelivery[];
   };
+  /** The coordinator's answer to the operator's resume, when this scenario resumes. */
+  readonly resume?: OperatorReleaseResult;
+  /**
+   * The coordinator's read-only resume preview, for the case the console selected.
+   *
+   * Null is an allowed answer and a string is its refusal. A scenario that reaches the preview
+   * states it, because the console shows the coordinator's decision rather than a second copy
+   * of the gate kept here.
+   */
+  readonly resumeBlocker?: string | null;
+  /** Models a preview that cannot answer: the deployment has it, and reading it fails. */
+  readonly resumeBlockerError?: string;
+  /** False models a deployment whose merchant-inquiry flow is switched off. */
+  readonly enabled?: boolean;
 }
 
 /**
@@ -180,11 +205,22 @@ function serviceWith(
         findById: async () => rows.evidence[0] ?? null,
       },
       publications: { findForRun: async () => rows.publication },
+      audit: { listForRun: async () => rows.audits ?? [] },
     },
   } as unknown as CoordinationScope;
 
   const store: CoordinationStore = {
     transaction: async (_companyId, work) => work(scope),
+  };
+  const calls = {
+    releases: [] as {
+      readonly companyId: string;
+      readonly caseId: string;
+      readonly operatorId: string;
+      readonly resume: boolean;
+    }[],
+    resumeBlocker: [] as { readonly companyId: string; readonly caseId: string }[],
+    dueWork: 0,
   };
   const coordinator = {
     status: async () => ({
@@ -209,10 +245,34 @@ function serviceWith(
     maintenance: async () => {
       throw new Error('an operator action must not run a maintenance pass');
     },
-    runDueWork: async () => 0,
+    release: async (input: {
+      readonly companyId: string;
+      readonly caseId: string;
+      readonly operatorId: string;
+      readonly resume: boolean;
+    }) => {
+      calls.releases.push({
+        companyId: input.companyId,
+        caseId: input.caseId,
+        operatorId: input.operatorId,
+        resume: input.resume,
+      });
+      if (scripts.resume === undefined) throw new Error('this scenario resumes no inquiry');
+      return scripts.resume;
+    },
+    runDueWork: async () => {
+      calls.dueWork += 1;
+      return 0;
+    },
+    resumeBlocker: async (input: { readonly companyId: string; readonly caseId: string }) => {
+      calls.resumeBlocker.push({ companyId: input.companyId, caseId: input.caseId });
+      if (scripts.resumeBlockerError !== undefined) throw new Error(scripts.resumeBlockerError);
+      if (scripts.resumeBlocker === undefined) throw new Error('this scenario scripts no resume preview');
+      return scripts.resumeBlocker;
+    },
   } as unknown as CoordinationCoordinator;
 
-  const config = testConfig();
+  const config = testConfig(scripts.enabled === false ? { CONCIERGE_TEAM_ENABLED: 'false' } : {});
   const published: string[] = [];
   const service = new CoordinationService({
     config,
@@ -231,7 +291,7 @@ function serviceWith(
     clock: { now: () => NOW },
     log: () => undefined,
   });
-  return { service, config, published };
+  return { service, config, published, calls };
 }
 
 function contextFor(config: ConciergeConfig) {
@@ -656,4 +716,345 @@ test('the operator check keeps a send it could not prove', async () => {
   assert.equal(result.reconciliation.reconciled, 0);
   assert.equal(result.reconciliation.outstandingAfter, 1);
   assert.equal(result.pendingEffect, true);
+});
+
+/**
+ * The operator's deliberate resume of one case's held inquiry.
+ *
+ * A run a person stopped stays stopped — a settled receipt and a timely reply both leave it
+ * in review — so the only way work continues is an operator asking the coordinator to re-open
+ * it. These tests fix what the API decides before that request (who is refused, and what the
+ * console offers) and what it reports after it, including the case where the coordinator's
+ * own transition is what refuses.
+ */
+
+/** A run held for review with nothing this case left still outstanding. */
+function resumableRecords(overrides: Partial<Recorded> = {}): Recorded {
+  return {
+    consent: consentWith('active'),
+    run: runWith({ status: 'needs_review' }),
+    delivery: deliveryWith({ state: 'accepted', acknowledgedAt: '2026-04-02T01:13:30.000Z' }),
+    outstanding: [],
+    evidence: [],
+    publication: null,
+    audits: [reviewOpened()],
+    ...overrides,
+  };
+}
+
+/**
+ * The audit row written when the coordinator opens operator review.
+ *
+ * This is the only durable record of why a run is held: retention purges the evidence, so a
+ * resume that read the remaining rows instead would call a purged conflict resumable.
+ */
+function reviewOpened(cause: CoordinationReviewCause | null = coordinationReviewCauses.sendUnsettled): CoordinationAuditEvent {
+  return coordinationAuditEventSchema.parse({
+    contractVersion: '1.0',
+    eventId: 'eeeeeeee-0000-4000-8000-000000000201',
+    companyId: COMPANY_ID,
+    caseId: CASE_ID,
+    runId: 'dddddddd-0000-4000-8000-000000000101',
+    occurredAt: '2026-04-02T01:20:00.000Z',
+    kind: 'operator_review_opened',
+    actorKind: 'service',
+    reason: 'the send was never acknowledged, so a person decides what happens next',
+    ...(cause === null ? {} : { detail: { cause } }),
+  });
+}
+
+test('the console offers the resume only for a held inquiry with nothing in flight', async () => {
+  // The preview reads the send gate under the case lock and allows this one.
+  const eligible = serviceWith(resumableRecords(), 'needs_review', { resumeBlocker: null });
+  const offered = await eligible.service.operatorView(CASE_ID);
+
+  assert.ok(offered !== null);
+  assert.equal(offered.canResume, true);
+  assert.equal(offered.resumeBlockedReason, null);
+
+  // The same run with a send that may still be in flight: the check comes first, then the
+  // resume, so the control is not offered at all.
+  const held = serviceWith(
+    resumableRecords({
+      delivery: deliveryWith({ state: 'unknown', requiresReconciliation: true }),
+      outstanding: [deliveryWith({ state: 'unknown', requiresReconciliation: true })],
+    }),
+    'needs_review',
+    { resumeBlocker: 'unresolved_effect: the case still holds a message that may have been sent' },
+  );
+  const withheld = await held.service.operatorView(CASE_ID);
+
+  assert.ok(withheld !== null);
+  assert.equal(withheld.canResume, false);
+  assert.match(withheld.resumeBlockedReason ?? '', /may still be in flight/);
+});
+
+test('the console explains nothing outside operator review', async () => {
+  // An answered, cancelled or waiting inquiry has no resume control to justify, so the section
+  // reports no reason rather than repeating a rule at every state.
+  for (const status of ['answered', 'cancelled', 'waiting'] as const) {
+    const { service } = serviceWith(
+      resumableRecords({
+        run: runWith({ status }),
+        ...(status === 'answered' ? { publication: legacyPublication() } : {}),
+      }),
+      status === 'answered' ? 'answered' : status === 'cancelled' ? 'cancelled' : 'waiting_on_merchant',
+      {},
+    );
+
+    const view = await service.operatorView(CASE_ID);
+
+    assert.ok(view !== null, status);
+    assert.equal(view.canResume, false, status);
+    assert.equal(view.resumeBlockedReason, null, `${status} states carry no rule copy`);
+  }
+});
+
+test('a review a settled receipt cannot answer is never offered', async () => {
+  // The review was opened for a reply nobody has interpreted. Retention may have purged the
+  // evidence, so the durable cause is the fact that decides, not what happens to be left.
+  const { service, calls } = serviceWith(
+    resumableRecords({ audits: [reviewOpened(coordinationReviewCauses.replyQuarantined)] }),
+    'needs_review',
+    { resumeBlocker: 'review_not_resumable: the review was not opened for a send outcome' },
+  );
+
+  const view = await service.operatorView(CASE_ID);
+
+  assert.ok(view !== null);
+  assert.equal(view.canResume, false);
+  assert.match(view.resumeBlockedReason ?? '', /receipt cannot settle/);
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.match(result.detail, /receipt cannot settle/);
+  assert.deepEqual(calls.releases, [], 'an ineligible review never reaches the transition');
+});
+
+test('a review nobody recorded a cause for is never offered', async () => {
+  const { service, calls } = serviceWith(resumableRecords({ audits: [] }), 'needs_review', {
+    resumeBlocker: 'review_not_resumable: the review was not opened for a send outcome',
+  });
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.match(result.detail, /receipt cannot settle/);
+  assert.deepEqual(calls.releases, []);
+});
+
+test("the coordinator's own preview decides when the deployment has one", async () => {
+  // The preview reads the send gate under the case lock, so its answer is what the console shows:
+  // here the rows look eligible, and the gate says the policy changed.
+  const previewed = serviceWith(resumableRecords(), 'needs_review', {
+    resumeBlocker: 'policy_changed: the outreach policy is deny at v3',
+  });
+
+  const view = await previewed.service.operatorView(CASE_ID);
+
+  assert.ok(view !== null);
+  assert.equal(view.canResume, false);
+  assert.equal(view.resumeBlockedReason, 'This feature is not enabled on this deployment.');
+  assert.deepEqual(previewed.calls.resumeBlocker, [{ companyId: previewed.config.companyId, caseId: CASE_ID }]);
+  const result = await previewed.service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+  assert.equal(result.kind, 'refused');
+  assert.deepEqual(previewed.calls.releases, []);
+
+  // And when the preview allows it, the control is offered without the API second-guessing it.
+  const allowed = serviceWith(
+    resumableRecords({ audits: [] }),
+    'needs_review',
+    {
+      resumeBlocker: null,
+      resume: { kind: 'released', runId: 'dddddddd-0000-4000-8000-000000000101', state: 'running' },
+    },
+  );
+  const offered = await allowed.service.operatorView(CASE_ID);
+  assert.ok(offered !== null);
+  assert.equal(offered.canResume, true);
+  assert.equal(offered.resumeBlockedReason, null);
+});
+
+test('a preview that cannot answer withholds the control', async () => {
+  const { service, calls } = serviceWith(resumableRecords(), 'needs_review', {
+    resumeBlockerError: 'the store is unavailable',
+  });
+
+  const view = await service.operatorView(CASE_ID);
+
+  assert.ok(view !== null);
+  assert.equal(view.canResume, false);
+  assert.match(view.resumeBlockedReason ?? '', /could not be checked/);
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+  assert.equal(result.kind, 'refused');
+  assert.deepEqual(calls.releases, []);
+});
+
+test('the resume re-opens this case and wakes nothing else', async () => {
+  const { service, config, calls, published } = serviceWith(resumableRecords(), 'waiting_on_merchant', {
+    resumeBlocker: null,
+    resume: { kind: 'released', runId: 'dddddddd-0000-4000-8000-000000000101', state: 'running' },
+  });
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'resumed');
+  if (result.kind !== 'resumed') return;
+  // The coordinator's release is the transition, with this operator and resume on it.
+  assert.deepEqual(calls.releases, [
+    { companyId: config.companyId, caseId: CASE_ID, operatorId: OPERATOR_ID, resume: true },
+  ]);
+  // One case, one transition: no tenant-wide pass runs, so no other case is dispatched, and
+  // nothing is projected into a transcript. A held answer is interpreted by the next
+  // maintenance pass or the merchant's next signed reply.
+  assert.equal(calls.dueWork, 0, 'a manual resume wakes no tenant-wide pass');
+  assert.deepEqual(published, [], 'and projects nothing into a transcript');
+  assert.equal(result.view.state, 'waiting_on_merchant');
+});
+
+test('a cancelled inquiry is never resumed', async () => {
+  const { service, calls } = serviceWith(
+    resumableRecords({ consent: consentWith('revoked'), run: runWith({ status: 'cancelled' }) }),
+    'cancelled',
+    { resume: { kind: 'released', runId: 'dddddddd-0000-4000-8000-000000000101', state: 'running' } },
+  );
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.match(result.detail, /not waiting on a person/);
+  assert.deepEqual(calls.releases, [], 'nothing cancelled reaches the transition');
+  assert.equal(calls.dueWork, 0);
+});
+
+test('an inquiry whose result is published has nothing left to resume', async () => {
+  const { service, calls } = serviceWith(
+    resumableRecords({
+      consent: consentWith('expired'),
+      run: runWith({ status: 'answered' }),
+      publication: legacyPublication(),
+    }),
+    'answered',
+    {},
+  );
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.match(result.detail, /not waiting on a person/);
+  assert.deepEqual(calls.releases, []);
+});
+
+test('a held run that already published its result is not offered', async () => {
+  // A run can be left in review after a result was published elsewhere. There is nothing to
+  // re-open, so the control stays off and says why.
+  const { service } = serviceWith(
+    resumableRecords({ publication: legacyPublication() }),
+    'needs_review',
+    { resumeBlocker: 'already_published: the inquiry already published its result' },
+  );
+
+  const view = await service.operatorView(CASE_ID);
+
+  assert.ok(view !== null);
+  assert.equal(view.canResume, false);
+  assert.match(view.resumeBlockedReason ?? '', /already published its result/);
+});
+
+test('the resume reports the transition refusal instead of claiming the run moved', async () => {
+  const { service, calls } = serviceWith(resumableRecords(), 'needs_review', {
+    resumeBlocker: null,
+    // The gate read while holding the case lock found a send the earlier read did not.
+    resume: {
+      kind: 'refused',
+      reason: 'the case still holds a message that may have been sent; reconcile it before resuming',
+    },
+  });
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.match(result.detail, /may still be in flight\. Reconcile the send, then resume/);
+  // The refused transition ran no work: nothing was re-opened, so nothing was published.
+  assert.equal(calls.dueWork, 0);
+});
+
+test('the resume is refused while the merchant-inquiry flow is switched off', async () => {
+  const { service, calls } = serviceWith(resumableRecords(), 'needs_review', {
+    resume: { kind: 'released', runId: 'dddddddd-0000-4000-8000-000000000101', state: 'running' },
+    enabled: false,
+  });
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.equal(result.detail, 'This feature is not enabled on this deployment.');
+  assert.deepEqual(calls.releases, []);
+});
+
+test('a case with no recorded inquiry has nothing to resume', async () => {
+  const { service, calls } = serviceWith(
+    { consent: null, run: null, delivery: null, outstanding: [], evidence: [], publication: null },
+    'pending',
+    {},
+  );
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'not_found');
+  assert.deepEqual(calls.releases, []);
+});
+
+test('a review that a receipt cannot settle is reported without leaking the code', async () => {
+  const { service, calls } = serviceWith(resumableRecords(), 'needs_review', {
+    resumeBlocker: 'review_not_resumable: the review was not opened for a send outcome',
+    // The coordinator holds this run for a reason a settled send cannot answer, so its own
+    // gate is what refuses; the operator is told that, not the internal reason code.
+    resume: {
+      kind: 'refused',
+      reason: 'review_not_resumable: the review was not opened for a send outcome, so a settled receipt cannot release it',
+    },
+  });
+
+  const result = await service.operatorResume({ caseId: CASE_ID, actorId: OPERATOR_ID });
+
+  assert.equal(result.kind, 'refused');
+  if (result.kind !== 'refused') return;
+  assert.match(result.detail, /receipt cannot settle/);
+  assert.doesNotMatch(result.detail, /review_not_resumable/);
+  assert.equal(calls.dueWork, 0, 'a refused resume runs no work');
+});
+
+test('a refused send reads as a settled refusal, not an unknown outcome', async () => {
+  // The transport recorded a refusal: nothing left, the key is spent and no retry is coming.
+  // The console must not ask the operator to reconcile a send the provider already settled.
+  const { service } = serviceWith(
+    resumableRecords({
+      consent: consentWith('active'),
+      delivery: deliveryWith({
+        state: 'failed',
+        acknowledgedAt: '2026-04-02T01:22:00.000Z',
+        providerReceiptRef: 'ledger-refusal-resume-test',
+        requiresReconciliation: false,
+      }),
+      audits: [reviewOpened(coordinationReviewCauses.sendRefused)],
+    }),
+    'needs_review',
+    {},
+  );
+
+  const view = await service.operatorView(CASE_ID);
+
+  assert.ok(view !== null);
+  assert.equal(view.pendingEffect, false);
+  assert.equal(view.deliveryState, 'failed');
+  assert.match(view.nextStep, /refused the merchant send/);
+  assert.doesNotMatch(view.nextStep, /not acknowledged/);
 });

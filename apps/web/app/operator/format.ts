@@ -199,3 +199,14 @@ export const COORDINATION_CONSENT_LABELS: Readonly<Record<string, string>> = {
   declined: 'Declined',
   expired: 'Expired',
 };
+
+/** Delivery states as shown beside the case's separate reconciliation status. */
+export const COORDINATION_DELIVERY_LABELS: Readonly<Record<string, string>> = {
+  prepared: 'Prepared, not sent',
+  in_flight: 'Outcome pending, waiting for the transport record',
+  accepted: 'Accepted by the transport',
+  failed: 'Delivery failed',
+  unknown: 'Unconfirmed',
+  review: 'Under review',
+  cancelled: 'Cancelled before it was sent',
+};

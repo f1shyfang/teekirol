@@ -51,12 +51,19 @@ Two waits happen by design: the approval expiry (a 60s consent TTL) and the iden
 60s verification TTL, which the API refuses to configure shorter). Each is bounded by a value the
 server itself set, and the identity wait polls for the refusal the API starts giving rather than
 sleeping a guessed interval, so the run takes roughly two minutes longer than the journeys alone.
-`group-e` adds no wait: its claim lease is set longer than the whole scenario, so the ordinary
-sweep — which only looks at an `in_flight` send once its claim has expired — can never be the
-thing that settles either paused send. Only the case-scoped operator reconcile can, and it
-does so at once, because it looks the proven receipt up by its own send key rather than
-waiting for the crashed claim to lapse. Nothing in that scenario sleeps for a guessed
-interval.
+The receipt-settlement journey in `group-e` adds no wait: its claim lease is set longer than
+that scenario, so the ordinary sweep — which only looks at an `in_flight` send once its claim
+has expired — can never be the thing that settles either paused send. Only the case-scoped
+operator reconcile can, and it does so at once, because it looks the proven receipt up by its
+own send key rather than waiting for the crashed claim to lapse.
+
+The operator-resume journey that follows it does wait, once, and only for a value the API set
+itself: the crashed send's claim lease (20s by default) has to lapse before the run can be held
+for review. It starts on a second, empty ledger directory so the restart's own sweep cannot
+settle anything, polls the durable run until the review is written, and only then restarts on
+the original ledger, whose startup sweep records the receipt it already holds. Nothing is
+copied into place, no receipt is written by the rehearsal, no clock is faked and no claim is
+shortened in SQL.
 
 ## What it establishes, and with which oracle
 
@@ -79,6 +86,7 @@ bytes with two independent HMAC proofs.
 | Operator | the console reads source, state, question and pending effect; an owned case starts no inquiry and sends nothing; the operator cancels; release is allowed only once no send is unresolved; another company’s case and an unknown case are 404 |
 | Restart | `SIGKILL` after the acknowledged send, restart, then the reply; one logical send, one answer, no second key, and the same derived reply handle still answers |
 | Receipt settlement | two inquiries are each paused after the fixture transport recorded the send, then crashed; each restart's sweep cannot settle either while the crashed claim is live. The operator claims the first case and cancels that receipt-bearing inquiry before anything is reconciled: it stays cancelled with the send a pending effect, and the console refuses the handback. The case-scoped reconcile records that one receipt as accepted, reports one send found and one settled, keeps the cancellation, and the handback then succeeds; a repeated check of the same case reports nothing settled and rewrites no acknowledgement. The second, identically prepared inquiry is untouched — same receipt count, still in flight, still unacknowledged — until a check names its own case, and no other durable row changes |
+| Operator resume | a crashed send nobody can prove holds the run for review; the public resume refuses a caller with no operator session, and a case automation still owns is refused until it is claimed, then refused again while the send is unproven. The restart on the original ledger settles the receipt it already held, and the run stays in review until the operator resumes it: one run, no second send, no publication before an answer, the claim untouched. The merchant’s signed reply then reaches the re-opened inquiry and publishes exactly one attributed answer. A cancelled inquiry and a review opened by a reply nobody could read are both refused, with no send, no publication and no run change |
 | Disabled but reconcilable | with `CONCIERGE_TEAM_ENABLED=false` and the fixture still configured, a new inquiry is blocked while the already-sent inquiry’s reply is accepted and published once |
 | Booking independence | a team inquiry on a case with a live booking proposal writes no operation and charges nothing, then the untouched booking proposal still confirms exactly once |
 | Expiry | an approval whose server-set 60s expiry has passed cannot be approved by a browser that is still verified, and the page offers no approve control; a run past its deadline closes as needing a person, shows that on the page and invents no answer. The verification keeps its 900s default in that scope, so what lapses is the authority and not the identity. No expiry is rewritten in SQL |
@@ -126,8 +134,11 @@ These are read from the implementation, and they are the things to re-check when
   non-JSON body reaches the verifier and is refused with its own code. The rehearsal asserts
   those codes both over HTTP and against the built verifier, independently signed.
 - **Operator routes** — `GET /operator/cases/:caseId`, `POST …/claim`, `…/release`,
-  `…/coordination/cancel`, `…/coordination/reconcile` with the pilot bearer token; the inquiry
-  appears as `data.coordination`. The reconcile answers with that same view flattened under
+  `…/coordination/cancel`, `…/coordination/reconcile`, `…/coordination/resume` with the pilot
+  bearer token; the inquiry appears as `data.coordination`. A resume answers with that same
+  inquiry view and re-opens one held run: it needs write authority over the case *and* a claim
+  by the operator asking (`409` with `blockedReason: not_case_owner` otherwise), and the
+  inquiry has to be eligible (`409` with the reason as `error.detail`). The reconcile answers with that same view flattened under
   `data` plus `data.reconciliation` — `{caseId, outstandingBefore, outstandingAfter,
   reconciled}` — so a check that found nothing and one whose send was already settled both read
   as what they were. A release answers with the flat ownership state (`data.owner`,

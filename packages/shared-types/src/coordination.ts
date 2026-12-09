@@ -440,6 +440,16 @@ export interface CoordinationTaskRepository {
    */
   completeRecovered(input: { readonly companyId: string; readonly runId: string; readonly stepKey: string; readonly updatedAt: string }): Promise<FencedTaskOutcome>;
   /**
+   * Fail a step from the reconciliation path, which owns no claim token.
+   *
+   * A send step is failed from the provider's own record when that record says nothing left
+   * the building and never will: the step is spent, the bounded retry is not offered, and no
+   * dispatch may present the same key to the transport again. Only a ready or claimed send
+   * step is moved; a step that already failed (the dispatch path failed it) or completed is
+   * left alone.
+   */
+  failRecovered(input: { readonly companyId: string; readonly runId: string; readonly stepKey: string; readonly updatedAt: string }): Promise<FencedTaskOutcome>;
+  /**
    * Tasks a sweep must look at: ready now, or claimed with an expired lease — and only those
    * a claim could actually take.
    *

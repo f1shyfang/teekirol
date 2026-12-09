@@ -11,6 +11,7 @@ import type {
   CoordinationAuditEvent,
   CoordinationAuditKind,
   CoordinationCaseGateState,
+  CoordinationReviewCause,
   CoordinationRunStatus,
   CoordinationScope,
   CoordinationTask,
@@ -136,11 +137,20 @@ export async function transitionRun(
   });
 }
 
-/** Open operator review for a run, inside the caller's transaction. */
+/**
+ * Open operator review for a run, inside the caller's transaction.
+ *
+ * The cause is a fixed code and it goes into the audit row's detail, not into its reason. The
+ * audit trail is append-only and is never purged, so the cause outlives the evidence, the send
+ * row and the case's working state: an explicit operator resume reads it later instead of
+ * inferring from whatever happens to be left. Only a cause whose open question is a send's
+ * effect can be cleared by resuming.
+ */
 export async function openReviewInScope(
   deps: CoordinationDeps,
   scope: CoordinationScope,
   run: RunTarget,
+  cause: CoordinationReviewCause,
   reason: string,
   now: string,
 ): Promise<void> {
@@ -160,6 +170,7 @@ export async function openReviewInScope(
     kind: 'operator_review_opened',
     actorKind: 'service',
     reason,
+    detail: { cause },
   });
 }
 
@@ -167,12 +178,13 @@ export async function openReviewInScope(
 export async function openReview(
   deps: CoordinationDeps,
   run: RunTarget,
+  cause: CoordinationReviewCause,
   reason: string,
   now: string,
 ): Promise<void> {
   await deps.store.transaction(run.companyId, async (scope) => {
     if ((await lockCase(scope, run.companyId, run.caseId)) === null) return;
-    await openReviewInScope(deps, scope, run, reason, now);
+    await openReviewInScope(deps, scope, run, cause, reason, now);
   });
 }
 

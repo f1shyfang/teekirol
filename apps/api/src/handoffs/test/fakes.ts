@@ -13,7 +13,11 @@ import {
   type PolicyDecision,
 } from '@teekirol/shared-types';
 
-import type { CoordinationOperatorView, CoordinationReconciledView } from '../../coordination/ports.js';
+import type {
+  CoordinationOperatorView,
+  CoordinationReconciledView,
+  CoordinationResumeResult,
+} from '../../coordination/ports.js';
 import type {
   ApprovalDecisionResult,
   CaseQueueSource,
@@ -338,6 +342,7 @@ export class FakeOperationReview implements OperationReviewPort {
 export class FakeCoordinationOperator implements CoordinationOperatorPort {
   readonly reconciles: { readonly caseId: string; readonly actorId: string }[] = [];
   readonly cancels: { readonly caseId: string; readonly actorId: string; readonly reason: string }[] = [];
+  readonly resumes: { readonly caseId: string; readonly actorId: string }[] = [];
   /** Null models a case with no recorded inquiry, which the console reports as absent. */
   inquiry: {
     state: CoordinationOperatorView['state'];
@@ -348,6 +353,17 @@ export class FakeCoordinationOperator implements CoordinationOperatorPort {
     deliveryState: 'unknown',
     pendingEffect: true,
   };
+  /**
+   * Why this inquiry is not eligible to resume, modelled from the records.
+   *
+   * Null leaves the decision to the state above: a run held for review with nothing in flight
+   * is the eligible shape, and everything else is not.
+   */
+  resumeBlocked: string | null = null;
+  /** What the coordinator answers to the release, when it is the transition that decides. */
+  resumeRefusedDetail: string | null = null;
+  /** True when the coordinator no longer holds an inquiry for the case. */
+  resumeMissing = false;
   outstandingBefore = 1;
   outstandingAfter = 0;
   reconciled = 1;
@@ -355,6 +371,15 @@ export class FakeCoordinationOperator implements CoordinationOperatorPort {
   async view(): Promise<CoordinationOperatorView | null> {
     const inquiry = this.inquiry;
     if (inquiry === null) return null;
+    const canResume =
+      this.resumeBlocked === null && inquiry.state === 'needs_review' && !inquiry.pendingEffect;
+    const blockedReason =
+      this.resumeBlocked ??
+      (inquiry.pendingEffect
+        ? 'A merchant send may still be in flight. Reconcile the send, then resume the inquiry.'
+        : inquiry.state === 'cancelled'
+          ? 'The inquiry was closed. It is not resumed; the customer can ask a fresh question.'
+          : 'The inquiry is not waiting on a person, so there is nothing to resume.');
     return {
       state: inquiry.state,
       source: 'Merchant inquiry: one directory merchant, emailed the exact question the customer approved.',
@@ -371,6 +396,8 @@ export class FakeCoordinationOperator implements CoordinationOperatorPort {
       nextStep: 'Check the send.',
       canCancel: false,
       canReconcile: inquiry.pendingEffect,
+      canResume,
+      resumeBlockedReason: canResume ? null : blockedReason,
       releaseBlockedReason: inquiry.pendingEffect ? 'Merchant send is unresolved.' : null,
     };
   }
@@ -410,6 +437,24 @@ export class FakeCoordinationOperator implements CoordinationOperatorPort {
 
   async releaseBlocker(): Promise<string | null> {
     return this.inquiry?.pendingEffect === true ? 'Merchant send is unresolved.' : null;
+  }
+
+  async resume(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+  }): Promise<CoordinationResumeResult> {
+    this.resumes.push(input);
+    if (this.resumeMissing) return { kind: 'not_found' };
+    if (this.resumeRefusedDetail !== null) {
+      return { kind: 'refused', detail: this.resumeRefusedDetail };
+    }
+    if (this.inquiry === null) return { kind: 'not_found' };
+    // The run is open again and the work it already holds runs: the inquiry waits for its
+    // reply, or publishes the answer it was holding.
+    this.inquiry = { state: 'waiting_on_merchant', deliveryState: 'accepted', pendingEffect: false };
+    const view = await this.view();
+    if (view === null) return { kind: 'not_found' };
+    return { kind: 'resumed', view };
   }
 }
 

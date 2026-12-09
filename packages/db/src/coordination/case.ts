@@ -18,6 +18,8 @@ interface GateRow {
   caseId: string;
   status: string;
   ownerKind: string;
+  ownerId: string | null;
+  claimVersion: number;
   automationPaused: boolean;
   verificationId: string;
   verificationStatus: string;
@@ -35,6 +37,8 @@ export function createCoordinationCaseRepository(context: RepositoryContext): Co
              c."caseId",
              c."status"::text AS "status",
              c."ownerKind"::text AS "ownerKind",
+             c."ownerId",
+             c."claimVersion",
              c."automationPaused",
              c."verificationId",
              c."verificationStatus"::text AS "verificationStatus",
@@ -56,6 +60,8 @@ export function createCoordinationCaseRepository(context: RepositoryContext): Co
       caseId: row.caseId,
       status: row.status,
       ownerKind: row.ownerKind === 'operator' ? 'operator' : 'automation',
+      ...(row.ownerId === null ? {} : { ownerId: row.ownerId }),
+      claimVersion: row.claimVersion,
       automationPaused: row.automationPaused,
       verificationId: row.verificationId,
       verificationStatus: row.verificationStatus,

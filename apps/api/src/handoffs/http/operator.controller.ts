@@ -176,6 +176,23 @@ export class OperatorCasesController {
   }
 
   /**
+   * Re-open this case's held merchant inquiry.
+   *
+   * A deliberate operator act, serialised with dispatch: the coordinator moves the run under
+   * the case lock only when nothing this case left may still be in flight, so a message that
+   * might land is reconciled before any work re-opens. `data` is the case's updated inquiry
+   * view, flattened as every other action answers.
+   */
+  @Post(':caseId/coordination/resume')
+  @HttpCode(200)
+  async resumeCoordination(
+    @Operator() principal: OperatorPrincipal,
+    @Param('caseId') caseId: string,
+  ): Promise<ApiEnvelope<CoordinationOperatorView>> {
+    return unwrap(await this.cases.resumeCoordination(principal, caseId));
+  }
+
+  /**
    * Record a transfer a customer asked for in conversation, or a transfer the operator
    * initiates. The handoff stays `requested` until an operator takes the case.
    */

@@ -236,6 +236,7 @@ export function createCoordinationWiring(options: CoordinationWiringOptions): Co
       view: (caseId) => service.operatorView(caseId),
       cancel: (input) => service.operatorCancel(input),
       reconcile: (input) => service.operatorReconcile(input),
+      resume: (input) => service.operatorResume(input),
       releaseBlocker: (caseId) => service.releaseBlocker(caseId),
     },
     callback,
