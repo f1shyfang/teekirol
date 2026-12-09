@@ -10,11 +10,14 @@ import {
   sendChatReply,
 } from '../../../src/channels/web-chat/outbound.js';
 import { InMemoryOutboundReplyLedger, RecordingChatTransport } from '../../../src/channels/web-chat/fakes.js';
+import { createFixtureChannelGuard } from '../../../src/testing/guard.js';
 import { fixtures } from './fixtures.js';
 
 const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
 const CASE_ID = '6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928';
 const TO = { channel: 'web_chat' as const, address: 'chat-session-8f21a0' };
+/** The authenticated scope one reply is claimed under: this company, this conversation. */
+const SCOPE = { companyId: COMPANY_ID, channel: 'web_chat' as const, endpointRef: TO.address };
 
 const confirmedOperation = operationSchema.parse(fixtures.operationConfirmed) as Operation;
 const rejectedOperation = operationSchema.parse(fixtures.operationRejected) as Operation;
@@ -119,29 +122,131 @@ test('a pending update fixture matches the claim built for a pending operation',
 test('sending through the transport records the reply and refuses to send it twice', async () => {
   const transport = new RecordingChatTransport();
   const ledger = new InMemoryOutboundReplyLedger();
+  const fixture = createFixtureChannelGuard();
   const message = reply();
 
-  const first = await sendChatReply({ message, transport, ledger, sentAt: message.createdAt });
-  const second = await sendChatReply({ message, transport, ledger, sentAt: message.createdAt });
+  const first = await sendChatReply({
+    message,
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  const second = await sendChatReply({
+    message,
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
 
   assert.equal(first.kind, 'sent');
   assert.equal(second.kind, 'duplicate_reply');
   assert.equal(transport.sent.length, 1);
 });
 
+test('a reply cannot reach the transport without a scoped guard and a current claim', async () => {
+  const transport = new RecordingChatTransport();
+  const message = reply();
+
+  // No guard at all: the exported helper refuses instead of delivering unchecked content.
+  const unguarded = await sendChatReply({ message, transport, sentAt: message.createdAt });
+  assert.equal(unguarded.kind, 'refused');
+  if (unguarded.kind === 'refused') assert.equal(unguarded.code, 'guard_scope_missing');
+
+  // A scope for another company or another channel cannot claim this message either.
+  const fixture = createFixtureChannelGuard();
+  const foreign = await sendChatReply({
+    message,
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: { companyId: '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d', channel: 'web_chat', endpointRef: TO.address },
+  });
+  assert.equal(foreign.kind, 'refused');
+  assert.equal(transport.sent.length, 0, 'nothing left the process');
+  assert.equal(fixture.decisions().length, 0, 'no claim was recorded for an unusable scope');
+});
+
+test('a guard fault is retryable and a refused candidate is never sent', async () => {
+  const fixture = createFixtureChannelGuard();
+  const transport = new RecordingChatTransport();
+  const message = reply();
+
+  fixture.faults.fail();
+  const faulted = await sendChatReply({
+    message,
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(faulted.kind, 'guard_unavailable');
+  fixture.faults.clear();
+
+  const credential = reply({ text: 'Card 4111 1111 1111 1111 paid the fee.' });
+  const refused = await sendChatReply({
+    message: credential,
+    transport,
+    sentAt: credential.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(refused.kind, 'refused');
+  if (refused.kind === 'refused') {
+    assert.equal(refused.code, 'payment_credential');
+    // The fixed sentence, not the submitted text.
+    assert.equal(refused.detail.includes('4111'), false);
+  }
+  assert.equal(transport.sent.length, 0);
+});
+
+test('the exact claim admits the redacted projection the transport receives', async () => {
+  const fixture = createFixtureChannelGuard();
+  const transport = new RecordingChatTransport();
+  const message = reply({ text: 'We emailed guest@example.invalid about the change.' });
+  const outcome = await sendChatReply({
+    message,
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(outcome.kind, 'sent');
+  assert.equal(transport.sent.length, 1);
+  assert.equal(transport.sent[0].content.text, 'We emailed [email] about the change.');
+  assert.equal(transport.sent[0].to.address, TO.address, 'the exact recipient is unchanged');
+});
+
 test('an ambiguous send is reported as unknown, not as sent or failed', async () => {
+  const fixture = createFixtureChannelGuard();
   const transport = new RecordingChatTransport([{ kind: 'unknown', detail: 'connection reset' }]);
   const message = reply();
-  const outcome = await sendChatReply({ message, transport, sentAt: message.createdAt });
+  const outcome = await sendChatReply({
+    message,
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
   assert.equal(outcome.kind, 'unknown');
 });
 
 test('a failed send keeps the retryable flag from the transport', async () => {
+  const fixture = createFixtureChannelGuard();
   const transport = new RecordingChatTransport([
     { kind: 'failed', code: 'transport_error', detail: 'socket closed', retryable: true },
   ]);
   const message = reply();
-  const outcome = await sendChatReply({ message, transport, sentAt: message.createdAt });
+  const outcome = await sendChatReply({
+    message,
+    transport,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
   assert.equal(outcome.kind, 'failed');
   if (outcome.kind !== 'failed') return;
   assert.equal(outcome.retryable, true);

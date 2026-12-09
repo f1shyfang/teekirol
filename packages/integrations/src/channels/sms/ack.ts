@@ -36,6 +36,7 @@ const UNAUTHENTICATED: ReadonlySet<SmsRejectionReason> = new Set([
 ]);
 
 const UNREADABLE: ReadonlySet<SmsRejectionReason> = new Set([
+  'oversized_callback',
   'malformed_payload',
   'unsupported_payload',
   'endpoint_address_mismatch',
@@ -52,6 +53,13 @@ export function toSmsCallbackAck(result: SmsCallbackResult): SmsCallbackAck {
       };
     case 'duplicate':
       return { status: 200, body: { delivery: 'duplicate', messageId: result.inbound.messageId } };
+    case 'guard_blocked':
+      // A durable scoped refusal: acknowledged, so the provider stops retrying an item that
+      // will never be processed. The answer names nothing from the refused message.
+      return { status: 200, body: { delivery: 'accepted' } };
+    case 'guard_unavailable':
+      // No durable commit, so the provider must retry the same callback.
+      return { status: 503, body: { delivery: 'rejected', reason: 'service_unavailable' } };
     case 'receipt_recorded':
       return { status: 200, body: { delivery: 'accepted' } };
     case 'replied':

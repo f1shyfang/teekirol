@@ -20,5 +20,6 @@ export * from './numbers.js';
 export * from './outbound.js';
 export * from './sha256.js';
 export * from './signature.js';
+export * from './templates.js';
 export * from './transport.js';
 export * from './webhook.js';

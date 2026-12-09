@@ -1,4 +1,11 @@
 import {
+  ChallengePolicyError,
+  challengeExpiry,
+  evaluateChallengeUse,
+  resolveChallengePolicy,
+} from '@teekirol/guardrails';
+import {
+  CODE_CEILINGS,
   auditEventSchema,
   verificationSchema,
   WORKFLOW_RESOURCE_TYPE,
@@ -73,6 +80,22 @@ export interface CaseIdentityDependencies {
   readonly clock: Clock;
   readonly ids: IdGenerator;
   readonly config: CaseIdentityConfig;
+  /**
+   * The tenant's current challenge limits, read when a challenge is issued and again when an
+   * answer is used. A published revision may tighten the attempt count and the lifetime; the
+   * effective values are the smaller of these, the pilot configuration and the code ceiling.
+   * A reader that is absent or fails leaves the pilot configuration in force, which is itself
+   * bounded by the code ceiling, so no challenge can outlive or outspend the ceiling.
+   */
+  readonly challengeLimits?: ChallengeLimitsReader;
+}
+
+/** The tenant challenge limits a settings revision publishes, when it publishes any. */
+export interface ChallengeLimitsReader {
+  read(companyId: string): Promise<{
+    readonly attempts?: number;
+    readonly lifetimeSeconds?: number;
+  } | null>;
 }
 
 export interface StartVerificationCommand {
@@ -281,7 +304,47 @@ function resumeState(serviceCase: ServiceCase): CaseResumeState {
 }
 
 export class CaseIdentityService {
-  constructor(private readonly deps: CaseIdentityDependencies) {}
+  private readonly challengePolicy: ReturnType<typeof resolveChallengePolicy>;
+
+  constructor(private readonly deps: CaseIdentityDependencies) {
+    this.challengePolicy = resolveChallengePolicy({
+      attempts: deps.config.attemptLimit,
+      lifetimeSeconds: deps.config.ttlSeconds,
+    });
+  }
+
+  /**
+   * The effective challenge limits for one company right now.
+   *
+   * The smaller of the pilot configuration, the current tenant revision and the code ceiling
+   * wins for both the attempt count and the lifetime. The tenant value is read per operation,
+   * so a revision published between issue and use applies to the use. An absent or unreadable
+   * revision leaves the pilot configuration in force, which the ceiling still bounds.
+   */
+  private async challengePolicyFor(companyId: string): Promise<ReturnType<typeof resolveChallengePolicy>> {
+    const reader = this.deps.challengeLimits;
+    if (reader === undefined) return this.challengePolicy;
+    let tenant: Awaited<ReturnType<ChallengeLimitsReader['read']>> = null;
+    try {
+      tenant = await reader.read(companyId);
+    } catch {
+      tenant = null;
+    }
+    if (tenant === null || (tenant.attempts === undefined && tenant.lifetimeSeconds === undefined)) {
+      // No published revision, or one that tightens nothing: the pilot policy stands.
+      return this.challengePolicy;
+    }
+    return resolveChallengePolicy({
+      attempts: Math.min(
+        this.deps.config.attemptLimit,
+        tenant.attempts ?? CODE_CEILINGS.challengeAttempts,
+      ),
+      lifetimeSeconds: Math.min(
+        this.deps.config.ttlSeconds,
+        tenant.lifetimeSeconds ?? CODE_CEILINGS.challengeLifetimeSeconds,
+      ),
+    });
+  }
 
   /** Secret-free projection of a stored verification, for replies and traces. */
   async describeVerification(companyId: string, verificationId: string): Promise<VerificationView | null> {
@@ -348,7 +411,10 @@ export class CaseIdentityService {
     }
 
     const verificationId = this.deps.ids.next('verification');
-    const expiresAt = new Date(Date.parse(at) + this.deps.config.ttlSeconds * 1000).toISOString();
+    // The challenge is issued under the limits in force now: a tightened tenant lifetime
+    // shortens this challenge from the start, and a tightened attempt count caps it.
+    const challengePolicy = await this.challengePolicyFor(command.companyId);
+    const expiresAt = challengeExpiry(at, challengePolicy);
     const verification = verificationSchema.parse({
       contractVersion: serviceCase.contractVersion,
       verificationId,
@@ -363,7 +429,7 @@ export class CaseIdentityService {
       },
       level: this.deps.config.level,
       status: 'pending',
-      attempts: { used: 0, limit: this.deps.config.attemptLimit },
+      attempts: { used: 0, limit: challengePolicy.attempts },
       startedAt: at,
       expiresAt,
       secretsRecorded: false,
@@ -451,22 +517,56 @@ export class CaseIdentityService {
         return this.submitDenied('verification_not_pending', 'the verification was abandoned', toView(record));
     }
 
-    if (Date.parse(at) >= Date.parse(verification.expiresAt)) {
-      const transition = await this.deps.verifications.transition({
-        companyId: command.companyId,
-        verificationId: verification.verificationId,
-        expectedStatus: 'pending',
-        status: 'expired',
-        at,
-        failureReason: 'expired',
-      });
-      const current = transition.kind === 'not_found' ? record : transition.record;
-      return this.submitDenied(
-        'verification_expired',
-        'the verification is expired at this moment',
-        toView(current),
-      );
+    // Challenge ceilings and expiry are decided from the persisted record, under the tenant
+    // limits in force now: the expiry instant itself is invalid, a legacy row with a longer
+    // lifetime is reduced to the current one, and an exhausted or non-pending challenge
+    // cannot consume another attempt.
+    const usePolicy = await this.challengePolicyFor(command.companyId);
+    const challenge = evaluateChallengeUse({
+      status: verification.status,
+      issuedAt: verification.startedAt,
+      expiresAt: verification.expiresAt,
+      attemptsUsed: verification.attempts.used,
+      attemptsLimit: verification.attempts.limit,
+      now: at,
+      policy: usePolicy,
+    });
+    if (challenge.kind === 'block') {
+      if (challenge.code === 'challenge_expired') {
+        const transition = await this.deps.verifications.transition({
+          companyId: command.companyId,
+          verificationId: verification.verificationId,
+          expectedStatus: 'pending',
+          status: 'expired',
+          at,
+          failureReason: 'expired',
+        });
+        const current = transition.kind === 'not_found' ? record : transition.record;
+        return this.submitDenied(
+          'verification_expired',
+          'the verification is expired at this moment',
+          toView(current),
+        );
+      }
+      if (challenge.code === 'challenge_attempts_exhausted') {
+        const transition = await this.deps.verifications.transition({
+          companyId: command.companyId,
+          verificationId: verification.verificationId,
+          expectedStatus: 'pending',
+          status: 'locked',
+          at,
+          failureReason: 'attempts_exhausted',
+        });
+        const current = transition.kind === 'not_found' ? record : transition.record;
+        return this.submitDenied('attempts_exhausted', 'the verification has no attempts left', toView(current));
+      }
+      return this.submitDenied('verification_not_pending', challenge.detail, toView(record));
     }
+
+    // The attempt count is spent by a conditional update keyed on the count this read saw, so
+    // two concurrent submissions cannot consume the same attempt. The count that locks the
+    // challenge is the effective one, which a tightened tenant revision may have lowered.
+    const effectiveLimit = challenge.attemptsRemaining + verification.attempts.used;
 
     const checked = await this.deps.provider.checkChallenge(
       {
@@ -503,7 +603,7 @@ export class CaseIdentityService {
 
     if (checked.status === 'mismatched') {
       const nextUsed = verification.attempts.used + 1;
-      const locked = nextUsed >= verification.attempts.limit;
+      const locked = nextUsed >= effectiveLimit;
       const attempt = await this.deps.verifications.recordAttempt({
         companyId: command.companyId,
         verificationId: verification.verificationId,
@@ -530,7 +630,7 @@ export class CaseIdentityService {
       }
       const remaining = Math.max(
         0,
-        attempt.record.verification.attempts.limit - attempt.record.verification.attempts.used,
+        effectiveLimit - attempt.record.verification.attempts.used,
       );
       return guardSecretFree(
         {
@@ -942,11 +1042,16 @@ function evaluateScopedResumeBinding(
 
 /** Build the runtime. Configuration is validated once, here, not read from the environment. */
 export function createCaseIdentityService(deps: CaseIdentityDependencies): CaseIdentityService {
-  if (!Number.isInteger(deps.config.attemptLimit) || deps.config.attemptLimit < 1) {
-    throw new TypeError('attemptLimit must be a positive integer');
-  }
-  if (!Number.isFinite(deps.config.ttlSeconds) || deps.config.ttlSeconds < 1) {
-    throw new TypeError('ttlSeconds must be at least one second');
+  try {
+    resolveChallengePolicy({
+      attempts: deps.config.attemptLimit,
+      lifetimeSeconds: deps.config.ttlSeconds,
+    });
+  } catch (error) {
+    if (error instanceof ChallengePolicyError) {
+      throw new TypeError(`challenge policy is invalid: ${error.code}`);
+    }
+    throw error;
   }
   if (deps.provider.adapter === 'fixture') {
     // Fixture adapters are wired explicitly by tests and fixture runs. This is a reminder in

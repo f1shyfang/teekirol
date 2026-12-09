@@ -26,6 +26,7 @@ export * from './types.js';
 export * from './deterministic.js';
 export * from './parameters.js';
 export * from './validation.js';
+export * from './ceiling.js';
 export * from './evaluator.js';
 export * from './escalation.js';
 export * from './registry.js';

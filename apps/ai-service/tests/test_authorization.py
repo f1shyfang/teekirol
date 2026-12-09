@@ -315,7 +315,7 @@ def test_provider_draft_with_an_invented_reference_is_discarded(
         provider_resolver=lambda name: InventingProvider(),
         max_read_age_seconds=600,
     )
-    client = TestClient(create_app(service=service, settings=Settings()))
+    client = TestClient(create_app(service=service, settings=Settings(allow_unauthenticated_local=True)))
     result = _turn(
         client,
         text="When is my booking?",

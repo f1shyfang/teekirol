@@ -1,3 +1,4 @@
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 import type {
   SmsConsentPurpose,
   SmsEndpoint,
@@ -131,4 +132,9 @@ export interface SmsChannelDependencies {
   readonly conversation: SmsConversationPort;
   readonly transport: SmsOutboundTransport;
   readonly ledger: SmsDeliveryLedger;
+  /**
+   * The platform content guard. An adapter without one refuses every inbound message and
+   * every reply rather than processing or sending unchecked content.
+   */
+  readonly guard?: ChannelContentGuard;
 }

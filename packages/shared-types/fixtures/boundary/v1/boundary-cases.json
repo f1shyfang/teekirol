@@ -1,0 +1,123 @@
+{
+  "contractVersion": 1,
+  "maxBodyCodeUnits": 8000,
+  "maxClockSkewSeconds": 300,
+  "keyDomain": "teekirol/ai-service/request-binding/key/v1",
+  "messageDomain": "teekirol/ai-service/request-binding/message/v1",
+  "secret": "fixture-service-token-2f7c1d9a4b",
+  "signatures": [
+    {
+      "name": "post turn",
+      "method": "POST",
+      "path": "/v1/turns",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "issuedAt": "2026-03-04T02:16:00.000Z",
+      "body": "{\"companyId\":\"4f3d2c1b-0a99-4b88-8776-655443322110\",\"text\":\"Move it to Friday at 10am.\"}",
+      "signature": "v1=6901ff28cf4fd17cd0ec0b7420db0f44485d75e57f97289dc1513c45c3479022",
+      "requestId": "11111111-2222-4333-8444-555555555555",
+      "stage": "turn"
+    },
+    {
+      "name": "post results with an encoded turn id",
+      "method": "POST",
+      "path": "/v1/turns/6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928/results",
+      "companyId": "4F3D2C1B-0A99-4B88-8776-655443322110",
+      "issuedAt": "2026-03-04T02:20:30.500Z",
+      "body": "{}",
+      "signature": "v1=e978c315c414fa78e4f1c2b0af95d0cf4cf66bf587844fd3d1db642bbc7f9651",
+      "requestId": "11111111-2222-4333-8444-555555555555",
+      "stage": "results"
+    },
+    {
+      "name": "get turn with an empty body",
+      "method": "GET",
+      "path": "/v1/turns/6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "issuedAt": "2026-03-04T02:21:00.000Z",
+      "body": "",
+      "signature": "v1=2b782291295b60cd32209e083d02095fc556ee619afbabb4f076d356e9efa163",
+      "requestId": "11111111-2222-4333-8444-555555555555",
+      "stage": "turn_read"
+    },
+    {
+      "name": "supplementary characters in the body",
+      "method": "POST",
+      "path": "/v1/turns",
+      "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+      "issuedAt": "2026-03-04T02:22:00.000Z",
+      "body": "{\"text\":\"Move it to Friday \\ud83d\\udcc5 at 10am.\"}",
+      "signature": "v1=d27844fdff20be050d129c13ea79eab1196828132a3c0020806657b5e288c6a7",
+      "requestId": "11111111-2222-4333-8444-555555555555",
+      "stage": "turn"
+    }
+  ],
+  "codeUnits": [
+    {
+      "name": "ascii at the ceiling",
+      "repeat": {
+        "text": "a",
+        "count": 8000
+      },
+      "units": 8000
+    },
+    {
+      "name": "one over the ceiling",
+      "repeat": {
+        "text": "a",
+        "count": 8001
+      },
+      "units": 8001
+    },
+    {
+      "name": "supplementary character counts two units",
+      "text": "\ud83d\udcc5",
+      "units": 2
+    },
+    {
+      "name": "trailing spaces count",
+      "text": "Move  ",
+      "units": 6
+    },
+    {
+      "name": "empty",
+      "text": "",
+      "units": 0
+    }
+  ],
+  "screening": [
+    {
+      "name": "exactly the ceiling is accepted",
+      "repeat": {
+        "text": "a",
+        "count": 8000
+      },
+      "expect": "allow"
+    },
+    {
+      "name": "one unit over is refused",
+      "repeat": {
+        "text": "a",
+        "count": 8001
+      },
+      "expect": "body_too_large"
+    },
+    {
+      "name": "supplementary padding is measured in code units",
+      "repeat": {
+        "text": "\ud83d\udcc5",
+        "count": 4001
+      },
+      "expect": "body_too_large"
+    },
+    {
+      "name": "mandatory content",
+      "text": "   ",
+      "expect": "empty_text"
+    },
+    {
+      "name": "ill-formed unicode",
+      "text": "move \ud800 now",
+      "expect": "malformed_unicode"
+    }
+  ]
+}

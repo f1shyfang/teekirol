@@ -2,6 +2,7 @@ import { consentSchema } from '@teekirol/shared-types';
 import type { DeliveryOutcome, InboundDeliveryRepository, RecordInboundDeliveryInput } from '@teekirol/shared-types';
 
 import { VoiceChannelAdapter } from './adapter.js';
+import { createFixtureChannelGuard, type FixtureChannelGuard } from '../../testing/guard.js';
 import type { VoiceChannelDependencies } from './adapter.js';
 import { HmacSha256SignatureVerifier, signCallbackBody } from './signature.js';
 import { applyVoiceSessionEvent } from './session.js';
@@ -512,6 +513,8 @@ export interface FixtureVoiceChannel {
   readonly speechOutput: FixtureSpeechOutput;
   readonly gateway: FixtureVoiceGateway;
   readonly dependencies: VoiceChannelDependencies;
+  /** The guard every fixture transcript and spoken reply passes through. */
+  readonly guard: FixtureChannelGuard;
 }
 
 /**
@@ -525,6 +528,9 @@ export function createFixtureVoiceChannel(
     readonly numbers?: readonly ProvisionedVoiceNumber[];
     readonly clock?: () => string;
     readonly ids?: () => string;
+    readonly guard?: FixtureChannelGuard;
+    readonly withoutGuard?: boolean;
+    readonly maxAudioDurationMs?: number;
   } = {},
 ): FixtureVoiceChannel {
   const clock = options.clock ?? (() => FIXTURE_NOW);
@@ -534,6 +540,7 @@ export function createFixtureVoiceChannel(
   const speechToText = new FixtureSpeechToText(clock);
   const speechOutput = new FixtureSpeechOutput(clock);
   const gateway = new FixtureVoiceGateway(clock);
+  const guard = options.guard ?? createFixtureChannelGuard({ now: clock });
   const dependencies: VoiceChannelDependencies = {
     directory,
     codec: new FixtureVoiceCodec(),
@@ -545,9 +552,12 @@ export function createFixtureVoiceChannel(
     gateway,
     clock,
     ids: options.ids ?? fixtureIdGenerator(),
+    ...(options.withoutGuard === true ? {} : { guard: guard.guard }),
+    ...(options.maxAudioDurationMs === undefined ? {} : { maxAudioDurationMs: options.maxAudioDurationMs }),
   };
   return {
     adapter: new VoiceChannelAdapter(dependencies),
+    guard,
     transport: new FixtureVoiceTransport({ directory, clock }),
     directory,
     deliveries,

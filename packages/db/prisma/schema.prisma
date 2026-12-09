@@ -85,6 +85,14 @@ model Company {
   cases      ServiceCase[]
   policies   PolicyVersionRecord[]
   deliveries InboundDelivery[]
+
+  guardSettingsRevisions GuardSettingsRevisionRecord[]
+  guardSettingsCurrent   GuardSettingsCurrent?
+  guardDecisions         GuardDecisionRecord[]
+  guardInboxCheckpoints  GuardInboxCheckpoint[]
+  guardOutboxIntents     GuardOutboxIntent[]
+  guardReplayFingerprints GuardReplayFingerprint[]
+  guardQuoteBindings     GuardQuoteBinding[]
 }
 
 enum Channel {
@@ -314,6 +322,7 @@ model ServiceCase {
   operations     Operation[]
   handoffs       HandoffRecord[]
   auditEvents    AuditEventRecord[]
+  guardDecisions GuardDecisionRecord[]
 
   @@unique([companyId, caseId])
   @@index([companyId, status, updatedAt])
@@ -423,6 +432,8 @@ model ActionProposalRecord {
   decisions     PolicyDecisionRecord[]
   approvals     ApprovalRecord[]
   operations    Operation[]
+  guardDecisions GuardDecisionRecord[] @relation("GuardDecisionProposal")
+  guardQuotes    GuardQuoteBinding[]   @relation("GuardQuoteProposal")
 
   @@unique([companyId, proposalId])
   @@index([companyId, caseId, proposedAt])
@@ -523,6 +534,7 @@ model Operation {
   updatedAt                DateTime              @updatedAt @db.Timestamptz(3)
 
   attempts OperationAttempt[]
+  guardDecisions GuardDecisionRecord[] @relation("GuardDecisionOperation")
 
   @@unique([companyId, operationKey])
   @@unique([companyId, operationId])
@@ -619,4 +631,291 @@ model AuditEventRecord {
 
   @@unique([companyId, eventId])
   @@index([companyId, caseId, occurredAt, eventId])
+}
+
+
+// ---------------------------------------------------------------------------
+// Platform guard store.
+//
+// These tables are additive and independent of the business case aggregate. A guard
+// decision is append-only and carries only bounded typed fields and internal references;
+// sanitized content lives in the restricted inbox/outbox rows and is bound by a keyed
+// digest. Settings revisions are immutable, with one current-revision pointer moved by a
+// compare-and-swap. Composite company keys make a cross-tenant row impossible.
+//
+// The migration installs an append-only trigger on the decision ledger and settings
+// revisions, so even the table owner cannot rewrite history.
+// ---------------------------------------------------------------------------
+
+enum GuardStage {
+  intake
+  preparation
+  effect_claim
+  legacy_projection
+}
+
+enum GuardDirection {
+  inbound
+  outbound
+}
+
+enum GuardOutcome {
+  allow
+  redact
+  block
+}
+
+enum GuardActorKind {
+  customer
+  operator
+  automation
+  provider
+  service
+  system
+}
+
+enum GuardPiiClass {
+  email
+  phone
+  postal_address
+  person_name
+}
+
+enum GuardPiiHandling {
+  redact
+  block
+}
+
+enum GuardUnit {
+  utf16_units
+  bytes
+  segments
+  minor_units
+  attempts
+  seconds
+}
+
+enum GuardReasonCode {
+  allowed
+  guard_scope_missing
+  guard_settings_unavailable
+  guard_decision_unavailable
+  guard_key_missing
+  replay_conflict
+  body_too_large
+  subject_too_large
+  sms_segments_exceeded
+  callback_envelope_too_large
+  malformed_unicode
+  unsupported_encoding
+  invalid_request_shape
+  empty_text
+  detector_saturated
+  attachment_unsupported
+  payment_credential
+  verification_secret
+  pii_email
+  pii_phone
+  pii_postal_address
+  pii_person_name
+  content_only_placeholders
+  protected_term_masked
+  redaction_changed_meaning
+  quote_missing
+  quote_not_authoritative
+  quote_unavailable
+  quote_expired
+  quote_fee_mismatch
+  quote_slot_mismatch
+  quote_booking_mismatch
+  currency_not_supported
+  fee_not_integer
+  fee_negative
+  fee_above_ceiling
+  action_not_supported
+  challenge_expired
+  challenge_attempts_exhausted
+  challenge_not_pending
+  challenge_ceiling_invalid
+  consent_missing
+  messaging_window_closed
+  verification_required
+  authority_missing
+  routing_material_missing
+  template_unapproved
+  legacy_unchecked
+  fallback_refused
+}
+
+enum GuardIntentStatus {
+  pending
+  claimed
+  sent
+  failed
+}
+
+model GuardSettingsRevisionRecord {
+  companyId          String   @db.Uuid
+  company            Company  @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  revision           Int
+  contractVersion    String   @db.VarChar(20)
+  publishedAt        DateTime @db.Timestamptz(3)
+  publishedByKind    String   @db.VarChar(16)
+  publishedByActorId String?  @db.Uuid
+  previousRevision   Int?
+  limits             Json
+  pii                Json
+  detectorRelease    String   @db.VarChar(32)
+  rulesetRelease     String   @db.VarChar(32)
+
+  @@id([companyId, revision])
+  @@index([companyId, publishedAt], map: "GuardSettingsRevision_company_published_idx")
+}
+
+model GuardSettingsCurrent {
+  companyId String   @id @db.Uuid
+  company   Company  @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  revision  Int
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+}
+
+model GuardDecisionRecord {
+  decisionId           String          @id @db.Uuid
+  companyId            String          @db.Uuid
+  company              Company         @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  logicalRequestId     String          @db.Uuid
+  evaluationSequence   Int
+  stage                GuardStage
+  direction            GuardDirection?
+  action               ActionKind?
+  channel              Channel?
+  actorKind            GuardActorKind
+  actorId              String?         @db.Uuid
+  /// Null for a refusal recorded before a case exists. When present it must be the company's
+  /// own case: the composite foreign key below makes a cross-tenant link impossible, not just
+  /// unlikely, for any writer including one with only INSERT.
+  caseId               String?         @db.Uuid
+  case                 ServiceCase?    @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  proposal             ActionProposalRecord? @relation("GuardDecisionProposal", fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Restrict)
+  operation            Operation?      @relation("GuardDecisionOperation", fields: [companyId, operationId], references: [companyId, operationId], onDelete: Restrict)
+  /// The inbound message the decision covers, when one exists. It stays unbound and nullable
+  /// because an intake decision is written before the message row it authorizes.
+  messageId            String?         @db.Uuid
+  proposalId           String?         @db.Uuid
+  operationId          String?         @db.Uuid
+  previousDecisionId   String?         @db.Uuid
+  settingsRevision     Int
+  rulesetRelease       String          @db.VarChar(32)
+  detectorRelease      String?         @db.VarChar(32)
+  /// Opaque reference to the business PolicyDecisionRecord, when one was evaluated.
+  businessDecisionId   String?         @db.Uuid
+  outcome              GuardOutcome
+  winningRule          GuardReasonCode?
+  reasonCodes          GuardReasonCode[]
+  checkedRules         GuardReasonCode[]
+  /// Bounded per-class counts only: [{ piiClass, count }], never text or spans.
+  matchCounts          Json
+  ruleUnit             Json?
+  occurredAt           DateTime        @db.Timestamptz(3)
+
+  // A checkpoint and a send intent are written after the decision that authorized them, in the
+  // same transaction, so each can name its own company's decision rather than any row.
+  inboxCheckpoints GuardInboxCheckpoint[] @relation("GuardInboxDecision")
+  outboxIntents    GuardOutboxIntent[]    @relation("GuardOutboxDecision")
+
+  // Explicit short names: the generated names for the scope unique index exceed the
+  // 63-character PostgreSQL identifier limit and would be silently truncated.
+  @@unique([companyId, decisionId], map: "GuardDecision_company_decision_key")
+  @@unique([companyId, logicalRequestId, stage, evaluationSequence], map: "GuardDecision_scope_sequence_key")
+  @@index([companyId, occurredAt, decisionId], map: "GuardDecision_company_occurred_idx")
+  @@index([companyId, caseId, occurredAt], map: "GuardDecision_company_case_idx")
+  @@index([companyId, proposalId], map: "GuardDecision_company_proposal_idx")
+}
+
+model GuardInboxCheckpoint {
+  checkpointId     String   @id @db.Uuid
+  companyId        String   @db.Uuid
+  company          Company  @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  logicalRequestId String   @db.Uuid
+  channel          Channel
+  /// Opaque internal delivery reference. Transport addresses stay in the routing record.
+  deliveryRef      String   @db.VarChar(200)
+  messageId        String?  @db.Uuid
+  settingsRevision Int
+  decisionId       String   @db.Uuid
+  decision         GuardDecisionRecord @relation("GuardInboxDecision", fields: [companyId, decisionId], references: [companyId, decisionId], onDelete: Restrict)
+  /// Sanitized fields only, validated with guardSanitizedFieldsSchema on write and read.
+  fields           Json
+  bindingDigest    String   @db.VarChar(80)
+  createdAt        DateTime @db.Timestamptz(3)
+
+  @@unique([companyId, channel, deliveryRef], map: "GuardInbox_company_channel_delivery_key")
+  @@index([companyId, logicalRequestId], map: "GuardInbox_company_request_idx")
+}
+
+model GuardOutboxIntent {
+  intentId         String            @id @db.Uuid
+  companyId        String            @db.Uuid
+  company          Company           @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  logicalRequestId String            @db.Uuid
+  channel          Channel
+  recipientChannel Channel
+  /// Restricted routing material; never part of a decision, audit event or model context.
+  recipientAddress String            @db.VarChar(320)
+  settingsRevision Int
+  decisionId       String            @db.Uuid
+  decision         GuardDecisionRecord @relation("GuardOutboxDecision", fields: [companyId, decisionId], references: [companyId, decisionId], onDelete: Restrict)
+  fields           Json
+  bindingDigest    String            @db.VarChar(80)
+  status           GuardIntentStatus @default(pending)
+  claimToken       String?           @db.Uuid
+  claimedAt        DateTime?         @db.Timestamptz(3)
+  claimExpiresAt   DateTime?         @db.Timestamptz(3)
+  createdAt        DateTime          @db.Timestamptz(3)
+  updatedAt        DateTime          @updatedAt @db.Timestamptz(3)
+
+  @@unique([companyId, logicalRequestId], map: "GuardOutbox_company_request_key")
+  @@index([companyId, status, createdAt], map: "GuardOutbox_company_status_idx")
+}
+
+model GuardReplayFingerprint {
+  companyId        String   @db.Uuid
+  company          Company  @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  /// Stable logical delivery/effect scope. One candidate per scope.
+  scope            String   @db.VarChar(64)
+  /// HMAC-SHA-256 of the canonical candidate. Compared, never part of the key, so the same
+  /// scope carrying different content is a conflict instead of a second row.
+  candidate        String   @db.VarChar(80)
+  keyVersion       String   @db.VarChar(32)
+  logicalRequestId String   @db.Uuid
+  stage            GuardStage
+  evaluationSequence Int
+  expiresAt        DateTime @db.Timestamptz(3)
+  createdAt        DateTime @db.Timestamptz(3)
+
+  @@id([companyId, scope])
+  @@index([companyId, expiresAt], map: "GuardFingerprint_company_expires_idx")
+}
+
+model GuardQuoteBinding {
+  companyId            String   @db.Uuid
+  company              Company  @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  proposalId           String   @db.Uuid
+  parametersDigest     String   @db.VarChar(71)
+  proposal             ActionProposalRecord @relation("GuardQuoteProposal", fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Restrict)
+  bookingId            String   @db.Uuid
+  quoteId              String   @db.Uuid
+  serviceId            String?  @db.Uuid
+  fromSlot             Json
+  toSlot               Json
+  feeMinor             Int
+  currency             String   @db.VarChar(3)
+  bookingRevision      Int
+  availabilityRevision Int
+  issuedAt             DateTime @db.Timestamptz(3)
+  expiresAt            DateTime @db.Timestamptz(3)
+  recordedAt           DateTime @db.Timestamptz(3)
+
+  @@id([companyId, proposalId])
+  @@index([companyId, bookingId], map: "GuardQuoteBinding_company_booking_idx")
 }

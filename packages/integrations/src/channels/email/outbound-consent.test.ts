@@ -179,7 +179,7 @@ test('a provider rejection is reported and records no sent message', async () =>
   assert.equal(bundle.channel.threads.listForCase(message.companyId, message.caseId).length, 0);
 });
 
-test('an unknown provider outcome is not a duplicate, so the retry carries the same message id', async () => {
+test('an unknown provider outcome is never auto-resent: the intent is already claimed', async () => {
   const bundle = createFixtureAdapter();
   const message = outboundReply();
   bundle.deliveries.queueResponse({
@@ -195,11 +195,13 @@ test('an unknown provider outcome is not a duplicate, so the retry carries the s
   assert.equal(first.reason, 'timeout');
   assert.equal(bundle.channel.threads.listForCase(message.companyId, message.caseId).length, 0);
 
-  const retry = sent(await bundle.adapter.send({ message, caseOriginChannel: 'email', from: FIXTURE_MAILBOX }));
-
-  assert.equal(retry.messageId, message.messageId);
-  assert.equal(bundle.deliveries.dispatches.length, 2);
-  assert.equal(bundle.deliveries.dispatches[0]?.messageId, bundle.deliveries.dispatches[1]?.messageId);
+  // One local dispatch attempt was claimed with the intent, so a retry does not send again;
+  // the caller reconciles the provider's own message id instead of risking a second email.
+  const retry = await bundle.adapter.send({ message, caseOriginChannel: 'email', from: FIXTURE_MAILBOX });
+  assert.equal(retry.kind, 'already_dispatched');
+  if (retry.kind !== 'already_dispatched') return;
+  assert.equal(bundle.deliveries.dispatches.length, 1);
+  assert.ok(bundle.guard.intents().some((intent) => intent.logicalRequestId.length > 0));
 });
 
 test('sending the same outbound message twice asks the provider once', async () => {

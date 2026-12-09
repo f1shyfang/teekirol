@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { json, redirect, type ActionFunctionArgs, type LoaderFunctionArgs } from '@remix-run/node';
 import {
   WebChatApiError,
-  validateChatText,
   type ActionKind,
   type ChatLockedCase,
   type ChatMessageView,
@@ -34,7 +33,14 @@ export interface ChatFieldErrors {
 }
 
 export interface ChatRouteData {
-  readonly retryMessage?: { readonly clientMessageId: string; readonly text: string };
+  /**
+   * An opaque id for a submission whose outcome is unknown.
+   *
+   * The text is deliberately absent: the server never echoes what the customer typed back
+   * into a response body, and a retry resumes the recorded checkpoint by id rather than
+   * replaying content from the page.
+   */
+  readonly retryMessage?: { readonly clientMessageId: string };
   /** Public identifier for matching loader and action data for the same browser session. */
   readonly sessionFingerprint: string | null;
   readonly view: CustomerChatView | null;
@@ -147,6 +153,7 @@ export async function chatAction({ request, context }: ActionFunctionArgs): Prom
 
   try {
     if (intent === 'send') return await submitMessage(api, sessionId, form);
+    if (intent === 'retry') return await retryMessage(api, sessionId, form);
     if (intent === 'verify' || intent === 'renew-verification') {
       return await submitVerification(api, sessionId, form, intent === 'renew-verification');
     }
@@ -166,29 +173,76 @@ export async function chatAction({ request, context }: ActionFunctionArgs): Prom
 async function submitMessage(api: WebChatApi, sessionId: string, form: FormData): Promise<Response> {
   const rawText = String(form.get('text') ?? '');
   const clientMessageId = String(form.get('clientMessageId') ?? '') || randomUUID();
-  const validated = validateChatText(rawText);
-
-  if (!validated.ok) {
-    const conversation = await api.loadConversation({ sessionId });
-    return json(
-      pageData(conversation, { text: rawText, clientMessageId, errors: { text: validated.detail } }),
-      { status: 400 },
-    );
-  }
 
   try {
-    await api.sendMessage({ sessionId, clientMessageId, text: validated.text });
+    // The trusted API receives the complete submitted body and decides everything at that
+    // boundary: size on the untrimmed value, content, and the durable decision. Nothing is
+    // validated or truncated here, so an oversized message is refused and audited by the
+    // platform rather than swallowed by the browser-facing server.
+    await api.sendMessage({ sessionId, clientMessageId, text: rawText });
   } catch (error) {
-    if (error instanceof WebChatApiError && error.status < 500) throw error;
-    // The upstream service may already have accepted this submission. Keep its
-    // id and text together for retry; the regular composer represents a new message.
-    return json({
-      ...errorData(null, sessionId),
-      retryMessage: { clientMessageId, text: validated.text },
-    } satisfies ChatRouteData, { status: 502, headers: { 'Cache-Control': 'no-store' } });
+    return handleSubmissionFailure(api, sessionId, clientMessageId, error);
   }
   // `accepted` and `duplicate` both end on the transcript: a repeat never adds a message.
   return redirect('/concierge/chat');
+}
+
+/**
+ * Resume a submission whose outcome the browser never learned.
+ *
+ * The request carries an opaque delivery id and no text: the API rereads the sanitized
+ * checkpoint it committed, so a retry cannot replay or alter what the customer typed. If
+ * nothing was committed the page asks for fresh input, which is the only safe option once
+ * the original text is gone.
+ */
+async function retryMessage(api: WebChatApi, sessionId: string, form: FormData): Promise<Response> {
+  const clientMessageId = String(form.get('clientMessageId') ?? '');
+  if (!clientMessageId) {
+    return json(errorData('Reload the page and try again.', sessionId), { status: 400 });
+  }
+  try {
+    await api.retryMessage({ sessionId, clientMessageId });
+  } catch (error) {
+    if (error instanceof WebChatApiError && error.code === 'intake_not_committed') {
+      const conversation = await api.loadConversation({ sessionId });
+      return json(
+        pageData(conversation, {
+          notice: {
+            tone: 'warning',
+            message: 'We could not confirm your last message, so please type it again.',
+          },
+        }),
+        { status: 409, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+    return handleSubmissionFailure(api, sessionId, clientMessageId, error);
+  }
+  return redirect('/concierge/chat');
+}
+
+async function handleSubmissionFailure(
+  api: WebChatApi,
+  sessionId: string,
+  clientMessageId: string,
+  error: unknown,
+): Promise<Response> {
+  if (error instanceof WebChatApiError && error.status === 400) {
+    // A refusal is decided by the trusted API under the current revision. Its detail is
+    // fixed copy chosen from the reason code, so showing it cannot echo the submission.
+    const conversation = await api.loadConversation({ sessionId });
+    return json(
+      pageData(conversation, { errors: { text: error.detail } }),
+      { status: 400, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+  if (error instanceof WebChatApiError && error.status < 500) throw error;
+  // The upstream service may already have accepted this submission, so the page keeps the
+  // opaque id that names the same checkpoint. It carries no text: a committed submission is
+  // resumed on the server, and an uncommitted one asks for fresh input.
+  return json({
+    ...errorData(null, sessionId),
+    retryMessage: { clientMessageId },
+  } satisfies ChatRouteData, { status: 502, headers: { 'Cache-Control': 'no-store' } });
 }
 
 async function submitVerification(

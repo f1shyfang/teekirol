@@ -44,7 +44,16 @@ export type ExecutionBlockCode =
   | 'approval_role_unauthorized'
   | 'approval_expired'
   | 'case_status_blocked'
-  | 'operation_key_unstable';
+  | 'operation_key_unstable'
+  /**
+   * The immutable booking ceiling refused the effect. This is checked at dispatch as well as
+   * at evaluation, so it holds in a build with no platform guard port injected.
+   */
+  | 'booking_ceiling_refused'
+  /** The platform guard refused the effect; `reason` names the typed rule. */
+  | 'guard_blocked'
+  /** The guard could not be evaluated, so no write may be issued. */
+  | 'guard_unavailable';
 
 /** A refusal that must be recorded rather than retried. */
 export interface DispatchBlock {
@@ -59,7 +68,21 @@ export interface DispatchBlock {
  * longer describes the rules in force. The action is not dispatched; the decision is
  * re-evaluated and re-confirmed instead of being silently reused.
  */
-export type ReEvaluationCode = 'policy_version_superseded' | 'policy_registry_changed';
+export type ReEvaluationCode =
+  | 'policy_version_superseded'
+  | 'policy_registry_changed'
+  /** The platform guard requires fresh authorization before this effect may be claimed. */
+  | 'platform_guard_re_evaluate'
+  /**
+   * The authoritative booking, its availability or its quote no longer matches the confirmed
+   * change, so the claim was stopped before any provider request existed.
+   */
+  | 'quote_changed_before_claim'
+  /**
+   * The authoritative read itself could not be taken, so the claim was stopped before any
+   * provider request existed and the current terms are unknown.
+   */
+  | 'quote_unreadable_before_claim';
 
 /** The exact resource a workflow writes to, taken from its typed parameters. */
 export type ResourceBinding =

@@ -1,5 +1,6 @@
 import { caseSnapshotSchema, type CaseSnapshot } from '@teekirol/shared-types';
 
+import type { OperatorTextGuard } from '../domain/ports.js';
 import { HandoffIntakeService } from '../handoff-intake.service.js';
 import { OperatorCaseService } from '../operator-case.service.js';
 import {
@@ -9,6 +10,7 @@ import {
   FakeOperatorCaseStore,
   FakeOperationReview,
   FakeOwnership,
+  FakeTextGuard,
 } from './fakes.js';
 import { fixedRuntime } from './support.js';
 
@@ -19,23 +21,33 @@ export interface Harness {
   readonly operations: FakeOperationReview;
   readonly audit: FakeAudit;
   readonly handoffRecords: FakeHandoffRecords;
+  readonly textGuard: OperatorTextGuard;
   readonly cases: OperatorCaseService;
   readonly intake: HandoffIntakeService;
 }
 
-export function createHarness(store: FakeOperatorCaseStore = new FakeOperatorCaseStore()): Harness {
+export interface HarnessOptions {
+  /** Replaces the permissive default guard, for a test that wants a refusal. */
+  readonly textGuard?: OperatorTextGuard;
+}
+
+export function createHarness(
+  store: FakeOperatorCaseStore = new FakeOperatorCaseStore(),
+  options: HarnessOptions = {},
+): Harness {
   const ownership = new FakeOwnership(store);
   const approvals = new FakeApprovals(store);
   const operations = new FakeOperationReview(store);
   const audit = new FakeAudit(store);
   const handoffRecords = new FakeHandoffRecords(store);
   const runtime = fixedRuntime();
+  const textGuard = options.textGuard ?? new FakeTextGuard();
   const cases = new OperatorCaseService(
-    { caseStore: store, ownership, approvals, operations, audit },
+    { caseStore: store, ownership, approvals, operations, audit, textGuard },
     runtime,
   );
   const intake = new HandoffIntakeService({ caseStore: store, handoffRecords, audit }, runtime);
-  return { store, ownership, approvals, operations, audit, handoffRecords, cases, intake };
+  return { store, ownership, approvals, operations, audit, handoffRecords, textGuard, cases, intake };
 }
 
 /** Replace the operations on a snapshot, validated by the contract schema. */

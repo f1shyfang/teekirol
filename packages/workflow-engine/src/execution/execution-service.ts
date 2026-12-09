@@ -18,11 +18,15 @@ import type {
   RecordAttemptResultInput,
 } from '@teekirol/shared-types';
 
+import { bookingChangeCeilingViolation } from '../policy/ceiling.js';
 import { addMillis, appendAudit, describeError } from './audit.js';
 import { bindWorkflowResource } from './binding.js';
 import { ExecutionConflictError, ExecutionStateError } from './errors.js';
 import { evaluateExecutionGuard } from './guard.js';
 import type {
+  EffectFreshnessPort,
+  EffectGuardPort,
+  EffectQuoteFreshness,
   ExecutionCall,
   ExecutionClock,
   ExecutionConnectorPort,
@@ -48,6 +52,20 @@ export interface ExecutionServiceDependencies {
   readonly connectors: ExecutionConnectorResolver;
   /** Local policy source for stores that do not provide a transaction-scoped registry. */
   readonly policy?: PolicyRegistryPort;
+  /**
+   * Optional platform guard evaluated at every fresh claim and reclaim. When supplied and
+   * the scope has no guard records, dispatch blocks rather than proceeding unguarded.
+   */
+  readonly effectGuard?: EffectGuardPort;
+  /**
+   * The authoritative re-read taken immediately before a claim or reclaim.
+   *
+   * A booking change is bound to a quote, and only the provider can say whether that quote is
+   * still the authoritative one. The read happens before the claim transaction opens, so no
+   * provider call is made while a transaction is held, and the guard compares the result with
+   * the recorded binding inside it.
+   */
+  readonly freshness?: EffectFreshnessPort;
   readonly clock: ExecutionClock;
   readonly ids: IdSource;
   /** How long a dispatch claim stays exclusive before recovery may reclaim it. */
@@ -67,6 +85,8 @@ interface ClaimedDispatch {
   readonly connector: ExecutionConnectorPort;
   readonly guaranteedIdempotent: boolean;
   readonly lookupSupported: boolean;
+  /** Freshness conditions from the platform guard, re-checked by the provider at the write. */
+  readonly conditions?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -94,6 +114,8 @@ export class ExecutionService {
   private readonly store: ExecutionStorePort;
   private readonly connectors: ExecutionConnectorResolver;
   private readonly policy?: PolicyRegistryPort;
+  private readonly effectGuard?: EffectGuardPort;
+  private readonly freshness?: EffectFreshnessPort;
   private readonly clock: ExecutionClock;
   private readonly ids: IdSource;
   private readonly leaseTtlMs: number;
@@ -103,6 +125,8 @@ export class ExecutionService {
     this.store = dependencies.store;
     this.connectors = dependencies.connectors;
     this.policy = dependencies.policy;
+    this.effectGuard = dependencies.effectGuard;
+    this.freshness = dependencies.freshness;
     this.clock = dependencies.clock;
     this.ids = dependencies.ids;
     this.leaseTtlMs = dependencies.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
@@ -273,6 +297,33 @@ export class ExecutionService {
     return { kind: 'reconciled', operation: reconciled, lookup };
   }
 
+  /**
+   * The authoritative read for one claim, taken before the transaction opens.
+   *
+   * A reader that throws is `unavailable`, never an implicit allow: the guard still runs and
+   * records its own block, so an outage cannot look like a fresh quote. The detail is fixed so
+   * no provider message can reach a stored decision.
+   */
+  private async observeFreshness(
+    request: DispatchRequest,
+    now: string,
+  ): Promise<EffectQuoteFreshness> {
+    if (this.freshness === undefined) return { kind: 'not_read' };
+    try {
+      return await this.freshness.observe({
+        companyId: request.companyId,
+        operationId: request.operationId,
+        now,
+      });
+    } catch {
+      return {
+        kind: 'unavailable',
+        code: 'quote_unavailable',
+        detail: 'the authoritative booking read failed before the claim',
+      };
+    }
+  }
+
   /** True when an operation may not be dispatched again until its outcome is known. */
   private mustReconcile(operation: Operation): boolean {
     return isUnknownOutcome(operation) || operation.requiresReconciliation;
@@ -285,6 +336,11 @@ export class ExecutionService {
     const now = this.clock.now();
     const leaseExpiresAt = addMillis(now, this.leaseTtlMs);
 
+    // The authoritative read is taken outside the claim transaction. A reader that is absent is
+    // reported as `not_read`, which the guard treats as a block for a booked change rather than
+    // as permission: the immutable ceiling below is enforced either way.
+    const freshness = await this.observeFreshness(request, now);
+
     const claimed = await this.store.transaction<DispatchOutcome | ClaimedDispatch>(request.companyId, async (scope) => {
       const loaded = await scope.loadDispatchContext({
         companyId: request.companyId,
@@ -296,6 +352,36 @@ export class ExecutionService {
         return this.missingContext(request.operationId, loaded.kind);
       }
       const context = loaded.context;
+
+      // The absolute platform ceiling is enforced here as well as at evaluation, because a
+      // direct dispatch or lease reclaim can reach this point with no platform guard port
+      // injected. Nothing above the ceiling can be written by any build.
+      const ceilingViolation = bookingChangeCeilingViolation(context.proposal);
+      if (ceilingViolation !== null) {
+        await appendAudit(scope.audit, this.ids, this.clock, {
+          companyId: request.companyId,
+          caseId: context.serviceCase.caseId,
+          kind: 'operation_result_recorded',
+          occurredAt: now,
+          actorId: request.actorId,
+          operationId: context.operation.operationId,
+          details: {
+            outcome: 'blocked',
+            code: 'booking_ceiling_refused',
+            reason: 'policy_not_allowing',
+            dispatchAttempted: false,
+          },
+        });
+        return {
+          kind: 'blocked',
+          operationId: context.operation.operationId,
+          block: {
+            code: 'booking_ceiling_refused',
+            reason: 'policy_not_allowing',
+            detail: ceilingViolation,
+          },
+        };
+      }
 
       // The connector's live guarantee decides what a repeat can do. A provider that now
       // offers less than the operation was prepared with is a registry change: re-evaluate.
@@ -368,6 +454,93 @@ export class ExecutionService {
           code: verdict.code,
           detail: verdict.detail,
         };
+      }
+
+      // The platform guard runs inside this transaction, after the business policy verdict
+      // and before any claim. Its decision commits with the claim.
+      let guardConditions: Readonly<Record<string, unknown>> | undefined;
+      if (this.effectGuard !== undefined) {
+        const guardScope = scope.guard;
+        if (guardScope === undefined) {
+          await appendAudit(scope.audit, this.ids, this.clock, {
+            companyId: request.companyId,
+            caseId: context.serviceCase.caseId,
+            kind: 'operation_result_recorded',
+            occurredAt: now,
+            actorId: request.actorId,
+            operationId: context.operation.operationId,
+            details: {
+              outcome: 'blocked',
+              code: 'guard_unavailable',
+              reason: 'guard_scope_missing',
+              dispatchAttempted: false,
+            },
+          });
+          return {
+            kind: 'blocked',
+            operationId: context.operation.operationId,
+            block: {
+              code: 'guard_unavailable',
+              reason: 'policy_not_allowing',
+              detail: 'the dispatch transaction has no guard records, so no write may be issued',
+            },
+          };
+        }
+        const guardVerdict = await this.effectGuard.authorize(
+          {
+            companyId: request.companyId,
+            caseId: context.serviceCase.caseId,
+            operationId: context.operation.operationId,
+            operationKey: context.operation.operationKey,
+            proposal: context.proposal,
+            ...(context.decision === null
+              ? {}
+              : { businessDecisionId: context.decision.decisionId }),
+            actorId: request.actorId,
+            now,
+            freshness,
+          },
+          guardScope,
+        );
+        if (guardVerdict.kind !== 'allow') {
+          await appendAudit(scope.audit, this.ids, this.clock, {
+            companyId: request.companyId,
+            caseId: context.serviceCase.caseId,
+            kind: 'operation_result_recorded',
+            occurredAt: now,
+            actorId: request.actorId,
+            operationId: context.operation.operationId,
+            details: {
+              outcome: guardVerdict.kind === 'block' ? 'blocked' : 're_evaluate',
+              code: guardVerdict.code,
+              ...(guardVerdict.decisionId === undefined
+                ? {}
+                : { guardDecisionId: guardVerdict.decisionId }),
+              dispatchAttempted: false,
+            },
+          });
+          if (guardVerdict.kind === 'block') {
+            return {
+              kind: 'blocked',
+              operationId: context.operation.operationId,
+              block: {
+                code: 'guard_blocked',
+                reason: 'policy_not_allowing',
+                detail: `platform guard ${guardVerdict.code}: ${guardVerdict.detail}`,
+              },
+            };
+          }
+          return {
+            kind: 're_evaluate',
+            operationId: context.operation.operationId,
+            // The guard's own code travels unchanged: a stopped claim that left no provider
+            // request behind is a different situation from a superseded decision, and the
+            // channel that reads this outcome has to be able to say which one it was.
+            code: guardVerdict.code,
+            detail: `platform guard ${guardVerdict.code}: ${guardVerdict.detail}`,
+          };
+        }
+        guardConditions = guardVerdict.conditions;
       }
 
       const claim =
@@ -476,6 +649,9 @@ export class ExecutionService {
         connector,
         guaranteedIdempotent: context.operation.connector.idempotentWrite && connector.guarantees.idempotentWrite,
         lookupSupported: context.operation.connector.lookupSupported && connector.guarantees.lookupSupported,
+        // The provider re-checks these atomically with the write. They were produced by the
+        // guard from the fresh read, so the write is bound to a quote that is valid now.
+        ...(guardConditions === undefined ? {} : { conditions: guardConditions }),
       };
     });
 
@@ -504,6 +680,7 @@ export class ExecutionService {
       action: claimed.context.proposal.action,
       parameters: claimed.context.proposal.parameters,
       parametersDigest: claimed.context.proposal.parametersDigest,
+      ...(claimed.conditions === undefined ? {} : { conditions: claimed.conditions }),
     };
 
     let result: ConnectorExecutionResult<unknown>;

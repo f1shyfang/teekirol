@@ -100,6 +100,16 @@ export const WEB_CHAT_CLOCK = Symbol('WEB_CHAT_CLOCK');
 export const WEB_CHAT_COMPANY_ID = Symbol('WEB_CHAT_COMPANY_ID');
 export const WEB_CHAT_GATEWAY = Symbol('WEB_CHAT_GATEWAY');
 
+/**
+ * The channel claim guard for outbound replies.
+ *
+ * It is the same scoped guard service the composed pilot uses for every other channel: one
+ * decision per exact recipient and exact text, one local dispatch claim before transport
+ * I/O. The web chat controller hands it to `sendChatReply`, so the exported send helper
+ * cannot reach a transport without a current claim.
+ */
+export const WEB_CHAT_CLAIM_GUARD = Symbol('WEB_CHAT_CLAIM_GUARD');
+
 /** The HTTP surface this channel implements, named so J can check the route is complete. */
 export type WebChatEndpoints = Pick<
   WebChatApi,

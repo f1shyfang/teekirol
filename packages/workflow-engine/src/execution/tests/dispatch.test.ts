@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { parametersDigest } from '@teekirol/shared-types';
 import type { Verification } from '@teekirol/shared-types';
 
 import {
@@ -196,11 +197,14 @@ test('an expired verification stops the write before the claim', async () => {
 
 test('a changed parameter invalidates the customer confirmation', async () => {
   const world = await bookingWorld();
+  // The change stays inside the absolute fee ceiling, so the only reason to refuse is the
+  // confirmation binding: a fee above the ceiling is a platform refusal that takes precedence
+  // and would hide the stale-confirmation behaviour this test exists to prove.
   world.store.seed({
     proposals: [
       {
         ...world.proposal,
-        parameters: { ...world.proposal.parameters, feeMinor: 9500 },
+        parameters: { ...world.proposal.parameters, feeMinor: 2500 },
       },
     ],
   });
@@ -210,6 +214,33 @@ test('a changed parameter invalidates the customer confirmation', async () => {
   if (outcome.kind !== 'blocked') return;
   assert.equal(outcome.block.reason, 'confirmation_stale');
   assert.equal(world.connector.calls.length, 0);
+});
+
+test('a fee above the absolute ceiling is refused even with a matching confirmation', async () => {
+  const world = await bookingWorld();
+  const changed = { ...world.proposal.parameters, feeMinor: 9500 };
+  const digest = parametersDigest(changed);
+  const confirmation = world.proposal.confirmation;
+  world.store.seed({
+    proposals: [
+      {
+        ...world.proposal,
+        parameters: changed,
+        // The confirmation is made against the changed parameters, so the immutable ceiling is
+        // the only thing left that can refuse the write, and no policy or approval can raise it.
+        parametersDigest: digest,
+        ...(confirmation === undefined ? {} : { confirmation: { ...confirmation, parametersDigest: digest } }),
+      },
+    ],
+  });
+
+  const outcome = await world.execution.dispatch(dispatchRequest(world));
+  assert.equal(outcome.kind, 'blocked');
+  if (outcome.kind !== 'blocked') return;
+  assert.equal(outcome.block.code, 'booking_ceiling_refused');
+  assert.equal(outcome.block.reason, 'policy_not_allowing');
+  assert.equal(world.connector.calls.length, 0);
+  assert.equal(world.connector.appliedWrites, 0);
 });
 
 test('a superseded policy version is re-evaluated instead of dispatched', async () => {

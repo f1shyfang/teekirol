@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { PrismaClient } from '@prisma/client';
 
+import type { GuardScope } from '@teekirol/guardrails';
 import type {
   AuditRepository,
   InboundDeliveryRepository,
@@ -33,6 +34,7 @@ import type { CaseListFilter } from './filters.js';
 import { createApprovalRepository, type ApprovalRepository } from './repositories/approvals.js';
 import { createAuditRepository } from './repositories/audit.js';
 import { createCaseRepository, type ConciergeCaseRepository } from './repositories/cases.js';
+import { createGuardRepository } from './repositories/guardrails.js';
 import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
 import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
 import { createOperationRepository, type ConciergeOperationRepository } from './repositories/operations.js';
@@ -53,6 +55,8 @@ export interface ConciergeTransactionScope extends TransactionScope {
   readonly approvals: ApprovalRepository;
   readonly handoffs: HandoffRepository;
   readonly proposals: ProposalRepository;
+  /** Platform guard settings, decision ledger, restricted inbox/outbox and quote bindings. */
+  readonly guard: GuardScope;
 }
 
 export interface ConciergeStore extends TransactionalRepository {
@@ -85,6 +89,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     approvals: createApprovalRepository(context),
     handoffs: createHandoffRepository(context),
     proposals: createProposalRepository(context),
+    guard: createGuardRepository(context),
   };
 }
 

@@ -43,6 +43,17 @@ export const webChatEndpoints = {
 } as const;
 
 /**
+ * `POST` — resume the committed checkpoint for one delivery, with no request body.
+ *
+ * A retry names the delivery by id only. The API reads the sanitized checkpoint it already
+ * committed for that scope, so no text travels back through the browser and an uncommitted
+ * submission is answered with a request for fresh input.
+ */
+export function webChatRetryPath(clientMessageId: string): string {
+  return `${WEB_CHAT_BASE_PATH}/messages/${encodeURIComponent(clientMessageId)}/retry`;
+}
+
+/**
  * Starting a conversation.
  *
  * The company is optional: a multi-tenant deployment resolves it from the request rather
@@ -194,6 +205,16 @@ export interface WebChatApi {
     readonly clientMessageId: string;
     readonly text: string;
   }): Promise<SendMessageResponse>;
+  /**
+   * Resume the committed checkpoint for a submission whose outcome is unknown.
+   *
+   * No text is sent: the API resumes the sanitized record it already holds. A scope with no
+   * committed checkpoint answers `intake_not_committed`, and the page asks for fresh input.
+   */
+  retryMessage(input: {
+    readonly sessionId: string;
+    readonly clientMessageId: string;
+  }): Promise<SendMessageResponse>;
   /** Verify this customer for one scoped case action. The code is never echoed back. */
   submitVerification(input: VerificationRequest & { readonly sessionId: string }): Promise<VerificationResponse>;
   /** Confirm the exact parameters the customer was shown, bound by digest. */
@@ -327,12 +348,22 @@ export function createHttpWebChatClient(options: HttpWebChatClientOptions): WebC
         sessionId: input.sessionId,
         schema: chatSessionResponseSchema,
       }),
+    // The complete body is sent unvalidated so the trusted API measures it before any
+    // trimming: a local schema check here would drop an oversized submission before the
+    // platform could audit it.
     sendMessage: (input) =>
       call({
         method: 'POST',
         path: webChatEndpoints.messages,
         sessionId: input.sessionId,
-        body: sendMessageRequestSchema.parse({ clientMessageId: input.clientMessageId, text: input.text }),
+        body: { clientMessageId: input.clientMessageId, text: input.text },
+        schema: sendMessageResponseSchema,
+      }),
+    retryMessage: (input) =>
+      call({
+        method: 'POST',
+        path: webChatRetryPath(input.clientMessageId),
+        sessionId: input.sessionId,
         schema: sendMessageResponseSchema,
       }),
     submitVerification: ({ sessionId, ...request }) =>

@@ -55,6 +55,7 @@
     "test": "tsc -p tsconfig.test.json && tsc -p test/tsconfig.json && node --test dist-test node_modules/.verify/test"
   },
   "dependencies": {
+    "@teekirol/guardrails": "workspace:*",
     "@teekirol/shared-types": "workspace:*",
     "zod": "^3.24.0"
   },

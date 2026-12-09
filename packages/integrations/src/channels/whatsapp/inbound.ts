@@ -1,6 +1,8 @@
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 import {
   uuidSchema,
   type DeliveryOutcome,
+  type GuardReasonCode,
   type InboundDeliveryRepository,
   type InboundMessage,
 } from '@teekirol/shared-types';
@@ -36,6 +38,17 @@ import {
  *    is the contract's `unique_channel_delivery` rule.
  * 4. The case link comes only from the continuity port, and only when it cites a
  *    completed verification. The adapter never sets `caseId` itself.
+ *
+ * Every authenticated item is decided on its own, before the delivery ledger, before
+ * continuity and before any downstream gateway: a batch can carry several customers'
+ * messages, and one refusal must not suppress the others. A refused item is reported and
+ * acknowledged; an unavailable guard refuses the whole batch with a retryable outcome, so the
+ * provider resends and the items already admitted deduplicate.
+ *
+ * A scoped item that cannot be normalised for a content reason — empty text, an oversized
+ * body or an unsupported attachment — is audited against its company even though no message
+ * was built. A protocol failure before the business number resolves stays an aggregate
+ * rejection, because it belongs to no tenant.
  */
 
 export interface AcceptedInbound {
@@ -63,10 +76,13 @@ export interface DuplicateDelivery {
 
 export interface RejectedInbound {
   readonly kind: 'rejected';
-  readonly reason: NormalizationProblemReason | 'storage_failure';
+  readonly reason: NormalizationProblemReason | 'storage_failure' | 'guard_refused' | 'attachment_unsupported';
   readonly detail: string;
   readonly providerMessageId?: string;
   readonly deliveryKey?: string;
+  /** The typed platform reason, when the refusal came from a guard decision. */
+  readonly guardCode?: GuardReasonCode;
+  readonly decisionId?: string;
 }
 
 export type CallbackRejectionReason = 'unauthenticated' | 'invalid_payload' | 'unsupported_method';
@@ -85,7 +101,9 @@ export type InboundOutcome =
       readonly duplicates: readonly DuplicateDelivery[];
       readonly rejected: readonly RejectedInbound[];
       readonly ignored: readonly IgnoredProviderEvent[];
-    };
+    }
+  /** No durable commit for at least one item: the provider must retry the same callback. */
+  | { readonly kind: 'guard_unavailable'; readonly detail: string };
 
 export interface WhatsAppInboundServiceOptions {
   readonly numbers: WhatsAppNumberRegistry;
@@ -98,6 +116,11 @@ export interface WhatsAppInboundServiceOptions {
   /** Provider subscription token used by the `GET` handshake. */
   readonly verifyToken?: string;
   readonly provider?: string;
+  /**
+   * The platform content guard. A service without one refuses every item rather than
+   * admitting unchecked content.
+   */
+  readonly guard?: ChannelContentGuard;
 }
 
 export class WhatsAppInboundService {
@@ -107,6 +130,7 @@ export class WhatsAppInboundService {
   private readonly appSecret: string | undefined;
   private readonly verifyToken: string | undefined;
   private readonly provider: string;
+  private readonly guard: ChannelContentGuard | undefined;
 
   constructor(options: WhatsAppInboundServiceOptions) {
     this.numbers = options.numbers;
@@ -115,6 +139,7 @@ export class WhatsAppInboundService {
     this.appSecret = options.appSecret;
     this.verifyToken = options.verifyToken;
     this.provider = options.provider ?? 'whatsapp_cloud_api';
+    this.guard = options.guard;
   }
 
   /** The one-off `GET` subscription handshake; it never writes and never reads a case. */
@@ -173,6 +198,47 @@ export class WhatsAppInboundService {
       providerMessageId: problem.providerMessageId,
     }));
 
+    // A normalisation refusal that carries customer content is audited against the company
+    // that owns the number, so a refusal before the message exists is still traceable.
+    for (const problem of normalized.problems) {
+      const reason = scopedRefusalReason(problem.reason);
+      if (reason === null || problem.companyId === undefined || problem.providerMessageId === undefined) {
+        continue;
+      }
+      const recorded = await this.guard?.recordRefusal({
+        companyId: problem.companyId,
+        channel: 'whatsapp',
+        endpointRef: problem.phoneNumberId ?? 'unknown-number',
+        subjectRef: problem.providerMessageId,
+        reason,
+        direction: 'inbound',
+        at: request.receivedAt,
+      });
+      if (recorded === undefined) return { kind: 'guard_unavailable', detail: 'the guard is not configured' };
+      if (recorded.kind === 'unavailable') {
+        return { kind: 'guard_unavailable', detail: 'the guard could not record the refusal' };
+      }
+    }
+
+    // An attachment or unsupported message type is dropped without fetching it, and audited
+    // for the company when the item is scoped.
+    for (const ignoredItem of normalized.ignored) {
+      if (ignoredItem.reason !== 'unsupported_message_type') continue;
+      if (ignoredItem.companyId === undefined || ignoredItem.providerMessageId === undefined) continue;
+      const recorded = await this.guard?.recordRefusal({
+        companyId: ignoredItem.companyId,
+        channel: 'whatsapp',
+        endpointRef: this.provider,
+        subjectRef: ignoredItem.providerMessageId,
+        reason: 'attachment_unsupported',
+        direction: 'inbound',
+        at: request.receivedAt,
+      });
+      if (recorded === undefined || recorded.kind === 'unavailable') {
+        return { kind: 'guard_unavailable', detail: 'the guard could not record the attachment refusal' };
+      }
+    }
+
     // Contract rule `unique_channel_delivery`: a duplicate inside one callback is dropped
     // before any delivery is recorded.
     const seenInBatch = new Map<string, string>();
@@ -192,16 +258,54 @@ export class WhatsAppInboundService {
       }
       seenInBatch.set(inbound.deliveryKey, inbound.message.delivery.receivedAt);
 
+      // Decide this item before the ledger, before continuity and before any gateway.
+      const guard = this.guard;
+      if (guard === undefined) {
+        rejected.push({
+          kind: 'rejected',
+          reason: 'guard_refused',
+          detail: 'this channel is not configured to accept messages',
+          providerMessageId: inbound.providerMessageId,
+          deliveryKey: inbound.deliveryKey,
+          guardCode: 'guard_scope_missing',
+        });
+        continue;
+      }
+      const verdict = await guard.admitInbound({
+        companyId: inbound.message.companyId,
+        channel: 'whatsapp',
+        endpointRef: inbound.number.phoneNumberId,
+        eventId: inbound.providerMessageId,
+        text: inbound.message.text,
+        at: inbound.message.delivery.receivedAt,
+      });
+      if (verdict.kind === 'unavailable') {
+        return { kind: 'guard_unavailable', detail: 'the guard could not decide this callback' };
+      }
+      if (verdict.kind === 'refuse') {
+        rejected.push({
+          kind: 'rejected',
+          reason: 'guard_refused',
+          detail: 'the platform refused this message',
+          providerMessageId: inbound.providerMessageId,
+          deliveryKey: inbound.deliveryKey,
+          guardCode: verdict.code,
+          ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
+        });
+        continue;
+      }
+      const admitted = { ...inbound.message, text: verdict.text };
+
       let outcome: DeliveryOutcome;
       try {
         outcome = await this.deliveries.recordDelivery({
-          companyId: inbound.message.companyId,
-          messageId: inbound.message.messageId,
+          companyId: admitted.companyId,
+          messageId: admitted.messageId,
           subscription: {
-            channel: inbound.message.delivery.channel,
-            address: inbound.message.from.address,
-            deliveryId: inbound.message.delivery.deliveryId,
-            receivedAt: inbound.message.delivery.receivedAt,
+            channel: admitted.delivery.channel,
+            address: admitted.from.address,
+            deliveryId: admitted.delivery.deliveryId,
+            receivedAt: admitted.delivery.receivedAt,
           },
         });
       } catch (error) {
@@ -227,7 +331,7 @@ export class WhatsAppInboundService {
         continue;
       }
 
-      const resolved = await this.resolveContinuity(inbound.message, inbound.number);
+      const resolved = await this.resolveContinuity(admitted, inbound.number);
       accepted.push({
         message: resolved.message,
         number: inbound.number,
@@ -294,6 +398,24 @@ export class WhatsAppInboundService {
       continuity: decision,
       failed,
     };
+  }
+}
+
+/**
+ * The typed reason a scoped normalisation refusal records.
+ *
+ * Only content-shaped refusals are audited: an unparsable payload, an unknown number, a bad
+ * timestamp or an unusable sender is a protocol failure that belongs to no tenant, and is
+ * counted out-of-band instead of manufacturing a company decision.
+ */
+function scopedRefusalReason(reason: NormalizationProblemReason): GuardReasonCode | null {
+  switch (reason) {
+    case 'empty_text':
+      return 'content_only_placeholders';
+    case 'contract_violation':
+      return 'body_too_large';
+    default:
+      return null;
   }
 }
 

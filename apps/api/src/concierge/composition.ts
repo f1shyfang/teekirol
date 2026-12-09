@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 
 import type { InMemoryBookingProvider } from '@teekirol/integrations';
 import {
@@ -8,6 +8,11 @@ import {
   type BookingConnector,
 } from '@teekirol/integrations';
 import { PrismaClient, createConciergeStore, type ConciergeStore } from '@teekirol/db';
+import { GuardDecisionService, type GuardFingerprintKey, type GuardIdSource } from '@teekirol/guardrails';
+import {
+  createChannelContentGuard,
+  type ChannelContentGuard,
+} from '@teekirol/guardrails';
 
 import { createCaseIdentityService } from '../cases/identity-service.js';
 import type { IdGenerator } from '../cases/ports.js';
@@ -25,7 +30,15 @@ import { createOperatorWiring, type OperatorWiring } from './operator.js';
 import { createPolicyRegistry, createPolicyRepository, ensurePilotPolicy } from './policy.js';
 import { createConciergeRepositories, type ConciergeRepositories } from './repositories.js';
 import { AssistantClient } from './assistant.js';
+import { createBookingFreshnessReader } from './booking-freshness.js';
 import { createLocalPilotVerificationProvider, VerificationMetadataStore } from './verification.js';
+import { createWebContentGate, type WebContentGate } from '../guardrails/content-gate.js';
+import { GuardDecisionReadService } from '../guardrails/read.service.js';
+import { GuardSettingsService } from '../guardrails/settings.service.js';
+import { createBookingEffectGuard } from '../guardrails/effect-guard.js';
+import { createOperatorTextGuard } from '../guardrails/operator-text.js';
+import { createTranscriptPublication } from '../guardrails/transcript-writer.js';
+import { createGuardUnitOfWork } from '../guardrails/unit-of-work.js';
 
 /**
  * The concierge composition root (assignment J).
@@ -71,6 +84,15 @@ export interface ConciergeComposition {
     };
   };
   readonly clock: { now(): string };
+  /** The server-owned content gate every web submission and reply passes through. */
+  readonly contentGate: WebContentGate;
+  /** The scoped claim guard the standalone reply helper needs before it may send. */
+  readonly channelGuard: ChannelContentGuard;
+  /** Guard settings administration and the decision read, mounted by the Nest module. */
+  readonly guardrails: {
+    readonly settings: GuardSettingsService;
+    readonly reads: GuardDecisionReadService;
+  };
   /** One pass of the expiry and recovery sweeps; also run at startup. */
   runMaintenance(): Promise<MaintenanceReport>;
   stop(): Promise<void>;
@@ -87,6 +109,12 @@ export interface ConciergeCompositionOptions {
   readonly prisma?: PrismaClient;
   readonly log?: (line: string) => void;
   readonly clock?: { now(): string };
+}
+
+/** A stable UUID for one guard logical request, derived from its own scope. */
+function stableGuardId(seed: string, scope: string): string {
+  const hex = createHash('sha256').update([seed, scope].join('\u001f')).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 function bookingSimulator(
@@ -142,7 +170,69 @@ export async function createConciergeComposition(
   const verificationMetadata = new VerificationMetadataStore(config.files.verificationMetadata);
   // A delivery holds a lock while its steps commit. Keep lock waiters out of the store's pool.
   const chatLockClient = new PrismaClient({ datasourceUrl: config.databaseUrl });
-  const repositories = createConciergeRepositories({ store, chatLockClient, config, verificationMetadata });
+
+  /**
+   * The platform content gate for this pilot.
+   *
+   * The fingerprint key is derived, not literal. It is a domain-separated HMAC over the
+   * fixture-only operator credential this deployment already requires — restart-stable, not
+   * public, never logged, never stored beside a fingerprint, and never read from a second
+   * place that could drift. A nonfixture deployment substitutes its own key material through
+   * its secret store; only the key version is recorded.
+   */
+  const guardKey: GuardFingerprintKey = {
+    keyVersion: 'fixture.derived.v1',
+    secret: createHmac('sha256', config.operator.token)
+      .update('teekirol/guard/fingerprint/v1')
+      .digest('hex'),
+  };
+  const guardUnitOfWork = createGuardUnitOfWork(store);
+  const guardService = new GuardDecisionService({
+    store: guardUnitOfWork,
+    clock,
+    ids: { next: () => randomUUID() },
+  });
+  // One reader of the active revision: publication, the materialized review and the
+  // verification challenge limits all agree on what is in force.
+  const guardSettings = new GuardSettingsService({
+    store: guardUnitOfWork,
+    clock,
+    decisions: guardService,
+  });
+  const contentGate = createWebContentGate({
+    service: guardService,
+    key: guardKey,
+    // A stored value is re-checked under the revision in force now, not the one that let it
+    // be stored. The revision is part of the review's identity, so tightening the tenant
+    // rules produces a fresh decision instead of replaying the earlier allow.
+    activeRevision: (companyId) => guardSettings.activeRevision(companyId),
+    // The fixture verification answer is an exact in-memory detector value: it must never
+    // appear in generic chat, and it is never logged, recorded, fingerprinted or sent to a model.
+    configuredProofs: [config.verification.code],
+  });
+
+  /**
+   * The channel claim guard for the outbound transport boundary.
+   *
+   * It is the same decision service and key as the content gate, so a reply published into
+   * the transcript and a reply handed to `sendChatReply` are decided by one platform under
+   * one active revision. The standalone send helper cannot be called without this claim.
+   */
+  const channelGuard = createChannelContentGuard({
+    service: guardService,
+    clock,
+    key: guardKey,
+  });
+
+  const repositories = createConciergeRepositories({
+    store,
+    chatLockClient,
+    config,
+    verificationMetadata,
+    // The transcript is the delivery for web chat, so the publication decision and the saved
+    // reply commit in one transaction.
+    outbound: createTranscriptPublication({ gate: contentGate }),
+  });
 
   const connector = bookingSimulator(config, log);
 
@@ -166,6 +256,23 @@ export async function createConciergeComposition(
     }),
     clock,
     ids,
+    // The tenant's published challenge limits tighten the issued challenge and every answer
+    // to it. The revision is read per operation, so a tightening published between issue and
+    // use applies to the use, and the earlier of the stored and the current expiry wins.
+    challengeLimits: {
+      async read(companyId: string) {
+        const active = await guardSettings.active(companyId);
+        if (active === null) return null;
+        return {
+          ...(active.limits.challengeAttempts === undefined
+            ? {}
+            : { attempts: active.limits.challengeAttempts }),
+          ...(active.limits.challengeLifetimeSeconds === undefined
+            ? {}
+            : { lifetimeSeconds: active.limits.challengeLifetimeSeconds }),
+        };
+      },
+    },
     config: {
       attemptLimit: config.verification.attemptLimit,
       ttlSeconds: config.verification.ttlSeconds,
@@ -180,6 +287,15 @@ export async function createConciergeComposition(
     clock,
     ids: systemIds,
     claimLeaseMs: config.claimLeaseMs,
+    // The real composition always supplies the audited quote guard: a dispatch cannot claim
+    // without the authoritative per-slot quote recorded for the proposal.
+    effectGuard: createBookingEffectGuard({
+      clock,
+      tenantLimitMinor: config.policy.feeLimitMinor,
+    }),
+    // The provider's own answer, read before the claim transaction opens, so a moved booking, a
+    // filled slot, a changed fee or a new revision blocks the write instead of applying it.
+    freshness: createBookingFreshnessReader({ repositories, connector }),
   });
 
   const sessions = new DurableChatSessionStore(config.files.chatSessions);
@@ -188,6 +304,9 @@ export async function createConciergeComposition(
     baseUrl: config.ai.baseUrl,
     token: config.ai.token,
     timeoutMs: config.ai.timeoutMs,
+    // The service derives the same key from the same fixture secret, so every turn and result
+    // carries a tenant binding that no body field can choose.
+    signingSecret: config.ai.signingSecret,
   });
   if (config.ai.token === null) {
     log(
@@ -201,6 +320,9 @@ export async function createConciergeComposition(
     execution,
     policyRepository,
     clock,
+    // Operator notes and every free-text value the console shows are decided under the
+    // company's current revision through the same gate as customer content.
+    textGuard: createOperatorTextGuard({ gate: contentGate }),
   });
 
   const gateway = new ConciergeChatGateway({
@@ -215,6 +337,64 @@ export async function createConciergeComposition(
     handoffs: operator.handoffIntake,
     clock,
     log,
+    /**
+     * A held message — legacy, or checkpointed under an earlier revision — carries no
+     * authority for the turn that is about to read it. Its stored text is decided here under
+     * the current company revision, with the scoped company, case and message identities and
+     * the inbound direction, so inbound settings apply. A refusal or fault leaves it
+     * unprocessed and the customer gets fixed copy instead.
+     */
+    heldInbound: {
+      async reviewHeldInbound({ companyId, caseId, messageId, address, text, at }) {
+        const verdict = await contentGate.reviewMaterialized({
+          companyId,
+          // The conversation the message belongs to, not a value the message or a caller
+          // chooses. It scopes the review's identity together with the message's own id.
+          sessionId: `chat:${address}`,
+          // One stable field per held message: a re-check replays its recorded decision and
+          // a tightened revision decides it again. The stage is `legacy_projection`, because
+          // this value was already stored before it was projected to the model.
+          fieldKey: `held.inbound:${messageId}`,
+          text,
+          direction: 'inbound',
+          at,
+          caseId,
+        });
+        if (verdict.kind === 'keep') return { kind: 'keep', text: verdict.text };
+        if (verdict.kind === 'withhold') return { kind: 'withhold', detail: verdict.reason.detail };
+        return { kind: 'unavailable' };
+      },
+    },
+    /**
+     * The platform booking gate. It binds the proposal to the authoritative per-slot quote
+     * read from the fixture and records the ceiling decision, so dispatch can re-check the
+     * same binding instead of trusting the proposal's own numbers.
+     */
+    proposalGuard: {
+      async recordQuote({ proposal, quote, now }) {
+        const evaluation = await guardService.evaluateBooking({
+          proposal: {
+            companyId: proposal.companyId,
+            caseId: proposal.caseId,
+            proposalId: proposal.proposalId,
+            action: proposal.action,
+            parameters: proposal.parameters,
+            parametersDigest: proposal.parametersDigest,
+          },
+          quote,
+          tenantLimitMinor: config.policy.feeLimitMinor,
+          now,
+          logicalRequestId: stableGuardId('booking-proposal', proposal.proposalId),
+          actor: { kind: 'automation' },
+          channel: 'web_chat',
+          stage: 'preparation',
+        });
+        return {
+          allowed: evaluation.result.outcome === 'allow',
+          reasonCodes: evaluation.result.reasonCodes,
+        };
+      },
+    },
   });
 
   let stopped = false;
@@ -282,6 +462,14 @@ export async function createConciergeComposition(
     },
   };
 
+  // Settings administration and the decision read are mounted by the Nest module with the
+  // existing operator session resolver, so the routes only exist in a composition that also
+  // authenticated operators.
+  const guardrails = {
+    settings: guardSettings,
+    reads: new GuardDecisionReadService(guardService),
+  };
+
   return {
     config,
     store,
@@ -294,6 +482,9 @@ export async function createConciergeComposition(
     policyRepository,
     chat,
     clock,
+    contentGate,
+    channelGuard,
+    guardrails,
     runMaintenance,
     async stop(): Promise<void> {
       if (stopped) return;

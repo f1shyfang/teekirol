@@ -72,6 +72,14 @@ export interface OutboundPlan {
   readonly dispatch: EmailDispatch;
   readonly threading: EmailThreadingOutcome;
   readonly subject: string;
+  /**
+   * Size, in UTF-16 code units, of the complete subject candidate *before* the header cap.
+   *
+   * The header below is shortened to fit; this number is what the platform guard measures, so
+   * a subject that is cut to fit a header can still be refused on its real length instead of
+   * being admitted as the shorter string.
+   */
+  readonly subjectCodeUnits: number;
 }
 
 export interface BuildOutboundDispatchInput {
@@ -102,12 +110,17 @@ export async function buildOutboundDispatch(input: BuildOutboundDispatchInput): 
   });
 
   const explicit = subject !== undefined ? sanitiseHeaderValue(subject) : '';
+  const base = explicit.length > 0 ? explicit : threading.previousSubject;
   const replySubject =
     threading.outcome.mode === 'reply'
-      ? buildReplySubject(explicit.length > 0 ? explicit : threading.previousSubject, defaultSubject)
+      ? buildReplySubject(base, defaultSubject)
       : explicit.length > 0
         ? explicit
         : sanitiseHeaderValue(defaultSubject);
+
+  // The complete candidate, before the header cap and before the reply prefix: the guard
+  // decides this size, never only the shortened header it would send.
+  const subjectCodeUnits = sanitiseHeaderValue(base ?? defaultSubject).length;
 
   return {
     dispatch: {
@@ -122,5 +135,6 @@ export async function buildOutboundDispatch(input: BuildOutboundDispatchInput): 
     },
     threading: threading.outcome,
     subject: replySubject,
+    subjectCodeUnits,
   };
 }

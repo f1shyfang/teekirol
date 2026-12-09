@@ -27,6 +27,8 @@ import { extractCallbackPayload, toVoiceCallbackRequest, type VoiceHttpRequest }
  * | `duplicate` | 200 | A repeated delivery is acknowledged and ignored, so a retry cannot create a second event. |
  * | `ignored` | 200 | Reordered or post-disconnect event; the persisted record already decided. |
  * | `transcription_failed` | 200 | The recording was accepted but nothing was heard; the call continues. |
+ * | `withheld` | 200 | The turn was recorded but the platform withheld it; nothing reaches the assistant. |
+ * | `guard_unavailable` | 503 | No durable decision committed, so the provider should retry. |
  * | `invalid_event` | 422 | Authenticated, but the event cannot be used. |
  * | `rejected` | 401 | Not provably from the provider. The body carries no reason, so an unauthenticated caller learns nothing about which numbers exist. |
  *
@@ -103,6 +105,17 @@ export class VoiceChannelService {
           };
         case 'transcription_failed':
           return { statusCode: 200, body: { status: 'speech_unavailable', eventId: outcome.eventId } };
+        case 'withheld':
+          // The turn is recorded but only placeholders or a refused body survived: nothing
+          // reaches the assistant, and the provider is acknowledged for a terminal refusal.
+          return {
+            statusCode: 200,
+            body: { status: 'withheld', eventId: outcome.eventId, callState: outcome.session.state },
+          };
+        case 'guard_unavailable':
+          // No durable decision committed, so the callback is not acknowledged: the provider
+          // is asked to retry rather than the content being dropped.
+          return { statusCode: 503, body: { status: 'retry' } };
         case 'invalid_event':
           return {
             statusCode: 422,

@@ -5,6 +5,7 @@ import {
   Get,
   Header,
   HttpCode,
+  HttpException,
   HttpStatus,
   Inject,
   Post,
@@ -40,13 +41,23 @@ export interface WhatsAppHttpRequest {
 }
 
 export interface WhatsAppCallbackResponse {
-  readonly status: 'processed';
+  readonly status: 'processed' | 'retry';
   readonly accepted: number;
   readonly duplicates: number;
   readonly rejected: number;
   readonly ignored: number;
   readonly acceptedMessageIds: readonly string[];
 }
+
+/** Answered when the guard could not commit: the provider must retry, and may resend. */
+const RETRY_RESPONSE: WhatsAppCallbackResponse = {
+  status: 'retry',
+  accepted: 0,
+  duplicates: 0,
+  rejected: 0,
+  ignored: 0,
+  acceptedMessageIds: [],
+};
 
 function readRawBody(request: WhatsAppHttpRequest): string {
   const rawBody = request.rawBody;
@@ -89,6 +100,11 @@ export class WhatsAppWebhookController {
     if (outcome.kind === 'callback_rejected') {
       if (outcome.reason === 'unauthenticated') throw new UnauthorizedException(outcome.detail);
       throw new BadRequestException(outcome.detail);
+    }
+    if (outcome.kind === 'guard_unavailable') {
+      // No durable decision was committed, so the callback is not acknowledged: an
+      // infrastructure failure asks the provider to retry instead of dropping customer content.
+      throw new HttpException(RETRY_RESPONSE, HttpStatus.SERVICE_UNAVAILABLE);
     }
     return {
       status: 'processed',

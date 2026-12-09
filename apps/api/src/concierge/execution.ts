@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
-import { bookingChangeParametersSchema, type BookingConnector } from '@teekirol/integrations';
+import {
+  bookingChangeConditionsSchema,
+  bookingChangeParametersSchema,
+  type BookingConnector,
+} from '@teekirol/integrations';
 import type {
   ActionKind,
   AuthenticatedActor,
@@ -18,6 +22,9 @@ import {
   type ExecutionClock,
   type ExecutionConnectorPort,
   type ExecutionConnectorResolver,
+  type EffectFreshnessPort,
+  type EffectGuardPort,
+  type EffectGuardScope,
   type ExecutionScope,
   type ExecutionStorePort,
   type IdSource,
@@ -45,6 +52,17 @@ export interface ExecutionWiringOptions {
   readonly clock: ExecutionClock;
   readonly ids: IdSource;
   readonly claimLeaseMs: number;
+  /**
+   * The platform effect guard. The real pilot always supplies it: without an audited quote
+   * binding and its own decision, no provider write may be issued. A build that leaves it out
+   * still enforces the immutable booking ceiling, which is checked in the execution service.
+   */
+  readonly effectGuard?: EffectGuardPort;
+  /**
+   * The authoritative re-read taken before each claim or reclaim. Without it a booking change
+   * that has a recorded quote binding is blocked, because an unverified quote is not a fresh one.
+   */
+  readonly freshness?: EffectFreshnessPort;
 }
 
 function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
@@ -56,8 +74,19 @@ function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
       context,
     ): Promise<ConnectorExecutionResult<unknown>> {
       const parameters = bookingChangeParametersSchema.parse(request.parameters);
+      // The provider re-checks these atomically with the write. They come from the guard's fresh
+      // read, so the write is bound to a quote that is valid now — not to one that merely
+      // existed when the customer confirmed.
+      const conditions =
+        request.conditions === undefined
+          ? undefined
+          : bookingChangeConditionsSchema.parse(request.conditions);
       return connector.execute(
-        { parameters, parametersDigest: request.parametersDigest },
+        {
+          parameters,
+          parametersDigest: request.parametersDigest,
+          ...(conditions === undefined ? {} : { conditions }),
+        },
         context,
       );
     },
@@ -68,7 +97,7 @@ function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
 }
 
 export function createExecutionWiring(options: ExecutionWiringOptions): ExecutionWiring {
-  const { repositories, connector, clock, ids, claimLeaseMs } = options;
+  const { repositories, connector, clock, ids, claimLeaseMs, effectGuard, freshness } = options;
   const booking = connectorPort(connector);
 
   const connectors: ExecutionConnectorResolver = {
@@ -152,6 +181,19 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
             recordAttemptResult: (input) => scope.operations.recordAttemptResult(input),
             recordLookup: (input) => scope.operations.recordLookup(input),
           },
+          // Guard reads and the decision append share this transaction, so an admitted
+          // effect and the claim that issues it cannot diverge.
+          guard: {
+            readQuoteBinding: (callCompanyId, proposalId) =>
+              scope.guard.quotes.find(callCompanyId, proposalId),
+            readGuardSettings: (callCompanyId) => scope.guard.settings.readActive(callCompanyId),
+            appendGuardDecision: async (decision) => {
+              const result = await scope.guard.decisions.append(decision);
+              return result.kind;
+            },
+            latestGuardDecision: (callCompanyId, callLogicalRequestId) =>
+              scope.guard.decisions.latest(callCompanyId, callLogicalRequestId, 'effect_claim'),
+          } satisfies EffectGuardScope,
           async loadDispatchContext(input): Promise<DispatchContextRecord> {
             let records;
             try {
@@ -196,6 +238,8 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
     clock,
     ids,
     leaseTtlMs: claimLeaseMs,
+    ...(effectGuard === undefined ? {} : { effectGuard }),
+    ...(freshness === undefined ? {} : { freshness }),
   });
   const recovery = new RecoveryService({ store, execution, clock });
   const handoffs = new HandoffService({ store, clock, ids });

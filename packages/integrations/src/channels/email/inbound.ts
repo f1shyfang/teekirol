@@ -55,15 +55,16 @@ export function validateEnvelope(envelope: EmailInboundEnvelope): EnvelopeValida
 
   const senderAddress = normaliseEmailAddress(envelope.sender);
   if (senderAddress === null) {
-    return invalid('address_not_email', `sender ${JSON.stringify(envelope.sender)} is not an email address`);
+    // The value is not echoed: a refusal must not carry an address.
+    return invalid('address_not_email', 'the sender is not an email address');
   }
   const recipientAddress = normaliseEmailAddress(envelope.recipient);
   if (recipientAddress === null) {
-    return invalid('address_not_email', `recipient ${JSON.stringify(envelope.recipient)} is not an email address`);
+    return invalid('address_not_email', 'the recipient is not an email address');
   }
 
   if (!timestampSchema.safeParse(envelope.receivedAt).success) {
-    return invalid('field_out_of_range', `receivedAt ${JSON.stringify(envelope.receivedAt)} is not RFC 3339`);
+    return invalid('field_out_of_range', 'the received timestamp is not RFC 3339');
   }
   if (envelope.deliveryAttempt !== undefined && (!Number.isInteger(envelope.deliveryAttempt) || envelope.deliveryAttempt < 1)) {
     return invalid('field_out_of_range', 'deliveryAttempt must be a positive integer');

@@ -8,6 +8,7 @@ import type {
   OperatorCaseStore,
   OperatorOwnershipPort,
   OperatorRuntime,
+  OperatorTextGuard,
   OperationReviewPort,
 } from './domain/ports.js';
 import {
@@ -19,6 +20,7 @@ import {
   OPERATOR_HANDOFF_RECORDS,
   OPERATOR_OWNERSHIP,
   OPERATOR_RUNTIME,
+  OPERATOR_TEXT_GUARD,
 } from './domain/ports.js';
 import { systemRuntime } from './domain/runtime.js';
 import { HandoffIntakeService } from './handoff-intake.service.js';
@@ -35,6 +37,11 @@ export interface OperatorHandoffsPorts {
   readonly approvals: OperatorApprovalPort;
   readonly operationReview: OperationReviewPort;
   readonly audit: OperatorAuditPort;
+  /**
+   * The guard for operator free text. It is required: a module composed without it would
+   * keep notes and project text that no current revision admitted.
+   */
+  readonly textGuard: OperatorTextGuard;
   /** Optional clock and id source; the system clock is used when omitted. */
   readonly runtime?: OperatorRuntime;
 }
@@ -61,6 +68,7 @@ export class OperatorHandoffsModule {
         { provide: OPERATION_REVIEW, useValue: ports.operationReview },
         { provide: OPERATOR_AUDIT, useValue: ports.audit },
         { provide: OPERATOR_RUNTIME, useValue: ports.runtime ?? systemRuntime },
+        { provide: OPERATOR_TEXT_GUARD, useValue: ports.textGuard },
         {
           provide: OperatorCaseService,
           useFactory: (
@@ -69,14 +77,16 @@ export class OperatorHandoffsModule {
             approvals: OperatorApprovalPort,
             operations: OperationReviewPort,
             audit: OperatorAuditPort,
+            textGuard: OperatorTextGuard,
             runtime: OperatorRuntime,
-          ) => new OperatorCaseService({ caseStore, ownership, approvals, operations, audit }, runtime),
+          ) => new OperatorCaseService({ caseStore, ownership, approvals, operations, audit, textGuard }, runtime),
           inject: [
             OPERATOR_CASE_STORE,
             OPERATOR_OWNERSHIP,
             OPERATOR_APPROVALS,
             OPERATION_REVIEW,
             OPERATOR_AUDIT,
+            OPERATOR_TEXT_GUARD,
             OPERATOR_RUNTIME,
           ],
         },

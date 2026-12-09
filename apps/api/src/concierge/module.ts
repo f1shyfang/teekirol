@@ -17,6 +17,7 @@ import { bearerToken } from '../handoffs/http/operator-session.js';
 import { OperationsController } from '../operations/operations.controller.js';
 import { OPERATIONS_SERVICE } from '../operations/operations.service.js';
 import { WebChatModule } from '../channels/web-chat/module.js';
+import { GuardrailsModule } from '../guardrails/module.js';
 import type { ConciergeComposition } from './composition.js';
 
 /**
@@ -32,6 +33,7 @@ import type { ConciergeComposition } from './composition.js';
  * | `/operator/cases/*` | I | operator bearer session, company-scoped |
  * | `/approvals/*`, `/policies/*` | D | operator bearer session |
  * | `/operations/*` | E | operator bearer session (this module) |
+ * | `/guard-settings/*` | platform guard | `policy_admin` operator session |
  * | `/v1/*` (AI service) | F | service token when configured, loopback otherwise |
  *
  * The AI service is a separate process: this module never exposes its turn endpoint.
@@ -135,6 +137,10 @@ export class ConciergeModule {
           clock: composition.clock,
           companyId: composition.config.companyId,
           gateway: composition.gateway,
+          guard: composition.contentGate,
+          // The transport boundary uses the same decision service and key, so a reply can
+          // only be sent under a current exact recipient and content claim.
+          claimGuard: composition.channelGuard,
         }),
         ApprovalsModule.forRoot({
           policies: composition.policyRepository,
@@ -144,6 +150,13 @@ export class ConciergeModule {
           operatorSessions: composition.operator.sessions,
         }),
         OperatorHandoffsModule.register(composition.operator.ports),
+        // Settings publication and the decision read. Both take the company from the
+        // authenticated operator session, never from the request.
+        GuardrailsModule.forRoot({
+          settings: composition.guardrails.settings,
+          reads: composition.guardrails.reads,
+          sessions: composition.operator.sessions,
+        }),
       ],
       controllers: [HealthController, OperationsController],
       providers: [

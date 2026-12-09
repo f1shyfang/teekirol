@@ -11,7 +11,7 @@ import {
   type EmailInboundResult,
 } from '@teekirol/integrations/channels/email';
 
-import { EmailCallbackController } from './email-callback.controller.js';
+import { EmailCallbackController, type EmailCallbackResponse } from './email-callback.controller.js';
 import { toCallbackRequest } from './email-callback.request.js';
 
 /**
@@ -49,12 +49,22 @@ function responseBody(exception: HttpException): Record<string, unknown> {
   return body as Record<string, unknown>;
 }
 
+/** The delivery fields an acknowledged callback carries; a refusal carries a code only. */
+function delivered(response: EmailCallbackResponse): {
+  status: 'accepted' | 'duplicate';
+  messageId: string;
+  deliveryKey: string;
+} {
+  if (response.status === 'refused') return assert.fail('the callback was refused, not acknowledged');
+  return response;
+}
+
 test('an accepted callback is acknowledged with 202 and its deduplication key', async () => {
   const bundle = createFixtureAdapter();
   const callback = await bundle.provider.createCallback(FIXTURE_INBOUND_BOOKING_CHANGE);
   const controller = new EmailCallbackController(bundle.adapter);
 
-  const response = await controller.receive(callback);
+  const response = delivered(await controller.receive(callback));
 
   assert.equal(response.status, 'accepted');
   assert.match(response.messageId, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -66,8 +76,8 @@ test('a duplicate delivery is acknowledged so the provider stops retrying', asyn
   const callback = await bundle.provider.createCallback(FIXTURE_INBOUND_BOOKING_CHANGE);
   const controller = new EmailCallbackController(bundle.adapter);
 
-  const first = await controller.receive(callback);
-  const second = await controller.receive(callback);
+  const first = delivered(await controller.receive(callback));
+  const second = delivered(await controller.receive(callback));
 
   assert.equal(first.status, 'accepted');
   assert.equal(second.status, 'duplicate');
@@ -117,15 +127,39 @@ test('a callback without a captured raw body is refused instead of verified agai
   assert.equal(responseBody(exception).code, 'raw_body_unavailable');
 });
 
-test('a handler failure is reported as 500 so the provider retries', async () => {
-  const controller = new EmailCallbackController(new StubHandler(new Error('database is unavailable')));
+test('a scoped refusal is acknowledged with its safe reason code and nothing else', async () => {
+  const controller = new EmailCallbackController(
+    new StubHandler({ kind: 'guard_refused', code: 'pii_email', decisionId: 'guard-decision-internal' }),
+  );
+
+  const response = await controller.receive({ headers: {}, rawBody: '{}' });
+
+  assert.equal(response.status, 'refused');
+  assert.equal(response.code, 'pii_email');
+  assert.equal(JSON.stringify(response).includes('guard-decision-internal'), false);
+});
+
+test('an unavailable guard asks the provider to retry instead of acknowledging', async () => {
+  const controller = new EmailCallbackController(new StubHandler({ kind: 'guard_unavailable' }));
+
+  const exception = await expectHttpError(controller.receive({ headers: {}, rawBody: '{}' }));
+
+  assert.equal(exception.getStatus(), 503);
+  assert.deepEqual(responseBody(exception), { code: 'handler_unavailable' });
+});
+
+test('a handler failure is retryable and its exception text is never returned', async () => {
+  const controller = new EmailCallbackController(
+    new StubHandler(new Error('priya@example.test body: "move my booking to Friday"')),
+  );
 
   const exception = await expectHttpError(
     controller.receive({ headers: {}, rawBody: '{}' }),
   );
 
-  assert.equal(exception.getStatus(), 500);
-  assert.equal(responseBody(exception).code, 'handler_failed');
+  assert.equal(exception.getStatus(), 503);
+  assert.deepEqual(responseBody(exception), { code: 'handler_unavailable' });
+  assert.equal(JSON.stringify(exception.getResponse()).includes('priya'), false);
 });
 
 test('unsigned bytes are decoded before the adapter authenticates them', () => {

@@ -17,6 +17,7 @@ export * from './audit.js';
 export * from './connector.js';
 export * from './repository.js';
 export * from './commit-guard.js';
+export * from './guardrail.js';
 export * from './fixtures.js';
 
 export const healthResponseSchema = z.object({ status: z.literal('ok') });

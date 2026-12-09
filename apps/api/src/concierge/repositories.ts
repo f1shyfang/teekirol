@@ -24,6 +24,7 @@ import type {
 import { authenticatedActorSchema, caseSnapshotSchema } from '@teekirol/shared-types';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
+import type { TranscriptPublication } from '../guardrails/transcript-writer.js';
 import type {
   CaseRepository as IdentityCaseRepository,
   ResourceDirectoryPort,
@@ -87,7 +88,11 @@ export interface ConciergeRepositories {
     findInboundVerificationId(message: InboundMessage): Promise<string | null>;
     findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
     findLegacyHeldInbound(companyId: string, caseId: string, address: string, verifiedAt: string): Promise<InboundMessage | null>;
-    recordOutbound(message: OutboundMessage, heldVerificationId?: string): Promise<OutboundMessage>;
+    /**
+     * Save one outbound reply. `null` means the guard refused both the reply and its fixed
+     * fallback: the typed refusals are durable and nothing was published.
+     */
+    recordOutbound(message: OutboundMessage, heldVerificationId?: string): Promise<OutboundMessage | null>;
     /** Claim the first message of a conversation once its case exists. */
     attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
     listForCase(
@@ -125,6 +130,12 @@ export interface ConciergeRepositoryOptions {
   readonly chatLockClient: PrismaClient;
   readonly config: ConciergeConfig;
   readonly verificationMetadata: VerificationMetadataStore;
+  /**
+   * The guarded transcript writer. When present, every outbound row is decided inside the
+   * same transaction that saves it, so the decision and the saved reply (and the held
+   * verification link) commit together or not at all.
+   */
+  readonly outbound?: TranscriptPublication;
 }
 
 export function currentProposalForCase(rows: readonly ActionProposal[]): ActionProposal | undefined {
@@ -179,7 +190,7 @@ function asCaseRepository(store: ConciergeStore): IdentityCaseRepository {
 export function createConciergeRepositories(
   options: ConciergeRepositoryOptions,
 ): ConciergeRepositories {
-  const { store, chatLockClient, config, verificationMetadata } = options;
+  const { store, chatLockClient, config, verificationMetadata, outbound } = options;
   const prisma = store.prisma;
 
   const open = <T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>) =>
@@ -250,6 +261,7 @@ export function createConciergeRepositories(
             expectedAttemptsUsed: input.expectedAttemptsUsed,
             status: input.nextStatus,
             attemptsUsed: input.expectedAttemptsUsed + 1,
+            notExpiredAfter: input.attemptedAt,
             completedAt: input.completedAt,
             failureReason: input.failureReason,
           }),
@@ -270,6 +282,10 @@ export function createConciergeRepositories(
           companyId: input.companyId,
           verificationId: input.verificationId,
           status: input.expectedStatus,
+          // A terminal success or failure cannot land after the challenge expired.
+          ...(input.status === 'succeeded' || input.status === 'failed'
+            ? { expiresAt: { gt: new Date(input.at) } }
+            : {}),
         },
         data: {
           status: input.status,
@@ -436,7 +452,15 @@ export function createConciergeRepositories(
       open(companyId, (scope) => scope.messages.findLegacyHeldInbound(companyId, caseId, address, verifiedAt)),
     recordOutbound: (message, heldVerificationId) =>
       open(message.companyId, async (scope) => {
-        const reply = await scope.messages.recordOutbound(message);
+        // The publication decision is taken inside this transaction: it can rewrite the body
+        // to its sanitized form, replace a refused reply with a separately authorized fixed
+        // fallback, or refuse to save anything. The verification link therefore attaches to a
+        // reply that was actually admitted.
+        const admitted = outbound === undefined ? message : await outbound.publish(scope.guard, message);
+        // A refused reply and its refused fallback leave the refusals committed and no row
+        // written: the caller keeps the case status and the operation it already had.
+        if (admitted === null) return null;
+        const reply = await scope.messages.recordOutbound(admitted);
         await scope.messages.setVerificationLink(reply, heldVerificationId ?? null);
         return reply;
       }),

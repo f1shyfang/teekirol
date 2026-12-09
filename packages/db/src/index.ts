@@ -22,3 +22,4 @@ export type {
 export type { ApprovalRepository, DecideApprovalInput } from './repositories/approvals.js';
 export type { HandoffRepository, UpdateHandoffStatusInput } from './repositories/handoffs.js';
 export type { ProposalRepository } from './repositories/proposals.js';
+export { createGuardRepository } from './repositories/guardrails.js';

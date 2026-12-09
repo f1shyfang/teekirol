@@ -33,6 +33,12 @@ export interface SmsNormalisationInput {
   readonly messageId: string;
   /** The adapter's receipt time, which is what the delivery record and the audit use. */
   readonly receivedAt: string;
+  /**
+   * The exact text the platform guard admitted, when the caller has already decided the
+   * delivery. It is used verbatim: the message must carry the projection the decision covers,
+   * so normalisation never trims it a second time.
+   */
+  readonly admittedText?: string;
 }
 
 export type SmsNormalisationResult =
@@ -64,7 +70,7 @@ export function normalizeSmsInbound(input: SmsNormalisationInput): SmsNormalisat
       },
     };
   }
-  const text = delivery.text.trim();
+  const text = input.admittedText ?? delivery.text.trim();
   if (text.length === 0) {
     return {
       kind: 'rejected',

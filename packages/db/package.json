@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@prisma/client": "^6.8.0",
+    "@teekirol/guardrails": "workspace:*",
     "@teekirol/shared-types": "workspace:*"
   },
   "devDependencies": {

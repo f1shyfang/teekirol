@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import type { ActionKind, AuthenticatedActor, ServiceCase } from '@teekirol/shared-types';
+import { CODE_CEILINGS, type ActionKind, type AuthenticatedActor, type ServiceCase } from '@teekirol/shared-types';
 
 import { createCaseIdentityService, type CaseIdentityService, type StartVerificationOutcome } from '../../identity-service.js';
 import {
@@ -98,7 +98,10 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     ids,
     config: {
       attemptLimit: options.attemptLimit ?? 3,
-      ttlSeconds: options.ttlSeconds ?? 3600,
+      // The fixture challenge uses the full code-allowed lifetime. A longer configured value
+      // is refused by the identity service rather than clamped, so the harness cannot quietly
+      // raise the platform ceiling for the tests either.
+      ttlSeconds: options.ttlSeconds ?? CODE_CEILINGS.challengeLifetimeSeconds,
       level: 'challenge',
       factor: 'voice_otp',
     },

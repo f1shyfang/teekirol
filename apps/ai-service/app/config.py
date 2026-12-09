@@ -3,6 +3,17 @@
 Everything here is optional and read from the environment, so the service starts with no
 credentials and no network. `TEEKIROL_SHARED_TYPES_DIR` points at the contract package when
 it is not in the usual place (for example inside a container that only copies this app).
+
+`TEEKIROL_AI_SERVICE_TOKEN` is the bearer credential the composition root sends.
+`TEEKIROL_AI_SERVICE_KEY` is a separately named synthetic setting used only to sign request
+bindings. When it is absent the request-binding key is derived, with domain separation, from the
+fixture-only service token, so the local pilot gets a keyed binding without a second credential.
+When neither is set the service has no request-binding credential and every `/v1/*` call is
+refused: "not configured" is never "not checked".
+
+`allow_unauthenticated_local` is not read from the environment. It is set only by a test that
+constructs `Settings` explicitly, so the keyless message path cannot be reached through a normal
+start of this service.
 """
 
 from __future__ import annotations
@@ -15,7 +26,11 @@ PROVIDER_ENV_VAR = "TEEKIROL_AI_PROVIDER"
 MAX_READ_AGE_ENV_VAR = "TEEKIROL_AI_MAX_READ_AGE_SECONDS"
 COMPANY_ENV_VAR = "TEEKIROL_AI_COMPANY_ID"
 SERVICE_TOKEN_ENV_VAR = "TEEKIROL_AI_SERVICE_TOKEN"
+SERVICE_KEY_ENV_VAR = "TEEKIROL_AI_SERVICE_KEY"
 DEFAULT_MAX_READ_AGE_SECONDS = 600
+
+# The shortest secret `app.boundary.derive_signing_key` will accept.
+MIN_SECRET_LENGTH = 16
 
 
 @dataclass(frozen=True)
@@ -26,6 +41,21 @@ class Settings:
     company_id: str | None = None
     # When set, every /v1/* call must present it as a bearer token. /health stays open.
     service_token: str | None = None
+    # When set, it is the request-binding secret; otherwise the token stands in for it.
+    service_key: str | None = None
+    # Explicit test injection only: an app built with this flag accepts unsigned message calls
+    # and scopes them by the body's company. A normal start never sets it.
+    allow_unauthenticated_local: bool = False
+
+    def boundary_secret(self) -> str | None:
+        """The secret the request binding is derived from, or `None` in keyless local mode."""
+        for candidate in (self.service_key, self.service_token):
+            if candidate is None:
+                continue
+            trimmed = candidate.strip()
+            if len(trimmed) >= MIN_SECRET_LENGTH:
+                return trimmed
+        return None
 
 
 def load_settings() -> Settings:
@@ -40,4 +70,5 @@ def load_settings() -> Settings:
         max_read_age_seconds=max_read_age if max_read_age > 0 else DEFAULT_MAX_READ_AGE_SECONDS,
         company_id=os.environ.get(COMPANY_ENV_VAR) or None,
         service_token=os.environ.get(SERVICE_TOKEN_ENV_VAR) or None,
+        service_key=os.environ.get(SERVICE_KEY_ENV_VAR) or None,
     )

@@ -1,10 +1,13 @@
 import { DynamicModule, Module } from '@nestjs/common';
 
+import type { ChannelContentGuard } from '@teekirol/guardrails';
+
 import type {
   CaseContinuityPort,
   Clock,
   InboundDeliveryRepository,
   SentLedger,
+  WhatsAppTemplateCatalog,
   WhatsAppTransport,
 } from './channel-package.js';
 import {
@@ -57,6 +60,13 @@ export interface WhatsAppChannelModuleOptions {
   readonly clock?: Clock;
   /** Provider reply window; WhatsApp allows free-form replies for 24 hours. */
   readonly replyWindowHours?: number;
+  /**
+   * The platform content guard. Without one the module still boots but refuses every item
+   * and every send, which is the fail-closed behaviour a deployment without a guard needs.
+   */
+  readonly guard?: ChannelContentGuard;
+  /** Approved template catalogue; a template reply is refused without one. */
+  readonly templates?: WhatsAppTemplateCatalog;
 }
 
 @Module({})
@@ -82,6 +92,7 @@ export class WhatsAppChannelModule {
               continuity: resolved.continuity,
               appSecret: resolved.config.appSecret,
               verifyToken: resolved.config.verifyToken,
+              ...(resolved.guard === undefined ? {} : { guard: resolved.guard }),
             }),
           inject: [WHATSAPP_CHANNEL_OPTIONS],
         },
@@ -93,6 +104,8 @@ export class WhatsAppChannelModule {
               ledger: resolved.sentLedger,
               clock: resolved.clock,
               windowHours: resolved.replyWindowHours,
+              ...(resolved.guard === undefined ? {} : { guard: resolved.guard }),
+              ...(resolved.templates === undefined ? {} : { templates: resolved.templates }),
             }),
           inject: [WHATSAPP_CHANNEL_OPTIONS],
         },

@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 
 import { PILOT_BOOKING } from '@teekirol/integrations';
+import { CODE_CEILINGS } from '@teekirol/shared-types';
 
 /**
  * Deliberate configuration for the concierge pilot (assignment J).
@@ -62,6 +63,12 @@ export interface ConciergeConfig {
     readonly baseUrl: string;
     /** Service-to-service bearer token; required when the URL is not loopback. */
     readonly token: string | null;
+    /**
+     * The request-binding secret. It defaults to the fixture token, and the service derives the
+     * same key from the same value, so the local pilot gets a keyed binding without a second
+     * credential. `CONCIERGE_AI_BOUNDARY_KEY` overrides it when the two must be separated.
+     */
+    readonly signingSecret: string | null;
     readonly timeoutMs: number;
   };
   readonly files: {
@@ -163,6 +170,7 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
     issues.push(`CONCIERGE_AI_URL must be an absolute http URL, received ${JSON.stringify(aiUrl)}`);
   }
   const aiToken = env.CONCIERGE_AI_SERVICE_TOKEN?.trim() || null;
+  const aiBoundaryKey = env.CONCIERGE_AI_BOUNDARY_KEY?.trim() || aiToken;
   if (parsedAiUrl !== null && !isLoopback(parsedAiUrl) && aiToken === null) {
     issues.push(
       'CONCIERGE_AI_SERVICE_TOKEN is required when CONCIERGE_AI_URL is not loopback: the AI turn endpoint accepts authorised case context',
@@ -193,6 +201,7 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
     ai: {
       baseUrl: aiUrl.replace(/\/$/, ''),
       token: aiToken,
+      signingSecret: aiBoundaryKey,
       timeoutMs: integer(env, 'CONCIERGE_AI_TIMEOUT_MS', 10_000, issues),
     },
     files: {
@@ -259,6 +268,14 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
   }
   if (config.verification.ttlSeconds < 60) {
     issues.push('CONCIERGE_VERIFICATION_TTL_SECONDS must be at least 60');
+  }
+  // The code ceilings are maxima: a longer or more permissive challenge is a startup
+  // error, reported by field name only so no configured value is echoed.
+  if (config.verification.attemptLimit > CODE_CEILINGS.challengeAttempts) {
+    issues.push('CONCIERGE_VERIFICATION_ATTEMPT_LIMIT exceeds the code challenge attempt ceiling');
+  }
+  if (config.verification.ttlSeconds > CODE_CEILINGS.challengeLifetimeSeconds) {
+    issues.push('CONCIERGE_VERIFICATION_TTL_SECONDS exceeds the code challenge lifetime ceiling');
   }
   if (config.policy.approvalThresholdMinor > config.policy.feeLimitMinor) {
     issues.push('CONCIERGE_POLICY_APPROVAL_THRESHOLD_MINOR may not exceed CONCIERGE_POLICY_FEE_LIMIT_MINOR');

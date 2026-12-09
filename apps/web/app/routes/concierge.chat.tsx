@@ -82,12 +82,20 @@ export default function ConciergeChat() {
 
         {data.notice ? <Notice notice={data.notice} /> : null}
         {data.retryMessage ? (
-          <Alert tone="warning" title="Message delivery unconfirmed" message={data.retryMessage.text}>
+          <Alert
+            tone="warning"
+            title="Message delivery unconfirmed"
+            message="We could not confirm your last message. It may already be with us. Try again and we will resume it from the copy we saved."
+          >
             <Form method="post" replace>
-              <input type="hidden" name="intent" value="send" />
+              <input type="hidden" name="intent" value="retry" />
               <input type="hidden" name="clientMessageId" value={data.retryMessage.clientMessageId} />
-              <input type="hidden" name="text" value={data.retryMessage.text} />
-              <button className="chat-button-secondary" type="submit" disabled={busy}>Retry message</button>
+              <p className="chat-help" id="retry-text-help">
+                We do not repeat your message back here, and you do not need to type it again.
+              </p>
+              <button className="chat-button-secondary" type="submit" disabled={busy} aria-describedby="retry-text-help">
+                Try again
+              </button>
             </Form>
           </Alert>
         ) : null}

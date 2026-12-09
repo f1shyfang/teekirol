@@ -32,6 +32,9 @@ importers:
       '@teekirol/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@teekirol/guardrails':
+        specifier: workspace:*
+        version: link:../../packages/guardrails
       '@teekirol/integrations':
         specifier: workspace:*
         version: link:../../packages/integrations
@@ -106,6 +109,9 @@ importers:
       '@prisma/client':
         specifier: ^6.8.0
         version: 6.19.3(prisma@6.19.3(typescript@5.9.3))(typescript@5.9.3)
+      '@teekirol/guardrails':
+        specifier: workspace:*
+        version: link:../guardrails
       '@teekirol/shared-types':
         specifier: workspace:*
         version: link:../shared-types
@@ -117,8 +123,21 @@ importers:
         specifier: ^4.19.0
         version: 4.23.15
 
+  packages/guardrails:
+    dependencies:
+      '@teekirol/shared-types':
+        specifier: workspace:*
+        version: link:../shared-types
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+
   packages/integrations:
     dependencies:
+      '@teekirol/guardrails':
+        specifier: workspace:*
+        version: link:../guardrails
       '@teekirol/shared-types':
         specifier: workspace:*
         version: link:../shared-types

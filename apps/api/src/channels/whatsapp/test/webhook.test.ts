@@ -1,9 +1,15 @@
 import 'reflect-metadata';
 
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 
 import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import {
+  GuardDecisionService,
+  createChannelContentGuard,
+  createInMemoryGuardStore,
+} from '@teekirol/guardrails';
 
 import {
   createInMemoryDeliveryRepository,
@@ -55,6 +61,27 @@ const REPLY: OutboundMessage = {
 };
 
 const CONVERSATION = { business: BUSINESS, customer: CUSTOMER, lastInboundAt: RECEIVED_AT };
+
+/**
+ * The channel guard the fixture exercises.
+ *
+ * It is the real decision service over an explicitly scoped local store, so the callback path
+ * runs the same limits, detectors and checkpoint code the pilot uses. A service with no guard
+ * fails closed, which is why every accepted-callback fixture supplies one.
+ */
+function fixtureGuard(): ReturnType<typeof createChannelContentGuard> {
+  const store = createInMemoryGuardStore();
+  const service = new GuardDecisionService({
+    store: store.unitOfWork,
+    clock: { now: () => RECEIVED_AT },
+    ids: { next: () => randomUUID() },
+  });
+  return createChannelContentGuard({
+    service,
+    clock: { now: () => RECEIVED_AT },
+    key: { keyVersion: 'fixture.v1', secret: 'fixture-only-channel-guard-fingerprint-key' },
+  });
+}
 
 function callbackBody(): Record<string, unknown> {
   return {
@@ -128,6 +155,7 @@ function createInboundHarness(options: { readonly appSecret?: string } = {}): In
     deliveries,
     appSecret: 'appSecret' in options ? options.appSecret : APP_SECRET,
     verifyToken: VERIFY_TOKEN,
+    guard: fixtureGuard(),
   });
   const controller = new WhatsAppWebhookController(new WhatsAppInboundGateway(service), {
     now: () => RECEIVED_AT,
@@ -274,6 +302,7 @@ test('the module wires a fixture transport that records the reply instead of sen
     config: { appSecret: APP_SECRET, verifyToken: VERIFY_TOKEN, numbers: [BUSINESS], transportMode: 'fixture' },
     deliveries: createInMemoryDeliveryRepository(),
     clock: { now: () => RECEIVED_AT },
+    guard: fixtureGuard(),
   };
   const { dynamic, resolve } = providerFactories(options);
   assert.deepEqual(dynamic.controllers, [WhatsAppWebhookController]);
@@ -300,6 +329,7 @@ test('the module refuses to answer when no transport is configured', async () =>
     config: { appSecret: APP_SECRET, verifyToken: VERIFY_TOKEN, numbers: [BUSINESS], transportMode: 'disabled' },
     deliveries: createInMemoryDeliveryRepository(),
     clock: { now: () => RECEIVED_AT },
+    guard: fixtureGuard(),
   };
   const reply = providerFactories(options).resolve(WHATSAPP_REPLY_SERVICE)(options) as WhatsAppReplyService;
   const outcome = await reply.sendReply({ outbound: REPLY, conversation: CONVERSATION });

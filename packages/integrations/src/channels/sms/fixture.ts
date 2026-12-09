@@ -20,6 +20,7 @@ import type {
   SmsSendOutcome,
 } from './types.js';
 import { SmsChannelWorkflow } from './workflow.js';
+import { createFixtureChannelGuard, type FixtureChannelGuard } from '../../testing/guard.js';
 
 /**
  * Fixture transport for the SMS channel.
@@ -317,10 +318,16 @@ export interface FixtureSmsChannelOptions {
   readonly now?: string;
   readonly responses?: (SmsProviderSendResponse | 'throw')[];
   readonly maxReplySegments?: number;
+  readonly maxCallbackBytes?: number;
+  /** A prepared guard, so a test can inspect decisions or make storage fail. */
+  readonly guard?: FixtureChannelGuard;
+  /** Build the workflow with no guard at all, to prove it fails closed. */
+  readonly withoutGuard?: boolean;
 }
 
 export interface FixtureSmsChannel {
   readonly workflow: SmsChannelWorkflow;
+  readonly guard: FixtureChannelGuard;
   readonly provider: SmsProviderAdapter;
   readonly transport: FixtureSmsTransport;
   readonly clock: SmsClock & { set(next: string): void };
@@ -346,6 +353,7 @@ export function createFixtureSmsChannel(options: FixtureSmsChannelOptions): Fixt
   const ledger = createFixtureDeliveryLedger();
   const secrets = createFixtureSecrets(options.secrets);
   const endpoints = createFixtureEndpointDirectory(options.endpoints);
+  const guard = options.guard ?? createFixtureChannelGuard({ now: () => clock.now() });
 
   const workflow = new SmsChannelWorkflow({
     provider,
@@ -358,11 +366,14 @@ export function createFixtureSmsChannel(options: FixtureSmsChannelOptions): Fixt
     replay: createFixtureReplayGuard(),
     conversation: options.conversation,
     ledger,
-    maxReplySegments: options.maxReplySegments,
+    ...(options.withoutGuard === true ? {} : { guard: guard.guard }),
+    ...(options.maxReplySegments === undefined ? {} : { maxReplySegments: options.maxReplySegments }),
+    ...(options.maxCallbackBytes === undefined ? {} : { maxCallbackBytes: options.maxCallbackBytes }),
   });
 
   return {
     workflow,
+    guard,
     provider,
     transport,
     clock,
@@ -371,7 +382,13 @@ export function createFixtureSmsChannel(options: FixtureSmsChannelOptions): Fixt
     async sign(rawBody, signOptions = {}) {
       const timestamp = signOptions.timestamp ?? clock.now();
       const nonce = signOptions.nonce ?? `nonce-${ids.issued + 1}-${timestamp}`;
-      const endpoint = options.endpoints?.[0] ?? FIXTURE_ENDPOINT;
+      // Sign for the endpoint the envelope names, so a multi-tenant fixture signs each
+      // callback with the secret provisioned for that number.
+      const endpoints = options.endpoints ?? [FIXTURE_ENDPOINT];
+      const endpoint =
+        endpoints.find((candidate) => candidate.endpointId === signOptions.endpointId) ??
+        endpoints[0] ??
+        FIXTURE_ENDPOINT;
       const secret = (options.secrets ?? { [endpoint.secretId]: FIXTURE_SECRET })[endpoint.secretId];
       const signature = await options.hmac.computeHex({
         secret: secret ?? FIXTURE_SECRET,

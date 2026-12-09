@@ -124,7 +124,12 @@ test('reports a speech synthesis or transport failure as a failure', async () =>
 
   channel.speechOutput.failWith(null);
   channel.gateway.failWith('telephony rejected the audio');
-  const speakFailed = await channel.adapter.sendReply(pendingUpdateReply(), 'voice-call-fixture01');
+  // A second attempt is a second logical effect, so it needs its own message id.
+  const retry: OutboundMessage = {
+    ...pendingUpdateReply(),
+    messageId: '44444444-0000-4000-8000-000000000012',
+  };
+  const speakFailed = await channel.adapter.sendReply(retry, 'voice-call-fixture01');
   assert.equal(speakFailed.status, 'speak_failed');
   if (speakFailed.status !== 'speak_failed') return;
   assert.match(speakFailed.detail, /telephony rejected/);

@@ -6,6 +6,10 @@ import type { RawCallbackRequest } from '../../http.js';
 import { createWhatsAppInboundService, type InboundOutcome, type WhatsAppInboundService } from '../../inbound.js';
 import { createNumberRegistry, type WhatsAppBusinessNumber, type WhatsAppNumberRegistry } from '../../numbers.js';
 import { signCallbackBody } from '../../signature.js';
+import {
+  createFixtureChannelGuard,
+  type FixtureChannelGuard,
+} from '../../../../testing/guard.js';
 
 /** Shared fixture constants for the WhatsApp channel tests. */
 export const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
@@ -127,29 +131,37 @@ export interface HarnessOptions {
   readonly deliveries?: InMemoryDeliveryRepository;
   /** Pass `undefined` explicitly to model a deployment with no app secret. */
   readonly appSecret?: string | undefined;
+  /** A prepared guard, so a test can inspect decisions or make storage fail. */
+  readonly guard?: FixtureChannelGuard;
+  /** Build the service with no guard at all, to prove it fails closed. */
+  readonly withoutGuard?: boolean;
 }
 
 export interface InboundHarness {
   readonly service: WhatsAppInboundService;
   readonly deliveries: InMemoryDeliveryRepository;
   readonly numbers: WhatsAppNumberRegistry;
+  readonly guard: FixtureChannelGuard;
   accept(payload: unknown, options?: CallbackRequestOptions): Promise<InboundOutcome>;
 }
 
 export function createInboundHarness(options: HarnessOptions = {}): InboundHarness {
   const deliveries = options.deliveries ?? createInMemoryDeliveryRepository();
   const numbers = options.numbers ?? createNumberRegistry([BUSINESS_NUMBER]);
+  const guard = options.guard ?? createFixtureChannelGuard({ now: () => CALLBACK_RECEIVED_AT });
   const service = createWhatsAppInboundService({
     numbers,
     deliveries,
     continuity: options.continuity,
     appSecret: 'appSecret' in options ? options.appSecret : APP_SECRET,
     verifyToken: VERIFY_TOKEN,
+    ...(options.withoutGuard === true ? {} : { guard: guard.guard }),
   });
   return {
     service,
     deliveries,
     numbers,
+    guard,
     accept(payload: unknown, requestOptions?: CallbackRequestOptions): Promise<InboundOutcome> {
       return service.acceptCallback(callbackRequest(payload, requestOptions));
     },

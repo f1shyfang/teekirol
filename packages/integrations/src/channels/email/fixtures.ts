@@ -11,6 +11,7 @@ import {
   type FixtureChannel,
 } from './fakes.js';
 import type { EmailInboundEnvelope, EmailMailbox } from './ports.js';
+import { createFixtureChannelGuard, type FixtureChannelGuard } from '../../testing/guard.js';
 
 /**
  * Sample data for the email channel.
@@ -112,6 +113,10 @@ export interface FixtureAdapterOptions {
   readonly defaultSubject?: string;
   readonly maxBodyBytes?: number;
   readonly secret?: string;
+  /** A prepared guard, so a test can inspect decisions or make storage fail. */
+  readonly guard?: FixtureChannelGuard;
+  /** Build the adapter with no guard at all, to prove it fails closed. */
+  readonly withoutGuard?: boolean;
 }
 
 export interface FixtureAdapterBundle {
@@ -121,6 +126,8 @@ export interface FixtureAdapterBundle {
   readonly channel: FixtureChannel;
   readonly mailboxes: StaticMailboxRegistry;
   readonly deliveryRepository: InMemoryDeliveryRepository;
+  /** The guard every fixture callback and send passes through. */
+  readonly guard: FixtureChannelGuard;
 }
 
 /**
@@ -134,6 +141,7 @@ export function createFixtureAdapter(options: FixtureAdapterOptions = {}): Fixtu
   const channel = createFixtureChannel(now);
   const provider = new FixtureEmailProvider({ secret });
   const mailboxes = new StaticMailboxRegistry(options.mailboxes ?? FIXTURE_MAILBOXES);
+  const guard = options.guard ?? createFixtureChannelGuard({ now });
 
   const adapter = new EmailChannelAdapter({
     authenticator: new HmacCallbackAuthenticator({ signerId: provider.providerId, secret }),
@@ -143,6 +151,7 @@ export function createFixtureAdapter(options: FixtureAdapterOptions = {}): Fixtu
     threads: channel.threads,
     delivery: channel.deliveries,
     now,
+    ...(options.withoutGuard === true ? {} : { guard: guard.guard }),
     ...(options.defaultSubject !== undefined ? { defaultSubject: options.defaultSubject } : {}),
     ...(options.maxBodyBytes !== undefined ? { maxBodyBytes: options.maxBodyBytes } : {}),
   });
@@ -154,5 +163,6 @@ export function createFixtureAdapter(options: FixtureAdapterOptions = {}): Fixtu
     channel,
     mailboxes,
     deliveryRepository: channel.deliveryRepository,
+    guard,
   };
 }

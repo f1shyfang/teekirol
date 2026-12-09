@@ -358,16 +358,58 @@ async function aiGates() {
   });
   assertEqual('AI /v1/turns refuses a caller without the service token', anonymous.status, 401);
 
-  const authorised = await fetch(`${AI_URL}/v1/turns`, {
+  // A bearer token says "you may knock". It does not name a tenant or pin the bytes, so on its
+  // own it is not enough for a message call.
+  const bearerOnly = await fetch(`${AI_URL}/v1/turns`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${serviceToken}` },
     body: '{}',
   });
+  assertEqual('AI /v1/turns refuses a bearer-only caller', bearerOnly.status, 401);
+
+  const { serviceBoundaryHeaders } = apiRequire('@teekirol/guardrails');
+  const body = '{}';
+  const signed = await fetch(`${AI_URL}/v1/turns`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${serviceToken}`,
+      ...serviceBoundaryHeaders({
+        secret: serviceToken,
+        method: 'POST',
+        path: '/v1/turns',
+        companyId: COMPANY_ID,
+        stage: 'turn',
+        body,
+      }),
+    },
+    body,
+  });
+  const signedBody = await signed.json().catch(() => ({}));
   check(
-    'AI /v1/turns accepts the pilot service token',
-    authorised.status !== 401,
-    `status ${authorised.status}`,
+    'AI /v1/turns accepts a signed tenant scope and validates the body',
+    signed.status === 422 && signedBody?.detail?.code === 'invalid_request_shape',
+    `status ${signed.status}`,
   );
+
+  const rewritten = await fetch(`${AI_URL}/v1/turns`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: `Bearer ${serviceToken}`,
+      ...serviceBoundaryHeaders({
+        secret: serviceToken,
+        method: 'POST',
+        path: '/v1/turns',
+        companyId: COMPANY_ID,
+        stage: 'turn',
+        body,
+      }),
+      'x-teekirol-request-id': randomUUID(),
+    },
+    body,
+  });
+  assertEqual('AI /v1/turns refuses a rewritten request id', rewritten.status, 401);
 }
 
 async function interruptedDeliveryScenario(restartApi) {
@@ -506,6 +548,10 @@ async function confirmedChangeScenario(fixtureDir) {
     parametersDigest,
     acknowledge: 'on',
   });
+  if (confirmed.status !== 302) {
+    console.error('DEBUG confirm', confirmed.status, confirmed.body.slice(0, 200));
+    for (const handle of children) console.error(`DEBUG ${handle.label} log\n` + handle.log.join('').slice(-4000));
+  }
   assertEqual('the confirmation is accepted', confirmed.status, 302);
 
   const ledger = readLedger(fixtureDir);
@@ -674,8 +720,14 @@ async function lostSlotScenario(fixtureDir, restartApi) {
   const operationKey = `teekirol.booking.update.${proposalId}`;
   let ledger = readLedger(fixtureDir);
   assertEqual('the refused change charged nothing', chargesFor(ledger, operationKey).length, 0);
-  const refusedRecord = operationRecord(ledger, operationKey);
-  assertEqual('the backend recorded a rejection, not a change', refusedRecord?.status, 'rejected');
+  // The slot was taken between the confirmation and the claim, so the platform guard stopped
+  // the write before the provider was asked for anything: the backend holds no record of this
+  // change at all, not even a rejection. Only a request that actually reached it can do that.
+  assertEqual(
+    'no provider request was made for the refused change',
+    operationRecord(ledger, operationKey),
+    null,
+  );
 
   const afterRefusal = await operatorCase(caseId);
   const refused = afterRefusal.operations.filter((operation) => operation.proposalId === proposalId);
@@ -699,6 +751,10 @@ async function lostSlotScenario(fixtureDir, restartApi) {
 
   const consent = { intent: 'send', clientMessageId: randomUUID(), text: 'Yes, go ahead.' };
   const confirmed = await submit(session, consent);
+  if (confirmed.status !== 302) {
+    console.error('TEMPDEBUG alternative confirm', confirmed.status, confirmed.body.slice(0, 400));
+    for (const handle of children) console.error(`TEMPDEBUG ${handle.label} log\n` + handle.log.join('').slice(-6000));
+  }
   assertEqual('the alternative is confirmed', confirmed.status, 302);
   page = await openChat(session);
   const alternativeReference = /Reference (BK-\d+)/.exec(textOf(page.body))?.[1] ?? null;

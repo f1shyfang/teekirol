@@ -9,10 +9,13 @@ import {
   type OutboundReplyLedger,
 } from '@teekirol/integrations';
 import type { InboundDeliveryRepository } from '@teekirol/shared-types';
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 
+import { WEB_CHAT_CONTENT_GATE, type WebContentGate } from '../../guardrails/content-gate.js';
 import { WebChatController } from './controller.js';
 import { DEV_COMPANY_ID, DevelopmentChatGateway, type DevScenario } from './dev-gateway.js';
 import {
+  WEB_CHAT_CLAIM_GUARD,
   WEB_CHAT_CLOCK,
   WEB_CHAT_COMPANY_ID,
   WEB_CHAT_DELIVERY_REPOSITORY,
@@ -51,6 +54,19 @@ export interface WebChatModuleOptions {
   readonly devScenario?: DevScenario;
   /** Development only: the one-time code the scripted gateway accepts. */
   readonly devVerificationCode?: string;
+  /**
+   * The platform content gate. The pilot composition supplies it, which is what makes every
+   * submission, reply and materialized field guarded. A composition that omits it still
+   * compiles for local exploration, but it is not the pilot wiring and cannot pass the
+   * release gate.
+   */
+  readonly guard?: WebContentGate;
+  /**
+   * The channel claim guard for outbound replies, composed with the same store, key and
+   * clock as `guard`. Without it `sendChatReply` refuses every send, so a composition that
+   * omits it delivers no reply rather than delivering unchecked content.
+   */
+  readonly claimGuard?: ChannelContentGuard;
 }
 
 const systemClock: ChatClock = { now: () => new Date().toISOString() };
@@ -81,7 +97,22 @@ export class WebChatModule {
       { provide: WEB_CHAT_CLOCK, useValue: clock },
       { provide: WEB_CHAT_COMPANY_ID, useValue: companyId },
       { provide: WEB_CHAT_GATEWAY, useValue: gateway },
+      ...(options.guard === undefined
+        ? []
+        : [{ provide: WEB_CHAT_CONTENT_GATE, useValue: options.guard } satisfies Provider]),
+      ...(options.claimGuard === undefined
+        ? []
+        : [{ provide: WEB_CHAT_CLAIM_GUARD, useValue: options.claimGuard } satisfies Provider]),
     ];
+
+    // A composition that omits both guards is the bare development module: submissions are
+    // admitted unchecked and no reply can be handed to a transport. Say so once, so the
+    // fail-closed delivery is not mistaken for a transport fault.
+    if (options.gateway === undefined && options.guard === undefined && options.claimGuard === undefined) {
+      console.warn(
+        'web chat: this is the unguarded development composition; submissions are not decided and no reply is delivered',
+      );
+    }
 
     return { module: WebChatModule, controllers: [WebChatController], providers };
   }

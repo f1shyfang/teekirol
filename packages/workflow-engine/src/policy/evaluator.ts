@@ -8,6 +8,7 @@ import {
   type PolicyDecision,
 } from '@teekirol/shared-types';
 
+import { bookingChangeCeilingViolation } from './ceiling.js';
 import { compareText, deterministicUuid, truncateExplanation } from './deterministic.js';
 import { formatMoney, moneyAbove, parametersMatchSubset, readMoney } from './parameters.js';
 import {
@@ -104,6 +105,10 @@ function ruleApplies(
 }
 
 /** Validate that a proposal is internally consistent before anything is decided about it. */
+/** Policy reference recorded when the platform ceiling, not a company rule, refused. */
+const PLATFORM_POLICY_ID = 'platform:booking-ceiling';
+const PLATFORM_CEILING_VERSION = 'platform-ceiling.v1';
+
 export function assertProposalIntegrity(proposal: ActionProposal): void {
   const recomputed = parametersDigest(proposal.parameters);
   if (recomputed !== proposal.parametersDigest) {
@@ -130,6 +135,21 @@ export function assertProposalIntegrity(proposal: ActionProposal): void {
 export function evaluatePolicyDecision(request: PolicyEvaluationRequest): PolicyDecision {
   const { proposal, now, region } = request;
   assertProposalIntegrity(proposal);
+
+  // The platform ceiling is settled before any company rule, so no policy document, approval
+  // or standing authorization can admit an effect above it — including when no policy
+  // document covers the action at all.
+  const ceilingViolation = bookingChangeCeilingViolation(proposal);
+  if (ceilingViolation !== null) {
+    return buildDecision({
+      proposal,
+      now,
+      policy: policyRef(PLATFORM_POLICY_ID, PLATFORM_CEILING_VERSION, undefined),
+      outcome: 'deny',
+      reasonCode: 'limit_exceeded',
+      detail: ceilingViolation,
+    });
+  }
 
   const documents = request.documents
     .filter((document) => {

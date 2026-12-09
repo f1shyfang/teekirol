@@ -1,0 +1,416 @@
+import { z } from 'zod';
+
+import {
+  actionKindSchema,
+  channelAddressSchema,
+  channelSchema,
+  digestSchema,
+  moneySchema,
+  timestampSchema,
+  uuidSchema,
+} from './primitives.js';
+import { contractVersionSchema } from './version.js';
+
+/**
+ * Additive guardrail contracts.
+ *
+ * These documents describe the platform guard rather than a company business decision.
+ * The existing `PolicyDecisionRecord` keeps deciding whether an action is allowed; a guard
+ * decision records what the *platform* did with one logical candidate at one stage:
+ * admit it unchanged, admit only the sanitized projection, or refuse the attempt.
+ *
+ * The shapes are deliberately narrow. A guard decision carries only bounded typed fields
+ * and internal references: no message text, address, detector span, original value, free
+ * text explanation or unkeyed content hash. Sanitized content lives in the restricted
+ * inbox/outbox records instead, bound by a keyed digest.
+ *
+ * `CODE_CEILINGS` and the default PII handling are provisional synthetic fixture settings.
+ * They need pilot-owner review before any nonfixture use; the values are code constants so
+ * an environment or database change cannot relax them.
+ */
+
+/** Version of this additive guard contract family. */
+export const GUARD_SCHEMA_VERSION = 1;
+
+/** The deterministic guard ruleset this build implements. Part of every decision. */
+export const GUARD_RULESET_RELEASE = 'guard.rules.1';
+export type GuardRulesetRelease = typeof GUARD_RULESET_RELEASE;
+
+/** The deterministic local detector release this build implements. */
+export const GUARD_DETECTOR_RELEASE = 'detectors.v1';
+export type GuardDetectorRelease = typeof GUARD_DETECTOR_RELEASE;
+
+/** The revision recorded when a company has published no settings at all. */
+export const GUARD_DEFAULT_SETTINGS_REVISION = 0;
+
+/** Review status of the code ceilings and defaults below. */
+export const GUARD_CEILING_REVIEW_STATUS = 'provisional_fixture_pending_owner_review';
+
+/**
+ * Immutable platform ceilings.
+ *
+ * Message body and subject caps are UTF-16 code units. The callback envelope is
+ * uncompressed bytes. SMS is encoded segments of one complete logical message. Booking is
+ * AUD minor units per `booking.update` change fee. Challenge attempts and lifetime are per
+ * issued challenge, from the server's issue instant.
+ */
+export const CODE_CEILINGS = Object.freeze({
+  messageBodyCodeUnits: 8_000,
+  emailSubjectCodeUnits: 180,
+  callbackEnvelopeBytes: 262_144,
+  smsSegments: 6,
+  bookingChangeFeeMinor: 5_000,
+  challengeAttempts: 3,
+  challengeLifetimeSeconds: 900,
+  /** Currency the booking ceiling is stated in; no conversion is performed. */
+  bookingCurrency: 'AUD',
+});
+
+/** The stage of one logical candidate a decision is recorded at. */
+export const guardStageSchema = z.enum(['intake', 'preparation', 'effect_claim', 'legacy_projection']);
+export type GuardStage = z.infer<typeof guardStageSchema>;
+
+export const guardDirectionSchema = z.enum(['inbound', 'outbound']);
+export type GuardDirection = z.infer<typeof guardDirectionSchema>;
+
+/** What the guard permits. It never asserts that a provider received anything. */
+export const guardOutcomeSchema = z.enum(['allow', 'redact', 'block']);
+export type GuardOutcome = z.infer<typeof guardOutcomeSchema>;
+
+/** Trusted actor kinds. Free-text roles are never part of a decision. */
+export const guardActorKindSchema = z.enum([
+  'customer',
+  'operator',
+  'automation',
+  'provider',
+  'service',
+  'system',
+]);
+export type GuardActorKind = z.infer<typeof guardActorKindSchema>;
+
+/**
+ * Stable, bounded reason and rule registry.
+ *
+ * Every code is a typed outcome a consumer can branch on. Adding a code is a contract
+ * change; reusing one for a different meaning is not allowed.
+ */
+export const guardReasonCodeSchema = z.enum([
+  'allowed',
+  'guard_scope_missing',
+  'guard_settings_unavailable',
+  'guard_decision_unavailable',
+  'guard_key_missing',
+  'replay_conflict',
+  'body_too_large',
+  'subject_too_large',
+  'sms_segments_exceeded',
+  'callback_envelope_too_large',
+  'malformed_unicode',
+  'unsupported_encoding',
+  /** Authenticated, scoped submission whose untrusted shape was not the expected one. */
+  'invalid_request_shape',
+  /** Authenticated, scoped submission that carried no text at all. */
+  'empty_text',
+  /** A detector hit its internal span cap; the candidate is refused rather than partly masked. */
+  'detector_saturated',
+  'attachment_unsupported',
+  'payment_credential',
+  'verification_secret',
+  'pii_email',
+  'pii_phone',
+  'pii_postal_address',
+  'pii_person_name',
+  'content_only_placeholders',
+  'protected_term_masked',
+  'redaction_changed_meaning',
+  'quote_missing',
+  'quote_not_authoritative',
+  'quote_unavailable',
+  'quote_expired',
+  'quote_fee_mismatch',
+  'quote_slot_mismatch',
+  'quote_booking_mismatch',
+  'currency_not_supported',
+  'fee_not_integer',
+  'fee_negative',
+  'fee_above_ceiling',
+  'action_not_supported',
+  'challenge_expired',
+  'challenge_attempts_exhausted',
+  'challenge_not_pending',
+  'challenge_ceiling_invalid',
+  'consent_missing',
+  'messaging_window_closed',
+  'verification_required',
+  'authority_missing',
+  'routing_material_missing',
+  'template_unapproved',
+  'legacy_unchecked',
+  'fallback_refused',
+]);
+export type GuardReasonCode = z.infer<typeof guardReasonCodeSchema>;
+
+/** PII classes the settings administrator may configure. */
+export const guardPiiClassSchema = z.enum(['email', 'phone', 'postal_address', 'person_name']);
+export type GuardPiiClass = z.infer<typeof guardPiiClassSchema>;
+
+/**
+ * A configurable class may be redacted or blocked, never admitted. Block wins over redact.
+ * Payment credentials and verification secrets are not configurable at all.
+ */
+export const guardPiiHandlingSchema = z.enum(['redact', 'block']);
+export type GuardPiiHandling = z.infer<typeof guardPiiHandlingSchema>;
+
+/** The units a bounded rule counter can be expressed in. */
+export const guardUnitSchema = z.enum([
+  'utf16_units',
+  'bytes',
+  'segments',
+  'minor_units',
+  'attempts',
+  'seconds',
+]);
+export type GuardUnit = z.infer<typeof guardUnitSchema>;
+
+/** A bounded per-class match count; never the matched text or its length. */
+export const guardMatchCountSchema = z
+  .object({
+    piiClass: guardPiiClassSchema,
+    count: z.number().int().min(0).max(1_000),
+  })
+  .strict();
+export type GuardMatchCount = z.infer<typeof guardMatchCountSchema>;
+
+/** The rule unit that was checked, with the bounded value and the effective ceiling. */
+export const guardRuleUnitSchema = z
+  .object({
+    unit: guardUnitSchema,
+    checked: z.number().int().min(0).max(1_000_000),
+    // A tenant may set a booking fee limit of zero, which is a real ceiling and not "unset".
+    ceiling: z.number().int().min(0).max(1_000_000),
+  })
+  .strict();
+export type GuardRuleUnit = z.infer<typeof guardRuleUnitSchema>;
+
+/**
+ * One append-only platform guard decision.
+ *
+ * `evaluationSequence` increments per `(companyId, logicalRequestId, stage)`. The same
+ * sequence with the same `decisionId` is an equal replay; a different decision at the same
+ * sequence is a conflicting reuse and never replaces the original.
+ */
+export const guardDecisionSchema = z
+  .object({
+    contractVersion: contractVersionSchema,
+    schemaVersion: z.literal(GUARD_SCHEMA_VERSION),
+    decisionId: uuidSchema,
+    companyId: uuidSchema,
+    logicalRequestId: uuidSchema,
+    evaluationSequence: z.number().int().min(1).max(1_000_000),
+    stage: guardStageSchema,
+    direction: guardDirectionSchema.optional(),
+    action: actionKindSchema.optional(),
+    channel: channelSchema.optional(),
+    actor: z
+      .object({
+        kind: guardActorKindSchema,
+        actorId: uuidSchema.optional(),
+      })
+      .strict(),
+    caseId: uuidSchema.optional(),
+    messageId: uuidSchema.optional(),
+    proposalId: uuidSchema.optional(),
+    operationId: uuidSchema.optional(),
+    previousDecisionId: uuidSchema.optional(),
+    settingsRevision: z.number().int().min(0).max(1_000_000),
+    rulesetRelease: z.literal(GUARD_RULESET_RELEASE),
+    detectorRelease: z.literal(GUARD_DETECTOR_RELEASE).optional(),
+    businessDecisionId: uuidSchema.optional(),
+    outcome: guardOutcomeSchema,
+    winningRule: guardReasonCodeSchema.optional(),
+    reasonCodes: z.array(guardReasonCodeSchema).max(20),
+    checkedRules: z.array(guardReasonCodeSchema).max(40),
+    matchCounts: z.array(guardMatchCountSchema).max(8),
+    ruleUnit: guardRuleUnitSchema.optional(),
+    occurredAt: timestampSchema,
+  })
+  .strict();
+
+export type GuardDecision = z.infer<typeof guardDecisionSchema>;
+
+/** The limits a published settings revision may tighten. Absent means inherit the code ceiling. */
+export const guardSettingsLimitsSchema = z
+  .object({
+    messageBodyCodeUnits: z.number().int().min(1).max(CODE_CEILINGS.messageBodyCodeUnits).optional(),
+    emailSubjectCodeUnits: z.number().int().min(1).max(CODE_CEILINGS.emailSubjectCodeUnits).optional(),
+    callbackEnvelopeBytes: z.number().int().min(1).max(CODE_CEILINGS.callbackEnvelopeBytes).optional(),
+    smsSegments: z.number().int().min(1).max(CODE_CEILINGS.smsSegments).optional(),
+    challengeAttempts: z.number().int().min(1).max(CODE_CEILINGS.challengeAttempts).optional(),
+    challengeLifetimeSeconds: z.number().int().min(1).max(CODE_CEILINGS.challengeLifetimeSeconds).optional(),
+  })
+  .strict();
+
+export type GuardSettingsLimits = z.infer<typeof guardSettingsLimitsSchema>;
+
+export const guardPiiRuleSchema = z
+  .object({
+    piiClass: guardPiiClassSchema,
+    direction: guardDirectionSchema,
+    handling: guardPiiHandlingSchema,
+  })
+  .strict();
+
+export type GuardPiiRule = z.infer<typeof guardPiiRuleSchema>;
+
+/**
+ * One immutable, company-scoped settings revision.
+ *
+ * Publication is a compare-and-swap on the active revision (`previousRevision`), recorded
+ * with the publishing actor and database time. A rollback is a further validated revision,
+ * never an edit or delete.
+ */
+export const guardSettingsRevisionSchema = z
+  .object({
+    contractVersion: contractVersionSchema,
+    companyId: uuidSchema,
+    revision: z.number().int().min(1).max(1_000_000),
+    publishedAt: timestampSchema,
+    publishedBy: z
+      .object({
+        kind: z.enum(['operator', 'system']),
+        actorId: uuidSchema.optional(),
+      })
+      .strict(),
+    previousRevision: z.number().int().min(1).max(1_000_000).nullable(),
+    limits: guardSettingsLimitsSchema,
+    pii: z.array(guardPiiRuleSchema).min(1).max(16),
+    detectorRelease: z.literal(GUARD_DETECTOR_RELEASE),
+  })
+  .strict();
+
+export type GuardSettingsRevision = z.infer<typeof guardSettingsRevisionSchema>;
+
+/**
+ * The fixed placeholders a redaction may leave behind. They are independent of the
+ * original value, so the replacement cannot be reversed by comparison.
+ */
+export const GUARD_PLACEHOLDERS: Readonly<Record<GuardPiiClass, string>> = Object.freeze({
+  email: '[email]',
+  phone: '[phone]',
+  postal_address: '[postal_address]',
+  person_name: '[name]',
+});
+
+/** Placeholder used when one union of overlapping spans covers more than one class. */
+export const GUARD_MIXED_PLACEHOLDER = '[redacted]';
+
+/** The sanitized fields a guarded projection may carry. */
+export const guardSanitizedFieldsSchema = z
+  .object({
+    text: z.string().max(CODE_CEILINGS.messageBodyCodeUnits),
+    subject: z.string().max(CODE_CEILINGS.emailSubjectCodeUnits).optional(),
+    segments: z.number().int().min(1).max(CODE_CEILINGS.smsSegments).optional(),
+  })
+  .strict();
+
+export type GuardSanitizedFields = z.infer<typeof guardSanitizedFieldsSchema>;
+
+/** `sha256:` for non-secret derivations, `hmac-sha256:` for keyed content bindings. */
+export const guardBindingDigestSchema = z
+  .string()
+  .regex(/^(sha256|hmac-sha256):[a-f0-9]{64}$/);
+
+/**
+ * A server-created checked projection.
+ *
+ * Callers must never deserialize this document as proof that caller-supplied text is safe:
+ * the composition verifies `bindingDigest` against the restricted record it wrote. The
+ * `recipient` is routing material and is kept in the restricted store, outside audit and
+ * outside model context.
+ */
+export const checkedProjectionSchema = z
+  .object({
+    contractVersion: contractVersionSchema,
+    projectionId: uuidSchema,
+    companyId: uuidSchema,
+    direction: guardDirectionSchema,
+    stage: guardStageSchema,
+    logicalRequestId: uuidSchema,
+    settingsRevision: z.number().int().min(0).max(1_000_000),
+    rulesetRelease: z.literal(GUARD_RULESET_RELEASE),
+    detectorRelease: z.literal(GUARD_DETECTOR_RELEASE),
+    recipient: channelAddressSchema.optional(),
+    fields: guardSanitizedFieldsSchema,
+    decisionIds: z.array(uuidSchema).min(1).max(20),
+    bindingDigest: guardBindingDigestSchema,
+    issuedAt: timestampSchema,
+  })
+  .strict();
+
+export type CheckedProjection = z.infer<typeof checkedProjectionSchema>;
+
+/** A slot as a booking provider states it; timezone-free and opaque. */
+export const guardSlotSchema = z
+  .object({
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    startTime: z.string().regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/),
+  })
+  .strict();
+
+export type GuardSlot = z.infer<typeof guardSlotSchema>;
+
+/**
+ * The authoritative quote a booking change is bound to.
+ *
+ * `fee` is validated as money elsewhere; the guard additionally requires an integer,
+ * non-negative amount in exactly the ceiling's currency. `bookingRevision` and
+ * `availabilityRevision` are the provider's freshness tokens: a change in either makes an
+ * earlier confirmation stale.
+ */
+export const authoritativeQuoteSchema = z
+  .object({
+    companyId: uuidSchema,
+    bookingId: uuidSchema,
+    quoteId: uuidSchema,
+    serviceId: uuidSchema.optional(),
+    fromSlot: guardSlotSchema,
+    toSlot: guardSlotSchema,
+    fee: moneySchema,
+    available: z.boolean(),
+    changeable: z.boolean(),
+    bookingRevision: z.number().int().min(1),
+    availabilityRevision: z.number().int().min(0),
+    issuedAt: timestampSchema,
+    expiresAt: timestampSchema,
+  })
+  .strict();
+
+export type AuthoritativeQuote = z.infer<typeof authoritativeQuoteSchema>;
+
+/** The restricted record that binds a proposal to the quote it was evaluated against. */
+export const guardQuoteBindingSchema = z
+  .object({
+    companyId: uuidSchema,
+    proposalId: uuidSchema,
+    parametersDigest: digestSchema,
+    bookingId: uuidSchema,
+    quoteId: uuidSchema,
+    serviceId: uuidSchema.optional(),
+    fromSlot: guardSlotSchema,
+    toSlot: guardSlotSchema,
+    feeMinor: z.number().int().nonnegative(),
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    bookingRevision: z.number().int().min(1),
+    availabilityRevision: z.number().int().min(0),
+    issuedAt: timestampSchema,
+    expiresAt: timestampSchema,
+    recordedAt: timestampSchema,
+  })
+  .strict();
+
+export type GuardQuoteBinding = z.infer<typeof guardQuoteBindingSchema>;
+
+/** How an unmatched but well-formed candidate was admitted. */
+export function guardOutcomeAdmitsContent(outcome: GuardOutcome): boolean {
+  return outcome === 'allow' || outcome === 'redact';
+}

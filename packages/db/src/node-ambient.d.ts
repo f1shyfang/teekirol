@@ -7,4 +7,7 @@
  */
 declare module 'node:crypto' {
   export function randomUUID(): string;
+  export function createHash(algorithm: string): {
+    update(data: string, encoding?: string): { digest(encoding: string): string };
+  };
 }

@@ -5,6 +5,7 @@ import {
   type OutboundMessage,
   type ResolutionClaim,
 } from '@teekirol/shared-types';
+import { guardRefusalDetail, type ChannelContentGuard, type ChannelGuardScope } from '@teekirol/guardrails';
 
 import { defaultRandomUuid, type RandomUuid } from './ids.js';
 
@@ -132,27 +133,91 @@ export function buildConciergeReply(input: {
 export type SendChatOutcome =
   | { readonly kind: 'sent'; readonly messageId: string; readonly providerMessageId: string }
   | { readonly kind: 'duplicate_reply'; readonly messageId: string }
+  /** The platform refused this reply's content or destination: nothing left the process. */
+  | { readonly kind: 'refused'; readonly messageId: string; readonly code: string; readonly detail: string }
+  /** Another attempt already holds the exact claim: do not send the reply a second time. */
+  | { readonly kind: 'already_dispatched'; readonly messageId: string }
+  /** The guard could not decide: a retryable failure, never an acknowledgement. */
+  | { readonly kind: 'guard_unavailable'; readonly messageId: string; readonly detail: string }
   | { readonly kind: 'failed'; readonly messageId: string; readonly detail: string; readonly retryable: boolean }
   | { readonly kind: 'unknown'; readonly messageId: string; readonly detail: string };
 
+const UNGUARDED = 'this channel is not configured to bind the exact recipient and content of a reply';
+const UNAVAILABLE = 'the platform could not decide this send; retry it';
+
 /**
- * Send a reply through the transport at most once.
+ * Send a reply through the transport at most once, under a durable content claim.
  *
- * A reply that the ledger already records is not sent again, and an ambiguous transport
- * result is reported as `unknown` — never as sent, and never as failed.
+ * The saved transcript is published separately; this helper is the transport boundary, and
+ * for web chat it is also the point a caller outside the controller can reach. It therefore
+ * carries its own authority: before any transport call the scoped guard decides the exact
+ * text and the exact recipient and claims one dispatch attempt, so a reply cannot be posted
+ * on the strength of a decision taken for another message, another destination or an earlier
+ * revision. The transport receives the projection that claim admitted.
+ *
+ * Fail-closed behaviour:
+ * - no guard or no scope means the reply is refused and the transport is not called;
+ * - a guard fault is `guard_unavailable`, which the HTTP layer answers as a retryable
+ *   failure rather than acknowledging delivery;
+ * - an equal ledger record is still `duplicate_reply`, and a live claim on the same exact
+ *   reply is `already_dispatched`; neither calls the transport again.
  */
 export async function sendChatReply(input: {
   readonly message: OutboundMessage;
   readonly transport: OutboundChatTransport;
   readonly ledger?: OutboundReplyLedger;
   readonly sentAt: string;
+  /** The scoped platform guard. Without one no reply is sent. */
+  readonly guard?: ChannelContentGuard;
+  /** The authenticated scope the claim belongs to: company, channel and endpoint. */
+  readonly scope?: ChannelGuardScope;
 }): Promise<SendChatOutcome> {
   const { message, transport, ledger, sentAt } = input;
+  const { guard, scope } = input;
+  if (guard === undefined || scope === undefined) {
+    return { kind: 'refused', messageId: message.messageId, code: 'guard_scope_missing', detail: UNGUARDED };
+  }
+  if (scope.companyId !== message.companyId || scope.channel !== 'web_chat' || message.to.channel !== 'web_chat') {
+    // A claim may only ever name the company, channel and destination of the message it covers.
+    return { kind: 'refused', messageId: message.messageId, code: 'guard_scope_missing', detail: UNGUARDED };
+  }
   if (ledger && (await ledger.hasSent(message.companyId, message.messageId))) {
     return { kind: 'duplicate_reply', messageId: message.messageId };
   }
 
-  const result = await transport.send(message);
+  // The exact candidate and the exact destination, decided and claimed before any provider
+  // I/O. The admitted projection is what the transport is allowed to send.
+  const verdict = await guard.authorizeOutbound({
+    companyId: scope.companyId,
+    channel: scope.channel,
+    endpointRef: scope.endpointRef,
+    effectId: message.messageId,
+    recipient: { channel: message.to.channel, address: message.to.address },
+    text: message.content.text,
+    caseId: message.caseId,
+    at: sentAt,
+  });
+  if (verdict.kind === 'unavailable') {
+    return { kind: 'guard_unavailable', messageId: message.messageId, detail: UNAVAILABLE };
+  }
+  if (verdict.kind === 'in_flight') {
+    return { kind: 'already_dispatched', messageId: message.messageId };
+  }
+  if (verdict.kind === 'withhold') {
+    // The fixed, content-free sentence for the reason; the refused text is never echoed.
+    return {
+      kind: 'refused',
+      messageId: message.messageId,
+      code: verdict.code,
+      detail: guardRefusalDetail(verdict.code),
+    };
+  }
+
+  const admitted: OutboundMessage = {
+    ...message,
+    content: { ...message.content, text: verdict.text },
+  };
+  const result = await transport.send(admitted);
   switch (result.kind) {
     case 'sent':
       if (ledger) await ledger.recordSent(message.companyId, message.messageId, sentAt);

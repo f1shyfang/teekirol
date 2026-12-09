@@ -6,6 +6,7 @@ import {
   deterministicUuid,
   maskResourceId,
   resolutionClaimForOperation,
+  type BookingChangeQuote,
   type BookingConnector,
   type ChatIntakeResult,
   type ChatSession,
@@ -15,6 +16,7 @@ import type {
   ActionKind,
   ActionProposal,
   AuthenticatedActor,
+  AuthoritativeQuote,
   CaseSnapshot,
   ChannelAddress,
   Confirmation,
@@ -40,7 +42,12 @@ import type {
   ChatVerificationResult,
 } from '../channels/web-chat/ports.js';
 import { AssistantRejectedError, AssistantUnavailableError, type AssistantClient, type AssistantTurnResult } from './assistant.js';
-import { availabilityWindow, readBookingFacts, type LiveBookingFacts } from './booking-facts.js';
+import {
+  authoritativeQuoteFrom,
+  availabilityWindow,
+  readBookingFacts,
+  type LiveBookingFacts,
+} from './booking-facts.js';
 import type { DurableChatSessionStore } from './chat-session-store.js';
 import type { ConciergeConfig } from './config.js';
 import { currentProposalForCase, type ConciergeRepositories } from './repositories.js';
@@ -70,6 +77,48 @@ import type { ExecutionWiring } from './execution.js';
  * cites exists: a confirmation reply always cites the operation the database holds.
  */
 
+/**
+ * The platform booking gate, called after the business policy allows a proposal.
+ *
+ * It records the authoritative fixture quote bound to the proposal and appends the platform
+ * decision; a refusal means the proposal must not be confirmed or dispatched.
+ */
+export interface ProposalQuoteGuard {
+  recordQuote(input: {
+    readonly proposal: ActionProposal;
+    readonly quote: AuthoritativeQuote | null;
+    readonly now: string;
+    readonly correlationId: string;
+  }): Promise<{ readonly allowed: boolean; readonly reasonCodes: readonly string[] }>;
+}
+
+/**
+ * A held inbound message about to be processed after verification.
+ *
+ * A conversation resumed after verification can carry a message the application stored when
+ * no revision governed it at all, or under a revision that has since been tightened. Its text
+ * never reaches the model as recorded: it is decided first, under the revision in force, and
+ * only the admitted projection is used.
+ */
+export interface HeldInboundReviewInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly messageId: string;
+  readonly address: string;
+  readonly text: string;
+  readonly at: string;
+}
+
+export type HeldInboundVerdict =
+  | { readonly kind: 'keep'; readonly text: string }
+  | { readonly kind: 'withhold'; readonly detail: string }
+  /** The guard could not decide just now; the message is not processed. */
+  | { readonly kind: 'unavailable' };
+
+export interface HeldInboundGuard {
+  reviewHeldInbound(input: HeldInboundReviewInput): Promise<HeldInboundVerdict>;
+}
+
 export interface ConciergeChatGatewayOptions {
   readonly config: ConciergeConfig;
   readonly repositories: ConciergeRepositories;
@@ -82,6 +131,14 @@ export interface ConciergeChatGatewayOptions {
   readonly handoffs: HandoffIntakeService;
   readonly clock: { now(): string };
   readonly log?: (line: string) => void;
+  /** The platform booking gate. The pilot always supplies it. */
+  readonly proposalGuard?: ProposalQuoteGuard;
+  /**
+   * The guard for a held message, legacy or previously checkpointed. Absent means no held
+   * turn is processed: the gateway never hands stored text to the model on the strength of
+   * an older revision.
+   */
+  readonly heldInbound?: HeldInboundGuard;
 }
 
 const WORKFLOW = 'update_booking' as const;
@@ -343,7 +400,15 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     await this.options.sessions.attachCase(session.sessionId, caseId);
     const held = await this.repositories.messages.findHeldInbound(companyId, session.address, verification.verificationId);
     if (held?.caseId === caseId) {
-      await this.processInbound(session, serviceCase, held);
+      // The held text was decided at intake, under the revision that was active then. It is
+      // decided again here, before the model is given the turn: a tightened revision that now
+      // refuses it withholds it, and an unchanged revision replays the one recorded decision.
+      const admitted = await this.reviewHeldInbound(serviceCase, session, held);
+      if (admitted === null) {
+        await this.withholdHeldTurn(session, serviceCase, held);
+      } else {
+        await this.processInbound(session, serviceCase, admitted);
+      }
     } else if (serviceCase.status !== 'resolved' && serviceCase.status !== 'closed' && verification.completedAt) {
       // The original channel link keeps the first challenge ID across renewals. It
       // identifies first-verification retries even after the participant was linked.
@@ -352,7 +417,14 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       );
       if (firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase)) {
         const legacy = await this.repositories.messages.findLegacyHeldInbound(companyId, caseId, session.address, verification.completedAt);
-        if (legacy !== null) await this.processInbound(session, serviceCase, legacy);
+        if (legacy !== null) {
+          const admitted = await this.reviewHeldInbound(serviceCase, session, legacy);
+          if (admitted === null) {
+            await this.withholdHeldTurn(session, serviceCase, legacy);
+          } else {
+            await this.processInbound(session, serviceCase, admitted);
+          }
+        }
       }
     }
     return {
@@ -363,6 +435,63 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       attemptsLimit: verification.attempts.limit,
       expiresAt: verification.expiresAt,
     };
+  }
+
+  /**
+   * Decide a held message under the revision in force, before a turn reads it.
+   *
+   * Both held shapes reach here: a legacy row that predates intake decisions entirely, and a
+   * message the guarded intake recorded under the revision of that moment. Neither carries
+   * authority now. The review is keyed by the message's own identity, so an unchanged
+   * revision replays the decision it recorded and a tightened one decides the text again.
+   * A refusal or a guard fault means the stored text is not given to the model; the caller
+   * tells the customer instead, without repeating what they wrote.
+   */
+  private async reviewHeldInbound(
+    serviceCase: ServiceCase,
+    session: ChatSession,
+    message: InboundMessage,
+  ): Promise<InboundMessage | null> {
+    const review = this.options.heldInbound;
+    if (review === undefined) {
+      this.log(
+        `concierge chat: no held-inbound guard is configured, so the held message in case ${serviceCase.caseId} was not processed`,
+      );
+      return null;
+    }
+    const verdict = await review.reviewHeldInbound({
+      companyId: serviceCase.companyId,
+      caseId: serviceCase.caseId,
+      messageId: message.messageId,
+      address: session.address,
+      text: message.text,
+      at: this.options.clock.now(),
+    });
+    if (verdict.kind === 'keep') return { ...message, text: verdict.text };
+    // The reason code is a bounded contract value; the message text is never logged.
+    this.log(
+      `concierge chat: the held message in case ${serviceCase.caseId} was not processed (${verdict.kind})`,
+    );
+    return null;
+  }
+
+  /**
+   * Tell the customer, in fixed copy, that a held message could not be checked.
+   *
+   * The sentence is the gateway's own and carries no part of the stored text; it is published
+   * through the same reply path as every other message, so it passes the current revision.
+   */
+  private async withholdHeldTurn(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    message: InboundMessage,
+  ): Promise<void> {
+    await this.reply(serviceCase.caseId, session, message, {
+      text: 'I could not check your earlier message under the current privacy policy. Please send your request again.',
+      claim: { kind: 'next_step', summary: 'An earlier message was withheld under the current content policy.' },
+      kind: 'text',
+      heldVerificationId: serviceCase.verification?.verificationId ?? undefined,
+    });
   }
 
   private hasVerifiedParticipant(session: ChatSession, serviceCase: ServiceCase): boolean {
@@ -721,6 +850,32 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           kind: 'text',
         });
       }
+
+      // Business policy allowed the change, so the platform gate binds its authoritative
+      // per-slot quote. A proposal with no live slot quote, a changed fee or a fee above the
+      // ceiling cannot be confirmed or dispatched afterwards.
+      if (this.options.proposalGuard !== undefined) {
+        const admitted = await this.options.proposalGuard.recordQuote({
+          proposal,
+          // The provider's own quote for exactly this destination, or `null` so the gate
+          // refuses. Nothing here is derived, guessed or given a made-up validity.
+          quote: this.authoritativeQuote(proposal, read.quotes, read.facts, now),
+          now,
+          correlationId: `chat-proposal-${proposal.proposalId}`,
+        });
+        if (!admitted.allowed) {
+          this.log(
+            `concierge chat: the platform booking gate refused proposal ${proposal.proposalId} (${admitted.reasonCodes.join(',')})`,
+          );
+          return this.blockedReply(
+            session,
+            message,
+            serviceCase,
+            now,
+            'This change is no longer available. Check the current details before confirming.',
+          );
+        }
+      }
     }
 
     // The service records an explicit confirmation only when the customer affirmed or the
@@ -755,7 +910,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     proposal: ActionProposal,
     confirmation: Confirmation,
     recovering = false,
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     const { companyId, caseId } = proposal;
     const now = this.options.clock.now();
     if (recovering) {
@@ -1008,10 +1163,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
             blockedReason: null,
           };
         }
-        const detail =
-          outcome.kind === 'blocked'
-            ? `I have not changed the booking: ${outcome.block.detail}`
-            : 'The company rules changed while you were confirming. Check the current details and confirm again.';
+        this.log(`concierge chat: dispatch stopped the claim (${outcome.kind === 'blocked' ? outcome.block.code : outcome.code})`);
+        let detail: string;
+        if (outcome.kind === 'blocked') {
+          detail = `I have not changed the booking: ${outcome.block.detail}`;
+        } else if (
+          outcome.code === 'quote_changed_before_claim' ||
+          outcome.code === 'quote_unreadable_before_claim'
+        ) {
+          // The claim was stopped inside the dispatch transaction, before the provider was
+          // asked for anything. Nothing was sent, so the reply says that and offers the terms
+          // that are current now instead of asking the customer to repeat the request.
+          detail = await this.quoteNotSentReply(resumed, proposal, current, outcome.code);
+        } else {
+          detail = 'The company rules changed while you were confirming. Check the current details and confirm again.';
+        }
         await this.repositories.cases.updateStatus(this.config.companyId, caseId, 'awaiting_customer', now);
         return {
           outcome: 'blocked',
@@ -1092,15 +1258,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   private materialEffects(proposal: ActionProposal): string[] {
     const parameters = proposal.parameters as Record<string, unknown>;
-    const feeMinor = typeof parameters.feeMinor === 'number' ? parameters.feeMinor : 0;
-    const currency = typeof parameters.currency === 'string' ? parameters.currency : 'AUD';
+    const feeMinor = parameters.feeMinor;
+    const currency = parameters.currency;
     const from = parameters.fromSlot as { date?: string; startTime?: string } | undefined;
     const to = parameters.toSlot as { date?: string; startTime?: string } | undefined;
-    const effects = [
-      feeMinor > 0
-        ? `A change fee of ${currency} ${(feeMinor / 100).toFixed(2)} applies.`
-        : 'No change fee applies.',
-    ];
+    // Only an exact amount the provider quoted is explained as a fee. A missing amount is not
+    // zero, and a missing currency is not this process's default: with nothing authoritative
+    // to state, the customer is given the effects that do hold and no invented fee at all.
+    const effects: string[] = [];
+    if (typeof feeMinor === 'number' && Number.isInteger(feeMinor) && typeof currency === 'string') {
+      effects.push(
+        feeMinor > 0
+          ? `A change fee of ${currency} ${(feeMinor / 100).toFixed(2)} applies.`
+          : 'No change fee applies.',
+      );
+    }
     if (from?.date !== undefined && from.startTime !== undefined) {
       effects.push(`The current slot on ${from.date} at ${from.startTime} is released.`);
     }
@@ -1133,23 +1305,137 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
     // Rejected or failed: read the live options again so the customer can choose without
     // repeating the request, and say plainly that nothing was charged.
+    const alternatives = await this.freshAlternatives(
+      resumed,
+      proposal,
+      `chat-outcome-${operation.operationId}`,
+    );
+    if (alternatives.kind === 'read') {
+      if (alternatives.offered.length > 0) {
+        return `That time is no longer available, and nothing was charged. The times I can still move you to are ${alternatives.offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
+      }
+      return 'That time is no longer available and there is nothing else in the next week. Nothing was charged. I can pass this to an adviser to find another option.';
+    }
+    return 'The booking system refused the change and nothing was charged. I can pass this to an adviser to check the current times.';
+  }
+
+  /**
+   * The times the customer can still move to, read live from the connector.
+   *
+   * A refusal that offers no fresh option sends the customer back to repeat the whole request,
+   * so the provider-refusal reply and the not-sent reply render the same read. A read that fails
+   * is reported as such rather than as "there is nothing free": the two are different facts.
+   */
+  private async freshAlternatives(
+    resumed: Resumed,
+    proposal: ActionProposal,
+    correlationId: string,
+  ): Promise<{ kind: 'read'; offered: readonly string[] } | { kind: 'unavailable' }> {
     const alternatives = await readBookingFacts(this.options.connector, {
       companyId: this.config.companyId,
       caseId: proposal.caseId,
       bookingId: this.bookingIdOf(resumed.serviceCase),
       ...availabilityWindow(await this.bookingDate(resumed.serviceCase)),
-      correlationId: `chat-outcome-${operation.operationId}`,
+      correlationId,
     });
-    if (alternatives.kind === 'read') {
-      const offered = alternatives.facts.availability
+    if (alternatives.kind !== 'read') return { kind: 'unavailable' };
+    return {
+      kind: 'read',
+      offered: alternatives.facts.availability
         .slice(0, 3)
-        .map((slot) => `${slot.slot.date} at ${slot.slot.startTime} (${slot.currency} ${(slot.feeMinor / 100).toFixed(2)})`);
-      if (offered.length > 0) {
-        return `That time is no longer available, and nothing was charged. The times I can still move you to are ${offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
-      }
-      return 'That time is no longer available and there is nothing else in the next week. Nothing was charged. I can pass this to an adviser to find another option.';
+        .map(
+          (slot) =>
+            `${slot.slot.date} at ${slot.slot.startTime} (${slot.currency} ${(slot.feeMinor / 100).toFixed(2)})`,
+        ),
+    };
+  }
+
+  /**
+   * The reply for a claim the platform guard stopped before any provider request existed.
+   *
+   * The guard runs inside the claim transaction, so its decision commits and the claim does
+   * not: the booking was never asked to change and nothing can have been charged. The operation
+   * record is left exactly as it was, so a later confirmation still owns one operation and one
+   * write. The reason is the gateway's own copy for the guard's code; no provider text is
+   * returned.
+   */
+  private async quoteNotSentReply(
+    resumed: Resumed,
+    proposal: ActionProposal,
+    operation: Operation,
+    code: 'quote_changed_before_claim' | 'quote_unreadable_before_claim',
+  ): Promise<string> {
+    const reason =
+      code === 'quote_changed_before_claim'
+        ? 'The time or price you confirmed is no longer current'
+        : 'I could not re-check the current times';
+    const notSent = `${reason}, so I have not sent the change, and nothing was charged.`;
+    const alternatives = await this.freshAlternatives(
+      resumed,
+      proposal,
+      `chat-effect-${operation.operationId}`,
+    );
+    if (alternatives.kind !== 'read') {
+      return `${notSent} I can pass this to an adviser to check the current times.`;
     }
-    return 'The booking system refused the change and nothing was charged. I can pass this to an adviser to check the current times.';
+    if (alternatives.offered.length === 0) {
+      return `${notSent} There is nothing else free in the next week. I can pass this to an adviser to find another option.`;
+    }
+    return `${notSent} The times I can still move you to are ${alternatives.offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
+  }
+
+  /**
+   * The provider's authoritative quote for exactly this proposal.
+   *
+   * The document comes from the read taken for this turn and is returned unchanged: its quote
+   * id, current slot, both provider revisions, issue instant and expiry are the provider's, not
+   * this process's. A destination the read did not quote, a quote for another booking or
+   * company, a slot that moved, a fee or currency that disagrees with the proposal, a quote
+   * that is no longer available and an already-expired quote all return `null` so the platform
+   * gate refuses the proposal. There is no fallback and no synthesised quote.
+   */
+  private authoritativeQuote(
+    proposal: ActionProposal,
+    quotes: readonly BookingChangeQuote[],
+    facts: LiveBookingFacts,
+    now: string,
+  ): AuthoritativeQuote | null {
+    const parameters = proposal.parameters as {
+      fromSlot?: { date?: unknown; startTime?: unknown };
+      toSlot?: { date?: unknown; startTime?: unknown };
+      feeMinor?: unknown;
+      currency?: unknown;
+    };
+    const from = parameters.fromSlot;
+    const to = parameters.toSlot;
+    if (
+      from === undefined ||
+      to === undefined ||
+      typeof from.date !== 'string' ||
+      typeof from.startTime !== 'string' ||
+      typeof to.date !== 'string' ||
+      typeof to.startTime !== 'string' ||
+      typeof parameters.feeMinor !== 'number' ||
+      typeof parameters.currency !== 'string'
+    ) {
+      return null;
+    }
+    const quote = quotes.find(
+      (entry) =>
+        entry.toSlot.date === to.date && entry.toSlot.startTime === to.startTime,
+    );
+    if (quote === undefined) return null;
+    return authoritativeQuoteFrom(quote, {
+      companyId: proposal.companyId,
+      bookingId: facts.booking.bookingId,
+      serviceId: facts.booking.serviceId,
+      currentSlot: facts.booking.currentSlot,
+      fromSlot: { date: from.date, startTime: from.startTime },
+      toSlot: { date: to.date, startTime: to.startTime },
+      feeMinor: parameters.feeMinor,
+      currency: parameters.currency,
+      now,
+    });
   }
 
   private async bookingDate(serviceCase: ServiceCase): Promise<string> {
@@ -1201,7 +1487,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     session: ChatSession,
     message: InboundMessage | null,
     input: { text: string; claim: ResolutionClaim; kind: 'text' | 'template' | 'readback'; heldVerificationId?: string },
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     const sentAt = this.options.clock.now();
     const reply = buildConciergeReply({
       companyId: this.config.companyId,
@@ -1213,14 +1499,17 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       kind: input.kind,
       ...(message === null ? {} : { inReplyToMessageId: message.messageId }),
     });
-    return this.repositories.messages.recordOutbound(reply, input.heldVerificationId);
+    // A refused reply and its refused fallback save nothing: the customer keeps the operation
+    // status they already had, and the conversation continues without a published reply.
+    const saved = await this.repositories.messages.recordOutbound(reply, input.heldVerificationId);
+    return saved ?? undefined;
   }
 
   private async ensureVerification(
     session: ChatSession,
     serviceCase: ServiceCase,
     message: InboundMessage,
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     const caseId = serviceCase.caseId;
     const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
     if (latest !== null && latest.verification.status === 'pending' &&
@@ -1352,7 +1641,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     serviceCase: ServiceCase,
     _now: string,
     text: string,
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     return this.reply(serviceCase.caseId, session, message, {
       text,
       claim: { kind: 'next_step', summary: text },
@@ -1391,19 +1680,31 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (proposal?.status !== 'awaiting_confirmation' && proposal?.status !== 'proposed') return [];
     const parameters = proposal.parameters as {
       toSlot?: { date?: string; startTime?: string };
-      feeMinor?: number;
-      currency?: string;
+      feeMinor?: unknown;
+      currency?: unknown;
     };
     if (parameters.toSlot?.date === undefined || parameters.toSlot.startTime === undefined) return [];
-    const feeMinor = parameters.feeMinor ?? 0;
-    const currency = parameters.currency ?? 'AUD';
+    // The option shows a fee only when the proposal holds the exact amount that was quoted. A
+    // missing amount is not zero and a missing currency is not a default: the option is offered
+    // without a price rather than with one nobody quoted.
+    const fee =
+      typeof parameters.feeMinor === 'number' &&
+      Number.isInteger(parameters.feeMinor) &&
+      parameters.feeMinor > 0 &&
+      typeof parameters.currency === 'string'
+        ? {
+            fee: {
+              amountMinor: parameters.feeMinor,
+              currency: parameters.currency,
+              text: `${parameters.currency} ${(parameters.feeMinor / 100).toFixed(2)}`,
+            },
+          }
+        : {};
     return [
       {
         optionId: proposal.proposalId,
         label: `${parameters.toSlot.date} at ${parameters.toSlot.startTime}`,
-        ...(feeMinor > 0
-          ? { fee: { amountMinor: feeMinor, currency, text: `${currency} ${(feeMinor / 100).toFixed(2)}` } }
-          : {}),
+        ...fee,
         slot: { date: parameters.toSlot.date, startTime: parameters.toSlot.startTime },
       },
     ];

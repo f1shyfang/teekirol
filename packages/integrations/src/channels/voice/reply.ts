@@ -1,4 +1,4 @@
-import type { OutboundMessage } from '@teekirol/shared-types';
+import type { GuardReasonCode, OutboundMessage } from '@teekirol/shared-types';
 
 import { isTerminalCallState } from './session.js';
 import type {
@@ -34,6 +34,16 @@ export type VoiceReplyReceipt =
     }
   | { readonly status: 'call_ended'; readonly callId: string; readonly messageId: string; readonly endedAt: string | null }
   | { readonly status: 'unknown_call'; readonly callId: string; readonly messageId: string }
+  /** The platform refused the exact reply, so nothing was synthesised or spoken. */
+  | {
+      readonly status: 'withheld';
+      readonly callId: string;
+      readonly messageId: string;
+      readonly code: GuardReasonCode;
+      readonly decisionId?: string;
+    }
+  /** No durable commit: do not speak, and let the caller retry the reply. */
+  | { readonly status: 'guard_unavailable'; readonly callId: string; readonly messageId: string }
   | { readonly status: 'synthesis_failed'; readonly callId: string; readonly messageId: string; readonly detail: string }
   | { readonly status: 'speak_failed'; readonly callId: string; readonly messageId: string; readonly detail: string };
 

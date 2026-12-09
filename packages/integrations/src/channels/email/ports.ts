@@ -1,6 +1,8 @@
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 import type {
   Channel,
   Consent,
+  GuardReasonCode,
   InboundDeliveryRepository,
   InboundMessage,
   OutboundMessage,
@@ -75,6 +77,11 @@ export interface EmailInboundEnvelope {
   /** Message-ID chain from the reply headers, kept as evidence only. */
   readonly references?: readonly string[];
   /**
+   * Content types of attachments the provider reports. The bodies are never fetched; a
+   * non-empty list is a scoped content refusal.
+   */
+  readonly attachments?: readonly string[];
+  /**
    * Structured consent captured upstream. The adapter never infers consent from message
    * text: a sentence such as "text me on 04..." is interpreted by the AI service and
    * returned as a consent record, or it is not consent at all.
@@ -84,6 +91,7 @@ export interface EmailInboundEnvelope {
 
 export type EmailInboundRejectionCode =
   | 'oversized_body'
+  | 'unsupported_encoding'
   | 'malformed_body'
   | 'missing_field'
   | 'field_out_of_range'
@@ -219,6 +227,12 @@ export type EmailOutboundResult =
       readonly recordedAt: string;
     }
   | { readonly kind: 'blocked'; readonly code: EmailOutboundBlockCode; readonly detail: string }
+  /** The platform refused this send; nothing reached the provider. */
+  | { readonly kind: 'withheld'; readonly code: GuardReasonCode; readonly decisionId?: string }
+  /** The exact intent exists but no dispatch attempt was won (unknown outcome: reconcile). */
+  | { readonly kind: 'already_dispatched'; readonly decisionId: string; readonly intentId: string }
+  /** No durable commit: do not send, report a retryable service failure. */
+  | { readonly kind: 'guard_unavailable' }
   | {
       readonly kind: 'rejected';
       readonly code: string;
@@ -263,7 +277,11 @@ export type EmailInboundResult =
       readonly firstReceivedAt: string;
     }
   | { readonly kind: 'unauthenticated'; readonly code: CallbackRejectionCode; readonly detail: string }
-  | { readonly kind: 'invalid'; readonly code: EmailInboundRejectionCode; readonly detail: string };
+  | { readonly kind: 'invalid'; readonly code: EmailInboundRejectionCode; readonly detail: string }
+  /** A durable, scoped platform refusal: acknowledge the provider, process nothing. */
+  | { readonly kind: 'guard_refused'; readonly code: GuardReasonCode; readonly decisionId?: string }
+  /** No durable commit: answer 503 and let the provider retry the same callback. */
+  | { readonly kind: 'guard_unavailable' };
 
 /** The single method the callback route depends on. */
 export interface EmailInboundHandler {
@@ -279,6 +297,12 @@ export interface EmailChannelAdapterDependencies {
   readonly deliveries: InboundDeliveryRepository;
   readonly threads: EmailThreadStore;
   readonly delivery: EmailDeliveryPort;
+  /**
+   * The platform content guard. It is required for enforcement: an adapter constructed
+   * without one refuses every inbound callback and every send rather than delivering
+   * unchecked content.
+   */
+  readonly guard?: ChannelContentGuard;
   /** RFC 3339 clock. Injected so tests and replays are deterministic. */
   readonly now?: () => string;
   /** Callback bodies larger than this are rejected before parsing. Default 262144. */

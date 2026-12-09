@@ -32,6 +32,8 @@ export interface NormalizationProblem {
   readonly detail: string;
   readonly providerMessageId?: string;
   readonly phoneNumberId?: string;
+  /** Present when the business number resolved, so the refusal belongs to a company. */
+  readonly companyId?: string;
 }
 
 export type IgnoredEventReason =
@@ -44,6 +46,8 @@ export interface IgnoredProviderEvent {
   readonly reason: IgnoredEventReason;
   readonly detail: string;
   readonly providerMessageId?: string;
+  /** Present when the business number resolved and the item carried customer content. */
+  readonly companyId?: string;
 }
 
 export interface NormalizedInbound {
@@ -194,6 +198,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'unsupported_message_type',
             detail: `message type ${messageType} has no text body this adapter can normalise`,
             providerMessageId,
+            ...(number === undefined ? {} : { companyId: number.companyId }),
           });
           continue;
         }
@@ -205,6 +210,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'invalid_sender',
             detail: 'the message carried no usable sender number',
             providerMessageId,
+            companyId: number.companyId,
           });
           continue;
         }
@@ -216,6 +222,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'invalid_timestamp',
             detail: 'the message carried no parseable timestamp',
             providerMessageId,
+            companyId: number.companyId,
           });
           continue;
         }
@@ -226,6 +233,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'empty_text',
             detail: 'the message had no text to interpret',
             providerMessageId,
+            companyId: number.companyId,
           });
           continue;
         }
@@ -234,6 +242,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'contract_violation',
             detail: `text longer than the contract's ${MAX_BODY_LENGTH} character limit`,
             providerMessageId,
+            companyId: number.companyId,
           });
           continue;
         }

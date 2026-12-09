@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 
@@ -16,7 +17,37 @@ import {
   type VerificationResponse,
 } from '@teekirol/integrations';
 
+import {
+  GuardDecisionService,
+  createChannelContentGuard,
+  createInMemoryGuardStore,
+} from '@teekirol/guardrails';
+
 import { WebChatModule, type WebChatModuleOptions } from '../module.js';
+
+/**
+ * The channel claim guard for the development composition.
+ *
+ * The development module has no settings revision, so the code default profile decides every
+ * candidate. It is a real decision service over an explicitly scoped in-memory store, not a
+ * stub that allows everything: a refused reply never reaches the transport.
+ */
+function developmentClaimGuard(): ReturnType<typeof createChannelContentGuard> {
+  const store = createInMemoryGuardStore();
+  const decisions = new GuardDecisionService({
+    store: store.unitOfWork,
+    clock: { now: () => new Date().toISOString() },
+    ids: { next: () => randomUUID() },
+  });
+  return createChannelContentGuard({
+    service: decisions,
+    clock: { now: () => new Date().toISOString() },
+    key: {
+      keyVersion: 'fixture.v1',
+      secret: 'fixture-only-web-chat-claim-key-not-for-deployment',
+    },
+  });
+}
 
 interface Harness {
   readonly app: INestApplication;
@@ -29,7 +60,7 @@ async function start(options: WebChatModuleOptions = {}): Promise<Harness> {
   const sessions = new InMemoryChatSessionStore();
   const transport = new RecordingChatTransport();
   const app = await NestFactory.create(
-    WebChatModule.forRoot({ sessions, transport, ...options }),
+    WebChatModule.forRoot({ sessions, transport, claimGuard: developmentClaimGuard(), ...options }),
     { logger: false },
   );
   await app.listen(0, '127.0.0.1');
@@ -396,15 +427,16 @@ test('an invalid submission is a 400 with the field named', async (t) => {
   assert.equal(empty.body.code, 'empty_message');
   assert.match(empty.body.detail, /needs text/);
 
-  const badId = await call<{ code: string; issues: string[] }>(harness, {
+  const badId = await call<{ code: string }>(harness, {
     path: webChatEndpoints.messages,
     method: 'POST',
     sessionId,
     body: { clientMessageId: 'x', text: 'hello' },
   });
   assert.equal(badId.status, 400);
-  assert.equal(badId.body.code, 'invalid_request');
-  assert.equal(badId.body.issues.length, 1);
+  // The delivery id is part of the untrusted shape, so an unusable one is a typed refusal
+  // rather than a schema dump.
+  assert.equal(badId.body.code, 'invalid_request_shape');
 });
 
 /** The proposal and digest the customer was shown, read from the same view the route renders. */

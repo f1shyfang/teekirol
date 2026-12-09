@@ -36,6 +36,7 @@ import type {
   OperatorCaseStore,
   OperatorOwnershipPort,
   OperatorRuntime,
+  OperatorTextGuard,
   OperationReviewPort,
   RecordManualOutcomeInput,
   ReleaseCaseInput,
@@ -140,6 +141,7 @@ export interface OperatorWiring {
     readonly approvals: OperatorApprovalPort;
     readonly operationReview: OperationReviewPort;
     readonly audit: OperatorAuditPort;
+    readonly textGuard: OperatorTextGuard;
     readonly runtime: OperatorRuntime;
   };
   readonly approvalsModule: {
@@ -158,11 +160,16 @@ export interface OperatorWiringOptions {
   readonly repositories: ConciergeRepositories;
   readonly execution: ExecutionWiring;
   readonly policyRepository: MutablePolicyRepository;
+  /**
+   * The guard for operator free text. The console has no unchecked path: a deployment that
+   * cannot supply the guard does not start with operator notes enabled.
+   */
+  readonly textGuard: OperatorTextGuard;
   readonly clock: { now(): string };
 }
 
 export function createOperatorWiring(options: OperatorWiringOptions): OperatorWiring {
-  const { config, repositories, execution, policyRepository, clock } = options;
+  const { config, repositories, execution, policyRepository, textGuard, clock } = options;
   const prisma = repositories.store.prisma;
   const directory = new PilotOperatorDirectory({ config, clock });
 
@@ -500,6 +507,7 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
       approvals: operatorApprovals,
       operationReview,
       audit,
+      textGuard,
       runtime,
     },
     approvalsModule: { approvals: approvalsStore, cases: approvalCases, audit, service: approvalService },

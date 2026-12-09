@@ -144,7 +144,8 @@ export class VoicePayloadError extends Error {
     | 'invalid_call_reference'
     | 'event_sequence_invalid'
     | 'invalid_consent'
-    | 'invalid_transcript';
+    | 'invalid_transcript'
+    | 'audio_too_large';
 
   constructor(reason: VoicePayloadError['reason'], detail: string) {
     super(detail);

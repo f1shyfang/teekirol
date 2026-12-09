@@ -32,6 +32,7 @@ interface Calls {
   started: number;
   loaded: string[];
   sent: { sessionId: string; clientMessageId: string; text: string }[];
+  retried: { sessionId: string; clientMessageId: string }[];
   verified: VerificationRequest[];
   confirmed: { caseId: string; proposalId: string; parametersDigest: string }[];
 }
@@ -50,10 +51,11 @@ function fakeApi(script: {
   start?: ChatSessionResponse | Error;
   load?: (sessionId: string) => ChatSessionResponse | Error;
   send?: SendMessageResponse | Error;
+  retry?: SendMessageResponse | Error;
   verify?: VerificationResponse | Error;
   confirm?: ConfirmationResponse | Error;
 } = {}) {
-  const calls: Calls = { started: 0, loaded: [], sent: [], verified: [], confirmed: [] };
+  const calls: Calls = { started: 0, loaded: [], sent: [], retried: [], verified: [], confirmed: [] };
   const api: WebChatApi = {
     async startChatSession() {
       calls.started += 1;
@@ -70,6 +72,11 @@ function fakeApi(script: {
       calls.sent.push({ sessionId, clientMessageId, text });
       if (script.send instanceof Error) throw script.send;
       return script.send ?? { outcome: 'accepted', messageId: '22222222-0000-4000-8000-000000000001' };
+    },
+    async retryMessage({ sessionId, clientMessageId }) {
+      calls.retried.push({ sessionId, clientMessageId });
+      if (script.retry instanceof Error) throw script.retry;
+      return script.retry ?? { outcome: 'duplicate', messageId: '22222222-0000-4000-8000-000000000002' };
     },
     async submitVerification({ sessionId: _sessionId, ...request }) {
       calls.verified.push(request);
@@ -282,7 +289,7 @@ test('a message is submitted with the id the form rendered, so a retry is dedupl
   ]);
 });
 
-test('an interrupted send retries the original message without reusing its id for a new draft', async () => {
+test('an interrupted send keeps only the opaque id, and the retry resumes it without text', async () => {
   const url = 'http://localhost/concierge/chat';
   const cookie = `teekirol_chat=${SESSION_ID}`;
   const original = { intent: 'send', text: 'Please check my booking.', clientMessageId: 'retry-message-001' };
@@ -292,15 +299,58 @@ test('an interrupted send retries the original message without reusing its id fo
   const recovered = fakeApi();
   const loaded = await chatLoader(loaderArgs(get(url, cookie), recovered.api));
   const page = resolveChatPage(await readChatData(loaded), await readChatData(failed));
-  assert.deepEqual(page.retryMessage, { text: original.text, clientMessageId: original.clientMessageId });
+  // The response carries the id and never the customer's text: the server does not echo a
+  // submission, and the retry resumes the committed copy rather than replaying page input.
+  assert.deepEqual(page.retryMessage, { clientMessageId: original.clientMessageId });
+  assert.equal(JSON.stringify(page.retryMessage).includes(original.text), false);
   assert.notEqual(page.clientMessageId, original.clientMessageId);
-  const response = await chatAction(actionArgs(post(url, { intent: 'send', ...page.retryMessage }, cookie), recovered.api));
+  const response = await chatAction(
+    actionArgs(
+      post(
+        url,
+        { intent: 'retry', clientMessageId: page.retryMessage?.clientMessageId ?? '' },
+        cookie,
+      ),
+      recovered.api,
+    ),
+  );
   assert.equal(response.status, 302);
-  assert.deepEqual(recovered.calls.sent, interrupted.calls.sent);
+  // No text travelled: the retry names the delivery and the API rereads its own checkpoint.
+  assert.deepEqual(recovered.calls.sent, []);
+  assert.deepEqual(recovered.calls.retried, [
+    { sessionId: SESSION_ID, clientMessageId: original.clientMessageId },
+  ]);
 });
 
-test('an empty message keeps what the customer typed and names the field', async () => {
-  const { api, calls } = fakeApi();
+test('a retry with no committed checkpoint asks for fresh input without echoing anything', async () => {
+  const { WebChatApiError } = await import('@teekirol/integrations');
+  const { api, calls } = fakeApi({
+    retry: new WebChatApiError(409, 'intake_not_committed', 'Type your message again to send it.'),
+  });
+  const response = await chatAction(
+    actionArgs(
+      post(
+        'http://localhost/concierge/chat',
+        { intent: 'retry', clientMessageId: 'retry-message-002' },
+        `teekirol_chat=${SESSION_ID}`,
+      ),
+      api,
+    ),
+  );
+  assert.equal(response.status, 409);
+  const data = await readChatData(response);
+  assert.equal(data.retryMessage, undefined);
+  assert.equal(data.notice?.tone, 'warning');
+  assert.equal(data.errors.text, undefined);
+  assert.equal(data.text, '', 'nothing is repeated back');
+  assert.deepEqual(calls.sent, []);
+});
+
+test('a whitespace draft reaches the API, whose refusal is shown without an echo', async () => {
+  const { WebChatApiError } = await import('@teekirol/integrations');
+  const { api, calls } = fakeApi({
+    send: new WebChatApiError(400, 'empty_text', 'Enter a message.'),
+  });
   const response = await chatAction(
     actionArgs(
       post('http://localhost/concierge/chat', { intent: 'send', text: '   ' }, `teekirol_chat=${SESSION_ID}`),
@@ -310,9 +360,11 @@ test('an empty message keeps what the customer typed and names the field', async
 
   assert.equal(response.status, 400);
   const data = await readChatData(response);
-  assert.equal(data.errors.text, 'Enter a message');
-  assert.equal(data.text, '   ');
-  assert.equal(calls.sent.length, 0, 'nothing reaches the API');
+  assert.equal(data.errors.text, 'Enter a message.');
+  // The route does not decide this locally: the platform scoped the refusal and audited it.
+  assert.equal(calls.sent.length, 1);
+  assert.equal(calls.sent[0]?.text, '   ', 'the complete submission is what the API measures');
+  assert.equal(data.text, '', 'the response body never repeats the submitted draft');
 });
 
 test('requesting a fresh verification code uses the scoped form without sending a code', async () => {
@@ -456,10 +508,17 @@ test('a non-retryable submission error can be shown for the original session', a
   const { api } = fakeApi({ send: new WebChatApiError(400, 'rejected', 'The message was rejected.') });
   const failed = await chatAction(actionArgs(post(url, { intent: 'send', text: 'hello' }, cookie), api));
 
-  assert.equal(failed.status, 502);
+  // A scoped refusal is decided by the trusted API under the current revision, so the page
+  // answers with that status and the fixed copy it chose; only an unknown upstream outcome is
+  // a 502 the customer retries with the same opaque id. Nothing was committed for a terminal
+  // refusal, so there is no retry id and no submission echoed back.
+  assert.equal(failed.status, 400);
+  const failedData = await readChatData(failed);
+  assert.equal(failedData.retryMessage, undefined);
+  assert.equal(JSON.stringify(failedData).includes('hello'), false, 'the refusal carries no draft');
   const loaded = await chatLoader(loaderArgs(get(url, cookie), api));
-  const data = resolveChatPage(await readChatData(loaded), await readChatData(failed));
-  assert.equal(data.loadError, 'The message was rejected. Try again.');
+  const data = resolveChatPage(await readChatData(loaded), failedData);
+  assert.equal(data.errors.text, 'The message was rejected.');
 });
 
 test('an API outage keeps the generated submission id available for retry', async () => {
@@ -473,7 +532,26 @@ test('an API outage keeps the generated submission id available for retry', asyn
 
   assert.equal(response.status, 502);
   const data = await readChatData(response);
-  assert.deepEqual(data.retryMessage, { text: 'hello', clientMessageId: calls.sent[0].clientMessageId });
+  assert.deepEqual(data.retryMessage, { clientMessageId: calls.sent[0].clientMessageId });
+  assert.equal(JSON.stringify(data).includes('hello'), false, 'the outage response carries no draft');
+});
+
+test('the complete body reaches the API, so the guard can measure it before trimming', async () => {
+  const { api, calls } = fakeApi();
+  const padded = `  hello again  `;
+  const response = await chatAction(
+    actionArgs(
+      post(
+        'http://localhost/concierge/chat',
+        { intent: 'send', text: padded, clientMessageId: 'wc-2026-03-04-0009' },
+        `teekirol_chat=${SESSION_ID}`,
+      ),
+      api,
+    ),
+  );
+
+  assert.equal(response.status, 302);
+  assert.equal(calls.sent[0]?.text, padded, 'the API receives the untrimmed submission');
 });
 
 test('the route paths the tests use are the ones the client calls', () => {

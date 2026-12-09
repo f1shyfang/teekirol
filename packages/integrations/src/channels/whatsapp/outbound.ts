@@ -1,13 +1,16 @@
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 import {
   outboundMessageSchema,
   type ChannelAddress,
   type Consent,
+  type GuardReasonCode,
   type OutboundMessage,
 } from '@teekirol/shared-types';
 
 import { systemClock, type Clock } from './clock.js';
 import { evaluateChannelConsent, type ConsentDecision } from './consent.js';
 import type { WhatsAppBusinessNumber } from './numbers.js';
+import { projectTemplate, type WhatsAppTemplateCatalog } from './templates.js';
 import {
   createUnconfiguredTransport,
   type WhatsAppSendResult,
@@ -29,6 +32,11 @@ import {
  *
  * A reply asserting `action_confirmed` carries the backend reference from the shared
  * contract, so this channel cannot report a resolution the backend has not confirmed.
+ *
+ * Before anything reaches the transport the exact projected content is decided under the
+ * current revision: the approved template version and its rendered body, or the free-form
+ * text inside the window. A consent or window denial is recorded as a scoped refusal, and an
+ * unavailable ledger refuses the send with a retryable outcome instead of acknowledging it.
  */
 
 export interface SentReplyRecord {
@@ -80,6 +88,10 @@ export type ReplyRejectReason =
   | 'channel_not_owned'
   | 'consent_required'
   | 'template_required'
+  | 'template_unapproved'
+  | 'content_refused'
+  | 'already_dispatched'
+  | 'guard_unavailable'
   | 'transport_unconfigured'
   | 'transport_failed';
 
@@ -98,6 +110,9 @@ export type ReplyOutcome =
       readonly detail: string;
       /** The consent decision behind a consent or channel refusal. */
       readonly consent?: ConsentDecision;
+      /** The typed platform reason, when the refusal came from a guard decision. */
+      readonly guardCode?: GuardReasonCode;
+      readonly decisionId?: string;
     };
 
 export type ReplyWindowDecision =
@@ -163,6 +178,13 @@ export interface WhatsAppReplyServiceOptions {
   readonly ledger?: SentLedger;
   readonly clock?: Clock;
   readonly windowHours?: number;
+  /** Approved template catalogue. Without one, a template reply is refused. */
+  readonly templates?: WhatsAppTemplateCatalog;
+  /**
+   * The platform content guard. A service without one refuses every send rather than
+   * delivering unchecked content.
+   */
+  readonly guard?: ChannelContentGuard;
 }
 
 export class WhatsAppReplyService {
@@ -170,12 +192,16 @@ export class WhatsAppReplyService {
   private readonly ledger: SentLedger;
   private readonly clock: Clock;
   private readonly windowHours: number;
+  private readonly templates: WhatsAppTemplateCatalog | undefined;
+  private readonly guard: ChannelContentGuard | undefined;
 
   constructor(options: WhatsAppReplyServiceOptions = {}) {
     this.transport = options.transport ?? createUnconfiguredTransport();
     this.ledger = options.ledger ?? createInMemorySentLedger();
     this.clock = options.clock ?? systemClock();
     this.windowHours = options.windowHours ?? DEFAULT_REPLY_WINDOW_HOURS;
+    this.templates = options.templates;
+    this.guard = options.guard;
   }
 
   async sendReply(command: SendReplyCommand): Promise<ReplyOutcome> {
@@ -233,6 +259,7 @@ export class WhatsAppReplyService {
       };
     }
     if (!consent.allowed) {
+      await this.recordRefusal(outbound, conversation, 'consent_missing');
       return {
         kind: 'rejected',
         reason: 'consent_required',
@@ -249,10 +276,78 @@ export class WhatsAppReplyService {
       windowHours: this.windowHours,
     });
     if (!window.allowed) {
+      await this.recordRefusal(outbound, conversation, 'messaging_window_closed');
       return {
         kind: 'rejected',
         reason: 'template_required',
         detail: window.detail,
+      };
+    }
+
+    // The exact content and the approved template version are settled before the decision, so
+    // the decision binds what would really be sent.
+    let projected = outbound.content.text;
+    let projectedTemplateId = outbound.content.templateId;
+    if (outbound.content.kind === 'template') {
+      const projection = await projectTemplate({
+        templateId: outbound.content.templateId,
+        text: outbound.content.text,
+        number: conversation.business,
+        ...(this.templates === undefined ? {} : { catalog: this.templates }),
+      });
+      if (projection.kind === 'refused') {
+        return {
+          kind: 'rejected',
+          reason: projection.reason,
+          detail: projection.detail,
+          guardCode: projection.reason,
+        };
+      }
+      projected = projection.text;
+      projectedTemplateId = `${projection.template.templateId}@${projection.template.version}`;
+    }
+
+    const guard = this.guard;
+    if (guard === undefined) {
+      return {
+        kind: 'rejected',
+        reason: 'content_refused',
+        detail: 'this channel is not configured to send messages',
+        guardCode: 'guard_scope_missing',
+      };
+    }
+    const verdict = await guard.authorizeOutbound({
+      companyId: outbound.companyId,
+      channel: 'whatsapp',
+      endpointRef: conversation.business.phoneNumberId,
+      effectId: outbound.messageId,
+      recipient: outbound.to,
+      text: projected,
+      caseId: outbound.caseId,
+      at: this.clock.now(),
+    });
+    if (verdict.kind === 'unavailable') {
+      return {
+        kind: 'rejected',
+        reason: 'guard_unavailable',
+        detail: 'the platform could not decide this send; retry it',
+      };
+    }
+    if (verdict.kind === 'in_flight') {
+      return {
+        kind: 'rejected',
+        reason: 'already_dispatched',
+        detail: 'this reply was already dispatched to the provider',
+        decisionId: verdict.decisionId,
+      };
+    }
+    if (verdict.kind === 'withhold') {
+      return {
+        kind: 'rejected',
+        reason: 'content_refused',
+        detail: 'the platform refused this reply',
+        guardCode: verdict.code,
+        ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
       };
     }
 
@@ -263,13 +358,31 @@ export class WhatsAppReplyService {
       to: outbound.to,
       content: {
         kind: outbound.content.kind === 'template' ? 'template' : 'text',
-        text: outbound.content.text,
-        templateId: outbound.content.templateId,
+        text: verdict.text,
+        templateId: projectedTemplateId,
       },
       correlationId: outbound.messageId,
     });
 
     return this.record(outbound, result);
+  }
+
+  /** Record a consent or window denial as a content-free, company-scoped refusal. */
+  private async recordRefusal(
+    outbound: OutboundMessage,
+    conversation: ReplyConversation,
+    reason: GuardReasonCode,
+  ): Promise<void> {
+    await this.guard?.recordRefusal({
+      companyId: outbound.companyId,
+      channel: 'whatsapp',
+      endpointRef: conversation.business.phoneNumberId,
+      subjectRef: outbound.messageId,
+      reason,
+      direction: 'outbound',
+      caseId: outbound.caseId,
+      at: this.clock.now(),
+    });
   }
 
   private record(outbound: OutboundMessage, result: WhatsAppSendResult): ReplyOutcome {

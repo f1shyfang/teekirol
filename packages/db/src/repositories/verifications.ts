@@ -26,6 +26,11 @@ export interface SettleVerificationInput {
   readonly expectedAttemptsUsed?: number;
   readonly status: VerificationStatus;
   readonly attemptsUsed?: number;
+  /**
+   * When set, the conditional update also requires `expiresAt > this instant`, so an
+   * expired challenge cannot consume an attempt even when two submissions race.
+   */
+  readonly notExpiredAfter?: string;
   readonly completedAt?: string;
   readonly failureReason?: Verification['failureReason'];
 }
@@ -108,7 +113,9 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
           AND v."status" = ${input.expectedStatus}::"VerificationStatus"
           AND (${input.expectedAttemptsUsed ?? null}::integer IS NULL OR
                (v."attemptsUsed" = ${input.expectedAttemptsUsed ?? null}::integer AND
-                v."attemptsUsed" < v."attemptsLimit"))
+                v."attemptsUsed" < LEAST(v."attemptsLimit", 3)))
+          AND (${input.notExpiredAfter ?? null}::timestamptz IS NULL OR
+               v."expiresAt" > ${input.notExpiredAfter ?? null}::timestamptz)
         RETURNING v."caseId", v."expiresAt"
       `;
 

@@ -1,7 +1,11 @@
 import type {
   ActionKind,
+  AuthoritativeQuote,
   ActionProposal,
   AuditEvent,
+  GuardDecision,
+  GuardQuoteBinding,
+  GuardSettingsRevision,
   CaseRepository,
   ClaimOperationDispatchInput,
   ConnectorExecutionResult,
@@ -18,6 +22,8 @@ import type {
   ServiceCase,
   TransactionScope,
 } from '@teekirol/shared-types';
+
+import type { ReEvaluationCode } from './types.js';
 
 /**
  * Ports the execution layer needs.
@@ -64,6 +70,11 @@ export interface ExecutionCall {
   readonly action: ActionKind;
   readonly parameters: Readonly<Record<string, unknown>>;
   readonly parametersDigest: string;
+  /**
+   * Freshness conditions the provider re-checks atomically with the write, read immediately
+   * before the claim. They are not part of the confirmed parameters and are not hashed.
+   */
+  readonly conditions?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -165,12 +176,110 @@ export interface ExecutionCaseRepository extends CaseRepository {
   }): Promise<ServiceCase>;
 }
 
+/**
+ * Transaction-scoped guard records.
+ *
+ * The deterministic rule lives in `@teekirol/guardrails`; the composition implements this
+ * scope over the same transaction as the dispatch claim, so a fresh claim and the decision
+ * that authorized it commit together or not at all.
+ */
+export interface EffectGuardScope {
+  readQuoteBinding(companyId: string, proposalId: string): Promise<GuardQuoteBinding | null>;
+  readGuardSettings(companyId: string): Promise<GuardSettingsRevision | null>;
+  appendGuardDecision(decision: GuardDecision): Promise<'appended' | 'duplicate' | 'conflict'>;
+  latestGuardDecision(
+    companyId: string,
+    logicalRequestId: string,
+    stage: 'effect_claim',
+  ): Promise<GuardDecision | null>;
+}
+
+/**
+ * What a read taken just before the claim says about the authoritative quote.
+ *
+ * The read happens outside the claim transaction, so a provider call is never made while a
+ * database transaction is open. The guard then compares this observation with the recorded
+ * binding inside the transaction. `not_read` is not an allow: a booking change whose binding
+ * exists but whose freshness was never established is blocked rather than written.
+ */
+export type EffectQuoteFreshness =
+  | { readonly kind: 'not_read' }
+  | { readonly kind: 'current'; readonly quote: AuthoritativeQuote }
+  | { readonly kind: 'changed'; readonly code: string; readonly detail: string }
+  | { readonly kind: 'unavailable'; readonly code: string; readonly detail: string };
+
+/** Reads the authoritative booking, availability and quote for one operation. */
+export interface EffectFreshnessPort {
+  observe(input: {
+    readonly companyId: string;
+    readonly operationId: string;
+    readonly now: string;
+  }): Promise<EffectQuoteFreshness>;
+}
+
+export interface EffectGuardInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly operationId: string;
+  readonly operationKey: string;
+  readonly proposal: ActionProposal;
+  /** The recorded business policy decision, linked by opaque reference when present. */
+  readonly businessDecisionId?: string;
+  readonly actorId: string;
+  readonly now: string;
+  readonly tenantLimitMinor?: number;
+  /**
+   * The authoritative read taken immediately before the claim. Absent means this build has no
+   * reader, which blocks a booking change that has a recorded binding.
+   */
+  readonly freshness?: EffectQuoteFreshness;
+}
+
+export type EffectGuardVerdict =
+  | {
+      readonly kind: 'allow';
+      readonly decisionId: string;
+      /** Conditions the provider must re-check with the write, when the action has any. */
+      readonly conditions?: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: 'block';
+      readonly code: string;
+      readonly detail: string;
+      readonly decisionId?: string;
+    }
+  | {
+      readonly kind: 're_evaluate';
+      /**
+       * A distinct typed code, so the caller can tell a stopped claim that left no provider
+       * request behind from a policy or registry change. It travels into the dispatch outcome
+       * unchanged.
+       */
+      readonly code: ReEvaluationCode;
+      readonly detail: string;
+      readonly decisionId?: string;
+    };
+
+/**
+ * The last deterministic gate before a provider write.
+ *
+ * `authorize` runs inside the claim transaction and must append its decision through the
+ * scope it is given. A missing scope or an unavailable guard is a block, never an implicit
+ * allow. Returning `re_evaluate` stops the claim and leaves the operation for fresh
+ * authorization; returning `block` stops it with a distinct reason.
+ */
+export interface EffectGuardPort {
+  authorize(input: EffectGuardInput, scope: EffectGuardScope): Promise<EffectGuardVerdict>;
+}
+
 /** Everything readable and writable inside one execution transaction. */
 export interface ExecutionScope extends TransactionScope {
   readonly cases: ExecutionCaseRepository;
   readonly operations: ExecutionOperationRepository;
   /** Policy reads that use the same transaction as the dispatch claim. */
   readonly policy?: PolicyRegistryPort;
+  /** Guard reads and the decision append, in the same transaction as the claim. */
+  readonly guard?: EffectGuardScope;
   /**
    * Read the actor, case, scoped verification, proposal, operation, current decision,
    * approval and handoff for one dispatch. Everything is read inside the transaction so

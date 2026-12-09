@@ -83,6 +83,25 @@ export interface ComposedTranscript {
   readonly onlyWithheldSpans: boolean;
 }
 
+/** The spans one spoken turn is composed from: finals when any exist, otherwise interims. */
+function spokenSegments(segments: readonly VoiceTranscriptSegment[]): readonly VoiceTranscriptSegment[] {
+  const finalSegments = segments.filter((segment) => segment.final);
+  return finalSegments.length > 0 ? finalSegments : segments;
+}
+
+/**
+ * The complete joined text of one spoken turn, before any truncation.
+ *
+ * The platform guard measures this value, so a turn is decided on everything the customer
+ * said rather than on the part that fits the contract.
+ */
+export function joinSpokenText(segments: readonly VoiceTranscriptSegment[]): string {
+  return spokenSegments(segments)
+    .map((segment) => segment.text.trim())
+    .filter((text) => text.length > 0)
+    .join(' ');
+}
+
 /**
  * Joins the redacted spans into the text of one inbound message.
  *
@@ -91,12 +110,8 @@ export interface ComposedTranscript {
  * nothing is final yet, the interim spans are used because they are all that exists.
  */
 export function composeTranscriptText(segments: readonly VoiceTranscriptSegment[]): ComposedTranscript {
-  const finalSegments = segments.filter((segment) => segment.final);
-  const used = finalSegments.length > 0 ? finalSegments : segments;
-  const joined = used
-    .map((segment) => segment.text.trim())
-    .filter((text) => text.length > 0)
-    .join(' ');
+  const used = spokenSegments(segments);
+  const joined = joinSpokenText(segments);
   const onlyWithheldSpans = used.length > 0 && used.every((segment) => segment.text === REDACTED_SPEECH);
 
   if (joined.length <= MAX_TRANSCRIPT_CHARS) {
