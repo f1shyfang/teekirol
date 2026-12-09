@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/outreach-publication.schema.json",
+  "title": "Outreach publication",
+  "description": "The single customer-facing result of one run. It is written once per run and result id, so a retried join projects the same update. An inconclusive or needs_review outcome says so explicitly; a delivery receipt or a merchant claim never becomes an invented success.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "publicationId",
+    "resultId",
+    "companyId",
+    "caseId",
+    "runId",
+    "outcome",
+    "publishedAt"
+  ],
+  "properties": {
+    "contractVersion": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "publicationId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "resultId": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "companyId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "caseId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "runId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "answered",
+        "inconclusive",
+        "needs_review",
+        "cancelled"
+      ]
+    },
+    "answer": {
+      "type": "string",
+      "enum": [
+        "yes",
+        "no",
+        "unknown"
+      ]
+    },
+    "attribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "merchantRef",
+        "directoryVersion",
+        "displayName"
+      ],
+      "properties": {
+        "merchantRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "directoryVersion": {
+          "$ref": "common.schema.json#/$defs/outreachDirectoryVersion"
+        },
+        "displayName": {
+          "$ref": "common.schema.json#/$defs/shortText"
+        }
+      }
+    },
+    "evidenceId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "reason": {
+      "$ref": "common.schema.json#/$defs/explanation"
+    },
+    "publishedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    }
+  }
+}

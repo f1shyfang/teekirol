@@ -28,6 +28,7 @@ import {
   type OperatorPrincipal,
 } from './domain/operator.js';
 import type {
+  CoordinationOperatorPort,
   OperatorApprovalPort,
   OperatorAuditPort,
   OperatorCaseStore,
@@ -35,6 +36,7 @@ import type {
   OperatorRuntime,
   OperationReviewPort,
 } from './domain/ports.js';
+import type { CoordinationOperatorView } from '../coordination/ports.js';
 import {
   buildQueueView,
   normalizeQueueLimit,
@@ -61,6 +63,8 @@ export interface OperatorCaseServicePorts {
   readonly approvals: OperatorApprovalPort;
   readonly operations: OperationReviewPort;
   readonly audit: OperatorAuditPort;
+  /** Absent on a deployment without the team flow: the detail carries no coordination. */
+  readonly coordination?: CoordinationOperatorPort;
 }
 
 /** Cases an operator queue shows unless a status filter asks for more. */
@@ -126,6 +130,7 @@ export class OperatorCaseService {
   private readonly approvals: OperatorApprovalPort;
   private readonly operations: OperationReviewPort;
   private readonly audit: OperatorAuditPort;
+  private readonly coordination: CoordinationOperatorPort | null;
   private readonly runtime: OperatorRuntime;
 
   constructor(ports: OperatorCaseServicePorts, runtime: OperatorRuntime = systemRuntime) {
@@ -134,6 +139,7 @@ export class OperatorCaseService {
     this.approvals = ports.approvals;
     this.operations = ports.operations;
     this.audit = ports.audit;
+    this.coordination = ports.coordination ?? null;
     this.runtime = runtime;
   }
 
@@ -171,14 +177,18 @@ export class OperatorCaseService {
       }
       const approvals = await this.caseStore.listApprovals(principal.companyId, caseId);
       const audit = await this.caseStore.listAudit(principal.companyId, caseId);
+      const coordination = await this.readCoordination(caseId);
+      const coordinationReleaseBlocker = await this.readReleaseBlocker(caseId);
       return ok(
         buildCaseDetail({
           snapshot: snapshot.value,
           approvals: approvals.filter((approval) => approval.companyId === principal.companyId),
           audit: audit.filter((event) => event.companyId === principal.companyId),
           operatorId: principal.actor.actorId,
-          capabilities: this.capabilities(principal, snapshot.value),
+          capabilities: this.capabilities(principal, snapshot.value, coordinationReleaseBlocker),
           now: this.runtime.now(),
+          coordination,
+          coordinationReleaseBlocker,
         }),
       );
     });
@@ -306,11 +316,13 @@ export class OperatorCaseService {
 
       const serviceCase = snapshot.value.case;
       const operatorId = principal.actor.actorId;
+      const coordinationReleaseBlocker = await this.readReleaseBlocker(caseId);
       const interlock = evaluateReleaseInterlock({
         owner: serviceCase.owner,
         handoff: snapshot.value.handoff ?? null,
         operations: snapshot.value.operations,
         operatorId,
+        coordinationReleaseBlocker,
       });
       if (!interlock.allowed) {
         return blocked(
@@ -591,7 +603,11 @@ export class OperatorCaseService {
     }
   }
 
-  private capabilities(principal: OperatorPrincipal, snapshot: CaseSnapshot): OperatorCapabilities {
+  private capabilities(
+    principal: OperatorPrincipal,
+    snapshot: CaseSnapshot,
+    coordinationReleaseBlocker: string | null = null,
+  ): OperatorCapabilities {
     const caseId = snapshot.case.caseId;
     const canWrite = operatorHasPermission(principal, caseId, 'write');
     const canApprove = operatorHasPermission(principal, caseId, 'approve');
@@ -603,6 +619,7 @@ export class OperatorCaseService {
       handoff: snapshot.handoff ?? null,
       operations: snapshot.operations,
       operatorId: principal.actor.actorId,
+      coordinationReleaseBlocker,
     });
     const ownedByAnotherOperator =
       snapshot.case.owner.kind === 'operator' && snapshot.case.owner.ownerId !== principal.actor.actorId;
@@ -617,6 +634,90 @@ export class OperatorCaseService {
       canReconcile: canWrite && uncertain,
       canRecordManualOutcome: canWrite && uncertain,
     };
+  }
+
+  /**
+   * Cancel the outreach inquiry.
+   *
+   * Cancelling stops future sends; a message that may already have left stays visible as a
+   * pending effect until it is reconciled. It is not a way to recall a send.
+   */
+  async cancelCoordination(
+    principal: OperatorPrincipal,
+    caseId: string,
+    reason: string,
+  ): Promise<OperatorResult<CoordinationOperatorView>> {
+    return this.run(async () => {
+      const snapshot = await this.loadSnapshot(principal, caseId);
+      if (!snapshot.ok) return snapshot;
+      if (!operatorHasPermission(principal, caseId, 'write')) {
+        return forbidden('You do not have permission to change this case.');
+      }
+      if (this.coordination === null) {
+        return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was cancelled.');
+      }
+      const view = await this.coordination.cancel({
+        caseId,
+        actorId: principal.actor.actorId,
+        reason: reason.trim().length === 0 ? 'an operator cancelled the inquiry' : reason.slice(0, 500),
+      });
+      if (view === null) return notFound('No merchant inquiry is recorded for this case.');
+      // The cancellation is recorded in the coordination audit trail with the operator as the
+      // actor. The case audit vocabulary has no cancel event, and inventing a near-match here
+      // would misrepresent what happened.
+      return ok(view);
+    });
+  }
+
+  /** Ask the transport to resolve an ambiguous send by its original key. */
+  async reconcileCoordination(
+    principal: OperatorPrincipal,
+    caseId: string,
+  ): Promise<OperatorResult<CoordinationOperatorView>> {
+    return this.run(async () => {
+      const snapshot = await this.loadSnapshot(principal, caseId);
+      if (!snapshot.ok) return snapshot;
+      if (!operatorHasPermission(principal, caseId, 'write')) {
+        return forbidden('You do not have permission to review this case.');
+      }
+      if (this.coordination === null) {
+        return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was changed.');
+      }
+      const view = await this.coordination.reconcile({ caseId, actorId: principal.actor.actorId });
+      if (view === null) return notFound('No merchant inquiry is recorded for this case.');
+      await this.recordAudit({
+        companyId: principal.companyId,
+        caseId,
+        kind: 'operation_reconciled',
+        actorId: principal.actor.actorId,
+        details: {
+          coordination: 'reconciled',
+          deliveryState: view.deliveryState,
+          pendingEffect: view.pendingEffect,
+        },
+      });
+      return ok(view);
+    });
+  }
+
+  private async readCoordination(caseId: string): Promise<CoordinationOperatorView | null> {
+    if (this.coordination === null) return null;
+    try {
+      return await this.coordination.view(caseId);
+    } catch {
+      // The case detail is still usable without the inquiry; the operator sees it as absent
+      // rather than losing the whole page to one section.
+      return null;
+    }
+  }
+
+  private async readReleaseBlocker(caseId: string): Promise<string | null> {
+    if (this.coordination === null) return null;
+    try {
+      return await this.coordination.releaseBlocker(caseId);
+    } catch {
+      return 'The merchant inquiry could not be read, so an in-flight send cannot be ruled out.';
+    }
   }
 
   private ownershipState(

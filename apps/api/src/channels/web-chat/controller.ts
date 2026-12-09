@@ -7,6 +7,7 @@ import {
   HttpCode,
   HttpException,
   Inject,
+  Optional,
   Post,
 } from '@nestjs/common';
 import {
@@ -35,10 +36,11 @@ import {
 } from '@teekirol/integrations';
 import type { InboundDeliveryRepository } from '@teekirol/shared-types';
 
-import type { ChatCaseGateway, ChatClock } from './ports.js';
+import type { ChatCaseGateway, ChatClock, ChatCoordinationPanel } from './ports.js';
 import {
   WEB_CHAT_CLOCK,
   WEB_CHAT_COMPANY_ID,
+  WEB_CHAT_COORDINATION,
   WEB_CHAT_DELIVERY_REPOSITORY,
   WEB_CHAT_GATEWAY,
   WEB_CHAT_OUTBOUND_LEDGER,
@@ -110,6 +112,8 @@ export class WebChatController {
     @Inject(WEB_CHAT_CLOCK) private readonly clock: ChatClock,
     @Inject(WEB_CHAT_COMPANY_ID) private readonly companyId: string,
     @Inject(WEB_CHAT_GATEWAY) private readonly gateway: ChatCaseGateway,
+    /** Present only on a deployment that configured the outreach inquiry. */
+    @Optional() @Inject(WEB_CHAT_COORDINATION) private readonly coordination?: ChatCoordinationPanel,
   ) {}
 
   /** `startChatSession`: issue a session for a first-time conversation. */
@@ -256,11 +260,24 @@ export class WebChatController {
         transcript: [],
       };
     }
+    const panel = this.coordination === undefined
+      ? {}
+      : {
+          coordination: await this.coordination.view(
+            await this.coordination.resolve({
+              session,
+              caseId: state.snapshot.case.caseId,
+              permission: 'read',
+              now,
+            }),
+          ),
+        };
     return {
       session: sessionView(session),
       view: deriveCustomerChatView(state.snapshot, { now, options: state.options }),
       lockedCase: null,
       transcript: toChatTranscript(state.snapshot.messages ?? []),
+      ...panel,
     };
   }
 }

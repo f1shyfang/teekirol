@@ -13,6 +13,22 @@ import { z } from 'zod';
 
 import { CHAT_SESSION_HEADER } from './session.js';
 import {
+  coordinationCancelRequestSchema,
+  coordinationConsentRequestSchema,
+  coordinationDeclineRequestSchema,
+  coordinationInquiryRequestSchema,
+  coordinationResponseSchema,
+  coordinationStatusResponseSchema,
+  coordinationViewSchema,
+  type CoordinationCancelRequest,
+  type CoordinationConsentRequest,
+  type CoordinationDeclineRequest,
+  type CoordinationInquiryRequest,
+  type CoordinationResponse,
+  type CoordinationStatusResponse,
+  type CoordinationView,
+} from './coordination.js';
+import {
   chatMessageSchema,
   chatOperationSummarySchema,
   chatVerificationSummarySchema,
@@ -40,6 +56,16 @@ export const webChatEndpoints = {
   verification: `${WEB_CHAT_BASE_PATH}/verification`,
   /** `POST` — bind the customer's confirmation to the exact confirmed parameters. */
   confirmation: `${WEB_CHAT_BASE_PATH}/confirmation`,
+  /** `GET` — the outreach inquiry for this case: proposal, state and next step. */
+  coordination: `${WEB_CHAT_BASE_PATH}/coordination`,
+  /** `POST` — propose contacting one directory merchant for this case. */
+  coordinationInquiry: `${WEB_CHAT_BASE_PATH}/coordination/inquiry`,
+  /** `POST` — the customer's affirmative consent to the exact terms shown. */
+  coordinationConsent: `${WEB_CHAT_BASE_PATH}/coordination/consent`,
+  /** `POST` — the customer declines; nothing is sent. */
+  coordinationDecline: `${WEB_CHAT_BASE_PATH}/coordination/decline`,
+  /** `POST` — cancel the inquiry: no further message is sent. */
+  coordinationCancel: `${WEB_CHAT_BASE_PATH}/coordination/cancel`,
 } as const;
 
 /**
@@ -95,6 +121,13 @@ export const chatSessionResponseSchema = z
     lockedCase: chatLockedCaseSchema.nullable(),
     /** The transcript this browser session may read, ordered by time. */
     transcript: z.array(chatMessageSchema).max(200),
+    /**
+     * The outreach inquiry panel, when the feature is enabled for this deployment.
+     *
+     * Absent for a deployment that has the team flow off, and for every response built
+     * before it existed, so a fallback gateway and the earlier tests stay valid.
+     */
+    coordination: coordinationViewSchema.optional(),
   })
   .strict();
 
@@ -203,6 +236,39 @@ export interface WebChatApi {
     readonly proposalId: string;
     readonly parametersDigest: string;
   }): Promise<ConfirmationResponse>;
+
+  /**
+   * The outreach inquiry for this case.
+   *
+   * Optional: a deployment with the team flow off, and every implementation written before
+   * it existed, simply does not offer it. The route checks for the method before offering
+   * the action, so an older API and the fallback gateway keep their current behaviour.
+   */
+  loadCoordination?(input: { readonly sessionId: string }): Promise<CoordinationStatusResponse>;
+  /**
+   * Propose contacting the one directory merchant for this case.
+   *
+   * `requestId` is the id of the rendered control. Reusing it resolves a resubmission to the
+   * proposal it produced; a newly rendered control carries a new id, so an inquiry that
+   * closed after a cancel or a decline can be started again.
+   */
+  startCoordinationInquiry?(input: {
+    readonly sessionId: string;
+    readonly caseId: string;
+    readonly requestId?: string;
+  }): Promise<CoordinationResponse>;
+  /** The customer's affirmative consent to the exact terms on screen. */
+  consentToCoordination?(
+    input: { readonly sessionId: string } & CoordinationConsentRequest,
+  ): Promise<CoordinationResponse>;
+  /** Decline the proposal; no message is sent. */
+  declineCoordination?(
+    input: { readonly sessionId: string } & CoordinationDeclineRequest,
+  ): Promise<CoordinationResponse>;
+  /** Cancel the inquiry; no further message is sent. */
+  cancelCoordination?(
+    input: { readonly sessionId: string } & CoordinationCancelRequest,
+  ): Promise<CoordinationResponse>;
 }
 
 export class WebChatApiError extends Error {
@@ -355,6 +421,48 @@ export function createHttpWebChatClient(options: HttpWebChatClientOptions): WebC
           acknowledgedEffects: true,
         }),
         schema: confirmationResponseSchema,
+      }),
+    loadCoordination: (input) =>
+      call({
+        method: 'GET',
+        path: webChatEndpoints.coordination,
+        sessionId: input.sessionId,
+        schema: coordinationStatusResponseSchema,
+      }),
+    startCoordinationInquiry: (input) =>
+      call({
+        method: 'POST',
+        path: webChatEndpoints.coordinationInquiry,
+        sessionId: input.sessionId,
+        body: coordinationInquiryRequestSchema.parse({
+          caseId: input.caseId,
+          ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
+        }),
+        schema: coordinationResponseSchema,
+      }),
+    consentToCoordination: ({ sessionId, ...request }) =>
+      call({
+        method: 'POST',
+        path: webChatEndpoints.coordinationConsent,
+        sessionId,
+        body: coordinationConsentRequestSchema.parse(request),
+        schema: coordinationResponseSchema,
+      }),
+    declineCoordination: ({ sessionId, ...request }) =>
+      call({
+        method: 'POST',
+        path: webChatEndpoints.coordinationDecline,
+        sessionId,
+        body: coordinationDeclineRequestSchema.parse(request),
+        schema: coordinationResponseSchema,
+      }),
+    cancelCoordination: ({ sessionId, ...request }) =>
+      call({
+        method: 'POST',
+        path: webChatEndpoints.coordinationCancel,
+        sessionId,
+        body: coordinationCancelRequestSchema.parse(request),
+        schema: coordinationResponseSchema,
       }),
   };
 }

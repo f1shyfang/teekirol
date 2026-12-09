@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/outreach-consent.schema.json",
+  "title": "Outreach consent",
+  "description": "One consent to contact one directory merchant: the server-generated proposal, the exact terms the customer approved, the digest binding them, and any later revocation. The record is closed: a field that is not listed here cannot be part of what the customer consented to.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "grantId",
+    "proposalId",
+    "companyId",
+    "caseId",
+    "requestId",
+    "terms",
+    "consentDigest",
+    "proposedAt",
+    "status"
+  ],
+  "properties": {
+    "contractVersion": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "grantId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "proposalId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "companyId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "caseId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "requestId": {
+      "$ref": "common.schema.json#/$defs/shortText",
+      "description": "The initiating customer request this proposal answers. A retried request resolves to the proposal it already produced."
+    },
+    "terms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "templateId",
+        "templateVersion",
+        "questionId",
+        "questionVersion",
+        "question",
+        "subject",
+        "channel",
+        "purpose",
+        "directoryId",
+        "directoryVersion",
+        "merchantRef",
+        "merchantDisplayName",
+        "merchantPrincipalRef",
+        "destinationRef",
+        "destinationDigest",
+        "permittedFields",
+        "policyVersion",
+        "expiresAt"
+      ],
+      "properties": {
+        "templateId": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "templateVersion": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "questionId": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "questionVersion": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "The exact generic question. It names no customer, booking, disability detail or appointment time."
+        },
+        "subject": {
+          "type": "string",
+          "const": "Step-free entry question",
+          "description": "The exact subject line, frozen with the body."
+        },
+        "channel": {
+          "type": "string",
+          "const": "email"
+        },
+        "purpose": {
+          "type": "string",
+          "const": "merchant.inquiry.step-free-entry"
+        },
+        "directoryId": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "directoryVersion": {
+          "$ref": "common.schema.json#/$defs/outreachDirectoryVersion"
+        },
+        "merchantRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "merchantDisplayName": {
+          "$ref": "common.schema.json#/$defs/shortText"
+        },
+        "merchantPrincipalRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef",
+          "description": "The sandbox merchant identity that is allowed to answer this message."
+        },
+        "destinationRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "destinationDigest": {
+          "$ref": "common.schema.json#/$defs/digest",
+          "description": "Digest of the address destinationRef resolved to at proposal time; the address itself is never stored."
+        },
+        "permittedFields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "subject",
+              "question",
+              "reply_handle"
+            ]
+          }
+        },
+        "policyVersion": {
+          "$ref": "common.schema.json#/$defs/policyVersion"
+        },
+        "expiresAt": {
+          "$ref": "common.schema.json#/$defs/timestamp"
+        }
+      }
+    },
+    "consentDigest": {
+      "$ref": "common.schema.json#/$defs/digest"
+    },
+    "proposedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "active",
+        "revoked",
+        "declined",
+        "expired"
+      ]
+    },
+    "grantedBy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actorId",
+        "kind"
+      ],
+      "properties": {
+        "actorId": {
+          "$ref": "common.schema.json#/$defs/uuid"
+        },
+        "kind": {
+          "type": "string",
+          "const": "customer"
+        }
+      }
+    },
+    "sessionBinding": {
+      "type": "string",
+      "pattern": "^sb:[a-f0-9]{64}$",
+      "description": "One-way binding of the case session the consent was given in. Never the session id or a bearer."
+    },
+    "verificationId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "consentedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "revokedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "revocationReason": {
+      "$ref": "common.schema.json#/$defs/shortText"
+    }
+  }
+}

@@ -1,10 +1,19 @@
-import type { ChatIntake, ChatOption, ChatSession, VerificationRequest, WebChatApi } from '@teekirol/integrations';
+import type {
+  ChatIntake,
+  ChatOption,
+  ChatSession,
+  CoordinationView,
+  VerificationRequest,
+  WebChatApi,
+} from '@teekirol/integrations';
 import type {
   ActionKind,
   CaseSnapshot,
   Operation,
   Verification,
 } from '@teekirol/shared-types';
+
+import type { VerifiedCaseContext } from '../../coordination/ports.js';
 
 /**
  * What the web chat controller needs from the rest of the system.
@@ -99,6 +108,24 @@ export const WEB_CHAT_OUTBOUND_LEDGER = Symbol('WEB_CHAT_OUTBOUND_LEDGER');
 export const WEB_CHAT_CLOCK = Symbol('WEB_CHAT_CLOCK');
 export const WEB_CHAT_COMPANY_ID = Symbol('WEB_CHAT_COMPANY_ID');
 export const WEB_CHAT_GATEWAY = Symbol('WEB_CHAT_GATEWAY');
+export const WEB_CHAT_COORDINATION = Symbol('WEB_CHAT_COORDINATION');
+
+/**
+ * The outreach inquiry panel, when this deployment has it configured.
+ *
+ * Optional everywhere: without it the conversation response carries no `coordination`
+ * field at all, so a deployment with the team flow off — and the fallback development
+ * gateway — behaves exactly as before.
+ */
+export interface ChatCoordinationPanel {
+  resolve(input: {
+    readonly session: ChatSession;
+    readonly caseId: string;
+    readonly permission: 'read' | 'write';
+    readonly now: string;
+  }): Promise<VerifiedCaseContext | null>;
+  view(context: VerifiedCaseContext | null): Promise<CoordinationView>;
+}
 
 /** The HTTP surface this channel implements, named so J can check the route is complete. */
 export type WebChatEndpoints = Pick<

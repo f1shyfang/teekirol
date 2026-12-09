@@ -5,9 +5,11 @@ import type { ReactNode } from 'react';
 
 import type { ApprovalView } from '../operator/api';
 import {
+  cancelCoordination,
   claimCase,
   decideApproval,
   loadCase,
+  reconcileCoordination,
   reconcileOperation,
   recordManualOutcome,
   releaseCase,
@@ -30,6 +32,9 @@ import {
   CASE_STATUS_LABELS,
   CASE_STATUS_TONES,
   CHANNEL_LABELS,
+  COORDINATION_CONSENT_LABELS,
+  COORDINATION_LABELS,
+  COORDINATION_TONES,
   HANDOFF_REASON_LABELS,
   OPERATION_STATUS_LABELS,
   OPERATION_STATUS_TONES,
@@ -146,6 +151,19 @@ export async function action({ request, params }: ActionFunctionArgs) {
           ...(externalReference === undefined ? {} : { externalReference }),
         }),
         'Review recorded. The operation is no longer uncertain.',
+      );
+    }
+    case 'coordination-cancel': {
+      const reason = optionalText(form, 'reason');
+      return respond(
+        await cancelCoordination(token, caseId, reason),
+        'The merchant inquiry is cancelled. No further message will be sent; a send that may already have left stays listed until it is reconciled.',
+      );
+    }
+    case 'coordination-reconcile': {
+      return respond(
+        await reconcileCoordination(token, caseId),
+        'The merchant send was checked against the transport. The latest state is shown below.',
       );
     }
     case 'transfer': {
@@ -276,6 +294,91 @@ export default function CaseDetailRoute() {
       <Panel id="next-step" title="Next step">
         <p className="operator-next-step">{detail.nextStep}</p>
       </Panel>
+
+      {detail.coordination !== null ? (
+        <Panel
+          id="coordination"
+          title="Merchant inquiry"
+          description={detail.coordination.source}
+        >
+          <div className="operator-actions">
+            <StatusBadge tone={COORDINATION_TONES[detail.coordination.state]}>
+              {COORDINATION_LABELS[detail.coordination.state]}
+            </StatusBadge>
+            {detail.coordination.pendingEffect ? (
+              <StatusBadge tone="warning">Message may be in flight</StatusBadge>
+            ) : null}
+            {detail.coordination.releaseBlockedReason !== null ? (
+              <StatusBadge tone="warning">Release blocked</StatusBadge>
+            ) : null}
+          </div>
+
+          <DataList
+            items={[
+              { label: 'Merchant', value: detail.coordination.merchantDisplayName ?? 'Not chosen' },
+              { label: 'Question', value: detail.coordination.question ?? 'Not recorded' },
+              {
+                label: 'Customer decision',
+                value:
+                  detail.coordination.consentStatus === null
+                    ? 'None recorded'
+                    : COORDINATION_CONSENT_LABELS[detail.coordination.consentStatus] ??
+                      titleCase(detail.coordination.consentStatus),
+              },
+              {
+                label: 'Approval expires',
+                value:
+                  detail.coordination.consentExpiresAt === null
+                    ? 'Not applicable'
+                    : formatTimestamp(detail.coordination.consentExpiresAt),
+              },
+              {
+                label: 'Send',
+                value:
+                  detail.coordination.deliveryState === null
+                    ? 'No message prepared'
+                    : titleCase(detail.coordination.deliveryState),
+              },
+              {
+                label: 'Answer',
+                value:
+                  detail.coordination.answer === null
+                    ? detail.coordination.publication ?? 'No answer recorded'
+                    : `${titleCase(detail.coordination.answer)} · ${detail.coordination.evidenceState ?? 'recorded'}`,
+              },
+              { label: 'What to do', value: detail.coordination.nextStep },
+            ]}
+          />
+
+          {detail.coordination.pendingEffect ? (
+            <Alert tone="warning" title="A merchant message may already have left">
+              <p>
+                A claim stops new sends but cannot recall this one. Reconcile the send before returning the case to
+                automation.
+              </p>
+            </Alert>
+          ) : null}
+
+          <div className="operator-actions">
+            {detail.coordination.canReconcile ? (
+              <Form method="post">
+                <input type="hidden" name="intent" value="coordination-reconcile" />
+                <SubmitButton variant="secondary">Check the send</SubmitButton>
+              </Form>
+            ) : null}
+            {detail.coordination.canCancel ? (
+              <Form method="post" className="operator-form">
+                <input type="hidden" name="intent" value="coordination-cancel" />
+                <div className="operator-field">
+                  <label htmlFor="coordination-cancel-reason">Why cancel</label>
+                  <input id="coordination-cancel-reason" name="reason" maxLength={500} />
+                </div>
+                <SubmitButton variant="secondary">Cancel the inquiry</SubmitButton>
+              </Form>
+            ) : null}
+          </div>
+        </Panel>
+      ) : null}
 
       {detail.uncertainOperations.length > 0 ? (
         <Panel

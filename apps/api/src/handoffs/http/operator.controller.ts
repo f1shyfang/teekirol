@@ -4,6 +4,7 @@ import { handoffReasonSchema, type HandoffReason } from '@teekirol/shared-types'
 import type { OperatorPrincipal } from '../domain/operator.js';
 import type { CaseQueueView } from '../domain/queue.js';
 import type { CaseDetailView, ApprovalView, OperationView } from '../domain/detail.js';
+import type { CoordinationOperatorView } from '../../coordination/ports.js';
 import { HandoffIntakeService, type HandoffRequestOutcome } from '../handoff-intake.service.js';
 import { OperatorCaseService, type CaseOwnershipState } from '../operator-case.service.js';
 import { Operator, OperatorSessionGuard } from './operator-session.js';
@@ -137,6 +138,35 @@ export class OperatorCasesController {
         ...(externalReference === undefined ? {} : { externalReference }),
       }),
     );
+  }
+
+  /**
+   * Cancel the merchant inquiry.
+   *
+   * Serialised with dispatch: a cancellation stops future sends under the same claim that a
+   * send would need, and a send that may already have left stays visible as a pending effect
+   * rather than disappearing.
+   */
+  @Post(':caseId/coordination/cancel')
+  @HttpCode(200)
+  async cancelCoordination(
+    @Operator() principal: OperatorPrincipal,
+    @Param('caseId') caseId: string,
+    @Body() body: unknown,
+  ): Promise<ApiEnvelope<CoordinationOperatorView>> {
+    const request = readObject(body);
+    const reason = readOptionalString(request, 'reason', 500);
+    return unwrap(await this.cases.cancelCoordination(principal, caseId, reason ?? ''));
+  }
+
+  /** Resolve an ambiguous merchant send by asking the transport for its original key. */
+  @Post(':caseId/coordination/reconcile')
+  @HttpCode(200)
+  async reconcileCoordination(
+    @Operator() principal: OperatorPrincipal,
+    @Param('caseId') caseId: string,
+  ): Promise<ApiEnvelope<CoordinationOperatorView>> {
+    return unwrap(await this.cases.reconcileCoordination(principal, caseId));
   }
 
   /**

@@ -1,0 +1,17 @@
+{
+  "contractVersion": "1.0",
+  "publicationId": "eeeeeeee-0000-4000-8000-000000000103",
+  "resultId": "outreach.result-team-20260402-1",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "runId": "dddddddd-0000-4000-8000-000000000101",
+  "outcome": "answered",
+  "answer": "yes",
+  "attribution": {
+    "merchantRef": "merchant.step-free.alpha",
+    "directoryVersion": "2026-04-01.1",
+    "displayName": "Alpha Community Hall"
+  },
+  "evidenceId": "eeeeeeee-0000-4000-8000-000000000102",
+  "publishedAt": "2026-04-02T02:40:05.000Z"
+}

@@ -1,0 +1,116 @@
+/**
+ * The typed boundary the API calls.
+ *
+ * These are the only shapes the Nest composition has to know: propose, consent, cancel,
+ * status, reply intake, maintenance and operator release. Every result is explicit — a
+ * refusal names its reason, and nothing reports success it did not observe.
+ */
+import type {
+  CoordinationCaseProjection,
+  CoordinationTask,
+  OutreachConsentTerms,
+  OutreachEvidence,
+} from '@teekirol/shared-types';
+
+export interface ProposeInquiryInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly actorId: string;
+  /** The one-way binding of the case session. Never a session id or a bearer. */
+  readonly sessionBinding: string;
+  readonly verificationId: string;
+  /** The initiating customer request. A repeat resolves to the stored proposal. */
+  readonly requestId: string;
+  readonly merchantRef: string;
+  readonly requestedAt?: string;
+}
+
+export type ProposeInquiryResult =
+  | {
+      readonly kind: 'proposed';
+      readonly proposalId: string;
+      readonly terms: OutreachConsentTerms;
+      readonly consentDigest: string;
+      readonly expiresAt: string;
+    }
+  | { readonly kind: 'refused'; readonly reason: string };
+
+export interface ConsentOutreachInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly proposalId: string;
+  /** The digest the customer saw and approved. */
+  readonly consentDigest: string;
+  readonly actorId: string;
+  readonly sessionBinding: string;
+  readonly verificationId: string;
+  readonly consentedAt?: string;
+}
+
+export type ConsentOutreachResult =
+  | {
+      readonly kind: 'consented';
+      readonly runId: string;
+      readonly tasks: readonly CoordinationTask[];
+      readonly expiresAt: string;
+      /** True when the grant was already recorded and this call resolved to it. */
+      readonly alreadyConsented: boolean;
+    }
+  | { readonly kind: 'refused'; readonly reason: string };
+
+export interface CancelOutreachInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly proposalId?: string;
+  readonly reason: string;
+  readonly actorId?: string;
+  readonly actorKind?: 'customer' | 'operator' | 'service';
+  /** The one-way session binding the customer is acting from, when they act. */
+  readonly sessionBinding?: string;
+  /** Decline the open proposal instead of revoking a granted consent. */
+  readonly decline?: boolean;
+  readonly cancelledAt?: string;
+}
+
+export type CancelOutreachResult =
+  | { readonly kind: 'cancelled'; readonly revoked: boolean; readonly runId?: string }
+  | { readonly kind: 'declined'; readonly proposalId: string }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'refused'; readonly reason: string };
+
+export interface OutreachStatusInput {
+  readonly companyId: string;
+  readonly caseId: string;
+}
+
+export type ReplyIntakeResult =
+  | { readonly kind: 'recorded'; readonly evidenceId: string; readonly state: OutreachEvidence['state'] }
+  | { readonly kind: 'duplicate'; readonly evidenceId?: string }
+  | { readonly kind: 'quarantined'; readonly reason: string }
+  | { readonly kind: 'unmatched'; readonly reason: string };
+
+export interface MaintenanceReport {
+  readonly expiredConsents: number;
+  /** Evidence rows deleted past their retention window. */
+  readonly purgedEvidence: number;
+  readonly dispatched: number;
+  readonly reconciled: number;
+  readonly overdueRuns: number;
+  readonly acceptedPendingEvidence: number;
+}
+
+export interface OperatorReleaseInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly operatorId: string;
+  readonly releasedAt?: string;
+  /** False cancels the work; true re-opens it after reconciliation. */
+  readonly resume: boolean;
+}
+
+export type OperatorReleaseResult =
+  | { readonly kind: 'released'; readonly runId: string; readonly state: 'running' | 'cancelled' }
+  | { readonly kind: 'refused'; readonly reason: string }
+  | { readonly kind: 'not_found' };
+
+export type { CoordinationCaseProjection };

@@ -238,6 +238,33 @@ export interface CaseDetailView {
     readonly canReconcile: boolean;
     readonly canRecordManualOutcome: boolean;
   };
+  /** The team inquiry: source, state, pending effect and the next step. */
+  readonly coordination: CoordinationOperatorView | null;
+}
+
+/**
+ * The merchant inquiry as the operator console reads it.
+ *
+ * Mirrors `CoordinationOperatorView` in `apps/api/src/coordination/ports.ts`. It names a
+ * merchant and a state, never a task, routing or provider identifier.
+ */
+export interface CoordinationOperatorView {
+  readonly state: 'pending' | 'waiting_on_merchant' | 'answered' | 'cancelled' | 'needs_review';
+  readonly source: string;
+  readonly merchantDisplayName: string | null;
+  readonly question: string | null;
+  readonly consentStatus: 'proposed' | 'active' | 'revoked' | 'declined' | 'expired' | null;
+  readonly consentExpiresAt: string | null;
+  readonly consentedAt: string | null;
+  readonly pendingEffect: boolean;
+  readonly deliveryState: string | null;
+  readonly publication: string | null;
+  readonly answer: string | null;
+  readonly evidenceState: string | null;
+  readonly nextStep: string;
+  readonly canCancel: boolean;
+  readonly canReconcile: boolean;
+  readonly releaseBlockedReason: string | null;
 }
 
 export interface CaseOwnershipState {
@@ -328,6 +355,29 @@ export function recordManualOutcome(
     token,
     `/operator/cases/${encodeURIComponent(caseId)}/operations/${encodeURIComponent(operationId)}/manual-outcome`,
     { method: 'POST', body: JSON.stringify(body) },
+  );
+}
+
+export function cancelCoordination(
+  token: string,
+  caseId: string,
+  reason: string | undefined,
+): Promise<ApiResult<CoordinationOperatorView>> {
+  return request<CoordinationOperatorView>(
+    token,
+    `/operator/cases/${encodeURIComponent(caseId)}/coordination/cancel`,
+    { method: 'POST', body: JSON.stringify(reason === undefined ? {} : { reason }) },
+  );
+}
+
+export function reconcileCoordination(
+  token: string,
+  caseId: string,
+): Promise<ApiResult<CoordinationOperatorView>> {
+  return request<CoordinationOperatorView>(
+    token,
+    `/operator/cases/${encodeURIComponent(caseId)}/coordination/reconcile`,
+    { method: 'POST' },
   );
 }
 

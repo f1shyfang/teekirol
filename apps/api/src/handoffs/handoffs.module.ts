@@ -1,6 +1,7 @@
 import { Module, type DynamicModule } from '@nestjs/common';
 
 import type {
+  CoordinationOperatorPort,
   HandoffRecordPort,
   OperatorApprovalPort,
   OperatorAuditPort,
@@ -13,6 +14,7 @@ import type {
 import {
   OPERATION_REVIEW,
   OPERATOR_APPROVALS,
+  OPERATOR_COORDINATION,
   OPERATOR_AUDIT,
   OPERATOR_AUTHENTICATOR,
   OPERATOR_CASE_STORE,
@@ -37,6 +39,8 @@ export interface OperatorHandoffsPorts {
   readonly audit: OperatorAuditPort;
   /** Optional clock and id source; the system clock is used when omitted. */
   readonly runtime?: OperatorRuntime;
+  /** The outreach inquiry, when this deployment has one. */
+  readonly coordination?: CoordinationOperatorPort;
 }
 
 /**
@@ -61,6 +65,9 @@ export class OperatorHandoffsModule {
         { provide: OPERATION_REVIEW, useValue: ports.operationReview },
         { provide: OPERATOR_AUDIT, useValue: ports.audit },
         { provide: OPERATOR_RUNTIME, useValue: ports.runtime ?? systemRuntime },
+        ...(ports.coordination === undefined
+          ? []
+          : [{ provide: OPERATOR_COORDINATION, useValue: ports.coordination }]),
         {
           provide: OperatorCaseService,
           useFactory: (
@@ -70,7 +77,19 @@ export class OperatorHandoffsModule {
             operations: OperationReviewPort,
             audit: OperatorAuditPort,
             runtime: OperatorRuntime,
-          ) => new OperatorCaseService({ caseStore, ownership, approvals, operations, audit }, runtime),
+            coordination?: CoordinationOperatorPort,
+          ) =>
+            new OperatorCaseService(
+              {
+                caseStore,
+                ownership,
+                approvals,
+                operations,
+                audit,
+                ...(coordination === undefined ? {} : { coordination }),
+              },
+              runtime,
+            ),
           inject: [
             OPERATOR_CASE_STORE,
             OPERATOR_OWNERSHIP,
@@ -78,6 +97,7 @@ export class OperatorHandoffsModule {
             OPERATION_REVIEW,
             OPERATOR_AUDIT,
             OPERATOR_RUNTIME,
+            { token: OPERATOR_COORDINATION, optional: true },
           ],
         },
         {

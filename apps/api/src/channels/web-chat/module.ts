@@ -15,6 +15,7 @@ import { DEV_COMPANY_ID, DevelopmentChatGateway, type DevScenario } from './dev-
 import {
   WEB_CHAT_CLOCK,
   WEB_CHAT_COMPANY_ID,
+  WEB_CHAT_COORDINATION,
   WEB_CHAT_DELIVERY_REPOSITORY,
   WEB_CHAT_GATEWAY,
   WEB_CHAT_OUTBOUND_LEDGER,
@@ -22,7 +23,17 @@ import {
   WEB_CHAT_TRANSPORT,
   type ChatCaseGateway,
   type ChatClock,
+  type ChatCoordinationPanel,
 } from './ports.js';
+import { WebChatCoordinationController } from './coordination.controller.js';
+import {
+  COORDINATION_CLOCK,
+  COORDINATION_CUSTOMER_PORT,
+  COORDINATION_SERVICE,
+  COORDINATION_SESSION_STORE,
+  type CoordinationCustomerPort,
+} from '../../coordination/ports.js';
+import type { CoordinationService } from '../../coordination/service.js';
 
 /**
  * Registers the customer web chat channel with the API.
@@ -51,6 +62,12 @@ export interface WebChatModuleOptions {
   readonly devScenario?: DevScenario;
   /** Development only: the one-time code the scripted gateway accepts. */
   readonly devVerificationCode?: string;
+  /** The outreach inquiry panel. Omitted when the team flow is not configured. */
+  readonly coordination?: {
+    readonly panel: ChatCoordinationPanel;
+    readonly service: CoordinationService;
+    readonly customer: CoordinationCustomerPort;
+  };
 }
 
 const systemClock: ChatClock = { now: () => new Date().toISOString() };
@@ -60,6 +77,9 @@ export class WebChatModule {
   static forRoot(options: WebChatModuleOptions = {}): DynamicModule {
     const clock = options.clock ?? systemClock;
     const companyId = options.companyId ?? DEV_COMPANY_ID;
+    // One session store per module: the chat routes and the coordination routes must resolve
+    // the same session, so the store is created once and provided under both tokens.
+    const sessions = options.sessions ?? new InMemoryChatSessionStore();
 
     const gateway =
       options.gateway ??
@@ -71,7 +91,7 @@ export class WebChatModule {
       });
 
     const providers: Provider[] = [
-      { provide: WEB_CHAT_SESSION_STORE, useValue: options.sessions ?? new InMemoryChatSessionStore() },
+      { provide: WEB_CHAT_SESSION_STORE, useValue: sessions },
       {
         provide: WEB_CHAT_DELIVERY_REPOSITORY,
         useValue: options.deliveries === undefined ? new InMemoryDeliveryRepository() : options.deliveries,
@@ -81,8 +101,24 @@ export class WebChatModule {
       { provide: WEB_CHAT_CLOCK, useValue: clock },
       { provide: WEB_CHAT_COMPANY_ID, useValue: companyId },
       { provide: WEB_CHAT_GATEWAY, useValue: gateway },
+      ...(options.coordination === undefined
+        ? []
+        : [
+            { provide: WEB_CHAT_COORDINATION, useValue: options.coordination.panel },
+            { provide: COORDINATION_SERVICE, useValue: options.coordination.service },
+            { provide: COORDINATION_CUSTOMER_PORT, useValue: options.coordination.customer },
+            { provide: COORDINATION_SESSION_STORE, useValue: sessions },
+            { provide: COORDINATION_CLOCK, useValue: clock },
+          ]),
     ];
 
-    return { module: WebChatModule, controllers: [WebChatController], providers };
+    return {
+      module: WebChatModule,
+      controllers:
+        options.coordination === undefined
+          ? [WebChatController]
+          : [WebChatController, WebChatCoordinationController],
+      providers,
+    };
   }
 }

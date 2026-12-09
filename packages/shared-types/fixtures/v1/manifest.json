@@ -153,6 +153,36 @@
       "note": "A reply may not claim a confirmed change without the backend reference."
     },
     {
+      "id": "invalid/outreach-consent.arbitrary-field",
+      "schema": "outreach-consent",
+      "path": "invalid/outreach-consent.arbitrary-field.json",
+      "expect": {
+        "valid": false,
+        "code": "schema"
+      },
+      "note": "The consent contract is closed: a free-form note cannot ride along with what the customer approved."
+    },
+    {
+      "id": "invalid/outreach-delivery.raw-address",
+      "schema": "outreach-delivery",
+      "path": "invalid/outreach-delivery.raw-address.json",
+      "expect": {
+        "valid": false,
+        "code": "schema"
+      },
+      "note": "A raw contact address cannot be stored on a delivery; only a directory reference may be."
+    },
+    {
+      "id": "invalid/outreach-evidence.unsupported-answer",
+      "schema": "outreach-evidence",
+      "path": "invalid/outreach-evidence.unsupported-answer.json",
+      "expect": {
+        "valid": false,
+        "code": "schema"
+      },
+      "note": "Only yes, no and unknown are answers; free prose is not an interpretable reply."
+    },
+    {
       "id": "invalid/policy-decision.review-without-conflicts",
       "schema": "policy-decision",
       "path": "invalid/policy-decision.review-without-conflicts.json",
@@ -413,6 +443,51 @@
         "valid": true
       },
       "note": "A submitted refund is reported as pending, not as resolved."
+    },
+    {
+      "id": "valid/outreach-consent.step-free-entry",
+      "schema": "outreach-consent",
+      "path": "valid/outreach-consent.step-free-entry.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "The customer approved the exact generic question, one directory merchant and one expiry; the digest binds destination and directory version."
+    },
+    {
+      "id": "valid/outreach-delivery.prepared",
+      "schema": "outreach-delivery",
+      "path": "valid/outreach-delivery.prepared.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "One stable send key, one directory reference, one claim generation; the destination is never an address."
+    },
+    {
+      "id": "valid/outreach-evidence.merchant-answer",
+      "schema": "outreach-evidence",
+      "path": "valid/outreach-evidence.merchant-answer.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "An enumerated answer attributed to one sandbox-authenticated merchant principal, with no message text."
+    },
+    {
+      "id": "valid/outreach-publication.attributed-answer",
+      "schema": "outreach-publication",
+      "path": "valid/outreach-publication.attributed-answer.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "The single attributed customer update for one run."
+    },
+    {
+      "id": "valid/outreach-publication.inconclusive",
+      "schema": "outreach-publication",
+      "path": "valid/outreach-publication.inconclusive.json",
+      "expect": {
+        "valid": true
+      },
+      "note": "No reply before expiry is published as inconclusive with a reason, never as an invented success."
     },
     {
       "id": "valid/policy-decision.allow-booking",

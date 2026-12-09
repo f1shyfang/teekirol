@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/outreach-delivery.schema.json",
+  "title": "Outreach delivery intent",
+  "description": "The durable send intent written before any provider call. sendKey is the one stable provider key: every retry and the lookup that resolves an unknown outcome use it. The destination is a directory reference, never an address. A result write must carry the claim token and lease generation of the claim that produced it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "intentId",
+    "companyId",
+    "caseId",
+    "runId",
+    "taskId",
+    "grantId",
+    "proposalId",
+    "sendKey",
+    "consentDigest",
+    "directoryId",
+    "directoryVersion",
+    "merchantRef",
+    "destinationRef",
+    "channel",
+    "questionId",
+    "questionVersion",
+    "providerAccountRef",
+    "threadRef",
+    "replyHandleDigest",
+    "attempt",
+    "maxAttempts",
+    "state",
+    "leaseGeneration",
+    "preparedAt",
+    "expiresAt",
+    "requiresReconciliation"
+  ],
+  "properties": {
+    "contractVersion": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "intentId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "companyId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "caseId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "runId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "taskId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "grantId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "proposalId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "sendKey": {
+      "$ref": "common.schema.json#/$defs/operationKey"
+    },
+    "consentDigest": {
+      "$ref": "common.schema.json#/$defs/digest"
+    },
+    "directoryId": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "directoryVersion": {
+      "$ref": "common.schema.json#/$defs/outreachDirectoryVersion"
+    },
+    "merchantRef": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "destinationRef": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "channel": {
+      "type": "string",
+      "const": "email"
+    },
+    "questionId": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "questionVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "providerAccountRef": {
+      "$ref": "common.schema.json#/$defs/outreachRef",
+      "description": "The provider account the message leaves from, written before the call. A reply that authenticates against another account cannot be matched."
+    },
+    "threadRef": {
+      "$ref": "common.schema.json#/$defs/outreachRef",
+      "description": "The provider conversation the message is expected to arrive in, written before the call."
+    },
+    "replyHandleDigest": {
+      "$ref": "common.schema.json#/$defs/digest"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "maxAttempts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "prepared",
+        "in_flight",
+        "accepted",
+        "failed",
+        "unknown",
+        "review",
+        "cancelled"
+      ]
+    },
+    "leaseGeneration": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "preparedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "expiresAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "notBefore": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "claimedBy": {
+      "$ref": "common.schema.json#/$defs/shortText"
+    },
+    "claimToken": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "claimExpiresAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "acknowledgedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "providerReceiptRef": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "requiresReconciliation": {
+      "type": "boolean"
+    },
+    "lastAttemptAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    }
+  }
+}

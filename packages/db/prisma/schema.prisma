@@ -314,6 +314,13 @@ model ServiceCase {
   operations     Operation[]
   handoffs       HandoffRecord[]
   auditEvents    AuditEventRecord[]
+  /// Team of Agents coordination. These relations add no column to ServiceCase.
+  coordinationRuns      CoordinationRun[]
+  outreachConsents      OutreachConsent[]
+  outreachDeliveries    OutreachDelivery[]
+  outreachEvidence      OutreachEvidence[]
+  outreachPublications  OutreachPublication[]
+  coordinationAudits    CoordinationAuditEvent[]
 
   @@unique([companyId, caseId])
   @@index([companyId, status, updatedAt])
@@ -399,6 +406,7 @@ model VerificationRecord {
   completedAt      DateTime?       @db.Timestamptz(3)
   failureReason    String?         @db.VarChar(40)
   secretsRecorded  Boolean         @default(false)
+  outreachConsents OutreachConsent[]
 
   @@unique([companyId, verificationId])
   @@index([companyId, caseId, startedAt])
@@ -619,4 +627,390 @@ model AuditEventRecord {
 
   @@unique([companyId, eventId])
   @@index([companyId, caseId, occurredAt, eventId])
+}
+
+// ---------------------------------------------------------------------------
+// Team of Agents coordination.
+// A run is anchored to one service case by (companyId, caseId). Every child row repeats
+// the scope it hangs off and references its parent by a composite key, so a row for
+// another company, case or run cannot be attached to this one's by direct SQL either.
+// Enum domains are new types only: no existing enum or table is widened.
+//
+// The database decides the races:
+//   - one run per (companyId, caseId, requestId), so a repeated request on a case resolves;
+//   - one delivery per (companyId, runId) and one per (companyId, sendKey), so a run has
+//     one logical send and one provider key;
+//   - one evidence row per (companyId, dedupeKey) and one publication per run;
+//   - the coordination audit table rejects UPDATE and DELETE by trigger.
+// ---------------------------------------------------------------------------
+
+enum CoordinationRunStatus {
+  running
+  waiting
+  answered
+  inconclusive
+  needs_review
+  cancelled
+}
+
+enum CoordinationTaskState {
+  pending
+  ready
+  claimed
+  completed
+  failed
+  cancelled
+  blocked
+}
+
+enum CoordinationRole {
+  outreach
+  evidence
+}
+
+/// Capabilities contain a dot in the contract, so the Prisma identifier is mapped
+/// onto the contract value stored in PostgreSQL.
+enum CoordinationCapability {
+  outreach_send      @map("outreach.send")
+  evidence_interpret @map("evidence.interpret")
+}
+
+enum CoordinationProjection {
+  outreach_task @map("task.outreach")
+  evidence_task @map("task.evidence")
+}
+
+enum OutreachConsentStatus {
+  proposed
+  active
+  revoked
+  declined
+  expired
+}
+
+enum OutreachDeliveryState {
+  prepared
+  in_flight
+  accepted
+  failed
+  unknown
+  review
+  cancelled
+}
+
+enum OutreachInboxState {
+  recorded
+  attached
+  quarantined
+}
+
+enum OutreachAnswer {
+  yes
+  no
+  unknown
+}
+
+enum OutreachEvidenceState {
+  pending_acknowledgement
+  accepted
+  conflicting
+  unsupported
+  quarantined
+  expired
+}
+
+enum OutreachPublicationOutcome {
+  answered
+  inconclusive
+  needs_review
+  cancelled
+}
+
+enum CoordinationAuditKind {
+  run_proposed
+  consent_granted
+  consent_declined
+  consent_revoked
+  run_created
+  task_claimed
+  send_intent_prepared
+  send_dispatched
+  send_acknowledged
+  send_failed
+  send_unknown
+  evidence_recorded
+  evidence_pending_acknowledgement
+  evidence_conflicting
+  evidence_unsupported
+  publication_recorded
+  run_inconclusive
+  operator_review_opened
+  operator_review_released
+  run_expired
+}
+
+model CoordinationRun {
+  runId           String                @id @db.Uuid
+  companyId       String                @db.Uuid
+  caseId          String                @db.Uuid
+  serviceCase     ServiceCase           @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  requestId       String                @db.VarChar(200)
+  requestDigest   String                @db.VarChar(71)
+  templateId      String                @db.VarChar(120)
+  templateVersion String                @db.VarChar(20)
+  status          CoordinationRunStatus
+  /// Optimistic concurrency token; every accepted transition increments it.
+  revision        Int                   @default(1)
+  deadline        DateTime              @db.Timestamptz(3)
+  createdAt       DateTime              @db.Timestamptz(3)
+  updatedAt       DateTime              @db.Timestamptz(3)
+  grantId         String?               @db.Uuid
+  /// Bound to the grant that authorised it, so a run cannot name another case's consent.
+  grant           OutreachConsent?      @relation("RunGrant", fields: [companyId, grantId], references: [companyId, grantId], onDelete: Restrict)
+  /// The publication pointer is a convenience projection; the row keyed by
+  /// (companyId, runId) is the authority for "this run has one result".
+  publicationId   String?               @db.Uuid
+
+  tasks        CoordinationTask[]
+  deliveries   OutreachDelivery[]
+  evidence     OutreachEvidence[]
+  publications OutreachPublication[]
+  audits       CoordinationAuditEvent[]
+
+  @@unique([companyId, runId])
+  /// The same initiating request on the same case is one run; another case is another run.
+  @@unique([companyId, caseId, requestId])
+  @@unique([companyId, caseId, runId])
+  @@index([companyId, caseId, createdAt])
+  @@index([companyId, status, deadline])
+}
+
+model CoordinationTask {
+  taskId          String                 @id @db.Uuid
+  companyId       String                 @db.Uuid
+  runId           String                 @db.Uuid
+  run             CoordinationRun        @relation(fields: [companyId, runId], references: [companyId, runId], onDelete: Cascade)
+  stepKey         String                 @db.VarChar(120)
+  role            CoordinationRole
+  capability      CoordinationCapability
+  projection      CoordinationProjection
+  dependsOn       String[]
+  state           CoordinationTaskState
+  attemptCount    Int                    @default(0)
+  maxAttempts     Int
+  /// Incremented by every claim; a result write must carry this generation.
+  leaseGeneration Int                    @default(0)
+  nextEligibleAt  DateTime?              @db.Timestamptz(3)
+  claimToken      String?                @db.Uuid
+  claimExpiresAt  DateTime?              @db.Timestamptz(3)
+  claimedBy       String?                @db.VarChar(200)
+  updatedAt       DateTime               @db.Timestamptz(3)
+
+  deliveries OutreachDelivery[]
+  evidence   OutreachEvidence[]
+  audits     CoordinationAuditEvent[]
+
+  @@unique([companyId, taskId])
+  @@unique([companyId, runId, stepKey])
+  @@unique([companyId, runId, taskId])
+  @@index([companyId, state, nextEligibleAt])
+  @@index([companyId, claimExpiresAt])
+}
+
+model OutreachConsent {
+  grantId          String                @id @db.Uuid
+  companyId        String                @db.Uuid
+  caseId           String                @db.Uuid
+  serviceCase      ServiceCase           @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  proposalId       String                @db.Uuid
+  /// The initiating customer request; unique per case, so a retry resolves.
+  requestId        String                @db.VarChar(200)
+  /// The exact approved terms, validated against the closed consent contract.
+  terms            Json
+  consentDigest    String                @db.VarChar(71)
+  status           OutreachConsentStatus
+  proposedAt       DateTime              @db.Timestamptz(3)
+  expiresAt        DateTime              @db.Timestamptz(3)
+  grantedByActorId String?               @db.Uuid
+  /// One-way binding of the case session (`sb:<hex>`), never the session id.
+  sessionBinding   String?               @db.VarChar(120)
+  verificationId   String?               @db.Uuid
+  verification     VerificationRecord?   @relation(fields: [companyId, verificationId], references: [companyId, verificationId], onDelete: Restrict)
+  directoryId      String                @db.VarChar(120)
+  directoryVersion String                @db.VarChar(20)
+  merchantRef      String                @db.VarChar(120)
+  consentedAt      DateTime?             @db.Timestamptz(3)
+  revokedAt        DateTime?             @db.Timestamptz(3)
+  revocationReason String?               @db.VarChar(200)
+
+  grantedRuns CoordinationRun[]    @relation("RunGrant")
+  deliveries  OutreachDelivery[]   @relation("DeliveryGrant")
+
+  @@unique([companyId, grantId])
+  @@unique([companyId, proposalId])
+  @@unique([companyId, grantId, proposalId])
+  @@unique([companyId, caseId, requestId])
+  @@index([companyId, caseId, proposedAt])
+  @@index([companyId, status, expiresAt])
+}
+
+model OutreachDelivery {
+  intentId               String                @id @db.Uuid
+  companyId              String                @db.Uuid
+  caseId                 String                @db.Uuid
+  serviceCase            ServiceCase           @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  runId                  String                @db.Uuid
+  run                    CoordinationRun       @relation(fields: [companyId, caseId, runId], references: [companyId, caseId, runId], onDelete: Cascade)
+  taskId                 String                @db.Uuid
+  task                   CoordinationTask      @relation(fields: [companyId, runId, taskId], references: [companyId, runId, taskId], onDelete: Cascade)
+  grantId                String                @db.Uuid
+  proposalId             String                @db.Uuid
+  grant                  OutreachConsent       @relation("DeliveryGrant", fields: [companyId, grantId, proposalId], references: [companyId, grantId, proposalId], onDelete: Restrict)
+  /// One stable provider key, reused by every attempt and by the lookup that
+  /// resolves an unknown outcome. Unique per company, so a send cannot fork.
+  sendKey                String                @db.VarChar(128)
+  consentDigest          String                @db.VarChar(71)
+  directoryId            String                @db.VarChar(120)
+  directoryVersion       String                @db.VarChar(20)
+  merchantRef            String                @db.VarChar(120)
+  destinationRef         String                @db.VarChar(120)
+  channel                Channel
+  questionId             String                @db.VarChar(120)
+  questionVersion        String                @db.VarChar(20)
+  /// The provider account and conversation written before the call, so a reply can
+  /// only be matched to the send it belongs to.
+  providerAccountRef     String                @db.VarChar(120)
+  threadRef              String                @db.VarChar(120)
+  /// Digest of the opaque reply handle; the handle itself is not stored.
+  replyHandleDigest      String                @db.VarChar(71)
+  attempt                Int
+  maxAttempts            Int
+  state                  OutreachDeliveryState
+  leaseGeneration        Int                   @default(0)
+  preparedAt             DateTime              @db.Timestamptz(3)
+  expiresAt              DateTime              @db.Timestamptz(3)
+  notBefore              DateTime?             @db.Timestamptz(3)
+  claimedBy              String?               @db.VarChar(200)
+  claimToken             String?               @db.Uuid
+  claimExpiresAt         DateTime?             @db.Timestamptz(3)
+  acknowledgedAt         DateTime?             @db.Timestamptz(3)
+  providerReceiptRef     String?               @db.VarChar(120)
+  requiresReconciliation Boolean               @default(false)
+  lastAttemptAt          DateTime?             @db.Timestamptz(3)
+
+  evidence   OutreachEvidence[]
+  inboxEvents OutreachInboxEvent[]
+
+  @@unique([companyId, intentId])
+  @@unique([companyId, sendKey])
+  @@unique([companyId, runId])
+  @@unique([companyId, runId, intentId])
+  @@index([companyId, state, expiresAt])
+}
+
+model OutreachInboxEvent {
+  companyId            String               @db.Uuid
+  /// The configured provider account/mailbox the callback authenticated against.
+  providerAccountRef   String               @db.VarChar(120)
+  eventId              String               @db.VarChar(120)
+  receivedAt           DateTime             @db.Timestamptz(3)
+  payloadDigest        String               @db.VarChar(71)
+  replyHandleDigest    String               @db.VarChar(71)
+  merchantPrincipalRef String               @db.VarChar(120)
+  threadRef            String               @db.VarChar(120)
+  state                OutreachInboxState
+  recordedAt           DateTime             @db.Timestamptz(3)
+  intentId             String?              @db.Uuid
+  intent               OutreachDelivery?    @relation(fields: [companyId, intentId], references: [companyId, intentId], onDelete: Restrict)
+  evidenceId           String?              @db.Uuid
+  evidence             OutreachEvidence?    @relation(fields: [companyId, evidenceId], references: [companyId, evidenceId], onDelete: Restrict)
+
+  @@id([companyId, providerAccountRef, eventId])
+  @@index([companyId, evidenceId])
+}
+
+model OutreachEvidence {
+  evidenceId           String                @id @db.Uuid
+  companyId            String                @db.Uuid
+  caseId               String                @db.Uuid
+  serviceCase          ServiceCase           @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  runId                String                @db.Uuid
+  run                  CoordinationRun       @relation(fields: [companyId, caseId, runId], references: [companyId, caseId, runId], onDelete: Cascade)
+  taskId               String                @db.Uuid
+  task                 CoordinationTask      @relation(fields: [companyId, runId, taskId], references: [companyId, runId, taskId], onDelete: Cascade)
+  intentId             String                @db.Uuid
+  delivery             OutreachDelivery      @relation(fields: [companyId, runId, intentId], references: [companyId, runId, intentId], onDelete: Restrict)
+  answer               OutreachAnswer
+  sourceKind           String                @db.VarChar(32)
+  providerAccountRef   String                @db.VarChar(120)
+  providerEventId      String                @db.VarChar(120)
+  directoryId          String                @db.VarChar(120)
+  directoryVersion     String                @db.VarChar(20)
+  merchantRef          String                @db.VarChar(120)
+  merchantDisplayName  String                @db.VarChar(200)
+  merchantPrincipalRef String                @db.VarChar(120)
+  replyHandleDigest    String                @db.VarChar(71)
+  threadRef            String                @db.VarChar(120)
+  dedupeKey            String                @db.VarChar(120)
+  receivedAt           DateTime              @db.Timestamptz(3)
+  recordedAt           DateTime              @db.Timestamptz(3)
+  /// Retention expiry for the evidence row, swept on schedule.
+  expiresAt            DateTime              @db.Timestamptz(3)
+  state                OutreachEvidenceState
+
+  publications OutreachPublication[]
+  inboxEvents  OutreachInboxEvent[]
+
+  @@unique([companyId, evidenceId])
+  @@unique([companyId, runId, evidenceId])
+  @@unique([companyId, dedupeKey])
+  @@index([companyId, runId, recordedAt])
+  @@index([companyId, state, expiresAt])
+}
+
+model OutreachPublication {
+  publicationId               String                     @id @db.Uuid
+  resultId                    String                     @db.VarChar(120)
+  companyId                   String                     @db.Uuid
+  caseId                      String                     @db.Uuid
+  serviceCase                 ServiceCase                @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  runId                       String                     @db.Uuid
+  run                         CoordinationRun            @relation(fields: [companyId, caseId, runId], references: [companyId, caseId, runId], onDelete: Cascade)
+  outcome                     OutreachPublicationOutcome
+  answer                      OutreachAnswer?
+  attributionMerchantRef      String?                    @db.VarChar(120)
+  attributionDirectoryVersion String?                    @db.VarChar(20)
+  attributionDisplayName      String?                    @db.VarChar(200)
+  evidenceId                  String?                    @db.Uuid
+  evidence                    OutreachEvidence?          @relation(fields: [companyId, runId, evidenceId], references: [companyId, runId, evidenceId], onDelete: Restrict)
+  reason                      String?                    @db.VarChar(500)
+  publishedAt                 DateTime                   @db.Timestamptz(3)
+
+  @@unique([companyId, publicationId])
+  @@unique([companyId, runId])
+  @@unique([companyId, resultId])
+  @@index([companyId, caseId, publishedAt])
+}
+
+model CoordinationAuditEvent {
+  eventId       String              @id @db.Uuid
+  companyId     String              @db.Uuid
+  caseId        String              @db.Uuid
+  serviceCase   ServiceCase         @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  runId         String?             @db.Uuid
+  run           CoordinationRun?    @relation(fields: [companyId, runId], references: [companyId, runId], onDelete: Restrict)
+  taskId        String?             @db.Uuid
+  task          CoordinationTask?   @relation(fields: [companyId, taskId], references: [companyId, taskId], onDelete: Restrict)
+  occurredAt    DateTime            @db.Timestamptz(3)
+  kind          CoordinationAuditKind
+  actorId       String?             @db.Uuid
+  actorKind     String              @db.VarChar(32)
+  consentDigest String?             @db.VarChar(71)
+  sendKey       String?             @db.VarChar(128)
+  reason        String              @db.VarChar(500)
+  detail        Json?
+
+  @@unique([companyId, eventId])
+  @@index([companyId, caseId, occurredAt, eventId])
+  @@index([companyId, runId, occurredAt, eventId])
 }

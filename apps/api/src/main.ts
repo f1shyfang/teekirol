@@ -9,6 +9,7 @@ import {
   readConciergeMode,
 } from './concierge/config.js';
 import { ConciergeModule } from './concierge/module.js';
+import { createMerchantCallbackRawBodyMiddleware } from './coordination/merchant-callback-raw-body.js';
 import { HealthModule } from './health.js';
 
 /**
@@ -49,7 +50,23 @@ async function bootstrap(): Promise<void> {
   const composition = await createConciergeComposition({ config });
   const app = await NestFactory.create(ConciergeModule.register(composition), {
     logger: ['error', 'warn', 'log'],
+    // The fixture merchant callback is signed over the bytes it received, so the raw body has
+    // to survive the JSON parser. It is only read by the callback route.
+    rawBody: true,
   });
+
+  // The callback route reads its own bytes: it is the one route whose body is a signature
+  // input rather than JSON, and the JSON parser both refuses a signed body it cannot decode
+  // and leaves a callback without a JSON content type empty. Registered before the first
+  // `listen`, so it runs ahead of the parsers Nest installs while initialising; every other
+  // route keeps them. Only the configured fixture application has this route at all.
+  const coordination = composition.coordination;
+  if (coordination !== null && coordination.callback !== null) {
+    app.use(
+      createMerchantCallbackRawBodyMiddleware({ maxBytes: config.team.fixture?.callbackMaxBytes }),
+    );
+  }
+
   app.enableShutdownHooks();
 
   const port = Number(process.env.PORT ?? 3001);

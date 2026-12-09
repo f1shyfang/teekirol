@@ -13,6 +13,8 @@ import type {
 
 import type { OperatorPrincipal } from './operator.js';
 
+import type { CoordinationOperatorView } from '../../coordination/ports.js';
+
 /** Injection tokens. J binds one provider per token; nothing has a production default. */
 export const OPERATOR_AUTHENTICATOR = 'TEEKIROL_OPERATOR_AUTHENTICATOR';
 export const OPERATOR_CASE_STORE = 'TEEKIROL_OPERATOR_CASE_STORE';
@@ -22,6 +24,7 @@ export const OPERATOR_APPROVALS = 'TEEKIROL_OPERATOR_APPROVALS';
 export const OPERATION_REVIEW = 'TEEKIROL_OPERATION_REVIEW';
 export const OPERATOR_AUDIT = 'TEEKIROL_OPERATOR_AUDIT';
 export const OPERATOR_RUNTIME = 'TEEKIROL_OPERATOR_RUNTIME';
+export const OPERATOR_COORDINATION = 'TEEKIROL_OPERATOR_COORDINATION';
 
 /**
  * Turns a bearer session token into an SSO-verified operator principal, or `null`.
@@ -203,4 +206,26 @@ export interface OperatorAuditPort {
 export interface OperatorRuntime {
   now(): string;
   newId(): string;
+}
+
+/**
+ * The outreach inquiry, as the operator console sees it.
+ *
+ * Optional: a deployment without the team flow registers no implementation, and the case
+ * detail simply carries no coordination section. When it is registered, `view`, `cancel`,
+ * `reconcile` and `releaseBlocker` all run inside the authenticated, company-scoped operator
+ * request, so the same role and access model applies as for every other case action.
+ */
+export interface CoordinationOperatorPort {
+  view(caseId: string): Promise<CoordinationOperatorView | null>;
+  cancel(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+    readonly reason: string;
+  }): Promise<CoordinationOperatorView | null>;
+  reconcile(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+  }): Promise<CoordinationOperatorView | null>;
+  releaseBlocker(caseId: string): Promise<string | null>;
 }

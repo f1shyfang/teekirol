@@ -25,7 +25,8 @@ export type OperatorBlockedReason =
   | 'uncertain_operation'
   | 'already_owned_by_operator'
   | 'case_not_awaiting_operator'
-  | 'company_mismatch';
+  | 'company_mismatch'
+  | 'coordination_pending';
 
 export interface OperatorFailure {
   readonly code: OperatorErrorCode;

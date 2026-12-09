@@ -23,9 +23,11 @@ import type {
   OperatorSessionResolver,
   SetCaseStatusInput,
 } from '../approvals/ports.js';
+import { merchantEffectBlocker } from '../coordination/service.js';
 import { HandoffIntakeService } from '../handoffs/handoff-intake.service.js';
 import type {
   CaseQueueSource,
+  CoordinationOperatorPort,
   CaseQueueStoreQuery,
   ClaimCaseInput,
   ClaimCaseResult,
@@ -159,6 +161,8 @@ export interface OperatorWiringOptions {
   readonly execution: ExecutionWiring;
   readonly policyRepository: MutablePolicyRepository;
   readonly clock: { now(): string };
+  /** The outreach inquiry, when this deployment has one. */
+  readonly coordination?: CoordinationOperatorPort;
 }
 
 export function createOperatorWiring(options: OperatorWiringOptions): OperatorWiring {
@@ -293,6 +297,24 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
         }
         if (current.owner.claimVersion !== input.expectedClaimVersion) {
           return { kind: 'stale', owner: current.owner };
+        }
+        // The merchant-effect interlock, in this transaction and under the ServiceCase row
+        // lock the coordination writers take. A claim fences future sends but cannot recall
+        // one that may already have left, and the decision is read from the coordination rows
+        // rather than from the coordinator's configuration: a deployment whose team keys are
+        // missing, or whose team flow is off, still cannot hand back a case whose send is
+        // unresolved.
+        await scope.coordination.cases.lock(input.companyId, input.caseId);
+        const merchantEffect = await merchantEffectBlocker({
+          companyId: input.companyId,
+          caseId: input.caseId,
+          now: input.releasedAt,
+          coordination: scope.coordination,
+        });
+        if (merchantEffect !== null) {
+          // The ownership result carries the closest existing block reason; the detail names
+          // the merchant send and what resolves it.
+          return { kind: 'blocked', reason: 'operation_in_flight', detail: merchantEffect };
         }
         if (input.handoffId !== undefined) {
           await scope.handoffs.updateStatus({
@@ -501,6 +523,7 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
       operationReview,
       audit,
       runtime,
+      ...(options.coordination === undefined ? {} : { coordination: options.coordination }),
     },
     approvalsModule: { approvals: approvalsStore, cases: approvalCases, audit, service: approvalService },
     handoffIntake,
