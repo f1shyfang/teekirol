@@ -9,3 +9,4 @@
  */
 export * from './policy/index.js';
 export * from './execution/index.js';
+export * from './coordination/index.js';

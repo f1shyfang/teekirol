@@ -20,6 +20,7 @@ import {
   type Workflow,
 } from '@teekirol/shared-types';
 
+import type { CoordinationOperatorView } from '../../coordination/ports.js';
 import { dispatchedOperationIds, evaluateReleaseInterlock, type ReleaseInterlock } from './release.js';
 
 /** The verification status a handoff summary reports, derived from the scoped record. */
@@ -232,6 +233,13 @@ export interface CaseDetailView {
   readonly attemptedOperationIds: readonly string[];
   readonly auditTrail: readonly AuditSummaryView[];
   readonly capabilities: OperatorCapabilities;
+  /**
+   * The outreach inquiry for this case: source, state, pending effect and next step.
+   *
+   * Null when the deployment has no team flow or the case never had an inquiry, so the rest
+   * of the detail view is unchanged.
+   */
+  readonly coordination: CoordinationOperatorView | null;
 }
 
 export interface BuildCaseDetailInput {
@@ -241,6 +249,9 @@ export interface BuildCaseDetailInput {
   readonly operatorId: string;
   readonly capabilities: OperatorCapabilities;
   readonly now: string;
+  readonly coordination?: CoordinationOperatorView | null;
+  /** Why an outreach send blocks release, when one does. */
+  readonly coordinationReleaseBlocker?: string | null;
   /** Number of audit events kept in the detail view, newest last. */
   readonly auditLimit?: number;
 }
@@ -387,6 +398,7 @@ export function buildCaseDetail(input: BuildCaseDetailInput): CaseDetailView {
         handoff: snapshot.handoff ?? null,
         operations: snapshot.operations,
         operatorId,
+        coordinationReleaseBlocker: input.coordinationReleaseBlocker ?? null,
       }),
     },
     nextStep: deriveNextStep(snapshot, now),
@@ -399,5 +411,6 @@ export function buildCaseDetail(input: BuildCaseDetailInput): CaseDetailView {
       ...(event.operationId === undefined ? {} : { operationId: event.operationId }),
     })),
     capabilities: input.capabilities,
+    coordination: input.coordination ?? null,
   };
 }

@@ -22,3 +22,5 @@ export type {
 export type { ApprovalRepository, DecideApprovalInput } from './repositories/approvals.js';
 export type { HandoffRepository, UpdateHandoffStatusInput } from './repositories/handoffs.js';
 export type { ProposalRepository } from './repositories/proposals.js';
+export type { CoordinationRepositories } from './coordination/scope.js';
+export { createCoordinationRepositories } from './coordination/scope.js';

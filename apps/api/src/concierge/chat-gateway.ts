@@ -30,6 +30,8 @@ import { createActionProposal, isVerifiedParticipant, parametersDigest } from '@
 import { createApprovalRequest, ExecutionConflictError, ExecutionStateError, type PolicyRegistry } from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
+import { sessionBindingFor } from '../coordination/hmac.js';
+import type { VerifiedCaseContext } from '../coordination/ports.js';
 import type { CaseIdentityService } from '../cases/identity-service.js';
 import type { VerificationRecord } from '../cases/ports.js';
 import type { HandoffIntakeService, RequestHandoffInput } from '../handoffs/handoff-intake.service.js';
@@ -569,6 +571,36 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   }
 
   // ------------------------------------------------------------------------ the turn
+
+  /**
+   * The verified context the outreach endpoints act on.
+   *
+   * This is the same resume/authorise path a chat turn takes: the session is resolved
+   * server-side, the case must be the one the session is bound to, and the actor and
+   * verification come from the scoped verification record. The `coordination` service never
+   * reads a case, actor or address from a request body, and the browser's bearer token is
+   * reduced to a one-way binding before anything is stored.
+   */
+  async resolveCoordinationContext(input: {
+    readonly session: ChatSession;
+    readonly caseId: string;
+    readonly permission: 'read' | 'write';
+    readonly now: string;
+  }): Promise<VerifiedCaseContext | null> {
+    if (input.session.companyId !== this.config.companyId) return null;
+    const boundCaseId = await this.caseIdFor(input.session);
+    if (boundCaseId === null || boundCaseId !== input.caseId) return null;
+    const resumed = await this.resume(input.session, boundCaseId, input.now, input.permission);
+    if (resumed.kind !== 'resumed') return null;
+    return {
+      companyId: this.config.companyId,
+      caseId: boundCaseId,
+      actorId: resumed.actor.actorId,
+      verificationId: resumed.verification.verificationId,
+      verifiedAt: resumed.verification.completedAt ?? input.now,
+      sessionBinding: sessionBindingFor(input.session.sessionId),
+    };
+  }
 
   private async runTurn(
     session: ChatSession,

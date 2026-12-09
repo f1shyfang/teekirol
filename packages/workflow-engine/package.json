@@ -16,6 +16,10 @@
     "./execution": {
       "types": "./dist/execution/index.d.ts",
       "default": "./dist/execution/index.js"
+    },
+    "./coordination": {
+      "types": "./dist/coordination/index.d.ts",
+      "default": "./dist/coordination/index.js"
     }
   },
   "files": [
@@ -24,7 +28,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/policy/__tests__/ dist-test/execution/tests/"
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/policy/__tests__/ dist-test/execution/tests/ dist-test/coordination/tests/"
   },
   "dependencies": {
     "@teekirol/shared-types": "workspace:*"

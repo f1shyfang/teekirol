@@ -238,6 +238,65 @@ export interface CaseDetailView {
     readonly canReconcile: boolean;
     readonly canRecordManualOutcome: boolean;
   };
+  /** The team inquiry: source, state, pending effect and the next step. */
+  readonly coordination: CoordinationOperatorView | null;
+}
+
+/**
+ * The merchant inquiry as the operator console reads it.
+ *
+ * Mirrors `CoordinationOperatorView` in `apps/api/src/coordination/ports.ts`. It names a
+ * merchant and a state, never a task, routing or provider identifier.
+ */
+export interface CoordinationOperatorView {
+  readonly state: 'pending' | 'waiting_on_merchant' | 'answered' | 'cancelled' | 'needs_review';
+  readonly source: string;
+  readonly merchantDisplayName: string | null;
+  readonly question: string | null;
+  readonly consentStatus: 'proposed' | 'active' | 'revoked' | 'declined' | 'expired' | null;
+  readonly consentExpiresAt: string | null;
+  readonly consentedAt: string | null;
+  readonly pendingEffect: boolean;
+  readonly deliveryState: string | null;
+  readonly publication: string | null;
+  readonly answer: string | null;
+  readonly evidenceState: string | null;
+  readonly nextStep: string;
+  readonly canCancel: boolean;
+  readonly canReconcile: boolean;
+  /**
+   * True only for a held inquiry this operator may re-open: nothing in flight, a review a
+   * settled receipt can answer, no published result, write authority over the case and current
+   * ownership of it.
+   */
+  readonly canResume: boolean;
+  /**
+   * Why the resume is not offered, in plain words, or null when it is offered or there is
+   * nothing to explain. It is null outside operator review, so an answered or cancelled
+   * inquiry reads without a rule restated beside it.
+   */
+  readonly resumeBlockedReason: string | null;
+  readonly releaseBlockedReason: string | null;
+}
+
+/**
+ * What one explicit check of this case's merchant send reports.
+ *
+ * Mirrors `CoordinationReconciliation` in `apps/api/src/coordination/ports.ts`. `reconciled`
+ * is the count the coordinator's own pass settled, so it never credits this click with a send
+ * something else resolved first; the before and after counts are this case's own state around
+ * the pass, which is what lets the notice tell the two apart.
+ */
+export interface CoordinationReconciliation {
+  readonly caseId: string;
+  readonly outstandingBefore: number;
+  readonly outstandingAfter: number;
+  readonly reconciled: number;
+}
+
+/** What one reconciliation answers with: the updated view and the pass that produced it. */
+export interface CoordinationReconciledView extends CoordinationOperatorView {
+  readonly reconciliation: CoordinationReconciliation;
 }
 
 export interface CaseOwnershipState {
@@ -259,7 +318,14 @@ export interface HandoffRequestOutcome {
 
 export type ApiResult<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly status: number;
+      readonly code: string;
+      readonly message: string;
+      /** The service's own explanation, when it sent one beside the message. */
+      readonly detail?: string;
+    };
 
 export async function loadQueue(token: string, search: URLSearchParams): Promise<ApiResult<CaseQueueView>> {
   const query = search.toString();
@@ -331,6 +397,48 @@ export function recordManualOutcome(
   );
 }
 
+export function cancelCoordination(
+  token: string,
+  caseId: string,
+  reason: string | undefined,
+): Promise<ApiResult<CoordinationOperatorView>> {
+  return request<CoordinationOperatorView>(
+    token,
+    `/operator/cases/${encodeURIComponent(caseId)}/coordination/cancel`,
+    { method: 'POST', body: JSON.stringify(reason === undefined ? {} : { reason }) },
+  );
+}
+
+export function reconcileCoordination(
+  token: string,
+  caseId: string,
+): Promise<ApiResult<CoordinationReconciledView>> {
+  return request<CoordinationReconciledView>(
+    token,
+    `/operator/cases/${encodeURIComponent(caseId)}/coordination/reconcile`,
+    { method: 'POST' },
+  );
+}
+
+/**
+ * Re-open the case's held merchant inquiry.
+ *
+ * The server answers who may ask and whether the inquiry is eligible, and the coordinator
+ * re-checks every gate at the transition, so this call is the operator's request rather than a
+ * permission. The case has to be claimed by this operator first; a refusal comes back as an
+ * error message naming what still holds the case.
+ */
+export function resumeCoordination(
+  token: string,
+  caseId: string,
+): Promise<ApiResult<CoordinationOperatorView>> {
+  return request<CoordinationOperatorView>(
+    token,
+    `/operator/cases/${encodeURIComponent(caseId)}/coordination/resume`,
+    { method: 'POST' },
+  );
+}
+
 export function requestTransfer(
   token: string,
   caseId: string,
@@ -364,11 +472,13 @@ async function request<T>(token: string, path: string, init: RequestInit = {}): 
 
   const payload = (await response.json().catch(() => null)) as unknown;
   if (!response.ok) {
+    const detail = readErrorDetail(payload);
     return {
       ok: false,
       status: response.status,
       code: readErrorCode(payload),
       message: readErrorMessage(payload, response.status),
+      ...(detail === undefined ? {} : { detail }),
     };
   }
   const envelope = payload as { data?: T } | null;
@@ -389,6 +499,14 @@ function readErrorCode(payload: unknown): string {
   if (typeof error !== 'object' || error === null) return 'unknown';
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' ? code : 'unknown';
+}
+
+function readErrorDetail(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined;
+  const error = (payload as { error?: unknown }).error;
+  if (typeof error !== 'object' || error === null) return undefined;
+  const detail = (error as { detail?: unknown }).detail;
+  return typeof detail === 'string' && detail.length > 0 ? detail : undefined;
 }
 
 function readErrorMessage(payload: unknown, status: number): string {

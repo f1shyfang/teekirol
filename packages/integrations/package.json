@@ -44,6 +44,10 @@
     "./refund": {
       "types": "./dist/refund/index.d.ts",
       "default": "./dist/refund/index.js"
+    },
+    "./outreach": {
+      "types": "./dist/outreach/index.d.ts",
+      "default": "./dist/outreach/index.js"
     }
   },
   "files": [

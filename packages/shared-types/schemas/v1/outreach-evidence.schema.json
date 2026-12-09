@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://teekirol.dev/contracts/v1/outreach-evidence.schema.json",
+  "title": "Outreach evidence",
+  "description": "The normalized merchant answer, attributed to one directory merchant with provenance. Only the enumerated answer is kept: message text, addresses and the reply handle itself are never stored. Evidence that arrives before the send is acknowledged stays pending_acknowledgement until the receipt is reconciled.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contractVersion",
+    "evidenceId",
+    "companyId",
+    "caseId",
+    "runId",
+    "taskId",
+    "intentId",
+    "answer",
+    "source",
+    "dedupeKey",
+    "receivedAt",
+    "recordedAt",
+    "expiresAt",
+    "state"
+  ],
+  "properties": {
+    "contractVersion": {
+      "$ref": "common.schema.json#/$defs/contractVersion"
+    },
+    "evidenceId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "companyId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "caseId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "runId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "taskId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "intentId": {
+      "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "answer": {
+      "type": "string",
+      "enum": [
+        "yes",
+        "no",
+        "unknown"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "providerAccountRef",
+        "providerEventId",
+        "directoryId",
+        "directoryVersion",
+        "merchantRef",
+        "merchantDisplayName",
+        "merchantPrincipalRef",
+        "replyHandleDigest",
+        "threadRef"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "merchant_email"
+        },
+        "providerAccountRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "providerEventId": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "directoryId": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "directoryVersion": {
+          "$ref": "common.schema.json#/$defs/outreachDirectoryVersion"
+        },
+        "merchantRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "merchantDisplayName": {
+          "$ref": "common.schema.json#/$defs/shortText"
+        },
+        "merchantPrincipalRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        },
+        "replyHandleDigest": {
+          "$ref": "common.schema.json#/$defs/digest"
+        },
+        "threadRef": {
+          "$ref": "common.schema.json#/$defs/outreachRef"
+        }
+      }
+    },
+    "dedupeKey": {
+      "$ref": "common.schema.json#/$defs/outreachRef"
+    },
+    "receivedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "recordedAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "expiresAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "pending_acknowledgement",
+        "accepted",
+        "conflicting",
+        "unsupported",
+        "quarantined",
+        "expired"
+      ]
+    }
+  }
+}

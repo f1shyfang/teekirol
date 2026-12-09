@@ -28,6 +28,7 @@ import {
   type CreateConciergeStoreOptions,
   type RepositoryContext,
 } from './context.js';
+import { createCoordinationRepositories, type CoordinationRepositories } from './coordination/scope.js';
 import { companyScope } from './errors.js';
 import type { CaseListFilter } from './filters.js';
 import { createApprovalRepository, type ApprovalRepository } from './repositories/approvals.js';
@@ -53,6 +54,11 @@ export interface ConciergeTransactionScope extends TransactionScope {
   readonly approvals: ApprovalRepository;
   readonly handoffs: HandoffRepository;
   readonly proposals: ProposalRepository;
+  /**
+   * Team of Agents coordination. The namespace is the shared `CoordinationScope`
+   * contract, which the workflow-engine coordinator dispatches against.
+   */
+  readonly coordination: CoordinationRepositories;
 }
 
 export interface ConciergeStore extends TransactionalRepository {
@@ -85,6 +91,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     approvals: createApprovalRepository(context),
     handoffs: createHandoffRepository(context),
     proposals: createProposalRepository(context),
+    coordination: createCoordinationRepositories(context),
   };
 }
 

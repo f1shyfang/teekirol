@@ -19,6 +19,10 @@ import {
   inboundMessageSchema,
   operationSchema,
   outboundMessageSchema,
+  outreachConsentSchema,
+  outreachDeliverySchema,
+  outreachEvidenceSchema,
+  outreachPublicationSchema,
   policyDecisionSchema,
   verificationSchema,
 } from '../src/index.js';
@@ -52,6 +56,10 @@ const zodSchemas: Record<string, z.ZodTypeAny> = {
   'inbound-message-batch': inboundMessageBatchSchema,
   operation: operationSchema,
   'outbound-message': outboundMessageSchema,
+  'outreach-consent': outreachConsentSchema,
+  'outreach-delivery': outreachDeliverySchema,
+  'outreach-evidence': outreachEvidenceSchema,
+  'outreach-publication': outreachPublicationSchema,
   'policy-decision': policyDecisionSchema,
   verification: verificationSchema,
 };

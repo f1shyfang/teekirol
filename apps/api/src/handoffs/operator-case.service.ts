@@ -28,6 +28,7 @@ import {
   type OperatorPrincipal,
 } from './domain/operator.js';
 import type {
+  CoordinationOperatorPort,
   OperatorApprovalPort,
   OperatorAuditPort,
   OperatorCaseStore,
@@ -35,6 +36,7 @@ import type {
   OperatorRuntime,
   OperationReviewPort,
 } from './domain/ports.js';
+import type { CoordinationOperatorView, CoordinationReconciledView } from '../coordination/ports.js';
 import {
   buildQueueView,
   normalizeQueueLimit,
@@ -61,6 +63,8 @@ export interface OperatorCaseServicePorts {
   readonly approvals: OperatorApprovalPort;
   readonly operations: OperationReviewPort;
   readonly audit: OperatorAuditPort;
+  /** Absent on a deployment without the team flow: the detail carries no coordination. */
+  readonly coordination?: CoordinationOperatorPort;
 }
 
 /** Cases an operator queue shows unless a status filter asks for more. */
@@ -126,6 +130,7 @@ export class OperatorCaseService {
   private readonly approvals: OperatorApprovalPort;
   private readonly operations: OperationReviewPort;
   private readonly audit: OperatorAuditPort;
+  private readonly coordination: CoordinationOperatorPort | null;
   private readonly runtime: OperatorRuntime;
 
   constructor(ports: OperatorCaseServicePorts, runtime: OperatorRuntime = systemRuntime) {
@@ -134,6 +139,7 @@ export class OperatorCaseService {
     this.approvals = ports.approvals;
     this.operations = ports.operations;
     this.audit = ports.audit;
+    this.coordination = ports.coordination ?? null;
     this.runtime = runtime;
   }
 
@@ -171,14 +177,18 @@ export class OperatorCaseService {
       }
       const approvals = await this.caseStore.listApprovals(principal.companyId, caseId);
       const audit = await this.caseStore.listAudit(principal.companyId, caseId);
+      const coordination = await this.readCoordination(principal, snapshot.value, caseId);
+      const coordinationReleaseBlocker = await this.readReleaseBlocker(caseId);
       return ok(
         buildCaseDetail({
           snapshot: snapshot.value,
           approvals: approvals.filter((approval) => approval.companyId === principal.companyId),
           audit: audit.filter((event) => event.companyId === principal.companyId),
           operatorId: principal.actor.actorId,
-          capabilities: this.capabilities(principal, snapshot.value),
+          capabilities: this.capabilities(principal, snapshot.value, coordinationReleaseBlocker),
           now: this.runtime.now(),
+          coordination,
+          coordinationReleaseBlocker,
         }),
       );
     });
@@ -306,11 +316,13 @@ export class OperatorCaseService {
 
       const serviceCase = snapshot.value.case;
       const operatorId = principal.actor.actorId;
+      const coordinationReleaseBlocker = await this.readReleaseBlocker(caseId);
       const interlock = evaluateReleaseInterlock({
         owner: serviceCase.owner,
         handoff: snapshot.value.handoff ?? null,
         operations: snapshot.value.operations,
         operatorId,
+        coordinationReleaseBlocker,
       });
       if (!interlock.allowed) {
         return blocked(
@@ -591,7 +603,11 @@ export class OperatorCaseService {
     }
   }
 
-  private capabilities(principal: OperatorPrincipal, snapshot: CaseSnapshot): OperatorCapabilities {
+  private capabilities(
+    principal: OperatorPrincipal,
+    snapshot: CaseSnapshot,
+    coordinationReleaseBlocker: string | null = null,
+  ): OperatorCapabilities {
     const caseId = snapshot.case.caseId;
     const canWrite = operatorHasPermission(principal, caseId, 'write');
     const canApprove = operatorHasPermission(principal, caseId, 'approve');
@@ -603,6 +619,7 @@ export class OperatorCaseService {
       handoff: snapshot.handoff ?? null,
       operations: snapshot.operations,
       operatorId: principal.actor.actorId,
+      coordinationReleaseBlocker,
     });
     const ownedByAnotherOperator =
       snapshot.case.owner.kind === 'operator' && snapshot.case.owner.ownerId !== principal.actor.actorId;
@@ -617,6 +634,228 @@ export class OperatorCaseService {
       canReconcile: canWrite && uncertain,
       canRecordManualOutcome: canWrite && uncertain,
     };
+  }
+
+  /**
+   * Cancel the outreach inquiry.
+   *
+   * Cancelling stops future sends; a message that may already have left stays visible as a
+   * pending effect until it is reconciled. It is not a way to recall a send.
+   */
+  async cancelCoordination(
+    principal: OperatorPrincipal,
+    caseId: string,
+    reason: string,
+  ): Promise<OperatorResult<CoordinationOperatorView>> {
+    return this.run(async () => {
+      const snapshot = await this.loadSnapshot(principal, caseId);
+      if (!snapshot.ok) return snapshot;
+      if (!operatorHasPermission(principal, caseId, 'write')) {
+        return forbidden('You do not have permission to change this case.');
+      }
+      if (this.coordination === null) {
+        return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was cancelled.');
+      }
+      const view = await this.coordination.cancel({
+        caseId,
+        actorId: principal.actor.actorId,
+        reason: reason.trim().length === 0 ? 'an operator cancelled the inquiry' : reason.slice(0, 500),
+      });
+      if (view === null) return notFound('No merchant inquiry is recorded for this case.');
+      // The cancellation is recorded in the coordination audit trail with the operator as the
+      // actor. The case audit vocabulary has no cancel event, and inventing a near-match here
+      // would misrepresent what happened.
+      return ok(view);
+    });
+  }
+
+  /**
+   * Check this case's merchant send against the transport.
+   *
+   * The action names one authorized case, and the port settles nothing outside it: no
+   * maintenance pass, no expiry, no dispatch and no other case's work rides along with an
+   * operator's click. What the audit records is the pass this case actually had: the
+   * settlement count is the coordinator's own, so a send a background sweep or another
+   * operator's check settled first is recorded as that, not as this click's result.
+   */
+  async reconcileCoordination(
+    principal: OperatorPrincipal,
+    caseId: string,
+  ): Promise<OperatorResult<CoordinationReconciledView>> {
+    return this.run(async () => {
+      const snapshot = await this.loadSnapshot(principal, caseId);
+      if (!snapshot.ok) return snapshot;
+      if (!operatorHasPermission(principal, caseId, 'write')) {
+        return forbidden('You do not have permission to review this case.');
+      }
+      if (this.coordination === null) {
+        return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was changed.');
+      }
+      const result = await this.coordination.reconcile({ caseId, actorId: principal.actor.actorId });
+      if (result === null) return notFound('No merchant inquiry is recorded for this case.');
+      await this.recordAudit({
+        companyId: principal.companyId,
+        caseId,
+        kind: 'operation_reconciled',
+        actorId: principal.actor.actorId,
+        details: {
+          coordination: 'reconcile_requested',
+          outstandingBefore: result.reconciliation.outstandingBefore,
+          outstandingAfter: result.reconciliation.outstandingAfter,
+          reconciled: result.reconciliation.reconciled,
+          deliveryState: result.deliveryState,
+          pendingEffect: result.pendingEffect,
+        },
+      });
+      return ok(result);
+    });
+  }
+
+  /**
+   * Re-open this case's held merchant inquiry.
+   *
+   * The operator who may change this case is the one who may resume it, and the actor is the
+   * authenticated session's, never a body field. The case has to be theirs first: another
+   * operator's case is theirs, and a case automation still owns — or one with no owner
+   * recorded — is taken with the ordinary claim, so the resume never stands in for taking it.
+   * A case that is finished holds no inquiry work to resume.
+   *
+   * The record read decides only what is offered and whether this request reaches the
+   * coordinator at all. The coordinator's own transition is what re-opens the run: it locks
+   * the case, re-reads every send the case left, the run state and the owning actor, and
+   * refuses while anything is uncertain. Its refusal is reported to the operator, and nothing
+   * is resumed on its own.
+   */
+  async resumeCoordination(
+    principal: OperatorPrincipal,
+    caseId: string,
+  ): Promise<OperatorResult<CoordinationOperatorView>> {
+    return this.run(async () => {
+      const snapshot = await this.loadSnapshot(principal, caseId);
+      if (!snapshot.ok) return snapshot;
+      if (!operatorHasPermission(principal, caseId, 'write')) {
+        return forbidden('You do not have permission to change this case.');
+      }
+      if (this.coordination === null) {
+        return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was resumed.');
+      }
+
+      const serviceCase = snapshot.value.case;
+      if (serviceCase.status === 'resolved' || serviceCase.status === 'closed') {
+        return blocked(
+          'case_not_awaiting_operator',
+          'This case is already resolved.',
+          'A resolved case holds no inquiry work to resume.',
+          serviceCase.owner,
+        );
+      }
+      const owner = serviceCase.owner;
+      if (owner.kind === 'operator' && owner.ownerId !== undefined && owner.ownerId !== principal.actor.actorId) {
+        return blocked(
+          'already_owned_by_operator',
+          'Another operator owns this case.',
+          `The case is owned by operator ${owner.ownerId} at claim version ${owner.claimVersion}.`,
+          owner,
+        );
+      }
+      // Re-opening held work is the owning operator's decision. A case automation still owns,
+      // or one whose owner is not recorded, is taken with the ordinary claim first, so the
+      // resume never stands in for taking the case.
+      if (owner.kind !== 'operator' || owner.ownerId !== principal.actor.actorId) {
+        return blocked(
+          'not_case_owner',
+          'Claim this case before resuming its inquiry.',
+          'Resuming re-opens held work under this case, so the operator who owns it decides. Claim it first.',
+          owner,
+        );
+      }
+
+      const view = await this.coordination.view(caseId);
+      if (view === null) return notFound('No merchant inquiry is recorded for this case.');
+      if (!view.canResume) {
+        return conflict(
+          'The inquiry cannot be resumed yet.',
+          view.resumeBlockedReason ?? 'This case holds no inquiry work an operator may resume.',
+        );
+      }
+
+      const result = await this.coordination.resume({
+        caseId,
+        actorId: principal.actor.actorId,
+      });
+      if (result.kind === 'not_found') return notFound('No merchant inquiry is recorded for this case.');
+      if (result.kind === 'refused') {
+        return conflict('The inquiry could not be resumed.', result.detail);
+      }
+      // Re-opening the inquiry is recorded in the coordination audit trail with this operator
+      // as the actor, beside the run it moved. The case audit vocabulary has no resume event,
+      // and a near-match here would misstate what happened.
+      return ok(result.view);
+    });
+  }
+
+  private async readCoordination(
+    principal: OperatorPrincipal,
+    snapshot: CaseSnapshot,
+    caseId: string,
+  ): Promise<CoordinationOperatorView | null> {
+    if (this.coordination === null) return null;
+    let view: CoordinationOperatorView | null;
+    try {
+      view = await this.coordination.view(caseId);
+    } catch {
+      // The case detail is still usable without the inquiry; the operator sees it as absent
+      // rather than losing the whole page to one section.
+      return null;
+    }
+    if (view === null) return null;
+    return this.withOperatorResume(principal, snapshot, view);
+  }
+
+  /**
+   * The inquiry view, with the resume offered only to the operator who may take it.
+   *
+   * The coordinator answers what the records say about the inquiry; who may act on this case
+   * is this layer's question, read from the same scoped snapshot every other control uses. The
+   * resume is offered to an operator with write authority over a case they own right now, and
+   * to nobody else: a read-only session is not offered a decision it cannot take, and an
+   * operator looking at someone else's case, or at one automation still owns, is told to claim
+   * it first. Nothing else about the view changes, so the check and the cancel keep their own
+   * rules — the check settles a fact about a send and stays available to any writer.
+   */
+  private withOperatorResume(
+    principal: OperatorPrincipal,
+    snapshot: CaseSnapshot,
+    view: CoordinationOperatorView,
+  ): CoordinationOperatorView {
+    const caseId = snapshot.case.caseId;
+    const owner = snapshot.case.owner;
+    const withheld = (reason: string): CoordinationOperatorView => ({
+      ...view,
+      canResume: false,
+      resumeBlockedReason: reason,
+    });
+    if (snapshot.case.status === 'resolved' || snapshot.case.status === 'closed') {
+      return withheld('This case is already resolved, so it holds no inquiry work to resume.');
+    }
+    if (!operatorHasPermission(principal, caseId, 'write')) {
+      return withheld('You do not have permission to change this case.');
+    }
+    // Taking the case comes before the inquiry's own eligibility: while somebody else holds it,
+    // the operator's next step is the ownership control, and the refusal at the action says the
+    // same thing in the same order.
+    if (owner.kind !== 'operator') return withheld('Claim this case before resuming its inquiry.');
+    if (owner.ownerId !== principal.actor.actorId) return withheld('Another operator owns this case.');
+    return view;
+  }
+
+  private async readReleaseBlocker(caseId: string): Promise<string | null> {
+    if (this.coordination === null) return null;
+    try {
+      return await this.coordination.releaseBlocker(caseId);
+    } catch {
+      return 'The merchant inquiry could not be read, so an in-flight send cannot be ruled out.';
+    }
   }
 
   private ownershipState(

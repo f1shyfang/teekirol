@@ -14,11 +14,17 @@ import {
 } from '@teekirol/shared-types';
 
 import type {
+  CoordinationOperatorView,
+  CoordinationReconciledView,
+  CoordinationResumeResult,
+} from '../../coordination/ports.js';
+import type {
   ApprovalDecisionResult,
   CaseQueueSource,
   CaseQueueStoreQuery,
   ClaimCaseInput,
   ClaimCaseResult,
+  CoordinationOperatorPort,
   DecideApprovalInput,
   HandoffRecordPort,
   OperatorApprovalPort,
@@ -323,6 +329,132 @@ export class FakeOperationReview implements OperationReviewPort {
         candidate.operationId === operation.operationId ? operation : candidate,
       ),
     });
+  }
+}
+
+/**
+ * The outreach inquiry, faked at the port boundary.
+ *
+ * It records the case and actor each action named, so a test can prove an operator action
+ * reached only the selected case, and it reports what the real adapter reports: the
+ * coordinator's own settlement count, with the case's before and after beside it.
+ */
+export class FakeCoordinationOperator implements CoordinationOperatorPort {
+  readonly reconciles: { readonly caseId: string; readonly actorId: string }[] = [];
+  readonly cancels: { readonly caseId: string; readonly actorId: string; readonly reason: string }[] = [];
+  readonly resumes: { readonly caseId: string; readonly actorId: string }[] = [];
+  /** Null models a case with no recorded inquiry, which the console reports as absent. */
+  inquiry: {
+    state: CoordinationOperatorView['state'];
+    deliveryState: CoordinationOperatorView['deliveryState'];
+    pendingEffect: boolean;
+  } | null = {
+    state: 'needs_review',
+    deliveryState: 'unknown',
+    pendingEffect: true,
+  };
+  /**
+   * Why this inquiry is not eligible to resume, modelled from the records.
+   *
+   * Null leaves the decision to the state above: a run held for review with nothing in flight
+   * is the eligible shape, and everything else is not.
+   */
+  resumeBlocked: string | null = null;
+  /** What the coordinator answers to the release, when it is the transition that decides. */
+  resumeRefusedDetail: string | null = null;
+  /** True when the coordinator no longer holds an inquiry for the case. */
+  resumeMissing = false;
+  outstandingBefore = 1;
+  outstandingAfter = 0;
+  reconciled = 1;
+
+  async view(): Promise<CoordinationOperatorView | null> {
+    const inquiry = this.inquiry;
+    if (inquiry === null) return null;
+    const canResume =
+      this.resumeBlocked === null && inquiry.state === 'needs_review' && !inquiry.pendingEffect;
+    const blockedReason =
+      this.resumeBlocked ??
+      (inquiry.pendingEffect
+        ? 'A merchant send may still be in flight. Reconcile the send, then resume the inquiry.'
+        : inquiry.state === 'cancelled'
+          ? 'The inquiry was closed. It is not resumed; the customer can ask a fresh question.'
+          : 'The inquiry is not waiting on a person, so there is nothing to resume.');
+    return {
+      state: inquiry.state,
+      source: 'Merchant inquiry: one directory merchant, emailed the exact question the customer approved.',
+      merchantDisplayName: 'Alpha Community Hall',
+      question: 'Do you offer step-free entry?',
+      consentStatus: 'active',
+      consentExpiresAt: null,
+      consentedAt: null,
+      pendingEffect: inquiry.pendingEffect,
+      deliveryState: inquiry.deliveryState,
+      publication: null,
+      answer: null,
+      evidenceState: null,
+      nextStep: 'Check the send.',
+      canCancel: false,
+      canReconcile: inquiry.pendingEffect,
+      canResume,
+      resumeBlockedReason: canResume ? null : blockedReason,
+      releaseBlockedReason: inquiry.pendingEffect ? 'Merchant send is unresolved.' : null,
+    };
+  }
+
+  async cancel(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+    readonly reason: string;
+  }): Promise<CoordinationOperatorView | null> {
+    this.cancels.push(input);
+    return this.view();
+  }
+
+  async reconcile(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+  }): Promise<CoordinationReconciledView | null> {
+    this.reconciles.push(input);
+    if (this.inquiry === null) return null;
+    // The view is read after the pass, so a settlement shows in it: nothing outstanding is
+    // an acknowledged send, and the update the settlement unlocked.
+    if (this.outstandingAfter === 0) {
+      this.inquiry = { state: 'waiting_on_merchant', deliveryState: 'accepted', pendingEffect: false };
+    }
+    const view = await this.view();
+    if (view === null) return null;
+    return {
+      ...view,
+      reconciliation: {
+        caseId: input.caseId,
+        outstandingBefore: this.outstandingBefore,
+        outstandingAfter: this.outstandingAfter,
+        reconciled: this.reconciled,
+      },
+    };
+  }
+
+  async releaseBlocker(): Promise<string | null> {
+    return this.inquiry?.pendingEffect === true ? 'Merchant send is unresolved.' : null;
+  }
+
+  async resume(input: {
+    readonly caseId: string;
+    readonly actorId: string;
+  }): Promise<CoordinationResumeResult> {
+    this.resumes.push(input);
+    if (this.resumeMissing) return { kind: 'not_found' };
+    if (this.resumeRefusedDetail !== null) {
+      return { kind: 'refused', detail: this.resumeRefusedDetail };
+    }
+    if (this.inquiry === null) return { kind: 'not_found' };
+    // The run is open again and the work it already holds runs: the inquiry waits for its
+    // reply, or publishes the answer it was holding.
+    this.inquiry = { state: 'waiting_on_merchant', deliveryState: 'accepted', pendingEffect: false };
+    const view = await this.view();
+    if (view === null) return { kind: 'not_found' };
+    return { kind: 'resumed', view };
   }
 }
 

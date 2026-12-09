@@ -165,3 +165,48 @@ export function parameterValue(value: unknown): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   return JSON.stringify(value);
 }
+
+/**
+ * Wording for the merchant inquiry section of a case.
+ *
+ * The state names are the shared coordination vocabulary; each keeps a visible word beside
+ * its colour, as the rest of the console does.
+ */
+export const COORDINATION_LABELS: Readonly<
+  Record<'pending' | 'waiting_on_merchant' | 'answered' | 'cancelled' | 'needs_review', string>
+> = {
+  pending: 'Waiting for the customer',
+  waiting_on_merchant: 'Waiting for the merchant',
+  answered: 'Answered',
+  cancelled: 'Cancelled',
+  needs_review: 'Needs review',
+};
+
+export const COORDINATION_TONES: Readonly<
+  Record<'pending' | 'waiting_on_merchant' | 'answered' | 'cancelled' | 'needs_review', Tone>
+> = {
+  pending: 'neutral',
+  waiting_on_merchant: 'info',
+  answered: 'success',
+  cancelled: 'neutral',
+  needs_review: 'warning',
+};
+
+export const COORDINATION_CONSENT_LABELS: Readonly<Record<string, string>> = {
+  proposed: 'Waiting for the customer',
+  active: 'Approved by the customer',
+  revoked: 'Cancelled',
+  declined: 'Declined',
+  expired: 'Expired',
+};
+
+/** Delivery states as shown beside the case's separate reconciliation status. */
+export const COORDINATION_DELIVERY_LABELS: Readonly<Record<string, string>> = {
+  prepared: 'Prepared, not sent',
+  in_flight: 'Outcome pending, waiting for the transport record',
+  accepted: 'Accepted by the transport',
+  failed: 'Delivery failed',
+  unknown: 'Unconfirmed',
+  review: 'Under review',
+  cancelled: 'Cancelled before it was sent',
+};

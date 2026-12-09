@@ -4,6 +4,7 @@ import type {
   ChatActionState,
   ChatMessageView,
   ChatVerificationSummary,
+  CoordinationStatusView,
 } from '@teekirol/integrations';
 
 /**
@@ -117,3 +118,41 @@ export function operationDetailLabel(detail: string): string {
       return detail;
   }
 }
+
+/**
+ * Wording for the merchant inquiry.
+ *
+ * The state names come from the shared coordination vocabulary, so the operator console and
+ * the customer chat describe the same record the same way. Each state keeps a visible word
+ * beside its colour.
+ */
+export const COORDINATION_STATE_LABELS: Readonly<Record<CoordinationStatusView['state'], string>> = {
+  pending: 'Waiting for your decision',
+  waiting_on_merchant: 'Waiting for the merchant',
+  answered: 'Answered',
+  cancelled: 'Cancelled',
+  needs_review: 'Needs a person',
+};
+
+export function coordinationTone(state: CoordinationStatusView['state']): Tone {
+  switch (state) {
+    case 'answered':
+      return 'success';
+    case 'waiting_on_merchant':
+      return 'info';
+    case 'needs_review':
+      return 'warning';
+    case 'cancelled':
+      return 'neutral';
+    default:
+      return 'neutral';
+  }
+}
+
+export const COORDINATION_CONSENT_STATUS_LABELS: Readonly<Record<string, string>> = {
+  proposed: 'Waiting for the customer',
+  active: 'Approved by the customer',
+  revoked: 'Cancelled',
+  declined: 'Declined',
+  expired: 'Expired',
+};

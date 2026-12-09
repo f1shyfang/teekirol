@@ -7,7 +7,7 @@ views; they do not query a database, evaluate policy or dispatch anything themse
 |---|---|---|
 | `app/routes/operator.tsx` | layout | Header, operator navigation and the page frame |
 | `app/routes/operator.cases._index.tsx` | `/operator/cases` | Case queue with filters, empty, error and signed-out states |
-| `app/routes/operator.cases.$caseId.tsx` | `/operator/cases/:caseId` | Case detail, ownership, uncertain operation, prior confirmation, approvals, transfer |
+| `app/routes/operator.cases.$caseId.tsx` | `/operator/cases/:caseId` | Case detail, ownership, uncertain operation, prior confirmation, approvals, merchant inquiry (check, cancel, resume), transfer |
 | `app/operator/api.ts` | – | Server-side client for `apps/api/src/handoffs` |
 | `app/operator/session.ts` | – | Reads the `teekirol_operator_session` cookie |
 | `app/operator/format.ts` | – | Status labels, colour pairs, UTC timestamps, digests |
@@ -44,6 +44,14 @@ views; they do not query a database, evaluate policy or dispatch anything themse
 - Approving is treated as a deliberate decision: the amount, destination and material
   effects are shown, and the approve control requires a confirmation checkbox that the
   action also enforces server-side.
+- The merchant inquiry offers each control only where the record supports it: "Check the
+  send" while a send may still be in flight, and "Resume the inquiry" only for a case the
+  signed-in operator owns and may write, once the inquiry is held for review, nothing is in
+  flight, the review is one a settled receipt can answer and no result is published. An
+  unclaimed case is claimed with the ordinary ownership control first, so the resume never
+  stands in for taking the case. The resume is separate from "Return to automation", and a
+  settlement notice reports how many sends the transport settled. The separate delivery
+  field shows the current inquiry's send state, and unresolved effects still block handback.
 - `packages/ui` does not yet export primitives, so these components are local. Moving them
   into the shared package is a follow-up for the UI owner; the class names are namespaced
   `operator-*` to avoid collisions with other routes.

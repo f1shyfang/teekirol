@@ -2,14 +2,17 @@ import type { ReactNode } from 'react';
 
 import type { ActionFunctionArgs, HeadersFunction, LinksFunction, LoaderFunctionArgs, MetaFunction } from '@remix-run/node';
 import { Form, Link, useActionData, useLoaderData, useNavigation } from '@remix-run/react';
+import type { CoordinationProposalView, CoordinationStatusView } from '@teekirol/integrations';
 
 import {
   ACTION_LABELS,
   ACTION_STATE_LABELS,
   CHANNEL_LABELS,
+  COORDINATION_STATE_LABELS,
   RESOLUTION_TONES,
   VERIFICATION_STATUS_LABELS,
   actionStateTone,
+  coordinationTone,
   formatTimestamp,
   operationDetailLabel,
   type Tone,
@@ -179,6 +182,8 @@ export default function ConciergeChat() {
 
             {view ? <CasePanel data={data} busy={busy} /> : null}
 
+            {data.coordination ? <CoordinationPanel data={data} busy={busy} /> : null}
+
             {!view && !lockedCase && !data.loadError ? (
               <p className="chat-empty">
                 No request yet. Details and any fee appear here before anything is submitted.
@@ -332,6 +337,248 @@ function CasePanel({ data, busy }: { data: ChatRouteData; busy: boolean }) {
         </Form>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * The merchant inquiry.
+ *
+ * The panel shows one of two things about work in progress: the proposal the customer has to
+ * decide on, with the recipient, the channel, the exact message and the expiry; or where the
+ * inquiry they already made stands. Never both, so a question still waiting for consent is
+ * never described as one that was approved. A case with no inquiry the customer is still
+ * deciding or waiting on offers the one control that starts a fresh question, which is how a
+ * cancelled, declined or lapsed inquiry can be asked again.
+ *
+ * Nothing is shown here that the server did not put in the coordination view, and the panel
+ * is absent entirely when the deployment has the flow off.
+ */
+function CoordinationPanel({ data, busy }: { data: ChatRouteData; busy: boolean }) {
+  const coordination = data.coordination;
+  if (!coordination) return null;
+  const { proposal, status } = coordination;
+  // The case comes from the verified view, never from a control in this panel.
+  const caseId = data.view?.caseId;
+  if (caseId === undefined) return null;
+  // Nothing to ask and nothing to report: render no section at all, so a deployment with
+  // the flow configured but switched off looks exactly as it did before.
+  if (!proposal && !status && !coordination.available && coordination.availableDetail === null) return null;
+
+  return (
+    <section className="chat-coordination" aria-labelledby="coordination-heading">
+      <h3 id="coordination-heading">Question for a merchant</h3>
+
+      {proposal ? (
+        <CoordinationProposal data={data} caseId={caseId} proposal={proposal} busy={busy} />
+      ) : status ? (
+        <CoordinationStatus caseId={caseId} status={status} busy={busy} />
+      ) : null}
+
+      {!proposal && coordination.available ? (
+        <>
+          <p className="chat-note">{coordination.availableDetail}</p>
+          <Form method="post" replace>
+            <input type="hidden" name="intent" value="coordination-inquiry" />
+            <input type="hidden" name="caseId" value={caseId} />
+            {/* This render's request: a resubmission resolves to the proposal it produced,
+                and a freshly rendered control opens a new inquiry. */}
+            <input type="hidden" name="requestId" value={data.coordinationRequestId} />
+            <button type="submit" className="chat-button-secondary" disabled={busy}>
+              {busy ? 'Preparing…' : 'Ask about step-free entry'}
+            </button>
+          </Form>
+        </>
+      ) : null}
+
+      {/* No control to press: say why. A closed inquiry can also be waiting on an earlier
+          send, and the customer is owed the reason the next question is not on offer. */}
+      {!proposal && !coordination.available && coordination.availableDetail ? (
+        <p className="chat-hint">{coordination.availableDetail}</p>
+      ) : null}
+    </section>
+  );
+}
+
+/** The proposal, with the exact terms the customer would approve. */
+function CoordinationProposal({
+  data,
+  caseId,
+  proposal,
+  busy,
+}: {
+  data: ChatRouteData;
+  caseId: string;
+  proposal: CoordinationProposalView;
+  busy: boolean;
+}) {
+  const error = data.errors.coordinationAcknowledge;
+  return (
+    <div className="chat-proposal">
+      <p className="chat-summary">Review exactly what would be sent before you decide.</p>
+      <dl className="chat-details">
+        <div>
+          <dt>Merchant</dt>
+          <dd>{proposal.recipient.displayName}</dd>
+        </div>
+        <div>
+          <dt>Channel</dt>
+          <dd>{proposal.recipient.channel}</dd>
+        </div>
+        <div>
+          <dt>Purpose</dt>
+          <dd>{proposal.purpose}</dd>
+        </div>
+        <div>
+          <dt>Expires</dt>
+          <dd>{formatTimestamp(proposal.expiresAt)}</dd>
+        </div>
+      </dl>
+
+      <div className="chat-exact">
+        <p className="chat-exact-label">The exact message</p>
+        <p className="chat-exact-subject">{proposal.subject}</p>
+        <p className="chat-exact-body">{proposal.message}</p>
+      </div>
+      <p className="chat-hint">{proposal.disclosure}</p>
+
+      {proposal.canConsent ? (
+        <Form method="post" className="chat-confirm">
+          <input type="hidden" name="intent" value="coordination-consent" />
+          <input type="hidden" name="caseId" value={caseId} />
+          <input type="hidden" name="proposalId" value={proposal.proposalId} />
+          <input type="hidden" name="consentDigest" value={proposal.consentDigest} />
+          <div className="chat-ack">
+            <input
+              type="checkbox"
+              id="coordination-acknowledge"
+              name="acknowledge"
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? 'coordination-acknowledge-error' : undefined}
+            />
+            <label htmlFor="coordination-acknowledge">
+              Send this exact question to {proposal.recipient.displayName}.
+            </label>
+          </div>
+          {error ? (
+            <p className="chat-field-error" id="coordination-acknowledge-error">
+              {error}
+            </p>
+          ) : null}
+          <button type="submit" className="chat-button-primary" disabled={busy}>
+            {busy ? 'Sending…' : 'Approve and send'}
+          </button>
+        </Form>
+      ) : null}
+
+      {proposal.blockedReason ? <p className="chat-blocked">{proposal.blockedReason.detail}</p> : null}
+
+      <Form method="post" replace>
+        <input type="hidden" name="intent" value="coordination-decline" />
+        <input type="hidden" name="caseId" value={caseId} />
+        <input type="hidden" name="proposalId" value={proposal.proposalId} />
+        <button type="submit" className="chat-button-secondary" disabled={busy}>
+          No thanks, do not contact them
+        </button>
+      </Form>
+    </div>
+  );
+}
+
+/** Where the inquiry stands, and the one decision still open on it. */
+function CoordinationStatus({
+  caseId,
+  status,
+  busy,
+}: {
+  caseId: string;
+  status: CoordinationStatusView;
+  busy: boolean;
+}) {
+  // The question was approved only once consent was recorded; before that it is a proposal
+  // the customer has not agreed to.
+  const approved = status.state === 'waiting_on_merchant' || status.state === 'answered';
+  return (
+    <>
+      <div className="chat-meta">
+        <Status tone={coordinationTone(status.state)} label={COORDINATION_STATE_LABELS[status.state]} />
+        {status.pendingEffect ? (
+          <span className="chat-meta-text">A message may have been sent and is being checked.</span>
+        ) : null}
+      </div>
+      <p className="chat-summary">{status.headline}</p>
+      <p className="chat-note">{status.detail}</p>
+
+      {status.recipient && status.purpose ? (
+        <dl className="chat-details">
+          <div>
+            <dt>Merchant</dt>
+            <dd>{status.recipient.displayName}</dd>
+          </div>
+          <div>
+            <dt>Channel</dt>
+            <dd>{status.recipient.channel}</dd>
+          </div>
+          <div>
+            <dt>Purpose</dt>
+            <dd>{status.purpose}</dd>
+          </div>
+        </dl>
+      ) : null}
+
+      {status.question ? (
+        <div className="chat-exact">
+          <p className="chat-exact-label">
+            {approved ? 'The question you approved' : 'The question we proposed'}
+          </p>
+          <p className="chat-exact-body">“{status.question}”</p>
+        </div>
+      ) : null}
+
+      {status.answer ? (
+        <div className="chat-answer">
+          <p className="chat-answer-text">{status.answer.text}</p>
+          <p className="chat-hint">
+            {status.answer.answeredBy} · {formatTimestamp(status.answer.answeredAt)}
+          </p>
+        </div>
+      ) : null}
+
+      {status.expiresAt ? (
+        <p className="chat-hint">The approval expires {formatTimestamp(status.expiresAt)}.</p>
+      ) : null}
+      <p className="chat-note">{status.nextStep}</p>
+
+      <div className="chat-coordination-actions">
+        {status.canRefresh ? (
+          <Form method="post" replace>
+            <input type="hidden" name="intent" value="coordination-refresh" />
+            <input type="hidden" name="caseId" value={caseId} />
+            <button type="submit" className="chat-button-secondary" disabled={busy}>
+              {busy ? 'Checking…' : 'Check for a reply'}
+            </button>
+          </Form>
+        ) : null}
+        {status.canCancel ? (
+          <Form method="post" replace>
+            {/* The intent names the inquiry this control was drawn for, so a page left open
+                across a cancel and a later inquiry cannot cancel the later one. */}
+            <input
+              type="hidden"
+              name="intent"
+              value={
+                status.proposalId === null
+                  ? 'coordination-cancel'
+                  : `coordination-cancel:${status.proposalId}`
+              }
+            />
+            <input type="hidden" name="caseId" value={caseId} />
+            <button type="submit" className="chat-button-secondary" disabled={busy}>
+              Cancel this question
+            </button>
+          </Form>
+        ) : null}
+      </div>
+    </>
   );
 }
 

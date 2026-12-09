@@ -70,6 +70,16 @@
     "shortText": { "type": "string", "minLength": 1, "maxLength": 200 },
     "bodyText": { "type": "string", "minLength": 1, "maxLength": 8000 },
     "explanation": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "outreachRef": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{3,120}$",
+      "description": "Opaque reference to a directory entry, destination, provider account, thread or handle digest. Never an address."
+    },
+    "outreachDirectoryVersion": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}\\.[0-9]+$",
+      "description": "Dated directory release. A consent freezes this value, so a new release re-gates the dispatch."
+    },
     "parameters": {
       "type": "object",
       "description": "Canonical-JSON action parameters. Keys are ASCII, numbers are integers, so parameter digests are portable across runtimes."
