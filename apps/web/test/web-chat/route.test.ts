@@ -755,6 +755,66 @@ test('a submission answered for another conversation is not attached to this pag
   assert.deepEqual(resolveChatPage(loaded, null), loaded);
 });
 
+test('normal customer chat availability stays defensive on conversation reads', async () => {
+  const url = 'http://localhost/concierge/chat';
+  const cookieValue = SESSION_ID;
+  const cookie = `teekirol_chat=${cookieValue}`;
+  const failedProof: VerificationResponse = {
+    outcome: 'failed',
+    detail: 'The code did not match the authoritative submission.',
+    verification: null,
+    attemptsUsed: 1,
+    attemptsLimit: 3,
+    expiresAt: null,
+  };
+
+  const { api, calls } = fakeApi({
+    load: () => CHAT_UNAVAILABLE,
+    verify: failedProof,
+  });
+
+  // A plain authenticated load keeps the cookie it already had, answers with the
+  // no-store notice, and withholds the known original reference.
+  const loadResponse = await chatLoader(loaderArgs(get(url, cookie), api));
+  assert.equal(loadResponse.status, 503);
+  assert.equal(loadResponse.headers.get('cache-control'), 'no-store');
+  assert.ok((loadResponse.headers.get('set-cookie') ?? '').includes(cookieValue));
+  const loadData = await readChatData(loadResponse);
+  assert.equal(loadData.loadError, 'Chat is unavailable right now. Try again shortly.');
+  assert.equal(retryVerification(loadData), undefined);
+  assert.equal(calls.started, 0);
+
+  // A direct whitespace correction is refused without reaching the proof
+  // surface; the classified read failure still leaves by the shared 503 path.
+  const correction = await chatAction(
+    actionArgs(post(url, retryFields(AUTHORITATIVE_RETRY, '   '), cookie), api),
+  );
+  assert.equal(correction.status, 503);
+  assert.equal(correction.headers.get('cache-control'), 'no-store');
+  assert.equal(correction.headers.get('set-cookie'), null);
+  assert.equal(calls.verified.length, 0);
+  assert.equal(retryVerification(await readChatData(correction)), undefined);
+
+  // A terminal failed verification reloads the conversation once the proof call
+  // lands; that reload 503 keeps the same defensive response.
+  const verifiedBefore = calls.verified.length;
+  const verificationResponse = await chatAction(
+    actionArgs(
+      post(url, retryFields(AUTHORITATIVE_RETRY, '123456'), cookie),
+      api,
+    ),
+  );
+  assert.equal(calls.verified.length, verifiedBefore + 1);
+  assert.equal(verificationResponse.status, 503);
+  assert.equal(verificationResponse.headers.get('cache-control'), 'no-store');
+  assert.equal(verificationResponse.headers.get('set-cookie'), null);
+  const verificationData = await readChatData(verificationResponse);
+  assert.equal(verificationData.loadError, 'Chat is unavailable right now. Try again shortly.');
+  assert.equal(retryVerification(verificationData), undefined);
+  assert.equal(JSON.stringify(verificationData).includes('123456'), false);
+  assert.deepEqual(calls.loaded, [SESSION_ID, SESSION_ID, SESSION_ID]);
+});
+
 test('a verification outage keeps the proof off the page and retries the same submission', async () => {
   const url = 'http://localhost/concierge/chat';
   const cookie = `teekirol_chat=${SESSION_ID}`;

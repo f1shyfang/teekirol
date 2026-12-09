@@ -128,6 +128,17 @@ function errorData(message: string | null, sessionId: string | null): ChatRouteD
   };
 }
 
+function conversationUnavailable(
+  sessionId: string,
+  headers = new Headers(),
+): Response {
+  headers.set('cache-control', 'no-store');
+  return json(errorData(CHAT_UNAVAILABLE_NOTICE, sessionId), {
+    status: 503,
+    headers,
+  });
+}
+
 export async function chatLoader({ request, context }: LoaderFunctionArgs): Promise<Response> {
   const api = resolveWebChatApi(context);
   const secure = isSecureRequest(request);
@@ -142,6 +153,9 @@ export async function chatLoader({ request, context }: LoaderFunctionArgs): Prom
     } catch (error) {
       if (!(error instanceof WebChatApiError) || error.status !== 401) {
         headers.set('Set-Cookie', chatCookieHeader(existing, secure));
+        if (error instanceof WebChatApiError && error.status === 503) {
+          return conversationUnavailable(existing, headers);
+        }
         return json(errorData("Couldn't load your conversation. Try again.", existing), {
           status: 502,
           headers,
@@ -197,6 +211,9 @@ export async function chatAction({ request, context }: ActionFunctionArgs): Prom
   } catch (error) {
     if (error instanceof WebChatApiError && error.status === 401) {
       return redirect('/concierge/chat', { headers: { 'Set-Cookie': clearChatCookie(secure) } });
+    }
+    if (error instanceof WebChatApiError && error.status === 503) {
+      return conversationUnavailable(sessionId);
     }
     const message = error instanceof WebChatApiError
       ? `${error.detail} Try again.`
@@ -293,9 +310,9 @@ type VerificationRefusal = { code: string } | { message: string };
  *
  * The authenticated conversation is reloaded so the page keeps the trusted API's own durable
  * retry reference, and the customer's field or notice is the only thing the response adds. When
- * that reload itself fails the answer is still a fixed, no-store 400 that promotes no unknown
- * metadata; a field refusal stays a field refusal so a blank code is still shown against the
- * input, and only a 401 escapes, to the existing outer catch. No form text is ever echoed.
+ * that reload returns 401 or 503, the shared action handler resets the session or displays
+ * the unavailable notice. Other read failures keep the original field refusal. No form text
+ * is ever echoed.
  */
 async function safeVerificationRefusal(
   api: WebChatApi,
@@ -311,7 +328,12 @@ async function safeVerificationRefusal(
       { status: 400, headers: { 'Cache-Control': 'no-store' } },
     );
   } catch (error) {
-    if (error instanceof WebChatApiError && error.status === 401) throw error;
+    if (
+      error instanceof WebChatApiError &&
+      (error.status === 401 || error.status === 503)
+    ) {
+      throw error;
+    }
     return json('code' in refusal ? { ...errorData(null, sessionId), errors: { code: refusal.code } } : errorData(refusal.message, sessionId), {
       status: 400,
       headers: { 'Cache-Control': 'no-store' },

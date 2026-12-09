@@ -21,6 +21,14 @@ export interface ChatClock {
   now(): string;
 }
 
+/** A scoped conversation read could not determine the current state. */
+export class ChatConversationUnavailableError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Chat is unavailable right now. Try again shortly.', options);
+    this.name = 'ChatConversationUnavailableError';
+  }
+}
+
 /**
  * The conversation state this browser session may see.
  *

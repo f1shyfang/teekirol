@@ -46,12 +46,13 @@ import type { CaseIdentityService } from '../cases/identity-service.js';
 import type { VerificationRecord } from '../cases/ports.js';
 import type { CheckedInboundResolver } from '../guardrails/content-gate.js';
 import type { HandoffIntakeService, RequestHandoffInput } from '../handoffs/handoff-intake.service.js';
-import type {
-  ChatCaseGateway,
-  ChatConfirmationResult,
-  ChatConversationState,
-  ChatRetryVerification,
-  ChatVerificationResult,
+import {
+  ChatConversationUnavailableError,
+  type ChatCaseGateway,
+  type ChatConfirmationResult,
+  type ChatConversationState,
+  type ChatRetryVerification,
+  type ChatVerificationResult,
 } from '../channels/web-chat/ports.js';
 import { AssistantRejectedError, AssistantUnavailableError, type AssistantClient, type AssistantTurnResult } from './assistant.js';
 import {
@@ -194,6 +195,17 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   // ---------------------------------------------------------------- conversation state
 
   async load(input: { session: ChatSession; now: string }): Promise<ChatConversationState> {
+    try {
+      return await this.loadConversation(input);
+    } catch (error) {
+      if (error instanceof ChatConversationUnavailableError) throw error;
+      throw new ChatConversationUnavailableError(
+        error instanceof Error ? { cause: error } : undefined,
+      );
+    }
+  }
+
+  private async loadConversation(input: { session: ChatSession; now: string }): Promise<ChatConversationState> {
     const caseId = await this.caseIdFor(input.session);
     if (caseId === null) return { kind: 'no_case' };
 
@@ -284,34 +296,28 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (latest.verification.status === 'pending') return offer;
     if (latest.verification.status !== 'succeeded' || !readAuthorized) return null;
 
-    try {
-      const exact = await this.repositories.hasSuccessfulProofSubmission({
-        companyId: this.config.companyId,
-        verificationId: latest.verification.verificationId,
-        submissionId: stored.submissionId,
-      });
-      if (!exact) return null;
-      const held = await this.repositories.messages.findHeldInbound(
-        this.config.companyId,
-        session.address,
-        latest.verification.verificationId,
-      );
-      if (held?.caseId === serviceCase.caseId) return offer;
-      const completedAt = latest.verification.completedAt;
-      if (completedAt === undefined) return null;
-      if (!this.legacyHeldApplies(session, serviceCase, latest.verification)) return null;
-      const legacy = await this.repositories.messages.findLegacyHeldInbound(
-        this.config.companyId,
-        serviceCase.caseId,
-        session.address,
-        completedAt,
-      );
-      return legacy === null ? null : offer;
-    } catch {
-      // An unreadable lookup says nothing about the submission, so no retry is offered and the
-      // record is left for a later authorized load.
-      return null;
-    }
+    const exact = await this.repositories.hasSuccessfulProofSubmission({
+      companyId: this.config.companyId,
+      verificationId: latest.verification.verificationId,
+      submissionId: stored.submissionId,
+    });
+    if (!exact) return null;
+    const held = await this.repositories.messages.findHeldInbound(
+      this.config.companyId,
+      session.address,
+      latest.verification.verificationId,
+    );
+    if (held?.caseId === serviceCase.caseId) return offer;
+    const completedAt = latest.verification.completedAt;
+    if (completedAt === undefined) return null;
+    if (!this.legacyHeldApplies(session, serviceCase, latest.verification)) return null;
+    const legacy = await this.repositories.messages.findLegacyHeldInbound(
+      this.config.companyId,
+      serviceCase.caseId,
+      session.address,
+      completedAt,
+    );
+    return legacy === null ? null : offer;
   }
 
   // ------------------------------------------------------------------------ inbound

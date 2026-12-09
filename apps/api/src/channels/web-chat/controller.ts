@@ -54,6 +54,7 @@ import {
 import { WEB_CHAT_CONTENT_GATE, type WebContentGate } from '../../guardrails/content-gate.js';
 import type { ChatCaseGateway, ChatClock } from './ports.js';
 import {
+  ChatConversationUnavailableError,
   WEB_CHAT_CLAIM_GUARD,
   WEB_CHAT_CLOCK,
   WEB_CHAT_COMPANY_ID,
@@ -255,7 +256,21 @@ export class WebChatController {
   @Header('Cache-Control', 'no-store')
   async conversation(@Headers(CHAT_SESSION_HEADER) sessionId?: string): Promise<ChatSessionResponse> {
     const session = await this.requireSession(sessionId);
-    return this.conversationResponse(session);
+
+    try {
+      return await this.conversationResponse(session);
+    } catch (error) {
+      if (error instanceof ChatConversationUnavailableError) {
+        throw new HttpException(
+          {
+            code: 'chat_unavailable',
+            detail: 'Chat is unavailable right now. Try again shortly.',
+          },
+          503,
+        );
+      }
+      throw error;
+    }
   }
 
   /** `sendMessage`: accept one submission, deduplicated on the client message id. */
