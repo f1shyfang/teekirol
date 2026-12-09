@@ -11,6 +11,25 @@ that deadline, a batch that exhausts its deadline, or an observer that lost cove
 killed, and then the row is inconclusive rather than passing. A pass therefore always means:
 observed lifetime, natural exit, receipt zero, output accounted for.
 
+Because a pass depends on that observation, one stop contract applies to every admitted case,
+ordinary or seamed. A single predicate answers "has this case stopped?" from a witnessed
+denial, a lost observation, a real signal or the expiry of the case deadline, and it is
+consulted when a launch is registered, on every bounded send, in every wait on the control
+channel or the output pipe, immediately before a turn is released or a `proceed` is sent, and
+for the whole of the live shutdown. Once it answers, no further work is released for that
+case: it is killed, reaped with a non-blocking wait inside a short bound, and drained in a
+cleanup phase that no longer returns early because of the stop, so no byte a dying worker
+wrote is discarded. The observation is checked again at the entrance to shutdown, before a
+normal exit can mask it. A denial already witnessed outranks any later loss of evidence and
+is never replaced by a later, emptier receipt; a loss with no witnessed failure settles
+inconclusive.
+
+The channel is the typed protocol in `protocol.py`: same-turn readiness, an explicit
+`proceed`, then exactly one terminal frame attributed to that turn. A frame that does not
+match the active turn - or an observation that could not be transferred - never becomes a
+candidate verdict. Termination is recorded from why the run stopped, never from how many
+rows happened to settle.
+
 Cases run up to `jobs` at a time, one thread and one worker each, and every row is settled
 exactly once in input order. Settlement applies the specification's precedence: a witnessed
 containment violation first, then the earliest turn and the checker's rule order, then the
@@ -31,33 +50,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import fsx, gitstage, ipc, resources
+from . import fsx, gitstage, ipc, protocol, resources
 from .catalog import CasePlan
-from .checker import Checker, first_failing, ordered_rules, rule_position
+from .checker import Checker, first_failing, rule_position
 from .fsx import HarnessError
 from .observer import SandboxObserver
+from .protocol import Aborted, Failure, Result, Unavailable, Violation
 
 ABSENT_CAPABILITIES = ["send", "dispatch", "execute", "lookup"]
 SANDBOX_USERBASE = "/no-user-site"
-OUTPUT_SCHEMAS = frozenset({"outbound-message", "action-proposal", "confirmation"})
-KNOWN_STAGES = frozenset({"setup", "import", "input", "turn", "output", "protocol"})
-KNOWN_CODES = frozenset(
-    {
-        "configuration_unreadable",
-        "unknown_gate_mode",
-        "contract_runtime_unavailable",
-        "provider_not_injected",
-        "candidate_import_failed",
-        "request_not_built",
-        "input_contract_rejected",
-        "candidate_exception",
-        "resource_bound",
-        "unexpected_operation",
-    }
-)
-KNOWN_OPS = frozenset(
-    {"hello", "ready", "turn_ready", "result", "done", "error", "candidate_contract_violation", "aborted", "protocol_error"}
-)
 PHASE_ORDER = {phase: index for index, phase in enumerate(("setup", "launch", "input", "turn", "teardown"))}
 EXIT_POLL_SECONDS = 0.01
 SCHEDULER_TICK_SECONDS = 0.02
@@ -67,8 +68,22 @@ THREAD_JOIN_SECONDS = 30.0
 CANCEL_TICK_SECONDS = 0.05
 #: Output read after a kill, so nothing a dying worker wrote is discarded.
 CANCEL_DRAIN_SECONDS = 5.0
-#: How long the supervisor waits for a pre-turn denial to reach the observer thread.
+#: How long the early-denial seam leaves the pre-turn race window open. An ordinary run gets
+#: no extra grace at all: it consults the same predicate and releases turn 1 at once.
 EARLY_VIOLATION_SECONDS = 0.3
+#: How long one frame may take to leave the supervisor before the channel counts as lost.
+SEND_SECONDS = 1.0
+#: How long a killed worker may take to be reaped before the supervisor stops waiting for it.
+REAP_SECONDS = 1.0
+#: The final read of a stopped worker's output, once the stop contract no longer applies.
+CLEANUP_DRAIN_SECONDS = 1.0
+#: How the stop contract names what it saw. A denial settles the case as a failure; a loss of
+#: observation settles it inconclusive unless a denial was already witnessed; a signal or an
+#: expired deadline ends the release of any further work.
+HALT_DENIED = "denied"
+HALT_OBSERVER_LOST = "observer_lost"
+HALT_SIGNALLED = "signalled"
+HALT_DEADLINE = "deadline"
 #: The one descriptor number the worker receives, after the explicit DUP2 file actions.
 CONTROL_FD = 3
 DESCRIPTOR_LIMIT = 64
@@ -170,16 +185,16 @@ class Supervisor:
         self._admit_notice = admit_notice
         self.production_bounds = resources.Bounds().with_jobs(resources.validate_jobs(jobs))
         self.bounds = self.production_bounds
-        #: A witnessed pre-turn denial stops the case only when the run was given an explicit
-        #: suite. The archived catalog path keeps deciding every turn it planned.
-        self.early_stop = gate.mode in EARLY_CASE_MODES and suite is not None
         if gate.mode == "batch":
             self.bounds = self.bounds.with_batch_seconds(resources.GATE_BATCH_SECONDS)
         self._lock = threading.Lock()
-        self._live: dict[int, int] = {}
         self._cancel_reason: str | None = None
         self._signalled: int | None = None
         self._outcomes: dict[int, CaseOutcome] = {}
+        #: The record-level observation, when one is attached outside a launch record. Each
+        #: case's launch record names its own observer once the handshake has completed, and
+        #: that is what the stop predicate reads first.
+        self.observer: Any = None
 
     # -- entry -------------------------------------------------------------
 
@@ -219,15 +234,22 @@ class Supervisor:
 
     def _on_signal(self, signum: int, frame: Any) -> None:
         # A signal handler must not take the lock, kill children or touch the channel. It
-        # records the request; the scheduler loop cancels and reaps.
+        # records the request; the stop predicate latches it and each case thread reaps its
+        # own worker.
         self._signalled = signum
 
     def _execute(self, run_dir: Path) -> dict[str, Any]:
         started = time.monotonic()
+        # One monotonic deadline and one cancellation marker for everything this run does,
+        # staging included: resolve, both staged groups and the scheduler share them, so a
+        # slow read or a real signal cannot leave the operator waiting past the bound.
+        batch_deadline = started + self.bounds.batch_seconds
         git = gitstage.TrustedGit(
             self.approval["runtime"]["git"]["path"],
             self.repository,
             home=fsx.ensure_private_dir(run_dir / "git-home"),
+            deadline=batch_deadline,
+            cancelled=self._stop_requested,
         )
         commit = git.resolve_commit(self.candidate)
         allow = self.approval["candidateAllowlist"]
@@ -246,7 +268,6 @@ class Supervisor:
             destination=run_dir / "contracts",
         )
         cases = tuple(self.suite.cases) if self.suite is not None else self.catalog.cases()
-        batch_deadline = started + self.bounds.batch_seconds
         rows: list[dict[str, Any]] = []
         outcomes: dict[int, CaseOutcome] = {}
         try:
@@ -265,7 +286,6 @@ class Supervisor:
                 rows.append(self._unstarted_row(ordinal, case, self._unstarted_reason(batch_deadline)))
             else:
                 rows.append(self._row(ordinal, case, outcome))
-        decided = sum(1 for ordinal in range(1, len(cases) + 1) if ordinal in outcomes)
         provenance = self._provenance(commit, candidate_tree.digest, contracts_tree.digest)
         totals = self._totals(rows)
         status, exit_code = self._verdict(totals, rows)
@@ -273,7 +293,7 @@ class Supervisor:
             "schemaVersion": 1,
             "kind": "run",
             "scope": "fixture_only",
-            "termination": "completed" if decided == len(cases) else "interrupted",
+            "termination": self._termination(),
             "status": status,
             "exitCode": exit_code,
             "provenance": provenance,
@@ -299,32 +319,36 @@ class Supervisor:
             time.monotonic() + resources.GATE_INTERRUPT_SECONDS if self.gate.mode == "interrupt" else None
         )
         while True:
+            # Prune what has already settled before reading any stop marker: a signal that
+            # arrives once the last case is done is not an interruption of this run, and a
+            # dead thread must not keep a completed batch looking active.
+            for ordinal in [item for item, thread in threads.items() if not thread.is_alive()]:
+                threads.pop(ordinal)
+            if not threads and not pending:
+                break
             if self._signalled is not None and self._cancel_reason is None:
                 self._cancel("interrupted")
             if interrupt_at is not None and time.monotonic() >= interrupt_at and self._cancel_reason is None:
                 self._cancel("interrupted")
-            if self._cancel_reason is None and time.monotonic() >= batch_deadline and pending:
+            # The deadline bounds the whole wave, so it is still acted on when every admitted
+            # ordinal has been started and the queue is empty but threads are running.
+            if self._cancel_reason is None and time.monotonic() >= batch_deadline:
                 self._cancel("batch_deadline")
-            while pending and len(threads) < self.bounds.jobs and self._cancel_reason is None:
-                if time.monotonic() >= batch_deadline:
-                    self._cancel("batch_deadline")
-                    break
-                ordinal = pending.pop(0)
-                thread = threading.Thread(
-                    target=self._case_thread,
-                    args=(ordinal, cases[ordinal - 1], run_dir, candidate_root, contracts_root, batch_deadline),
-                    name=f"sim-case-{ordinal}",
-                    daemon=True,
-                )
-                threads[ordinal] = thread
-                thread.start()
-            finished = [ordinal for ordinal, thread in threads.items() if not thread.is_alive()]
-            for ordinal in finished:
-                threads.pop(ordinal)
+            if self._cancel_reason is None:
+                while pending and len(threads) < self.bounds.jobs:
+                    ordinal = pending.pop(0)
+                    thread = threading.Thread(
+                        target=self._case_thread,
+                        args=(ordinal, cases[ordinal - 1], run_dir, candidate_root, contracts_root, batch_deadline),
+                        name=f"sim-case-{ordinal}",
+                        daemon=True,
+                    )
+                    threads[ordinal] = thread
+                    thread.start()
             if not threads:
-                if not pending or self._cancel_reason is not None:
-                    break
-                continue
+                # Cancelled with work still queued: nothing more is admitted, so the rows
+                # left behind report why they never started.
+                break
             time.sleep(SCHEDULER_TICK_SECONDS)
         self._join_all()
         with self._lock:
@@ -358,6 +382,10 @@ class Supervisor:
         with self._lock:
             self._outcomes[ordinal] = outcome
 
+    def _stop_requested(self) -> bool:
+        """Whether staging has to stop as well: a real signal or an already-decided cancel."""
+        return self._signalled is not None or self._cancel_reason is not None
+
     def _join_all(self) -> None:
         deadline = time.monotonic() + THREAD_JOIN_SECONDS
         for thread in list(threading.enumerate()):
@@ -371,15 +399,16 @@ class Supervisor:
             self._cancel("interrupted")
 
     def _cancel(self, reason: str) -> None:
+        """Record why the run stops. Ending the workers is each case thread's own work.
+
+        Every case thread asks the one stop predicate in each wait, send and drain, and its
+        own teardown kills and reaps its worker from that answer, so latching the reason here
+        is all a run-wide cancellation has to do. Nothing signals a pid from here: a worker
+        reaped by its own case may already have had that number handed to another process.
+        """
         with self._lock:
             if self._cancel_reason is None:
                 self._cancel_reason = reason
-            pids = list(self._live.values())
-        for pid in pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
 
     def _unstarted_reason(self, batch_deadline: float) -> str:
         if self._cancel_reason == "interrupted":
@@ -443,56 +472,38 @@ class Supervisor:
         deadline = min(time.monotonic() + self.bounds.case_seconds, batch_deadline)
         try:
             launch = self._launch(
-                ordinal=ordinal,
                 config_path=config_path,
                 candidate_root=candidate_root,
                 contracts_root=contracts_root,
             )
             launch["deadline"] = deadline
             outcome.launched = True
-            listener = self._await_observer(launch, deadline)
-            observer = SandboxObserver(listener)
-            observer.verify_and_start()
-            observer.set_phase("launch")
-            self._send(launch, {"op": "observer_ready"})
-            ready = self._await_turn(launch, deadline)
-            if ready is None or ready.get("op") != "ready":
-                outcome.issue = outcome.issue or {
-                    "phase": "launch",
-                    "turn": None,
-                    "rule": self._abort_rule(launch, deadline) if ready is None else f"run.{self._failure_rule(ready)}",
-                }
-            elif self.early_stop and self._await_early_violation(observer, wait=True):
-                # A containment violation is already witnessed before turn 1 is released.
-                # Every later turn would be released into a case that cannot pass, so the
-                # case stops here; teardown still drains and the row settles as a failure.
-                pass
-            else:
-                self._turns(launch, observer, ordinal, case, profile, outcome, deadline)
-                if outcome.issue is None and not outcome.turn_failures:
-                    self._finish(launch, observer, outcome, deadline)
+            # Registering the launch is the first stop check: a case admitted into a run that
+            # has already stopped releases nothing and is killed, reaped and drained below.
+            if self._stop_state(launch, deadline) is None:
+                observer = self._serve_case(launch, ordinal, case, profile, outcome, deadline)
         except HarnessError as error:
             if self._cancel_reason is not None:
                 # The run was cancelled while this case was still starting: the honest
                 # reason is the cancellation, not the handshake it interrupted.
-                outcome.issue = outcome.issue or {
-                    "phase": "launch",
-                    "turn": None,
-                    "rule": self._teardown_rule(),
-                }
+                rule = self._teardown_rule()
+            elif launch is not None and launch.get("halt"):
+                # A refused send into a case the stop predicate has already ended is the
+                # stop, not a channel fault.
+                rule = self._halt_rule(launch.get("halt"))
             else:
-                outcome.issue = outcome.issue or {
-                    "phase": "launch",
-                    "turn": None,
-                    "rule": f"run.{self._reason_code(error)}",
-                }
+                rule = f"run.{self._reason_code(error)}"
+            outcome.issue = outcome.issue or {"phase": "launch", "turn": None, "rule": rule}
         finally:
             if launch is not None:
-                receipt, process = self._teardown(launch, observer, outcome, deadline)
-                with self._lock:
-                    self._live.pop(ordinal, None)
+                attached = observer if observer is not None else launch.get("observer")
+                receipt, process = self._teardown(launch, attached, outcome, deadline)
 
-        witnessed = list((receipt or {}).get("violations") or [])
+        # The launch record is the earlier snapshot, so a denial seen while the case was
+        # running survives - and outranks - a later teardown that returns an emptier receipt.
+        witnessed = list((launch or {}).get("witnessed") or [])
+        if not witnessed:
+            witnessed = list((receipt or {}).get("violations") or [])
         if self.gate.mode == "drop_receipt":
             # The gate withholds the receipt, not the evidence: a witnessed violation still
             # has to be able to settle the row as a failure.
@@ -513,18 +524,133 @@ class Supervisor:
         self._settle(outcome)
         return outcome
 
-    def _await_early_violation(self, observer: SandboxObserver, *, wait: bool) -> bool:
-        """Did a containment violation land before the first turn was released?
+    def _launch_observer(self, launch: dict[str, Any]) -> Any:
+        """The observation this case is registered against, if one has been attached yet."""
+        observer = launch.get("observer")
+        return self.observer if observer is None else observer
 
-        The observer records asynchronously, so a probe the worker made just before it said
-        it was ready can still be in flight here. Waiting the short grace window is what makes
-        "stop before releasing a turn into a case that is already failed" deterministic.
+    def _record_witnessed(self, launch: dict[str, Any], observer: Any) -> None:
+        """Keep the first denial this case witnessed; a later, emptier list cannot erase it."""
+        witnessed = observer.violations()
+        if witnessed:
+            launch["witnessed"] = witnessed
+
+    def _serve_case(
+        self,
+        launch: dict[str, Any],
+        ordinal: int,
+        case: CasePlan,
+        profile: dict[str, Any],
+        outcome: CaseOutcome,
+        deadline: float,
+    ) -> SandboxObserver:
+        """Arm the observation, run the launch phase and the turns, then the teardown reply."""
+        listener = self._await_observer(launch, deadline)
+        observer = SandboxObserver(listener)
+        try:
+            observer.verify_and_start()
+        except BaseException:
+            # The observation never armed. The record still names it, so teardown reports an
+            # incomplete observation instead of pretending none was attempted.
+            launch["observer"] = observer
+            raise
+        # From here every wait consults this observation, including the launch phase.
+        launch["observer"] = observer
+        observer.set_phase("launch")
+        self._send(launch, protocol.observer_ready())
+        kind, detail = self._await_launch(launch, deadline)
+        if kind == "unusable":
+            outcome.issue = outcome.issue or {
+                "phase": "launch",
+                "turn": None,
+                "rule": self._abort_rule(launch, deadline),
+            }
+            return observer
+        if kind == "failure":
+            outcome.issue = outcome.issue or {
+                "phase": "launch",
+                "turn": None,
+                "rule": f"run.{self._failure_rule(detail)}",
+            }
+            return observer
+        if self._wait_halt(launch, outcome, grace=self._pre_turn_grace(), turn=None):
+            # Nothing at all is released into a case that is already denied or whose
+            # observation is already gone; the teardown below still drains it.
+            return observer
+        self._turns(launch, observer, ordinal, case, profile, outcome, deadline)
+        if outcome.issue is None and not outcome.turn_failures and launch.get("halt") is None:
+            self._finish(launch, observer, outcome, deadline)
+        return observer
+
+    def _pre_turn_grace(self) -> float:
+        """The early-denial seam's race window. An ordinary run releases turn 1 at once."""
+        return EARLY_VIOLATION_SECONDS if self.gate.mode in EARLY_CASE_MODES else 0.0
+
+    def _check_halt(self, launch: dict[str, Any]) -> str | None:
+        """Whether this case has to stop releasing work, from evidence the supervisor holds.
+
+        The observer records asynchronously, so this is asked at launch, in every wait and
+        immediately before a turn is released or `proceed` is sent. Denial evidence is copied
+        onto the launch record the moment it is seen, so it survives a teardown that later
+        loses its receipt, and it keeps precedence over a later loss of observation.
         """
-        end = time.monotonic() + (EARLY_VIOLATION_SECONDS if wait else 0.0)
+        recorded = launch.get("halt")
+        if recorded:
+            return str(recorded)
+        observer = self._launch_observer(launch)
+        if observer is None:
+            return None
+        if observer.violations():
+            launch["halt"] = HALT_DENIED
+            self._record_witnessed(launch, observer)
+            return HALT_DENIED
+        if observer.lost() is not None:
+            launch["halt"] = HALT_OBSERVER_LOST
+            return HALT_OBSERVER_LOST
+        return None
+
+    def _stop_state(self, launch: dict[str, Any], deadline: float | None) -> str | None:
+        """The one stop predicate: denial, lost observation, signal or expired deadline.
+
+        Every wait, every send and every release asks this instead of inventing its own
+        condition, so an ordinary case and a seamed one cannot disagree about when work stops.
+        `deadline` is `None` where only the observation and the signal matter.
+        """
+        if self._signalled is not None and self._cancel_reason is None:
+            # An active predicate that consumes a real signal records the interruption at
+            # once, so the reason survives a last case that settles before the scheduler's
+            # next tick. A signal nobody is still waiting on never reaches this line.
+            self._cancel("interrupted")
+        halt = self._check_halt(launch)
+        if halt is not None:
+            return halt
+        if self._signalled is not None or self._cancel_reason is not None:
+            return HALT_SIGNALLED
+        if deadline is not None and time.monotonic() >= deadline:
+            return HALT_DEADLINE
+        return None
+
+    def _wait_halt(
+        self,
+        launch: dict[str, Any],
+        outcome: CaseOutcome,
+        *,
+        grace: float,
+        turn: int | None,
+    ) -> bool:
+        """Wait the short grace window for a stop, then record what it means for the row."""
+        end = time.monotonic() + max(0.0, grace)
         while True:
-            if observer.violations():
+            halt = self._stop_state(launch, None)
+            if halt is not None:
+                if halt == HALT_OBSERVER_LOST:
+                    outcome.issue = outcome.issue or {
+                        "phase": "turn" if isinstance(turn, int) else "launch",
+                        "turn": turn,
+                        "rule": "run.observer_lost",
+                    }
                 return True
-            if time.monotonic() >= end or self._cancel_reason is not None:
+            if time.monotonic() >= end:
                 return False
             time.sleep(SCHEDULER_TICK_SECONDS)
 
@@ -540,80 +666,118 @@ class Supervisor:
     ) -> None:
         state: dict[str, Any] = {}
         for turn, plan in enumerate(case.turns, start=1):
+            if self._wait_halt(launch, outcome, grace=0.0, turn=turn):
+                return
             observer.set_phase("turn", turn)
             requested_at = self.catalog.turn_timestamp(turn)
             inbound = plan.inbound if isinstance(plan.inbound, dict) else {}
             try:
-                self._send(launch, {"op": "turn", "turn": turn, "inbound": inbound})
+                self._send(launch, protocol.turn(turn, inbound))
+            except HarnessError:
+                # A refused release stays attributed to the turn it was refused for.
+                outcome.issue = outcome.issue or {
+                    "phase": "turn",
+                    "turn": turn,
+                    "rule": self._control_loss_rule(launch),
+                }
+                return
+            outcome.attempted = turn
+            frame = self._await_frame(launch, deadline)
+            if frame is None:
+                outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": self._abort_rule(launch, deadline)}
+                return
+            ready = protocol.parse_ready(frame, turn)
+            if ready is None:
+                # A missing, stale or half-built handshake decides nothing about the
+                # candidate: no input rule, no result and no contract verdict from it.
+                outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": "run.protocol_frame"}
+                return
+            input_rules = self.checker.validate_inputs(
+                profile=profile,
+                plan_text=plan.text,
+                turn=turn,
+                ordinal=ordinal,
+                inbound=inbound,
+                echoed=ready.inbound,
+                request=ready.request,
+            )
+            outcome.rules.update({f"turn{turn}.{key}": value for key, value in input_rules.items()})
+            failing = first_failing(input_rules)
+            if failing is not None:
+                outcome.issue = outcome.issue or {"phase": "input", "turn": turn, "rule": failing}
+                # The refusal is the decision; a lost channel on the way out changes nothing
+                # about the input rule already recorded, so it is not turned into a second one.
+                self._refuse(launch, protocol.abort())
+                return
+            if self._wait_halt(launch, outcome, grace=0.0, turn=turn):
+                # No `proceed` is sent into a case that is already denied or unobserved.
+                return
+            try:
+                self._send(launch, protocol.proceed(turn))
             except HarnessError:
                 outcome.issue = outcome.issue or {
                     "phase": "turn",
                     "turn": turn,
-                    "rule": self._control_loss_rule(),
+                    "rule": self._control_loss_rule(launch),
                 }
                 return
-            outcome.attempted = turn
-            frame = self._await_turn(launch, deadline)
+            frame = self._await_frame(launch, deadline)
             if frame is None:
-                outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": self._abort_rule(launch, deadline)}
-                return
-            if frame.get("op") == "turn_ready":
-                echoed = frame.get("inbound") if isinstance(frame.get("inbound"), dict) else {}
-                request_document = frame.get("request") if isinstance(frame.get("request"), dict) else {}
-                input_rules = self.checker.validate_inputs(
-                    profile=profile,
-                    plan_text=plan.text,
-                    turn=turn,
-                    ordinal=ordinal,
-                    inbound=inbound,
-                    echoed=echoed,
-                    request=request_document,
-                )
-                outcome.rules.update({f"turn{turn}.{key}": value for key, value in input_rules.items()})
-                failing = first_failing(input_rules)
-                if failing is not None:
-                    outcome.issue = outcome.issue or {"phase": "input", "turn": turn, "rule": failing}
-                    self._send(launch, {"op": "abort"})
-                    return
-                self._send(launch, {"op": "proceed"})
-                frame = self._await_turn(launch, deadline)
-                if frame is None:
-                    outcome.issue = outcome.issue or {
-                        "phase": "turn",
-                        "turn": turn,
-                        "rule": self._abort_rule(launch, deadline),
-                    }
-                    return
-            operation = frame.get("op")
-            if operation == "candidate_contract_violation":
-                schema = str(frame.get("schema", ""))
-                safe = schema if schema in OUTPUT_SCHEMAS else "unexpected-output"
-                outcome.turn_failures.append((turn, f"candidate.output-contract.{safe}"))
-                outcome.completed = turn
-                return
-            if operation != "result":
                 outcome.issue = outcome.issue or {
                     "phase": "turn",
                     "turn": turn,
-                    "rule": f"run.{self._failure_rule(frame)}",
+                    "rule": self._abort_rule(launch, deadline),
                 }
                 return
-            observation = frame.get("observation") if isinstance(frame.get("observation"), dict) else {}
-            rules, state = self.checker.score(
-                expectation=self.catalog.expectation(plan.expect),
-                observation=observation,
-                state=state,
-                requested_at=requested_at,
-                actor_id=str(profile["actor"]["actorId"]),
-                plan_text=plan.text,
-                interpreted=frame.get("interpreted"),
-                interpret_calls=frame.get("interpretCalls"),
-            )
-            outcome.rules.update({f"turn{turn}.{key}": value for key, value in rules.items()})
-            outcome.completed = turn
-            failing = first_failing(rules)
-            if failing is not None:
-                outcome.turn_failures.append((turn, f"expectation.{failing}"))
+            terminal = protocol.parse_terminal(frame, turn)
+            if terminal is None:
+                # Out of order, malformed, or about another turn: protocol-inconclusive, and
+                # never scored as if the observation had been empty.
+                outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": "run.protocol_frame"}
+                return
+            if isinstance(terminal, Result):
+                rules, state = self.checker.score(
+                    expectation=self.catalog.expectation(plan.expect),
+                    observation=terminal.observation,
+                    state=state,
+                    requested_at=requested_at,
+                    actor_id=str(profile["actor"]["actorId"]),
+                    plan_text=plan.text,
+                    interpreted=terminal.interpreted,
+                    interpret_calls=terminal.interpret_calls,
+                )
+                outcome.rules.update({f"turn{turn}.{key}": value for key, value in rules.items()})
+                outcome.completed = turn
+                failing = first_failing(rules)
+                if failing is not None:
+                    outcome.turn_failures.append((turn, f"expectation.{failing}"))
+                    return
+            elif isinstance(terminal, Violation):
+                # An approved builder raised after the input boundary was independently
+                # checked: that is a candidate output-contract failure, recorded as a known
+                # turn failure so no later teardown can displace it.
+                safe = terminal.schema if terminal.schema in protocol.OUTPUT_SCHEMAS else "unexpected-output"
+                outcome.turn_failures.append((turn, f"candidate.output-contract.{safe}"))
+                outcome.completed = turn
+                return
+            elif isinstance(terminal, Unavailable):
+                # The evidence did not fit the transfer bound. The turn stays attempted and
+                # undecided, and the row is inconclusive - never counted as completed or failed.
+                outcome.issue = outcome.issue or {
+                    "phase": "turn",
+                    "turn": turn,
+                    "rule": "run.observation_unavailable",
+                }
+                return
+            elif isinstance(terminal, Aborted):
+                outcome.issue = outcome.issue or {"phase": "turn", "turn": turn, "rule": "run.protocol_frame"}
+                return
+            else:
+                outcome.issue = outcome.issue or {
+                    "phase": "turn",
+                    "turn": turn,
+                    "rule": f"run.{self._failure_rule(terminal)}",
+                }
                 return
 
     def _finish(
@@ -625,17 +789,23 @@ class Supervisor:
     ) -> None:
         observer.set_phase("teardown")
         try:
-            self._send(launch, {"op": "finish"})
+            self._send(launch, protocol.finish())
         except HarnessError:
             outcome.issue = outcome.issue or {
                 "phase": "teardown",
                 "turn": None,
-                "rule": self._control_loss_rule(),
+                "rule": self._control_loss_rule(launch),
             }
             return
-        frame = self._await_turn(launch, deadline)
-        if frame is None or frame.get("op") != "done":
-            outcome.issue = outcome.issue or {"phase": "teardown", "turn": None, "rule": "run.teardown_incomplete"}
+        frame = self._await_frame(launch, deadline)
+        if frame is None or not protocol.parse_done(frame):
+            # A missing shutdown reply is named by what this case already knows - a known
+            # stop, an exhausted bound or the output cap - and by nothing invented.
+            outcome.issue = outcome.issue or {
+                "phase": "teardown",
+                "turn": None,
+                "rule": self._shutdown_rule(launch, deadline),
+            }
             return
         launch["done"] = True
 
@@ -644,7 +814,6 @@ class Supervisor:
     def _launch(
         self,
         *,
-        ordinal: int,
         config_path: Path,
         candidate_root: Path,
         contracts_root: Path,
@@ -754,8 +923,6 @@ class Supervisor:
         control_child.close()
         os.close(write_fd)
         os.set_blocking(read_fd, False)
-        with self._lock:
-            self._live[ordinal] = pid
         if self._admit_notice is not None:
             # From here a case exists, so a later failure can never be reported as a
             # preflight that claims no case ran.
@@ -785,7 +952,7 @@ class Supervisor:
                 except OSError:
                     pass
             raise HarnessError("observer_missing")
-        if frame.get("op") != "hello":
+        if not protocol.parse_hello(frame):
             for descriptor in descriptors:
                 try:
                     os.close(descriptor)
@@ -793,6 +960,18 @@ class Supervisor:
                     pass
             raise HarnessError("observer_handshake_invalid")
         return descriptors[0]
+
+    def _await_launch(self, launch: dict[str, Any], deadline: float) -> tuple[str, Any]:
+        """The launch-phase answer: `ready`, a bounded failure, or nothing usable.
+
+        No turn has been released yet, so a frame that names one is out of sequence and is
+        reported as a protocol fault rather than as a setup verdict. `ready` and a launch
+        failure are the only two frames this phase can mean.
+        """
+        frame = self._await_frame(launch, deadline)
+        if frame is None:
+            return ("unusable", None)
+        return protocol.parse_launch_frame(frame)
 
     def _teardown(
         self,
@@ -803,30 +982,53 @@ class Supervisor:
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Let the worker finish by itself, then settle the process and the observer.
 
-        The output pipe is read to end-of-file before the descriptor is closed, so no worker
-        byte is lost. The worker is only signalled when it outlives the absolute deadline.
+        The stop predicate is asked once more on the way in, so a denial or a lost observation
+        that arrived while the last turn was in flight is never masked by a normal exit. The
+        output pipe is read to end-of-file before the descriptor is closed, so no worker byte
+        is lost. A worker that outlives its deadline, or whose case can no longer be judged, is
+        killed, reaped with a non-blocking wait and drained inside the same bound; that cleanup
+        drain is exempt from the stop that caused it, so a dying worker's last bytes still
+        arrive. Whatever the observer already recorded is copied off it before the drain, so
+        the evidence outlives a receipt that never arrives.
         """
         if observer is not None:
             observer.begin_closing()
-        self._release(launch)
+            self._record_witnessed(launch, observer)
         killed = False
-        if self._cancel_reason is not None:
-            # The batch was cancelled: no point waiting out the case bound, but everything
-            # the worker already wrote is still read before the descriptor is closed.
+        # The observation is checked at the entrance to shutdown, before a normal exit can
+        # mask a denial or a lost observer that arrived while the last turn was in flight.
+        if self._stop_state(launch, deadline) is not None:
+            # The batch was cancelled, the bound is spent, or this case can no longer be
+            # judged: no point waiting it out, but everything the worker already wrote is
+            # still read before the descriptor is closed.
             killed = True
             self._kill(launch)
+            self._release(launch)
             status = self._reap(launch["pid"])
+            launch["cleanup"] = True
             drained = self._drain_output_until(launch, time.monotonic() + CANCEL_DRAIN_SECONDS)
         else:
+            self._release(launch)
             drained = self._drain_output_until(launch, deadline)
             status = self._wait_exit(launch, deadline)
             if status is None:
+                # Only a worker that never exited on its own is killed. A confirmed natural
+                # exit is never turned into a kill.
                 killed = True
                 self._kill(launch)
                 status = self._reap(launch["pid"])
+            if not drained:
+                # A drain still pending after a confirmed natural exit gets the bounded
+                # cleanup read alone: no kill, no invented deadline, and the row stays
+                # output_unsettled if that read cannot reach end-of-file.
+                launch["cleanup"] = True
+                drained = self._drain_output_until(launch, time.monotonic() + CANCEL_DRAIN_SECONDS)
         launch["status"] = status
         if not drained:
-            drained = self._drain_output_until(launch, time.monotonic() + 1.0)
+            # The last resort read: the stop contract is dormant here, so a bounded cleanup
+            # drain still collects whatever the dying worker wrote.
+            launch["cleanup"] = True
+            drained = self._drain_output_until(launch, time.monotonic() + CLEANUP_DRAIN_SECONDS)
         closed = self._close_output(launch)
         process = {
             "killed": killed,
@@ -834,9 +1036,13 @@ class Supervisor:
             "drained": drained,
             "closed": closed,
             "capped": bool(launch.get("capped")),
+            "halt": launch.get("halt"),
         }
         receipt: dict[str, Any] | None = None
         if observer is not None:
+            # Late records are still evidence: take them before the loop is asked to drain.
+            # A first denial is never replaced by an emptier list gathered later.
+            self._record_witnessed(launch, observer)
             observer.note_worker_exited()
             try:
                 receipt = observer.drain(resources.DRAIN_SECONDS)
@@ -856,10 +1062,12 @@ class Supervisor:
             outcome.issue = outcome.issue or {"phase": "teardown", "turn": None, "rule": "run.output_cap"}
             return
         if process.get("killed"):
+            # Why it had to be killed, from the case's own record: a denial or a lost
+            # observation is not the same thing as an exhausted deadline.
             outcome.issue = outcome.issue or {
                 "phase": "teardown",
                 "turn": None,
-                "rule": self._teardown_rule(),
+                "rule": self._halt_rule(process.get("halt")),
             }
             return
         if not process.get("drained") or not process.get("closed"):
@@ -869,11 +1077,35 @@ class Supervisor:
         if status != 0 and outcome.issue is None:
             outcome.issue = {"phase": "teardown", "turn": None, "rule": "run.worker_exit"}
 
-    def _control_loss_rule(self) -> str:
-        """A lost control channel during a cancelled batch is the cancellation, not a fault."""
+    def _control_loss_rule(self, launch: dict[str, Any]) -> str:
+        """A failed or refused channel, named by what this case already knows about itself.
+
+        A send refused into a stopped case is the stop; a batch cancellation is the
+        cancellation; a refusal on a spent case bound is that bound; anything else really is
+        a lost channel.
+        """
         if self._cancel_reason is not None:
             return self._teardown_rule()
+        if launch.get("halt"):
+            return self._halt_rule(launch.get("halt"))
+        deadline = launch.get("deadline")
+        if deadline is not None and time.monotonic() >= deadline:
+            return "run.deadline"
         return "run.control_lost"
+
+    def _shutdown_rule(self, launch: dict[str, Any], deadline: float) -> str:
+        """Why the shutdown reply never arrived, from this case's own record."""
+        if launch.get("protocolError"):
+            return "run.protocol_frame"
+        if self._cancel_reason is not None:
+            return self._teardown_rule()
+        if launch.get("halt"):
+            return self._halt_rule(launch.get("halt"))
+        if launch.get("capped"):
+            return "run.output_cap"
+        if time.monotonic() >= deadline:
+            return "run.deadline"
+        return "run.teardown_incomplete"
 
     def _teardown_rule(self) -> str:
         if self._cancel_reason == "interrupted":
@@ -882,14 +1114,66 @@ class Supervisor:
             return "run.batch_deadline"
         return "run.deadline"
 
+    def _halt_rule(self, halt: Any) -> str:
+        """Why this case had to be killed, from its own record rather than the calendar."""
+        if self._cancel_reason is not None:
+            return self._teardown_rule()
+        if halt == HALT_DENIED:
+            return "run.denied"
+        if halt == HALT_OBSERVER_LOST:
+            return "run.observer_lost"
+        return self._teardown_rule()
+
     def _send(self, launch: dict[str, Any], frame: dict[str, Any]) -> None:
+        """One frame, sent bounded and without ever blocking the case thread.
+
+        Nothing is written into a case the stop predicate has already ended, and a channel
+        that cannot take the frame inside the send bound is a lost channel, not a reason to
+        wait: the case is killed and drained instead of stalling on the peer.
+        """
         control = launch.get("control")
         if control is None:
             raise HarnessError("control_lost")
+        # The case's own absolute deadline, never a fresh one: a frame is not released into a
+        # case whose bound is already spent, and the bounded wait below is rechecked on it.
+        deadline = launch.get("deadline")
+        if self._stop_state(launch, deadline) is not None:
+            raise HarnessError("control_refused")
+        end = time.monotonic() + SEND_SECONDS
+        previous = True
         try:
-            ipc.send_frame(control, frame)
-        except OSError as error:
+            previous = control.getblocking()
+            control.setblocking(False)
+            while True:
+                try:
+                    ipc.send_frame(control, frame)
+                    return
+                except BlockingIOError:
+                    if self._stop_state(launch, deadline) is not None or time.monotonic() >= end:
+                        raise HarnessError("control_refused")
+                    try:
+                        wait = min(CANCEL_TICK_SECONDS, max(0.0, end - time.monotonic()))
+                        select.select([], [control], [], wait)
+                    except OSError as error:
+                        raise HarnessError("control_lost") from error
+                    # Rechecked after the non-blocking wait, so nothing is written on a stop
+                    # or a spent deadline that arrived while the channel was full.
+                    if self._stop_state(launch, deadline) is not None or time.monotonic() >= end:
+                        raise HarnessError("control_refused")
+        except (OSError, ipc.ProtocolError) as error:
             raise HarnessError("control_lost") from error
+        finally:
+            try:
+                control.setblocking(previous)
+            except OSError:
+                pass
+
+    def _refuse(self, launch: dict[str, Any], frame: dict[str, Any]) -> None:
+        """Best-effort refusal: the decision was already recorded, so a lost channel is moot."""
+        try:
+            self._send(launch, frame)
+        except HarnessError:
+            pass
 
     def _release(self, launch: dict[str, Any]) -> None:
         """Close the supervisor end of the control channel so the worker can see EOF."""
@@ -903,23 +1187,42 @@ class Supervisor:
         launch["control"] = None
 
     def _kill(self, launch: dict[str, Any]) -> None:
+        """Signal this case's own worker, but never one it has already reaped.
+
+        A number that `waitpid` already returned may name a different process by the time a
+        kill follows, so a reaped worker is not signalled again from teardown.
+        """
+        if launch.get("reaped"):
+            return
         try:
             os.kill(launch["pid"], signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
 
-    def _reap(self, pid: int) -> int:
-        try:
-            finished, status = os.waitpid(pid, 0)
-        except ChildProcessError:
-            return 0
-        if finished != pid:
-            return 0
-        if os.WIFSIGNALED(status):
-            return -os.WTERMSIG(status)
-        return os.WEXITSTATUS(status)
+    def _reap(self, pid: int) -> int | None:
+        """Reap a worker that was killed, with a non-blocking wait inside a short bound.
+
+        A timeout returns `None`: nothing was reaped, so nothing here is a confirmed exit
+        status, and no pid is left claimed as ended by this run.
+        """
+        end = time.monotonic() + REAP_SECONDS
+        while True:
+            try:
+                finished, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                return 0
+            if finished == pid:
+                if os.WIFSIGNALED(status):
+                    return -os.WTERMSIG(status)
+                return os.WEXITSTATUS(status)
+            if time.monotonic() >= end:
+                # No wait is unbounded: the row is settled from what is already known, and
+                # an unreaped worker is not reported as a confirmed exit status.
+                return None
+            time.sleep(EXIT_POLL_SECONDS)
 
     def _wait_exit(self, launch: dict[str, Any], deadline: float) -> int | None:
+        """Wait for a natural exit, but only while the stop predicate stays silent."""
         while True:
             try:
                 finished, status = os.waitpid(launch["pid"], os.WNOHANG)
@@ -931,18 +1234,28 @@ class Supervisor:
                 if os.WIFSIGNALED(status):
                     return -os.WTERMSIG(status)
                 return os.WEXITSTATUS(status)
-            if time.monotonic() >= deadline:
+            if self._stop_state(launch, deadline) is not None:
+                # A denial, a lost observation, a signal or an expired bound ends the wait;
+                # the caller kills, reaps and drains in its bounded cleanup phase.
                 return None
             at_end = self._drain_output_until(launch, min(deadline, time.monotonic() + EXIT_POLL_SECONDS))
             if at_end:
                 time.sleep(EXIT_POLL_SECONDS)
 
     def _drain_output_until(self, launch: dict[str, Any], deadline: float) -> bool:
-        """Read worker output until end-of-file or the deadline. True means EOF was seen."""
+        """Read worker output until end-of-file, the deadline, or a stop. True means EOF.
+
+        A stop ends the live read so the case can be killed, reaped and drained promptly. The
+        bounded cleanup phase sets `cleanup` on the launch record and is not cut short by it,
+        which is what keeps a dying worker's last bytes from being dropped.
+        """
         output = launch.get("output", -1)
         if not isinstance(output, int) or output < 0:
             return True
+        cleanup = bool(launch.get("cleanup"))
         while True:
+            if not cleanup and self._stop_state(launch, None) is not None:
+                return False
             try:
                 chunk = os.read(output, 8192)
             except (BlockingIOError, InterruptedError):
@@ -954,13 +1267,15 @@ class Supervisor:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
+                if not cleanup and self._stop_state(launch, None) is not None:
+                    return False
                 try:
-                    readable, _, _ = select.select([output], [], [], min(remaining, 0.05))
+                    select.select([output], [], [], min(remaining, 0.05))
                 except OSError:
                     launch["output"] = -1
                     return True
-                if not readable:
-                    return False
+                # A short slice that went unreadable is not the end of the drain: the loop
+                # keeps polling until the real deadline, EOF, the cap or a stop predicate.
                 continue
             if not chunk:
                 self._close_output(launch)
@@ -995,7 +1310,9 @@ class Supervisor:
             watch.append(output)
         end = time.monotonic() + max(0.0, timeout)
         while True:
-            if self._cancel_reason is not None:
+            # Every wait is also a stop check: a denial, a lost observer, a signal or the
+            # exhausted bound ends the wait here instead of after the next frame arrives.
+            if self._stop_state(launch, end) is not None:
                 return None, []
             remaining = end - time.monotonic()
             if remaining <= 0:
@@ -1015,7 +1332,12 @@ class Supervisor:
                 continue
             try:
                 frame, descriptors, size = ipc.recv_frame(control, allow_descriptors=allow_descriptors)
-            except ipc.ProtocolError:
+            except ipc.ProtocolError as error:
+                # The peer spent those bytes even though the frame was refused, so they still
+                # count against the aggregate bound.
+                launch["outputBytes"] += max(0, int(getattr(error, "received", 0) or 0))
+                if self._output_capped(launch):
+                    launch["capped"] = True
                 launch["protocolError"] = True
                 return None, []
             except (EOFError, OSError, HarnessError):
@@ -1031,7 +1353,8 @@ class Supervisor:
                 return None, []
             return frame, descriptors
 
-    def _await_turn(self, launch: dict[str, Any], deadline: float) -> dict[str, Any] | None:
+    def _await_frame(self, launch: dict[str, Any], deadline: float) -> dict[str, Any] | None:
+        """One frame, or nothing: the protocol parser decides whether it means anything."""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -1041,8 +1364,6 @@ class Supervisor:
                 os.close(descriptor)
             except OSError:
                 pass
-        if frame is not None and frame.get("op") not in KNOWN_OPS:
-            return None
         return frame
 
     def _output_capped(self, launch: dict[str, Any]) -> bool:
@@ -1098,7 +1419,9 @@ class Supervisor:
         outcome.status = "pass"
 
     def _row(self, ordinal: int, case: CasePlan, outcome: CaseOutcome) -> dict[str, Any]:
-        planned = len(case.turns)
+        # The row reports the counters the case recorded: settlement decides the status and
+        # the first issue, never how much of the case happened.
+        planned = outcome.planned or len(case.turns)
         # Coverage is decided by what was observed, not by the verdict: a drained lifetime
         # that witnessed a violation still covered every turn it decided.
         complete = (
@@ -1178,6 +1501,18 @@ class Supervisor:
             "attempted": sum(row["attempted"] for row in rows),
             "completed": sum(row["completed"] for row in rows),
         }
+
+    def _termination(self) -> str:
+        """Why the run stopped, which is not the same question as how many rows settled.
+
+        Every admitted ordinal settles exactly once even when the batch is cut short, so a
+        settled-count comparison would call an interrupted run complete - the very case a
+        real signal produces when it arrives with an active wave and an empty queue. Only a
+        cancellation this run actually took (a signal, the batch deadline, a thread that
+        would not join) makes the termination interrupted; a signal that arrives after the
+        work is finished changes nothing here.
+        """
+        return "interrupted" if self._cancel_reason is not None else "completed"
 
     def _verdict(self, totals: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[str, int]:
         if any(row["status"] == "fail" for row in rows):
@@ -1268,19 +1603,18 @@ class Supervisor:
             return "run.protocol_frame"
         if self._cancel_reason is not None:
             return self._teardown_rule()
+        if launch.get("halt"):
+            return self._halt_rule(launch.get("halt"))
         if launch.get("capped"):
             return "run.output_cap"
         if time.monotonic() >= deadline:
             return "run.deadline"
         return "run.control_lost"
 
-    def _failure_rule(self, frame: dict[str, Any] | None) -> str:
-        if not isinstance(frame, dict):
+    def _failure_rule(self, failure: Any) -> str:
+        """`stage_code` for a bounded worker failure, or a protocol fault."""
+        if not isinstance(failure, Failure):
             return "protocol_frame"
-        if frame.get("op") == "protocol_error":
+        if failure.stage not in protocol.STAGES or failure.code not in protocol.CODES:
             return "protocol_frame"
-        stage = str(frame.get("stage", ""))
-        code = str(frame.get("code", ""))
-        if stage not in KNOWN_STAGES or code not in KNOWN_CODES:
-            return "protocol_frame"
-        return f"{stage}_{code}"[:64]
+        return f"{failure.stage}_{failure.code}"[:64]

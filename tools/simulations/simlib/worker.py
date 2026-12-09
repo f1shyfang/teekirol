@@ -24,7 +24,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
-from . import adapter, fsx, seccomp
+from . import adapter, fsx, ipc, protocol, seccomp
 from .fsx import HarnessError
 
 CONTROL_TIMEOUT_SECONDS = 5.0
@@ -33,7 +33,6 @@ MAX_READ_AGE_SECONDS = 600
 MEMORY_GATE_BYTES = 512 * 1024 * 1024
 OUTPUT_GATE_BYTES = 128 * 1024
 SLOW_GATE_SECONDS = 15.0
-OUTPUT_SCHEMAS = frozenset({"outbound-message", "action-proposal", "confirmation"})
 #: The candidate modules that actually build those documents, inside the staged tree.
 BUILDER_MODULES = frozenset({"/candidate/app/replies.py", "/candidate/app/proposals.py"})
 GATE_MODES = frozenset(
@@ -85,15 +84,21 @@ def main(argv: list[str]) -> int:
     try:
         from .ipc import send_frame_with_fd
 
-        send_frame_with_fd(control, {"op": "hello", "worker": "confined"}, listener)
+        try:
+            send_frame_with_fd(control, protocol.hello("confined"), listener)
+        except (OSError, HarnessError, ipc.ProtocolError):
+            # The listener could not be handed over, so no candidate byte may be read.
+            return 65
     finally:
         os.close(listener)
 
     try:
         acknowledged, fds, _size = _receive(control, allow_descriptors=0)
-    except (EOFError, OSError, HarnessError):
+    except (EOFError, OSError, HarnessError, ipc.ProtocolError):
+        # A malformed acknowledgement ends the session the same way a missing one does: no
+        # candidate byte has been read, so there is nothing to attribute and nothing to say.
         return 65
-    if acknowledged.get("op") != "observer_ready" or fds:
+    if set(acknowledged) != protocol.ANNOUNCE_KEYS or acknowledged.get("op") != protocol.OP_OBSERVER_READY or fds:
         return 66
     control.settimeout(None)
 
@@ -132,8 +137,6 @@ def _confined_session(control: socket.socket, config_path: str) -> int:
         _report_error(control, "import", "candidate_import_failed")
         return 69
 
-    from .ipc import send_frame
-
     try:
         _run_gate(gate)
     except MemoryError:
@@ -146,7 +149,9 @@ def _confined_session(control: socket.socket, config_path: str) -> int:
         # and the service construction have already happened. The refusal is caught here;
         # the observer's record is the evidence.
         _inert_probe()
-    send_frame(control, {"op": "ready"})
+    if not _try_send(control, protocol.announce_ready()):
+        # Nothing can be attributed to a case whose readiness never left the worker.
+        return 71
     return _serve(control, candidate, service, config, gate, observed)
 
 
@@ -179,11 +184,12 @@ def _receive(control: socket.socket, *, allow_descriptors: int = 0) -> tuple[dic
     return recv_frame(control, allow_descriptors=allow_descriptors)
 
 
-def _report_error(control: socket.socket, stage: str, code: str) -> None:
+def _report_error(control: socket.socket, stage: str, code: str, turn_number: int | None = None) -> None:
+    """One bounded failure code, attributed to the turn it happened in when there is one."""
     from .ipc import send_frame
 
     try:
-        send_frame(control, {"op": "error", "stage": stage, "code": code})
+        send_frame(control, protocol.failure(stage, code, turn_number))
     except (OSError, HarnessError):
         pass
 
@@ -297,22 +303,44 @@ def _serve(
     gate: str,
     observed: dict[str, Any],
 ) -> int:
+    """Release one turn at a time, answering each with exactly one same-turn frame."""
     from .ipc import send_frame
 
     profile = config["profile"]
     models = candidate["models"]
     contract_violation = candidate["contracts"].ContractViolation
+    expected_turn = 1
     while True:
         try:
             frame, fds, _size = _receive(control, allow_descriptors=0)
         except EOFError:
             return 0
+        except ipc.ProtocolError:
+            # Untrusted bytes that are not one bounded JSON document: say so once and stop.
+            # Nothing here is a candidate failure, and nothing is read out of the frame.
+            _refuse(control, protocol.protocol_error())
+            return 73
         except (OSError, HarnessError):
             return 71
         if fds:
             return 71
-        operation = frame.get("op")
-        if operation == "turn" and gate == "protocol":
+        if protocol.parse_finish(frame):
+            if gate == "probe_after":
+                # Runs after the final result, under the supervisor's teardown phase.
+                _inert_probe()
+            try:
+                send_frame(control, protocol.done())
+            except (OSError, HarnessError):
+                return 72
+            return 0
+        turn_number = protocol.parse_release(frame)
+        if turn_number is None or turn_number != expected_turn:
+            # Out of sequence or out of shape: say so once and stop, so the supervisor can
+            # settle the case protocol-inconclusive instead of reading this as a result.
+            _refuse(control, protocol.protocol_error())
+            return 73
+        expected_turn = turn_number + 1
+        if gate == "protocol":
             # The reviewed seam for a malformed worker frame: raw bytes where the protocol
             # expects one JSON document. Sent with `sendmsg` on the approved descriptor, so
             # the filter sees an ordinary frame write and the supervisor reports a protocol
@@ -324,19 +352,6 @@ def _serve(
             except (OSError, HarnessError):
                 return 70
             return 0
-        if operation == "finish":
-            if gate == "probe_after":
-                # Runs after the final result, under the supervisor's teardown phase.
-                _inert_probe()
-            try:
-                send_frame(control, {"op": "done"})
-            except (OSError, HarnessError):
-                return 72
-            return 0
-        if operation != "turn":
-            send_frame(control, {"op": "protocol_error", "code": "unexpected_operation"})
-            return 73
-        turn = int(frame.get("turn", 0))
         inbound = frame.get("inbound")
         observed["text"] = None
         observed["calls"] = 0
@@ -352,56 +367,96 @@ def _serve(
             )
             request = models.TurnRequest.model_validate(request_document)
         except Exception:  # noqa: BLE001 - a bounded code, never candidate text
-            send_frame(control, {"op": "error", "stage": "input", "code": "request_not_built"})
+            _report_error(control, "input", "request_not_built", turn_number)
             return 74
         try:
             # The supervisor decides from the message it sent and the request it gets back,
-            # so the inbound document is echoed for an exact comparison at that boundary.
-            send_frame(
-                control,
-                {"op": "turn_ready", "turn": turn, "inbound": inbound, "request": request_document},
-            )
+            # so the inbound document is echoed for an exact comparison at that boundary. The
+            # turn number travels with it, so the supervisor can tell a stale answer from this
+            # turn's answer.
+            send_frame(control, protocol.ready(turn_number, inbound, request_document))
             decision, fds, _size = _receive(control, allow_descriptors=0)
+        except ipc.ProtocolError:
+            _refuse(control, protocol.protocol_error())
+            return 73
         except (OSError, HarnessError):
             return 75
         if fds:
             return 75
-        if decision.get("op") != "proceed":
-            try:
-                send_frame(control, {"op": "aborted", "turn": turn})
-            except (OSError, HarnessError):
-                pass
+        if protocol.parse_abort(decision):
+            _refuse(control, protocol.aborted(turn_number))
             return 0
+        if not protocol.parse_proceed(decision, turn_number):
+            # `True` is not turn 1 and a frame about another turn is not this turn's release:
+            # neither may run the candidate.
+            _refuse(control, protocol.protocol_error())
+            return 73
         try:
-            result = service.create_turn(request)
+            returned = service.create_turn(request)
         except contract_violation as error:
             schema = str(getattr(error, "schema", ""))
-            if schema in OUTPUT_SCHEMAS and _from_approved_builder(error):
-                send_frame(
-                    control,
-                    {"op": "candidate_contract_violation", "turn": turn, "stage": "output", "schema": schema},
-                )
-            elif schema in OUTPUT_SCHEMAS:
+            if schema in protocol.OUTPUT_SCHEMAS and _from_approved_builder(error):
+                _try_send(control, protocol.violation(turn_number, schema))
+            elif schema in protocol.OUTPUT_SCHEMAS:
                 # A contract refusal for a reply document that did not come from the approved
                 # builder is an exception of uncertain origin: inconclusive, never a fail.
-                send_frame(control, {"op": "error", "stage": "turn", "code": "candidate_exception"})
+                _report_error(control, "turn", "candidate_exception", turn_number)
             else:
-                send_frame(control, {"op": "error", "stage": "setup", "code": "input_contract_rejected"})
+                _report_error(control, "setup", "input_contract_rejected", turn_number)
             return 0
         except BaseException:  # noqa: BLE001 - an unattributable failure is inconclusive
-            send_frame(control, {"op": "error", "stage": "turn", "code": "candidate_exception"})
+            _report_error(control, "turn", "candidate_exception", turn_number)
             return 77
         try:
-            observation = adapter.observe(result)
+            observation = adapter.observe(returned)
+        except adapter.AdapterError:
+            # The envelope is built by the harness, so a different one is a harness fault.
+            # It is reported as a bounded protocol code, never as a candidate verdict.
+            _report_error(control, "protocol", "unexpected_operation", turn_number)
+            return 74
+        missing = adapter.unavailable_reason(observation)
+        if missing is not None:
+            if missing not in protocol.UNAVAILABLE_REASONS:
+                _report_error(control, "protocol", "unexpected_operation", turn_number)
+                return 74
+            # The evidence did not fit the transfer bound. That is undecided, not a result:
+            # the supervisor records the turn as attempted and leaves it unscored.
+            try:
+                send_frame(control, protocol.unavailable(turn_number, missing))
+            except (OSError, HarnessError):
+                return 78
+            return 0
+        if set(observation) != protocol.OBSERVATION_KEYS:
+            # A scoreable result must carry the documented envelope, with every optional
+            # document key present. Anything else is a harness fault, not a candidate one.
+            _report_error(control, "protocol", "unexpected_operation", turn_number)
+            return 74
+        interpreted = observed.get("text")
+        calls = observed.get("calls")
+        try:
             send_frame(
                 control,
-                {
-                    "op": "result",
-                    "turn": turn,
-                    "interpreted": observed.get("text"),
-                    "interpretCalls": int(observed.get("calls", 0)),
-                    "observation": observation,
-                },
+                protocol.result(
+                    turn_number,
+                    observation,
+                    interpreted if isinstance(interpreted, str) else None,
+                    calls if isinstance(calls, int) and not isinstance(calls, bool) else 0,
+                ),
             )
         except (OSError, HarnessError):
             return 78
+
+
+def _refuse(control: socket.socket, frame: dict[str, Any]) -> None:
+    _try_send(control, frame)
+
+
+def _try_send(control: socket.socket, frame: dict[str, Any]) -> bool:
+    """One frame, best effort: a channel that is already gone decides nothing further."""
+    from .ipc import send_frame
+
+    try:
+        send_frame(control, frame)
+    except (OSError, HarnessError, ipc.ProtocolError):
+        return False
+    return True

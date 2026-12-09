@@ -26,7 +26,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 MANIFEST_NAME = "MANIFEST.sha256"
 APPROVAL_NAME = "approval.json"
@@ -298,8 +298,31 @@ def _reason_for(error: Exception) -> str:
     return candidate if candidate in REASONS else "harness_error"
 
 
+class _StrictParser(argparse.ArgumentParser):
+    """A parser that never writes a usage line, a switch or an argument value anywhere.
+
+    `argparse` handles a bad switch by formatting the offending text and exiting, and that
+    message can quote whatever the operator typed - a mistyped switch followed by a local
+    path would put that path on stderr before any redaction layer exists. Every parser
+    failure is therefore the approved reason and nothing else, and the usage/help writers
+    are inert so no path can reach a stream through them either.
+    """
+
+    def error(self, message: str) -> NoReturn:  # noqa: ARG002 - the text is deliberately dropped
+        raise VerificationError("unsupported_option")
+
+    def exit(self, status: int = 0, message: str | None = None) -> NoReturn:  # noqa: ARG002
+        raise VerificationError("unsupported_option")
+
+    def print_usage(self, file: Any = None) -> None:  # noqa: ARG002 - never writes
+        return None
+
+    def print_help(self, file: Any = None) -> None:  # noqa: ARG002 - never writes
+        return None
+
+
 def run(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser = _StrictParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--release", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--approval-sha256", required=True)
@@ -316,7 +339,7 @@ def run(argv: list[str]) -> int:
     parser.add_argument("--gate-mode", default="", choices=("", *GATE_MODES))
     try:
         arguments = parser.parse_args(argv)
-    except SystemExit:
+    except SystemExit:  # pragma: no cover - the strict parser raises instead of exiting
         raise VerificationError("unsupported_option") from None
     release = Path(arguments.release)
     if not release.is_absolute():

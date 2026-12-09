@@ -27,7 +27,15 @@ MSG_TRUNC = 0x20
 
 
 class ProtocolError(RuntimeError):
-    """The peer sent something that is not a bounded, well-formed JSON frame."""
+    """The peer sent something that is not a bounded, well-formed JSON frame.
+
+    `received` is how many datagram bytes the peer actually spent, so a refused frame still
+    counts against the aggregate output bound instead of disappearing from the accounting.
+    """
+
+    def __init__(self, message: str, *, received: int = 0) -> None:
+        super().__init__(message)
+        self.received = received
 
 
 def _encode(frame: dict[str, Any]) -> bytes:
@@ -86,24 +94,29 @@ def recv_frame(sock: socket.socket, *, allow_descriptors: int = 0) -> tuple[dict
     """
     descriptor, _descriptors, flags, _address = socket.recv_fds(sock, MAX_FRAME_BYTES, MAX_FRAME_DESCRIPTORS)
     received = [int(item) for item in (_descriptors or [])]
+    consumed = len(descriptor)
+
+    def _refuse(message: str) -> ProtocolError:
+        return ProtocolError(message, received=consumed)
+
     try:
         if flags & MSG_CTRUNC:
-            raise ProtocolError("incoming ancillary data was truncated")
+            raise _refuse("incoming ancillary data was truncated")
         if flags & MSG_TRUNC:
-            raise ProtocolError("incoming frame was truncated")
+            raise _refuse("incoming frame was truncated")
         if len(received) > allow_descriptors:
-            raise ProtocolError("incoming frame carried an unexpected descriptor")
+            raise _refuse("incoming frame carried an unexpected descriptor")
         if not descriptor:
             raise EOFError("peer closed the control channel")
-        if len(descriptor) > MAX_FRAME_BYTES:
-            raise ProtocolError("incoming frame exceeds the frame bound")
+        if consumed > MAX_FRAME_BYTES:
+            raise _refuse("incoming frame exceeds the frame bound")
         try:
             frame = json.loads(descriptor.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ProtocolError("incoming frame is not JSON") from error
+            raise _refuse("incoming frame is not JSON") from error
         if not isinstance(frame, dict) or not isinstance(frame.get("op"), str):
-            raise ProtocolError("incoming frame is not an operation document")
+            raise _refuse("incoming frame is not an operation document")
     except BaseException:
         _close_all(received)
         raise
-    return frame, received, len(descriptor)
+    return frame, received, consumed

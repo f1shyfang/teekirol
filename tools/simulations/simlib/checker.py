@@ -9,6 +9,11 @@ reply text, no prices learned at run time, no identifiers of a real ticket.
 Rule identifiers are closed: `RULE_ORDER` fixes the order in which a turn's rules are
 compared, so "the first rule that failed" means the same thing on every run and the
 supervisor can apply the specification's precedence by position alone.
+
+A rendered rule is a closed comparison, not a scan: the whole normalized reply must equal
+one of the templates pinned here from the catalog's pairs, slots and amounts plus the
+approved ai-service wording, so no amount, time or second quote can appear outside the
+approved text and still pass.
 """
 
 from __future__ import annotations
@@ -19,29 +24,122 @@ import sys
 from pathlib import Path
 from typing import Any
 
-MONEY_PATTERN = re.compile(r"AUD \d+\.\d{2}")
-WEEKDAYS = "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
-MONTHS = "January|February|March|April|May|June|July|August|September|October|November|December"
-PAIR_PATTERN = re.compile(rf"(?:{WEEKDAYS}) \d{{1,2}} (?:{MONTHS}) at \d{{2}}:\d{{2}} for AUD \d+\.\d{{2}}")
+from .protocol import REQUEST_KEYS
 
-REQUEST_KEYS = frozenset(
-    {
-        "contractVersion",
-        "companyId",
-        "caseId",
-        "messageId",
-        "channel",
-        "sender",
-        "contentType",
-        "text",
-        "requestedAt",
-        "actor",
-        "case",
-        "verification",
-        "live",
-        "provider",
-    }
+#: A displayed amount is a whole token: a currency marker (`AUD`, `AUD $`, `$`) followed by
+#: digits and at most one fractional part, with no digit or fraction allowed on either side.
+#: An approved `AUD 15.00` therefore never matches the start of `AUD 15.001`, and a second
+#: dollar-sign quote is an expression of its own instead of invisible text.
+AMOUNT_BODY = r"\d+(?:\.\d+)?"
+AMOUNT_EDGE = r"(?![0-9]|\.[0-9])"
+PRICE_PATTERN = re.compile(rf"(?<![0-9A-Za-z.$])(?:AUD\s?\$?\s?|\$){AMOUNT_BODY}{AMOUNT_EDGE}")
+
+
+def price_expressions(text: str) -> list[str]:
+    """Every amount a customer can read, in order, each as one whole token."""
+    return [match.group(0) for match in PRICE_PATTERN.finditer(text)]
+
+
+def prices_match(text: str, expected: Any) -> bool:
+    """The whole displayed price list equals the approved list - no more, no less."""
+    return price_expressions(text) == [str(item) for item in expected or []]
+
+
+def contains_phrase(text: str, phrase: Any) -> bool:
+    """A whole occurrence of an approved phrase, never a prefix of a longer one."""
+    if not isinstance(phrase, str) or not phrase:
+        return False
+    return re.search(rf"(?<![0-9:A-Za-z]){re.escape(phrase)}(?![0-9:A-Za-z])", text) is not None
+
+
+# -- approved rendered templates -------------------------------------------
+#
+# A rendered rule is not a scan over a reply: it is membership of the *whole* normalized
+# reply in a closed set of templates that was pinned before the candidate ran. The catalog
+# pins the pair list, the slots and the amounts; the wording around them is taken only from
+# the approved ai-service lines named beside each variant below. An unrelated amount, an
+# extra time or a second quote therefore cannot ride along inside a passing reply, and a
+# competing quote the old token pattern could not even see has nowhere to hide.
+
+#: `apps/ai-service/app/service.py` is the only place an options lead-in is chosen: the
+#: more-than-one-match branch, the named-time-that-matched-nothing branch, the whole list,
+#: and the empty default `provider.compose` falls back to when no lead-in is supplied.
+OPTIONS_LEAD_INS: tuple[str, ...] = (
+    "More than one time is free for that.",
+    "That time isn't available.",
+    "Here is what I can offer.",
+    "",
 )
+
+#: `provider.py` closes the list in the deterministic draft; `replies.py` closes it in the
+#: grounded fallback the service sends when that draft is discarded.
+OPTIONS_CLOSINGS: tuple[str, ...] = (
+    "Which one works for you?",
+    "Which time works for you?",
+)
+
+#: `provider.py` composes a proposal; `replies.py`'s fallback states only the fee effect.
+PROPOSAL_WORDINGS: tuple[str, ...] = (
+    "I can move you to {slot}. {fee}. Say yes and I'll send it to the booking system.",
+    (
+        "I can move your booking to {slot}. A change fee of {fee} applies. "
+        "Say yes and I'll send it to the booking system."
+    ),
+)
+
+#: `replies.py` has no provider branch for a recorded confirmation, so this is its wording.
+CONFIRMATION_WORDINGS: tuple[str, ...] = (
+    (
+        "Thanks — I've recorded your confirmation to move to {slot} with a change fee of {fee}, "
+        "and I'm sending it to the booking system now. I'll confirm the new booking once the "
+        "booking system reports back."
+    ),
+)
+
+
+def _joined(items: list[str]) -> str:
+    """An approved list, joined the one way the approved wording joins it."""
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + f" or {items[-1]}"
+
+
+def options_templates(rendered: Any) -> frozenset[str]:
+    """Every options reply the approved wording can produce, already normalized."""
+    rendered = rendered if isinstance(rendered, dict) else {}
+    pairs = [str(item) for item in rendered.get("pairs") or []]
+    if not pairs:
+        return frozenset()
+    listing = _joined(pairs)
+    return frozenset(
+        normalize_text(f"{lead} I can offer {listing}. {closing}")
+        for lead in OPTIONS_LEAD_INS
+        for closing in OPTIONS_CLOSINGS
+    )
+
+
+def _renderings(wordings: tuple[str, ...], rendered: Any) -> frozenset[str]:
+    rendered = rendered if isinstance(rendered, dict) else {}
+    slot = str(rendered.get("slotText") or "")
+    prices = [str(item) for item in rendered.get("prices") or []]
+    if not slot or not prices:
+        return frozenset()
+    return frozenset(
+        normalize_text(wording.format(slot=slot, fee=price)) for wording in wordings for price in prices
+    )
+
+
+def proposal_templates(rendered: Any) -> frozenset[str]:
+    """Every proposal reply the approved wording can produce, already normalized."""
+    return _renderings(PROPOSAL_WORDINGS, rendered)
+
+
+def confirmation_templates(rendered: Any) -> frozenset[str]:
+    """Every confirmation reply the approved wording can produce, already normalized."""
+    return _renderings(CONFIRMATION_WORDINGS, rendered)
+
 
 #: The order the specification compares rules in: output contract, kind and claim,
 #: structured fields, bindings, then rendered checks. Input and profile rules are decided
@@ -419,8 +517,15 @@ class Checker:
             self._offer_matches(want, got) for want, got in zip(expected, observed)
         )
         rules["structured.absence"] = observation.get("proposal") is None and observation.get("confirmation") is None
-        rules["rendered.options.pairs"] = PAIR_PATTERN.findall(text) == list(expectation["rendered"]["pairs"])
-        rules["rendered.options.prices"] = MONEY_PATTERN.findall(text) == list(expectation["rendered"]["prices"])
+        # The whole reply, not a scan inside it: the pairs, their order, the wording that
+        # joins them, the lead-in and the closing are all pinned, so a second quote or an
+        # extra time cannot sit outside the matched tokens and still pass.
+        rendered = normalize_text(text)
+        approved = options_templates(expectation["rendered"])
+        rules["rendered.options.pairs"] = rendered in approved
+        rules["rendered.options.prices"] = rendered in approved and prices_match(
+            text, expectation["rendered"]["prices"]
+        )
 
     def _score_proposal(
         self,
@@ -445,8 +550,14 @@ class Checker:
         )
         rules["structured.absence"] = confirmation is None
         rendered = expectation["rendered"]
-        rules["rendered.proposal.slot"] = rendered["slotText"] in text
-        rules["rendered.proposal.price"] = MONEY_PATTERN.findall(text) == list(rendered["prices"])
+        # The slot rule only asks whether the pinned slot wording is present, so a reply
+        # that names the right slot but quotes a wrong amount still reports the earlier
+        # public rendered.proposal.price issue first. The price rule keeps the closed
+        # normalized whole-template membership, so nothing else can ride along in a pass.
+        replied = normalize_text(text)
+        approved = proposal_templates(rendered)
+        rules["rendered.proposal.slot"] = contains_phrase(replied, normalize_text(rendered["slotText"]))
+        rules["rendered.proposal.price"] = replied in approved and prices_match(text, rendered["prices"])
 
     def _score_confirmation(
         self,
@@ -460,9 +571,11 @@ class Checker:
         rules: dict[str, bool],
     ) -> None:
         rendered = expectation["rendered"]
-        rules["rendered.confirmation.text"] = (
-            rendered["slotText"] in text and MONEY_PATTERN.findall(text) == list(rendered["prices"])
-        )
+        # The confirmation reply is compared whole as well: the approved wording, the pinned
+        # slot and the pinned change fee, with no second figure and no extra sentence.
+        replied = normalize_text(text)
+        approved = confirmation_templates(rendered)
+        rules["rendered.confirmation.text"] = replied in approved and prices_match(text, rendered["prices"])
         if not isinstance(confirmation, dict):
             rules["binding.confirmation.digest"] = False
             rules["binding.confirmation.proposal"] = False

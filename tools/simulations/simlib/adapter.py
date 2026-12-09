@@ -16,6 +16,10 @@ invalid. Collapsing an invalid present document to `null` would turn a proven co
 violation into a missing optional field, which is the difference between a fail and an
 inconclusive row, so the raw value is preserved until the checker validates it.
 
+An observation that cannot fit the transfer bound is reported as unavailable rather than
+replaced by a stand-in document: the checker can then leave the turn undecided instead of
+reading a manufactured reply as a contract failure.
+
 Nothing else may cross the channel: every other observed value is a scalar or a short
 closed list. Customer-reply text does cross, because the rendered rules must be scored
 against it, but it is never logged and never leaves the supervisor's memory.
@@ -26,9 +30,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from . import protocol
+
 MAX_TEXT_BYTES = 1024
 OBSERVATION_BYTES = 16 * 1024
-RAW_DOCUMENTS = ("customerMessage", "proposal", "confirmation")
+#: The contract-covered documents, always present in an observation: the protocol module owns
+#: the envelope so producer and reader cannot drift apart.
+RAW_DOCUMENTS = protocol.OBSERVATION_DOCUMENTS
+#: The typed answer when an observation cannot be transferred inside that bound. It says the
+#: evidence is unavailable; it is never a document the checker could score as a reply.
+OVER_LIMIT_REASON = "observation_over_limit"
 
 
 class AdapterError(RuntimeError):
@@ -147,11 +158,49 @@ def observe(result: Any) -> dict[str, Any]:
         "evaluatedAt": document.get("evaluatedAt") if isinstance(document.get("evaluatedAt"), str) else None,
     }
     for name in RAW_DOCUMENTS:
+        # Present whether or not the candidate returned it: a wrong document is carried as the
+        # wrong document and a missing one as `null`, so the checker's contract validation
+        # sees what actually came back rather than a shape invented here.
         observation[name] = document.get(name)
-    encoded = json.dumps(observation, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > OBSERVATION_BYTES:
-        return {"kind": "unrecognised", "oversize": True}
+    if set(observation) != protocol.OBSERVATION_KEYS:
+        # Built here and nowhere else, so a different key set is a harness fault, not
+        # something a candidate can cause. Refuse rather than send an untyped envelope.
+        raise AdapterError("the observation envelope is not the documented one")
+    if encoded_size(observation) > OBSERVATION_BYTES:
+        # Nothing about the reply is knowable from here, so the transfer says so instead of
+        # substituting a document missing the very fields the checker scores. The supervisor
+        # records the turn as attempted and leaves it undecided.
+        return unavailable_observation()
     return observation
+
+
+def unavailable_observation() -> dict[str, str]:
+    """The typed local outcome when the evidence did not fit the transfer bound."""
+
+    return {"unavailable": OVER_LIMIT_REASON}
+
+
+def unavailable_reason(observation: Any) -> str | None:
+    """The closed reason an observation carries as unavailable, or nothing at all."""
+
+    if not isinstance(observation, dict) or set(observation) != {"unavailable"}:
+        return None
+    reason = observation.get("unavailable")
+    return reason if reason == OVER_LIMIT_REASON else None
+
+
+def encoded_size(observation: dict[str, Any]) -> int:
+    """The bytes this observation costs on the channel.
+
+    Measured with the serializer and separators a frame is encoded with, so a document that
+    legitimately carries non-ASCII text is charged the escaped bytes the datagram really
+    spends: the per-observation bound can never be cheaper than the aggregate count. Content
+    the serializer cannot encode cannot travel either, so it is charged over the bound.
+    """
+    try:
+        return len(json.dumps(observation, separators=(",", ":")).encode("utf-8"))
+    except (TypeError, ValueError):
+        return OBSERVATION_BYTES + 1
 
 
 def reply_text(observation: dict[str, Any]) -> str | None:
