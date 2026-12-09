@@ -390,7 +390,9 @@ function CoordinationPanel({ data, busy }: { data: ChatRouteData; busy: boolean 
         </>
       ) : null}
 
-      {!proposal && !status && !coordination.available && coordination.availableDetail ? (
+      {/* No control to press: say why. A closed inquiry can also be waiting on an earlier
+          send, and the customer is owed the reason the next question is not on offer. */}
+      {!proposal && !coordination.available && coordination.availableDetail ? (
         <p className="chat-hint">{coordination.availableDetail}</p>
       ) : null}
     </section>

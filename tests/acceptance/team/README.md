@@ -40,16 +40,23 @@ environment used for this task lives outside the repository); the in-repo
 fixture root (secrets, sessions, both ledgers) and removes it, unless `CONCIERGE_FIXTURE_DIR`
 names one to keep.
 
-Four fixture directories are created inside that root — `group-a` (the shared sandbox journeys
+Five fixture directories are created inside that root — `group-a` (the shared sandbox journeys
 and the leak audit), `group-b` (the grant deadline and the expired approval), `group-c` (new work
-switched off) and `group-d` (the expired verification). Each carries its own merchant ledger,
-sessions and verification records, so a receipt count is read as a before/after difference or per
-case, never as the whole directory.
+switched off), `group-d` (the expired verification) and `group-e` (the two paused sends, their
+receipts, the authorised cancellation and the operator handback). Each carries its own merchant
+ledger, sessions and verification records, so a receipt count is read as a before/after
+difference or per case, never as the whole directory.
 
 Two waits happen by design: the approval expiry (a 60s consent TTL) and the identity expiry (a
 60s verification TTL, which the API refuses to configure shorter). Each is bounded by a value the
 server itself set, and the identity wait polls for the refusal the API starts giving rather than
 sleeping a guessed interval, so the run takes roughly two minutes longer than the journeys alone.
+`group-e` adds no wait: its claim lease is set longer than the whole scenario, so the ordinary
+sweep — which only looks at an `in_flight` send once its claim has expired — can never be the
+thing that settles either paused send. Only the case-scoped operator reconcile can, and it
+does so at once, because it looks the proven receipt up by its own send key rather than
+waiting for the crashed claim to lapse. Nothing in that scenario sleeps for a guessed
+interval.
 
 ## What it establishes, and with which oracle
 
@@ -62,7 +69,8 @@ bytes with two independent HMAC proofs.
 | --- | --- |
 | Boot and configuration | an unconfigured API serves only `/health` and registers no coordination route; team mode without both callback secrets, with one shared secret, or outside `CONCIERGE_MODE=fixture` refuses to start and names the variable |
 | Happy path | one inquiry through the rendered form, the exact question on screen, one receipt with `effectCount: 1`, one acknowledged send intent, one attributed answer in the inquiry panel, one publication row |
-| Duplicates | simultaneous consents record once; a replayed provider event is a duplicate; a second reply after the answer is quarantined; one receipt, one publication |
+| Duplicates | simultaneous consents record once; a replayed provider event is a duplicate, including a callback whose `receivedAt` is an ordinary offset timestamp without milliseconds; a whole-second UTC timestamp is an accepted callback time; a second reply after the answer is quarantined; one receipt, one publication |
+| Initiation key | the request id a rendered inquiry control carries is idempotency data: resubmitting the same control resolves to the proposal it produced, a declined inquiry sends nothing, a resubmission of the declined render is answered as closed with a `409` and adds no proposal, and the next render carries a new key that opens one new proposal without a second contact |
 | Callback verifier | the built verifier accepts an independently signed callback and refuses, over the same bytes, no signature, no timestamp, another relay secret, no/mismatched merchant proof, stale and future timestamps, another account, another principal, an oversized body, non-UTF-8 bytes, a BOM-prefixed body, non-JSON bytes and an extra `caseId` |
 | Callback over HTTP | no signature, no timestamp, wrong relay secret, missing or wrong merchant proof, stale and future timestamps, foreign account, foreign principal, oversized body, non-UTF-8, non-JSON, an extra `caseId`, a deliberately wrong thread and an unmatched reply handle are refused or quarantined, with no new receipt and no publication |
 | Malformed signed bodies | a signed body that is not UTF-8, carries a byte-order mark, is not JSON, or names a case is refused with `400`; when the built API registers the callback body reader the refusal is the sandbox's own code (`payload_not_utf8`, `payload_not_json`, `payload_invalid`), the body is exactly `{code, detail}`, nothing it carried is repeated back, and no evidence row or inbox event is written |
@@ -70,6 +78,7 @@ bytes with two independent HMAC proofs.
 | Authority | unverified session, another case’s id, an unknown case id, another case’s proposal, a tampered consent digest, a consent form submitted without the explicit acknowledgement, a declined proposal, and cancellation after the send |
 | Operator | the console reads source, state, question and pending effect; an owned case starts no inquiry and sends nothing; the operator cancels; release is allowed only once no send is unresolved; another company’s case and an unknown case are 404 |
 | Restart | `SIGKILL` after the acknowledged send, restart, then the reply; one logical send, one answer, no second key, and the same derived reply handle still answers |
+| Receipt settlement | two inquiries are each paused after the fixture transport recorded the send, then crashed; each restart's sweep cannot settle either while the crashed claim is live. The operator claims the first case and cancels that receipt-bearing inquiry before anything is reconciled: it stays cancelled with the send a pending effect, and the console refuses the handback. The case-scoped reconcile records that one receipt as accepted, reports one send found and one settled, keeps the cancellation, and the handback then succeeds; a repeated check of the same case reports nothing settled and rewrites no acknowledgement. The second, identically prepared inquiry is untouched — same receipt count, still in flight, still unacknowledged — until a check names its own case, and no other durable row changes |
 | Disabled but reconcilable | with `CONCIERGE_TEAM_ENABLED=false` and the fixture still configured, a new inquiry is blocked while the already-sent inquiry’s reply is accepted and published once |
 | Booking independence | a team inquiry on a case with a live booking proposal writes no operation and charges nothing, then the untouched booking proposal still confirms exactly once |
 | Expiry | an approval whose server-set 60s expiry has passed cannot be approved by a browser that is still verified, and the page offers no approve control; a run past its deadline closes as needing a person, shows that on the page and invents no answer. The verification keeps its 900s default in that scope, so what lapses is the authority and not the identity. No expiry is rewritten in SQL |
@@ -109,13 +118,20 @@ These are read from the implementation, and they are the things to re-check when
   `x-teekirol-merchant-proof` (`sha256=` over `<ts>.<accountRef>.<payload digest>`), per
   `apps/api/src/coordination/callback.ts`. The body names `eventId`, `accountRef`,
   `merchantPrincipalRef`, `replyHandle`, `threadRef`, `receivedAt`, `fromDisplayName`, `body`.
+  `receivedAt` is `z.string().datetime({ offset: true })`, so an offset spelling without
+  milliseconds and a whole-second `Z` instant are both accepted, and the stored row holds the
+  instant either spelling names.
   The route reads its own bytes before Nest’s JSON parsers (see
   `apps/api/src/coordination/merchant-callback-raw-body.ts`), so a signed non-UTF-8, BOM or
   non-JSON body reaches the verifier and is refused with its own code. The rehearsal asserts
   those codes both over HTTP and against the built verifier, independently signed.
 - **Operator routes** — `GET /operator/cases/:caseId`, `POST …/claim`, `…/release`,
   `…/coordination/cancel`, `…/coordination/reconcile` with the pilot bearer token; the inquiry
-  appears as `data.coordination`.
+  appears as `data.coordination`. The reconcile answers with that same view flattened under
+  `data` plus `data.reconciliation` — `{caseId, outstandingBefore, outstandingAfter,
+  reconciled}` — so a check that found nothing and one whose send was already settled both read
+  as what they were. A release answers with the flat ownership state (`data.owner`,
+  `data.claimVersion`, `data.automatedWritesPaused`), not the detail view's `ownership` block.
 - **Fixture configuration** — `CONCIERGE_TEAM_*` from `apps/api/src/concierge/config.ts`:
   merchant ref, display name, destination, principal, account, directory id/version, both
   secrets, consent TTL, callback tolerance and maximum bytes, the reply-handle key, the policy
@@ -185,28 +201,9 @@ telephony number, identity document or payment credential; no external traffic; 
 row the rehearsal writes is a second-company case (copied from a real case’s enum values) used to
 prove cross-tenant denial, and no assertion result is ever written to the database.
 
-## What was verified when this file set was last changed
+## Interpreting the results
 
-This change touched the rehearsal only. What was executed here:
-
-- `node --check` on `run-team.mjs` and on every `lib/*.mjs` file, and `bash -n` on `run-team.sh`;
-- the rehearsal itself up to its first gate: every module loads, every named export resolves, and
-  it exits `2` on the missing `DATABASE_URL` without starting anything;
-- the bounded stop with a child that ignores `SIGTERM`: `stop` escalated to `SIGKILL` after the
-  5s grace and returned instead of waiting on `exit` forever;
-- the callback-body wiring check against the build in this tree: `apps/api/dist/main.js` does
-  register `createMerchantCallbackRawBodyMiddleware`, so the exact code assertions apply;
-- the contracts named in this file were re-read from the implementation: the callback verifier’s
-  codes and status codes (`apps/api/src/coordination/callback.ts`), the body reader’s own codes
-  and its registration in `apps/api/src/main.ts`, the panel states and labels
-  (`packages/integrations/src/channels/web-chat/coordination.ts`,
-  `apps/web/app/lib/web-chat/format.ts`), the consent and verification TTL floors and the
-  deadlines (`apps/api/src/concierge/config.ts`, `packages/workflow-engine/src/coordination/`),
-  and the maintenance sweep (`apps/api/src/concierge/module.ts`).
-
-The full end-to-end run was **not** executed in this pass: it needs a migrated database, the
-Python environment and the bound ports, and the coordinator runs it.
-
-Not yet executed, therefore not evidence: every check in this file. An unobserved requirement is
-recorded as a failure, never as a pass or a pending success, and `PENDING` — which the accounting
-still supports — fails the run whenever one remains.
+The rehearsal fails when any check fails or stays pending. Its results apply to the local
+fixture. The operator reconciliation case checks one cancelled inquiry while a second case
+holds its own fixture receipt. The workflow tests also check that the selected operation
+queries only the requested case's send key.

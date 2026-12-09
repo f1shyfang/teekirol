@@ -25,6 +25,7 @@ import type {
   RecordOutreachProposalInput,
 } from '@teekirol/shared-types';
 import {
+  OUTREACH_STEP_GRAPH,
   outreachConsentDigest,
   outreachConsentSchema,
   outreachConsentTermsSchema,
@@ -228,6 +229,16 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
     if (intent.state === 'cancelled') {
       return { kind: 'blocked', reason: 'attempts_exhausted', detail: 'the delivery was cancelled' };
     }
+    // A closed inquiry does not release an effect that may already have happened: another
+    // delivery on this case that is still unaccounted for holds every fresh send.
+    const outstanding = await outstandingForCase(intent.caseId);
+    if (outstanding.some((row) => row.intentId !== intentId)) {
+      return {
+        kind: 'blocked',
+        reason: 'unresolved_effect',
+        detail: 'another message for this case may have been sent and is not accounted for',
+      };
+    }
     if (intent.consentDigest !== consentDigest) {
       return { kind: 'blocked', reason: 'digest_mismatch', detail: 'the approved terms changed' };
     }
@@ -254,6 +265,28 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
   async function readConsentRow(grantId: string): Promise<{ status: string; expiresAt: string } | null> {
     const row = await tx.outreachConsent.findFirst({ where: { companyId, grantId } });
     return row === null ? null : { status: row.status, expiresAt: toIso(row.expiresAt) };
+  }
+
+  /**
+   * Every delivery of this case whose effect is not accounted for.
+   *
+   * A row is outstanding while it has no acknowledgement and may already have left: it is
+   * `unknown`, `review` or `in_flight`, or it still asks for reconciliation. A settled
+   * receipt is excluded, and so is a send a lookup proved absent (`failed` with nothing to
+   * reconcile). Read across every run of the case, because a cancelled or superseded
+   * inquiry keeps the effect its own run no longer speaks for.
+   */
+  async function outstandingForCase(caseId: string): Promise<readonly OutreachDelivery[]> {
+    const rows = await tx.outreachDelivery.findMany({
+      where: {
+        companyId,
+        caseId,
+        acknowledgedAt: null,
+        OR: [{ state: { in: ['in_flight', 'unknown', 'review'] } }, { requiresReconciliation: true }],
+      },
+      orderBy: [{ preparedAt: 'asc' }, { intentId: 'asc' }],
+    });
+    return rows.map(toDelivery);
   }
 
   return {
@@ -329,6 +362,11 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
       return read({ replyHandleDigest });
     },
 
+    async listOutstandingForCase(callCompanyId: string, caseId: string): Promise<readonly OutreachDelivery[]> {
+      assertCompany(context, callCompanyId);
+      return outstandingForCase(caseId);
+    },
+
     async claim(input: ClaimOutreachDeliveryInput): Promise<OutreachDeliveryClaim> {
       assertCompany(context, input.companyId);
       if (!Number.isInteger(input.leaseMs) || input.leaseMs <= 0) {
@@ -372,6 +410,16 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
               WHERE h."companyId" = c."companyId"
                 AND h."caseId" = c."caseId"
                 AND h."status" IN ('accepted', 'in_progress')
+            )
+            -- A closed inquiry does not release an effect that may already have happened:
+            -- while another delivery on this case is unaccounted for, no fresh send starts.
+            AND NOT EXISTS (
+              SELECT 1 FROM "OutreachDelivery" o
+              WHERE o."companyId" = d."companyId"
+                AND o."caseId" = d."caseId"
+                AND o."intentId" <> d."intentId"
+                AND o."acknowledgedAt" IS NULL
+                AND (o."state" IN ('in_flight', 'unknown', 'review') OR o."requiresReconciliation")
             )
           FOR UPDATE OF d
         )
@@ -428,12 +476,53 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
 
     async reconcile(input): Promise<OutreachDeliveryResultOutcome> {
       assertCompany(context, input.companyId);
+      // An accepted reconciliation asserts an identity: the provider named this receipt for
+      // this send. A settlement that names none cannot be checked against a stored one, so it
+      // is refused before it can be mistaken for the receipt already on the row.
+      if (input.state === 'accepted' && (input.providerReceiptRef ?? '').trim() === '') {
+        throw contractViolation('an accepted reconciliation must name the provider receipt it records', {
+          intentId: input.intentId,
+        });
+      }
+      const receiptRef = input.providerReceiptRef;
+
+      /**
+       * The one fact a repeat may return: the stored row already carries this exact receipt.
+       *
+       * Missing is not a wildcard. A row acknowledged before receipt references existed has
+       * no reference to compare, so a new lookup cannot be shown to be the same fact and is
+       * never read as one; only a stored reference equal to this one settles twice.
+       */
+      const identical = (row: OutreachDelivery | null): row is OutreachDelivery =>
+        row !== null &&
+        input.state === 'accepted' &&
+        row.state === 'accepted' &&
+        row.acknowledgedAt !== undefined &&
+        row.providerReceiptRef !== undefined &&
+        row.providerReceiptRef === receiptRef;
+
+      const current = await read({ intentId: input.intentId });
+      if (current !== null && (current.caseId !== input.caseId || current.runId !== input.runId)) {
+        // The intent does not belong to the case and run the lookup was made for.
+        return { kind: 'fenced', intent: current };
+      }
+      // An authoritative receipt is a fact about an effect that already happened. When the
+      // row already holds that same receipt, there is nothing to write and nothing to
+      // acknowledge twice — a different receipt for the same send is not the same fact, so it
+      // is fenced rather than overwriting the recorded one.
+      if (identical(current)) return { kind: 'already_recorded', intent: current };
+
+      // An eligible generation is settled whatever its reconciliation flag says: `unknown`
+      // and `review` rows are exactly the ones a lookup exists to resolve, and an in-flight
+      // lease that expired remembers a send the process may have died on. A row that is
+      // already acknowledged is not settled again.
       const result = await tx.outreachDelivery.updateMany({
         where: {
           companyId,
+          caseId: input.caseId,
+          runId: input.runId,
           intentId: input.intentId,
           leaseGeneration: input.expectedLeaseGeneration,
-          requiresReconciliation: false,
           acknowledgedAt: null,
           state: { in: ['prepared', 'in_flight', 'failed', 'unknown', 'review'] },
         },
@@ -442,14 +531,21 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
           claimToken: null,
           claimExpiresAt: null,
           claimedBy: null,
+          // Only an outcome that still needs a person keeps the case's effect outstanding. A
+          // receipt is settled, and a send the provider proved did not leave is settled too.
           requiresReconciliation: input.state === 'review',
           lastAttemptAt: toDate(input.recordedAt),
+          notBefore: input.nextAttemptAt === undefined ? null : toDate(input.nextAttemptAt),
           ...(input.state === 'accepted' ? { acknowledgedAt: toDate(input.recordedAt) } : {}),
           ...(input.providerReceiptRef === undefined ? {} : { providerReceiptRef: input.providerReceiptRef }),
         },
       });
       const intent = await read({ intentId: input.intentId });
-      if (result.count === 0) return { kind: 'fenced', intent };
+      if (result.count === 0) {
+        // The compare-and-set lost a race with another settlement. Re-read what is stored and
+        // report the prior acknowledgement only when it is the same receipt.
+        return identical(intent) ? { kind: 'already_recorded', intent } : { kind: 'fenced', intent };
+      }
       if (intent === null) throw notFound('the send intent disappeared during reconciliation', { intentId: input.intentId });
       return { kind: 'recorded', intent };
     },
@@ -474,7 +570,12 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
           OR: [
             { state: 'unknown' },
             { state: 'review' },
-            { state: 'failed', OR: [{ notBefore: null }, { notBefore: { lte: instant } }] },
+            // A known failure is settled: a definitive provider rejection, on any attempt
+            // including the last, asks for no reconciliation. Looking it up again would turn a
+            // recorded fact into an unknown review and hold the case open over a message that
+            // provably did not leave. Only a failed row that still asks for reconciliation is
+            // swept, and a retry of a settled failure is due work for the claim, not a lookup.
+            { state: 'failed', requiresReconciliation: true, OR: [{ notBefore: null }, { notBefore: { lte: instant } }] },
             { state: 'in_flight', claimExpiresAt: { lte: instant } },
           ],
         },
@@ -482,6 +583,50 @@ export function createOutreachDeliveryRepository(context: RepositoryContext): Ou
         take: Math.min(limit, 200),
       });
       return rows.map(toDelivery);
+    },
+
+    /**
+     * Accepted receipts whose contact step was never closed.
+     *
+     * The result write and the step completion are separate fenced writes with separate
+     * leases, so the receipt can win its lease and lose the step's. Nothing else notices: the
+     * step may hold an expired claim, and a step whose attempts are spent is not due work at
+     * all. The eligibility is applied before the page is cut, so a backlog of these rows
+     * cannot starve newer inquiries. The declared contact step is read from the plan, not
+     * spelled here, so the query follows the frozen template.
+     */
+    async listStrandedContacts(callCompanyId: string, limit = 25): Promise<readonly OutreachDelivery[]> {
+      assertCompany(context, callCompanyId);
+      const page = Math.min(limit, 200);
+      const contactStep = OUTREACH_STEP_GRAPH[0].stepKey;
+      const rows = await tx.$queryRaw<{ intentId: string }[]>`
+        SELECT d."intentId" AS "intentId"
+        FROM "OutreachDelivery" d
+        JOIN "CoordinationRun" r
+          ON r."companyId" = d."companyId" AND r."runId" = d."runId" AND r."caseId" = d."caseId"
+        JOIN "CoordinationTask" t
+          ON t."companyId" = d."companyId" AND t."runId" = d."runId" AND t."stepKey" = ${contactStep}
+        WHERE d."companyId" = ${companyId}::uuid
+          AND d."state" = 'accepted'
+          AND d."acknowledgedAt" IS NOT NULL
+          AND r."status" IN ('running', 'waiting', 'needs_review')
+          AND t."role" = 'outreach'
+          AND t."state" <> 'completed'
+          AND NOT EXISTS (
+            SELECT 1 FROM "OutreachPublication" p
+            WHERE p."companyId" = r."companyId" AND p."runId" = r."runId"
+          )
+        ORDER BY d."preparedAt" ASC, d."intentId" ASC
+        LIMIT ${page}
+      `;
+      if (rows.length === 0) return [];
+      const position = new Map(rows.map((row, index) => [row.intentId, index]));
+      const stored = await tx.outreachDelivery.findMany({
+        where: { companyId, intentId: { in: rows.map((row) => row.intentId) } },
+      });
+      return stored
+        .sort((left, right) => (position.get(left.intentId) ?? 0) - (position.get(right.intentId) ?? 0))
+        .map(toDelivery);
     },
   };
 }

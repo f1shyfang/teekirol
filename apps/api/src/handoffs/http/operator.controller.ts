@@ -4,7 +4,7 @@ import { handoffReasonSchema, type HandoffReason } from '@teekirol/shared-types'
 import type { OperatorPrincipal } from '../domain/operator.js';
 import type { CaseQueueView } from '../domain/queue.js';
 import type { CaseDetailView, ApprovalView, OperationView } from '../domain/detail.js';
-import type { CoordinationOperatorView } from '../../coordination/ports.js';
+import type { CoordinationOperatorView, CoordinationReconciledView } from '../../coordination/ports.js';
 import { HandoffIntakeService, type HandoffRequestOutcome } from '../handoff-intake.service.js';
 import { OperatorCaseService, type CaseOwnershipState } from '../operator-case.service.js';
 import { Operator, OperatorSessionGuard } from './operator-session.js';
@@ -159,13 +159,19 @@ export class OperatorCasesController {
     return unwrap(await this.cases.cancelCoordination(principal, caseId, reason ?? ''));
   }
 
-  /** Resolve an ambiguous merchant send by asking the transport for its original key. */
+  /**
+   * Check this case's merchant send against the transport.
+   *
+   * `data` is the case's own updated inquiry view, flattened as every other action answers,
+   * with `data.reconciliation` beside it naming the settlement the coordinator counted. The
+   * console can then say what was settled rather than only what is left.
+   */
   @Post(':caseId/coordination/reconcile')
   @HttpCode(200)
   async reconcileCoordination(
     @Operator() principal: OperatorPrincipal,
     @Param('caseId') caseId: string,
-  ): Promise<ApiEnvelope<CoordinationOperatorView>> {
+  ): Promise<ApiEnvelope<CoordinationReconciledView>> {
     return unwrap(await this.cases.reconcileCoordination(principal, caseId));
   }
 

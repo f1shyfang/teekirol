@@ -216,92 +216,116 @@ export async function publishResult(
 ): Promise<OutreachPublication | null> {
   return deps.store.transaction(run.companyId, async (scope) => {
     if ((await lockCase(scope, run.companyId, run.caseId)) === null) return null;
-
-    const current = await scope.coordination.runs.findById(run.companyId, run.runId);
-    if (current === null) return null;
-
-    const existing = await scope.coordination.publications.findForRun(run.companyId, run.runId);
-    if (existing !== null) {
-      // Already published: the same result id is idempotent, anything else is not ours to post.
-      if (existing.resultId !== `outreach.result-${run.runId}`) return null;
-      if (fence !== undefined) {
-        await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
-      }
-      return existing;
-    }
-
-    if (current.status !== 'running' && current.status !== 'waiting') return null;
-
-    if (fence !== undefined) {
-      const task = await scope.coordination.tasks.findById(fence.companyId, fence.taskId);
-      if (
-        task === null ||
-        task.state !== 'claimed' ||
-        task.claimToken !== fence.claimToken ||
-        task.leaseGeneration !== fence.leaseGeneration ||
-        task.claimExpiresAt === undefined ||
-        Date.parse(task.claimExpiresAt) <= Date.parse(now)
-      ) {
-        return null;
-      }
-    }
-
-    const resultId = `outreach.result-${run.runId}`;
-    const publication: OutreachPublication = {
-      contractVersion: '1.0',
-      publicationId: deps.ids.uuid(),
-      resultId,
-      companyId: run.companyId,
-      caseId: current.caseId,
-      runId: current.runId,
-      outcome: input.outcome,
-      ...(input.outcome === 'answered' && input.evidence !== null ? { answer: input.evidence.answer } : {}),
-      ...(input.outcome === 'answered' && input.evidence !== null
-        ? {
-            attribution: {
-              merchantRef: input.evidence.source.merchantRef,
-              directoryVersion: input.evidence.source.directoryVersion,
-              displayName: input.evidence.source.merchantDisplayName,
-            },
-          }
-        : {}),
-      ...(input.evidence === null ? {} : { evidenceId: input.evidence.evidenceId }),
-      reason: input.reason.slice(0, 500),
-      publishedAt: now,
-    };
-
-    const outcome = await scope.coordination.publications.publish(publication);
-    const transitioned = await scope.coordination.runs.transition({
-      companyId: run.companyId,
-      runId: current.runId,
-      expectedStatus: ['running', 'waiting'],
-      expectedRevision: current.revision,
-      status: PUBLISHED_STATUS[input.outcome],
-      updatedAt: now,
-      publicationId: outcome.publication.publicationId,
-    });
-    if (transitioned.kind !== 'updated') {
-      // Roll back: a publication that the run did not accept is not a result.
-      throw new IllegalStateError('the run moved while the result was being written');
-    }
-    if (fence !== undefined) {
-      const completed = await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
-      if (completed.kind !== 'recorded') {
-        throw new IllegalStateError('the step lost its claim while the result was being written');
-      }
-    }
-    await appendCoordinationAudit(deps, scope, {
-      companyId: run.companyId,
-      caseId: current.caseId,
-      runId: current.runId,
-      occurredAt: now,
-      kind: input.outcome === 'inconclusive' ? 'run_inconclusive' : 'publication_recorded',
-      actorKind: 'service',
-      reason: input.reason,
-      detail: { outcome: input.outcome, publicationId: outcome.publication.publicationId, resultId },
-    });
-    return outcome.publication;
+    return publishResultInScope(deps, scope, run, input, now, fence);
   });
+}
+
+/**
+ * The same publication decision, inside a transaction that already holds the case lock.
+ *
+ * A caller that must read a fact and publish on it — the overdue pass, which asks whether a
+ * timely answer was durably received and then writes the result that fact supports — decides
+ * and writes in one critical section, so a callback, a purge or a recovery cannot slip
+ * between the read and the write and be reported as silence.
+ */
+export async function publishResultInScope(
+  deps: CoordinationDeps,
+  scope: CoordinationScope,
+  run: RunTarget,
+  input: PublishInput,
+  now: string,
+  fence?: TaskFence,
+): Promise<OutreachPublication | null> {
+  const current = await scope.coordination.runs.findById(run.companyId, run.runId);
+  if (current === null || current.caseId !== run.caseId) return null;
+
+  const existing = await scope.coordination.publications.findForRun(run.companyId, run.runId);
+  if (existing !== null) {
+    // Already published: the same result id is idempotent, anything else is not ours to post.
+    if (existing.resultId !== `outreach.result-${run.runId}`) return null;
+    if (fence !== undefined) {
+      await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
+    }
+    return existing;
+  }
+
+  if (current.status !== 'running' && current.status !== 'waiting') return null;
+
+  if (fence !== undefined) {
+    const task = await scope.coordination.tasks.findById(fence.companyId, fence.taskId);
+    if (
+      task === null ||
+      task.state !== 'claimed' ||
+      task.claimToken !== fence.claimToken ||
+      task.leaseGeneration !== fence.leaseGeneration ||
+      task.claimExpiresAt === undefined ||
+      Date.parse(task.claimExpiresAt) <= Date.parse(now)
+    ) {
+      return null;
+    }
+  }
+
+  const resultId = `outreach.result-${run.runId}`;
+  // Only an answered result carries the merchant's answer, so only an answered result
+  // carries the time it was received.
+  const answered = input.outcome === 'answered' ? input.evidence : null;
+  const publication: OutreachPublication = {
+    contractVersion: '1.0',
+    publicationId: deps.ids.uuid(),
+    resultId,
+    companyId: run.companyId,
+    caseId: current.caseId,
+    runId: current.runId,
+    outcome: input.outcome,
+    ...(answered === null ? {} : { answer: answered.answer }),
+    ...(answered === null
+      ? {}
+      : {
+          attribution: {
+            merchantRef: answered.source.merchantRef,
+            directoryVersion: answered.source.directoryVersion,
+            displayName: answered.source.merchantDisplayName,
+          },
+        }),
+    ...(input.evidence === null ? {} : { evidenceId: input.evidence.evidenceId }),
+    // The received time travels with the answer, so the result keeps it once retention
+    // purges the evidence row this publication points at.
+    ...(answered === null ? {} : { answeredAt: answered.receivedAt }),
+    reason: input.reason.slice(0, 500),
+    publishedAt: now,
+  };
+
+  const outcome = await scope.coordination.publications.publish(publication);
+  const transitioned = await scope.coordination.runs.transition({
+    companyId: run.companyId,
+    runId: current.runId,
+    expectedStatus: ['running', 'waiting'],
+    expectedRevision: current.revision,
+    status: PUBLISHED_STATUS[input.outcome],
+    updatedAt: now,
+    publicationId: outcome.publication.publicationId,
+  });
+  if (transitioned.kind !== 'updated') {
+    // Roll back: a publication that the run did not accept is not a result.
+    throw new IllegalStateError('the run moved while the result was being written');
+  }
+  if (fence !== undefined) {
+    const completed = await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
+    if (completed.kind !== 'recorded') {
+      throw new IllegalStateError('the step lost its claim while the result was being written');
+    }
+  }
+  await appendCoordinationAudit(deps, scope, {
+    companyId: run.companyId,
+    caseId: current.caseId,
+    runId: current.runId,
+    occurredAt: now,
+    kind: input.outcome === 'inconclusive' ? 'run_inconclusive' : 'publication_recorded',
+    actorKind: 'service',
+    reason: input.reason,
+    detail: { outcome: input.outcome, publicationId: outcome.publication.publicationId, resultId },
+  });
+  return outcome.publication;
 }
 
 /** A write lost against a concurrent transition; the surrounding transaction rolls back. */
@@ -319,6 +343,11 @@ export class IllegalStateError extends Error {
  * otherwise, so a reply can never be promoted ahead of the receipt. Runs inside the same
  * transaction that recorded the acknowledgement, so the answer cannot be lost between the
  * two writes.
+ *
+ * The read is scoped to this intent: a page of the tenant's pending rows, filtered down to
+ * one intent afterwards, lets another case's backlog push the right answer out of the page
+ * and delay its acceptance indefinitely. Only a row this acceptance actually moved is
+ * counted.
  */
 export async function acceptPendingForIntentInScope(
   deps: CoordinationDeps,
@@ -327,10 +356,9 @@ export async function acceptPendingForIntentInScope(
   intentId: string,
   now: string,
 ): Promise<number> {
-  const pending = await scope.coordination.evidence.listPending(companyId);
+  const pending = await scope.coordination.evidence.listPendingForIntent(companyId, intentId);
   let accepted = 0;
   for (const row of pending) {
-    if (row.intentId !== intentId) continue;
     const next = await scope.coordination.evidence.acceptPending({
       companyId,
       evidenceId: row.evidenceId,

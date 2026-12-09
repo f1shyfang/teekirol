@@ -239,6 +239,16 @@ const STATE_DETAIL: Readonly<Record<CoordinationCaseState, string>> = {
 };
 
 /**
+ * The review detail when the records hold no answer at all.
+ *
+ * A review can come from a silent merchant, an unconfirmed send or a reply nobody has read
+ * yet. Without a durable record that an answer arrived, the copy says what is true of every
+ * one of those: the answer is not settled and a person will check. It does not imply a reply.
+ */
+const REVIEW_NO_RECEIVED_ANSWER =
+  'We could not confirm an answer about step-free entry. An adviser will check before anything else happens.';
+
+/**
  * The detail for a send that is not acknowledged yet.
  *
  * A delivery record is the only proof a message reached the merchant, so an inquiry with no
@@ -248,6 +258,15 @@ const UNSENT_DETAIL = 'We have not yet confirmed that the question you approved 
 const CANCELLED_AFTER_SEND =
   'The merchant was already contacted, and no further message will be sent for this question.';
 const CANCELLED_BEFORE_SEND = 'No message was sent for this question, and none will be.';
+/**
+ * A cancellation that leaves an effect unaccounted for.
+ *
+ * A cancelled inquiry is not proof that nothing left, so the copy neither claims the merchant
+ * was contacted nor claims nothing was sent: it names what is unconfirmed and stops there. An
+ * empty lookup is not evidence that a message could never arrive.
+ */
+const CANCELLED_WITH_UNCONFIRMED_SEND =
+  'We are still confirming whether an earlier message about this question reached the merchant. No further message will be sent.';
 
 const STATE_NEXT_STEP: Readonly<Record<CoordinationCaseState, string>> = {
   pending: 'Check the recipient, the question and the expiry, then accept or decline.',
@@ -260,6 +279,10 @@ const STATE_NEXT_STEP: Readonly<Record<CoordinationCaseState, string>> = {
 /** Next step when a send is not acknowledged: the customer waits, a person can check. */
 const UNSENT_NEXT_STEP =
   'Wait for the reply. If this stays unconfirmed, an adviser will check the send before anything else happens.';
+
+/** Next step when a review holds no answer: a person decides, and nothing is promised. */
+const REVIEW_NO_RECEIVED_ANSWER_NEXT_STEP =
+  'An adviser will check what happened. Nothing is sent to the merchant in the meantime.';
 
 export interface DeriveCoordinationViewInput {
   /** Server time, used to decide whether a consent or reply handle has expired. */
@@ -315,10 +338,28 @@ function lapsed(instant: string | undefined, now: string): boolean {
  * A delivery acknowledgement is the only record that a message reached the merchant, so an
  * unacknowledged send is described as exactly that rather than as a send. The coordinator's
  * internal reason is deliberately not shown: it names checks, not outcomes.
+ *
+ * Two facts decide the copy beyond the state. `pendingEffect` is the case's outstanding
+ * effect — a send that may have left — and `receivedButUnprocessed` is the case's durable
+ * record that a timely answer arrived and has not become a result. Both are typed facts, not
+ * parsed prose, so this copy cannot drift from what the records hold.
  */
-function detailFor(state: CoordinationCaseState, acknowledged: boolean): string {
+function detailFor(input: {
+  readonly state: CoordinationCaseState;
+  readonly acknowledged: boolean;
+  readonly pendingEffect: boolean;
+  readonly receivedButUnprocessed: boolean;
+}): string {
+  const { state, acknowledged, pendingEffect, receivedButUnprocessed } = input;
   if (state === 'waiting_on_merchant') return acknowledged ? STATE_DETAIL.waiting_on_merchant : UNSENT_DETAIL;
-  if (state === 'cancelled') return acknowledged ? CANCELLED_AFTER_SEND : CANCELLED_BEFORE_SEND;
+  if (state === 'cancelled') {
+    // A cancellation is not proof that nothing left: an unaccounted effect keeps the copy
+    // from claiming that no message was sent.
+    if (pendingEffect) return CANCELLED_WITH_UNCONFIRMED_SEND;
+    return acknowledged ? CANCELLED_AFTER_SEND : CANCELLED_BEFORE_SEND;
+  }
+  // A review with no durable answer behind it must not imply a reply the records do not hold.
+  if (state === 'needs_review' && !receivedButUnprocessed) return REVIEW_NO_RECEIVED_ANSWER;
   return STATE_DETAIL[state];
 }
 
@@ -365,6 +406,8 @@ export function deriveCoordinationView(input: DeriveCoordinationViewInput): Coor
       : null;
   const sentAt = input.sentAt ?? null;
   const acknowledged = sentAt !== null;
+  // The case's outstanding effect and its durable received answer, both from the coordinator.
+  const pendingEffect = projection?.pendingEffect === true;
 
   const status: CoordinationStatusView | null =
     state === null
@@ -372,9 +415,18 @@ export function deriveCoordinationView(input: DeriveCoordinationViewInput): Coor
       : coordinationStatusViewSchema.parse({
           state,
           headline: STATE_HEADLINES[state],
-          detail: detailFor(state, acknowledged),
+          detail: detailFor({
+            state,
+            acknowledged,
+            pendingEffect,
+            receivedButUnprocessed: projection?.receivedButUnprocessed === true,
+          }),
           nextStep:
-            state === 'waiting_on_merchant' && !acknowledged ? UNSENT_NEXT_STEP : STATE_NEXT_STEP[state],
+            state === 'waiting_on_merchant' && !acknowledged
+              ? UNSENT_NEXT_STEP
+              : state === 'needs_review' && projection?.receivedButUnprocessed !== true
+                ? REVIEW_NO_RECEIVED_ANSWER_NEXT_STEP
+                : STATE_NEXT_STEP[state],
           recipient: displayName === undefined
             ? null
             : { displayName, channel: 'Email' },
@@ -393,7 +445,7 @@ export function deriveCoordinationView(input: DeriveCoordinationViewInput): Coor
                   answeredAt: input.answeredAt,
                 })
               : null,
-          pendingEffect: projection?.pendingEffect ?? false,
+          pendingEffect,
           canCancel: (state === 'pending' || state === 'waiting_on_merchant') && !proposalLapsed,
           // Only an inquiry that may still be answered offers a check for a reply: a result,
           // a review or a cancellation has nothing left to check.

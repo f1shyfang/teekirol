@@ -308,7 +308,6 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
         const merchantEffect = await merchantEffectBlocker({
           companyId: input.companyId,
           caseId: input.caseId,
-          now: input.releasedAt,
           coordination: scope.coordination,
         });
         if (merchantEffect !== null) {

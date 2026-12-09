@@ -927,6 +927,9 @@ model OutreachInboxEvent {
 
   @@id([companyId, providerAccountRef, eventId])
   @@index([companyId, evidenceId])
+  /// The durable disposition read: does an `attached` event exist for this intent? Answered
+  /// by an existence probe on (company, intent, state), never by paging a tenant's events.
+  @@index([companyId, intentId, state])
 }
 
 model OutreachEvidence {
@@ -983,6 +986,10 @@ model OutreachPublication {
   attributionDisplayName      String?                    @db.VarChar(200)
   evidenceId                  String?                    @db.Uuid
   evidence                    OutreachEvidence?          @relation(fields: [companyId, runId, evidenceId], references: [companyId, runId, evidenceId], onDelete: Restrict)
+  /// When the answer was received, written with the publication so an answered result keeps
+  /// its time after retention purges the evidence behind it. Null for every outcome with no
+  /// answer, and for rows published before this column existed.
+  answeredAt                  DateTime?                  @db.Timestamptz(3)
   reason                      String?                    @db.VarChar(500)
   publishedAt                 DateTime                   @db.Timestamptz(3)
 

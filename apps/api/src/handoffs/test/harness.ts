@@ -1,5 +1,6 @@
 import { caseSnapshotSchema, type CaseSnapshot } from '@teekirol/shared-types';
 
+import type { CoordinationOperatorPort } from '../domain/ports.js';
 import { HandoffIntakeService } from '../handoff-intake.service.js';
 import { OperatorCaseService } from '../operator-case.service.js';
 import {
@@ -23,7 +24,10 @@ export interface Harness {
   readonly intake: HandoffIntakeService;
 }
 
-export function createHarness(store: FakeOperatorCaseStore = new FakeOperatorCaseStore()): Harness {
+export function createHarness(
+  store: FakeOperatorCaseStore = new FakeOperatorCaseStore(),
+  coordination?: CoordinationOperatorPort,
+): Harness {
   const ownership = new FakeOwnership(store);
   const approvals = new FakeApprovals(store);
   const operations = new FakeOperationReview(store);
@@ -31,7 +35,7 @@ export function createHarness(store: FakeOperatorCaseStore = new FakeOperatorCas
   const handoffRecords = new FakeHandoffRecords(store);
   const runtime = fixedRuntime();
   const cases = new OperatorCaseService(
-    { caseStore: store, ownership, approvals, operations, audit },
+    { caseStore: store, ownership, approvals, operations, audit, ...(coordination === undefined ? {} : { coordination }) },
     runtime,
   );
   const intake = new HandoffIntakeService({ caseStore: store, handoffRecords, audit }, runtime);

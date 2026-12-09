@@ -19,6 +19,8 @@
  */
 import { test } from 'node:test';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
 import type { Prisma } from '@prisma/client';
@@ -271,6 +273,7 @@ function buildPublication(input: {
   readonly resultId?: string;
   readonly answer?: OutreachAnswer;
   readonly evidenceId?: string;
+  readonly answeredAt?: string;
   readonly reason?: string;
 }): OutreachPublication {
   const publicationId = input.publicationId ?? nextUuid();
@@ -293,6 +296,7 @@ function buildPublication(input: {
         }
       : {}),
     ...(input.evidenceId === undefined ? {} : { evidenceId: input.evidenceId }),
+    ...(input.answeredAt === undefined ? {} : { answeredAt: input.answeredAt }),
     ...(input.reason === undefined ? {} : { reason: input.reason }),
     publishedAt: ANSWERED_AT,
   };
@@ -1168,6 +1172,8 @@ test('an in-flight send is reconciled by its key and never claimed again', async
     const staleGeneration = await harness.store.transaction(COMPANY_A, (scope) =>
       scope.coordination.deliveries.reconcile({
         companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
         intentId: intent.intentId,
         expectedLeaseGeneration: 99,
         state: 'accepted',
@@ -1180,6 +1186,8 @@ test('an in-flight send is reconciled by its key and never claimed again', async
     const reconciled = await harness.store.transaction(COMPANY_A, (scope) =>
       scope.coordination.deliveries.reconcile({
         companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
         intentId: intent.intentId,
         expectedLeaseGeneration: 1,
         state: 'accepted',
@@ -1966,6 +1974,960 @@ test('a run in review may be cancelled or resumed, and a decided run stays decid
       () => transition(answered.run.runId, ['answered'], 1, 'cancelled'),
       (error: unknown) => errorCode(error) === 'contract_violation',
     );
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * A case's outstanding effects are a property of the case, not of its latest run.
+ *
+ * The coordinator asks for them when it decides whether a new inquiry may start and whether
+ * an operator may release the case, so the read must span every run the case recorded — the
+ * live one, a cancelled one and a superseded one — and must not dress a send that cannot have
+ * left, or one that is settled, as something to wait for.
+ */
+test('the effects a case still holds are read across its runs, and settled sends are excluded', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const outstandingFor = (caseId: string) =>
+      harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.deliveries.listOutstandingForCase(COMPANY_A, caseId),
+      );
+
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+    assert.deepEqual(await outstandingFor(seeded.caseId), [], 'a prepared intent that never left is not an effect');
+
+    const claim = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.claim({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 60_000,
+        consentDigest: grant.consentDigest,
+      }),
+    );
+    assert.equal(claim.kind, 'claimed');
+    const inFlight = await outstandingFor(seeded.caseId);
+    assert.deepEqual(inFlight.map((row) => row.intentId), [intent.intentId]);
+    assert.equal(inFlight[0]?.state, 'in_flight', 'a claim with no recorded result may still be in flight');
+
+    const settled = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: 1,
+        state: 'accepted',
+        recordedAt: '2026-04-02T01:16:00.000Z',
+        providerReceiptRef: 'receipt.fixture.0001',
+      }),
+    );
+    assert.equal(settled.kind, 'recorded');
+    assert.deepEqual(await outstandingFor(seeded.caseId), [], 'a settled receipt is not an effect');
+
+    // A cancelled run does not release the message its own send may have left.
+    const cancelled = await addRun(harness, { caseId: seeded.caseId, status: 'cancelled' });
+    const unknown = buildDelivery({
+      run: cancelled.run,
+      caseId: seeded.caseId,
+      taskId: cancelled.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${cancelled.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(unknown));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: unknown.intentId },
+      data: { state: 'unknown', requiresReconciliation: true },
+    });
+    const afterCancel = await outstandingFor(seeded.caseId);
+    assert.deepEqual(afterCancel.map((row) => row.intentId), [unknown.intentId]);
+    assert.equal(
+      afterCancel[0]?.runId,
+      cancelled.run.runId,
+      'the effect names the run that recorded it, not the latest run of the case',
+    );
+
+    // A send a lookup proved absent is not an effect, and neither is another case's send.
+    const answered = await addRun(harness, { caseId: seeded.caseId, status: 'inconclusive' });
+    const failed = buildDelivery({
+      run: answered.run,
+      caseId: seeded.caseId,
+      taskId: answered.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${answered.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(failed));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: failed.intentId },
+      data: { state: 'failed', requiresReconciliation: false },
+    });
+
+    const otherCaseId = nextUuid();
+    await addCase(harness, seeded.caseId, otherCaseId);
+    const otherRun = await addRun(harness, { caseId: otherCaseId, status: 'running' });
+    const otherGrant = await grantConsent(harness, { caseId: otherCaseId, verificationId: seeded.verificationId });
+    const otherIntent = buildDelivery({
+      run: otherRun.run,
+      caseId: otherCaseId,
+      taskId: otherRun.tasks[0]!.taskId,
+      grantId: otherGrant.consent.grantId,
+      proposalId: otherGrant.proposalId,
+      consentDigest: otherGrant.consentDigest,
+      sendKey: `outreach.send-${otherRun.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(otherIntent));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: otherIntent.intentId },
+      data: { state: 'review', requiresReconciliation: true },
+    });
+
+    assert.deepEqual((await outstandingFor(seeded.caseId)).map((row) => row.intentId), [unknown.intentId]);
+    assert.deepEqual((await outstandingFor(otherCaseId)).map((row) => row.intentId), [otherIntent.intentId]);
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * A receipt that names the send settles the row that asked for reconciliation.
+ *
+ * Dispatch records `unknown` with `requiresReconciliation` when a lookup cannot resolve an
+ * ambiguous send. The receipt that later arrives for that same key is the authority for an
+ * effect that already happened, so it settles the row; a second copy of the same receipt
+ * writes nothing, and a different receipt for the same send is fenced rather than allowed to
+ * overwrite the recorded one.
+ */
+test('an authoritative receipt settles a persisted unknown outcome once, and a different receipt is fenced', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+
+    const claim = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.claim({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 60_000,
+        consentDigest: grant.consentDigest,
+      }),
+    );
+    assert.equal(claim.kind, 'claimed');
+    if (claim.kind !== 'claimed') return;
+
+    const ambiguous = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.recordResult({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimToken: claim.claimToken,
+        leaseGeneration: claim.intent.leaseGeneration,
+        state: 'unknown',
+        recordedAt: '2026-04-02T01:14:30.000Z',
+        requiresReconciliation: true,
+      }),
+    );
+    assert.equal(ambiguous.kind, 'recorded');
+    if (ambiguous.kind !== 'recorded') return;
+    assert.equal(ambiguous.intent.state, 'unknown');
+    assert.equal(ambiguous.intent.requiresReconciliation, true);
+
+    const settled = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: ambiguous.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T01:18:00.000Z',
+        providerReceiptRef: 'receipt.fixture.0042',
+      }),
+    );
+    assert.equal(settled.kind, 'recorded', 'a matching receipt settles a flagged unknown outcome');
+    if (settled.kind !== 'recorded') return;
+    assert.equal(settled.intent.state, 'accepted');
+    assert.equal(settled.intent.requiresReconciliation, false, 'the settlement clears the flag');
+    assert.equal(settled.intent.acknowledgedAt, '2026-04-02T01:18:00.000Z');
+
+    // The same receipt again is the same fact: nothing is written and the stored time stands.
+    const repeated = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: settled.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T02:30:00.000Z',
+        providerReceiptRef: 'receipt.fixture.0042',
+      }),
+    );
+    assert.equal(repeated.kind, 'already_recorded');
+    if (repeated.kind !== 'already_recorded') return;
+    assert.equal(repeated.intent.acknowledgedAt, '2026-04-02T01:18:00.000Z');
+    assert.equal(repeated.intent.providerReceiptRef, 'receipt.fixture.0042');
+
+    // Another receipt for the same send is not the same fact, so it cannot speak for it.
+    const divergent = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: settled.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T02:31:00.000Z',
+        providerReceiptRef: 'receipt.fixture.9999',
+      }),
+    );
+    assert.equal(divergent.kind, 'fenced');
+    if (divergent.kind !== 'fenced') return;
+    assert.equal(divergent.intent?.providerReceiptRef, 'receipt.fixture.0042', 'the recorded receipt stands');
+
+    const stored = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.findById(COMPANY_A, intent.intentId),
+    );
+    assert.equal(stored?.state, 'accepted');
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * No fresh disclosure while one message for the same case is unaccounted for.
+ *
+ * Cancelling an inquiry stops future work but cannot recall a message that may already have
+ * left. A later inquiry on the same case would race that effect, so the send claim refuses it
+ * and says why, and the refusal lifts as soon as the effect is settled.
+ */
+test('a fresh send is held while another delivery for the case is unresolved', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const first = await grantConsent(harness, seeded);
+    const earlier = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: first.consent.grantId,
+      proposalId: first.proposalId,
+      consentDigest: first.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(earlier));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: earlier.intentId },
+      data: { state: 'unknown', requiresReconciliation: true, leaseGeneration: 1 },
+    });
+
+    const cancelled = await addRun(harness, { caseId: seeded.caseId, status: 'cancelled' });
+    assert.equal(cancelled.run.status, 'cancelled');
+    const fresh = await addRun(harness, { caseId: seeded.caseId, status: 'running' });
+    const second = await grantConsent(harness, seeded);
+    const later = buildDelivery({
+      run: fresh.run,
+      caseId: seeded.caseId,
+      taskId: fresh.tasks[0]!.taskId,
+      grantId: second.consent.grantId,
+      proposalId: second.proposalId,
+      consentDigest: second.consentDigest,
+      sendKey: `outreach.send-${fresh.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(later));
+
+    const claimLater = () =>
+      harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.deliveries.claim({
+          companyId: COMPANY_A,
+          intentId: later.intentId,
+          claimedBy: 'worker.outreach.1',
+          claimedAt: CLAIMED_AT,
+          leaseMs: 60_000,
+          consentDigest: second.consentDigest,
+        }),
+      );
+
+    const blocked = await claimLater();
+    assert.equal(blocked.kind, 'blocked');
+    if (blocked.kind !== 'blocked') return;
+    assert.equal(blocked.reason, 'unresolved_effect', 'the unresolved earlier effect holds the fresh send');
+
+    // Settling the earlier effect from its own receipt releases the case.
+    const settled = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: earlier.caseId,
+        runId: earlier.runId,
+        intentId: earlier.intentId,
+        expectedLeaseGeneration: 1,
+        state: 'accepted',
+        recordedAt: '2026-04-02T01:19:00.000Z',
+        providerReceiptRef: 'receipt.fixture.0101',
+      }),
+    );
+    assert.equal(settled.kind, 'recorded');
+    const claimed = await claimLater();
+    assert.equal(claimed.kind, 'claimed');
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * The due query applies the claim's eligibility before it cuts a page.
+ *
+ * A sweep reads a bounded page of candidates. If work that a claim could never take — a step
+ * of a cancelled run, a step of a case an operator owns, a step whose attempts are spent, or a
+ * step whose dependency has not completed — is allowed to occupy that page, older rows starve
+ * every newer inquiry until they age out on their own.
+ */
+test('the due query applies claim eligibility before it pages, so closed work cannot fill a sweep', async () => {
+  const harness = await freshHarness();
+  const now = '2026-04-02T01:30:00.000Z';
+  try {
+    const seeded = await seedRun(harness);
+    const listDue = (limit: number) =>
+      harness.store.transaction(COMPANY_A, (scope) => scope.coordination.tasks.listDue(COMPANY_A, now, limit));
+
+    // Work that is older and unclaimable, for every reason a claim re-checks. The backlog is
+    // larger than any page a sweep reads, so a page that included it could never reach the work
+    // that can actually run.
+    const closed = await addRun(harness, { caseId: seeded.caseId, status: 'cancelled' });
+    await addRun(harness, { caseId: seeded.caseId, status: 'answered' });
+    const spent = await addRun(harness, { caseId: seeded.caseId, status: 'running' });
+    for (let index = 0; index < 15; index += 1) {
+      await addRun(harness, { caseId: seeded.caseId, status: 'cancelled' });
+    }
+    const handedOffCaseId = nextUuid();
+    await addCase(harness, seeded.caseId, handedOffCaseId);
+    const handedOff = await addRun(harness, { caseId: handedOffCaseId, status: 'running' });
+    await harness.prisma.serviceCase.update({
+      where: { caseId: handedOffCaseId },
+      data: { ownerKind: 'operator' },
+    });
+    await harness.prisma.coordinationTask.updateMany({
+      where: { companyId: COMPANY_A, runId: { in: [closed.run.runId, handedOff.run.runId] } },
+      data: { updatedAt: new Date('2026-01-01T00:00:00.000Z') },
+    });
+    await harness.prisma.coordinationTask.updateMany({
+      where: { companyId: COMPANY_A, taskId: spent.tasks[0]!.taskId },
+      data: { attemptCount: 3, updatedAt: new Date('2026-01-02T00:00:00.000Z') },
+    });
+
+    // One eligible step exists: the seeded run's send step. Its evidence step waits for it,
+    // which is the dependency the claim would refuse.
+    const page = await listDue(1);
+    assert.deepEqual(
+      page.map((task) => task.taskId),
+      [seeded.tasks[0]!.taskId],
+      'a page of one holds the runnable step, not older terminal work',
+    );
+    // Fifteen more cancelled runs put thirty unclaimable steps ahead of the runnable one, which
+    // is more than a full page: eligibility is applied before the page is cut, not after it.
+    const backlog = await harness.prisma.coordinationTask.count({ where: { companyId: COMPANY_A } });
+    assert.ok(backlog > 25, 'the backlog is larger than a page');
+    const all = await listDue(25);
+    assert.deepEqual(all.map((task) => task.taskId), [seeded.tasks[0]!.taskId]);
+
+    // The filter is a read: a cancelled run's rows are left where they are.
+    const closedTasks = await harness.prisma.coordinationTask.findMany({
+      where: { companyId: COMPANY_A, runId: closed.run.runId },
+      orderBy: { stepKey: 'asc' },
+    });
+    assert.deepEqual(closedTasks.map((task) => task.state), ['ready', 'ready']);
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * A stranded contact step is finished from the receipt that is already stored.
+ *
+ * The send result and the step completion are separate fenced writes with separate leases.
+ * When the result commits and the completion is fenced, the step is left claimed over a
+ * message that demonstrably left. Closing it from the stored acknowledgement spends no second
+ * attempt, creates no second intent and unblocks the evidence step that depends on it.
+ */
+test('a stranded contact step over an acknowledged receipt is closed by recovery, not resent', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+
+    // Dispatch claims the step first, then the delivery, then calls the transport.
+    const stepClaim = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.tasks.claim({
+        companyId: COMPANY_A,
+        runId: seeded.run.runId,
+        stepKey: OUTREACH_STEP!.stepKey,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 60_000,
+      }),
+    );
+    assert.equal(stepClaim.kind, 'claimed');
+    const claim = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.claim({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 60_000,
+        consentDigest: grant.consentDigest,
+      }),
+    );
+    assert.equal(claim.kind, 'claimed');
+    if (claim.kind !== 'claimed') return;
+
+    // The receipt is recorded; the completion that should have followed it is fenced.
+    const acknowledged = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.recordResult({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimToken: claim.claimToken,
+        leaseGeneration: claim.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T01:14:30.000Z',
+        providerReceiptRef: 'receipt.fixture.0202',
+        requiresReconciliation: false,
+      }),
+    );
+    assert.equal(acknowledged.kind, 'recorded');
+
+    const evidenceClaimBefore = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.tasks.claim({
+        companyId: COMPANY_A,
+        runId: seeded.run.runId,
+        stepKey: EVIDENCE_STEP!.stepKey,
+        claimedBy: 'worker.evidence.1',
+        claimedAt: '2026-04-02T01:20:00.000Z',
+        leaseMs: 60_000,
+      }),
+    );
+    assert.equal(evidenceClaimBefore.kind, 'not_ready', 'the evidence step waits for the contact step');
+
+    const recovered = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.tasks.completeRecovered({
+        companyId: COMPANY_A,
+        runId: seeded.run.runId,
+        stepKey: OUTREACH_STEP!.stepKey,
+        updatedAt: '2026-04-02T01:20:00.000Z',
+      }),
+    );
+    assert.equal(recovered.kind, 'recorded');
+    if (recovered.kind !== 'recorded') return;
+    assert.equal(recovered.task.state, 'completed');
+    assert.equal(recovered.task.attemptCount, 1, 'recovery spends no further attempt');
+    assert.equal(recovered.task.claimToken, undefined, 'the stranded claim is released with the completion');
+
+    const evidenceClaimAfter = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.tasks.claim({
+        companyId: COMPANY_A,
+        runId: seeded.run.runId,
+        stepKey: EVIDENCE_STEP!.stepKey,
+        claimedBy: 'worker.evidence.1',
+        claimedAt: '2026-04-02T01:21:00.000Z',
+        leaseMs: 60_000,
+      }),
+    );
+    assert.equal(evidenceClaimAfter.kind, 'claimed', 'the ready evidence dependency can be worked');
+
+    assert.equal(
+      await harness.prisma.outreachDelivery.count({ where: { companyId: COMPANY_A, runId: seeded.run.runId } }),
+      1,
+      'one run keeps one logical send',
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * Receipt identity is exact, and the stranded read finds what a claim can no longer reach.
+ *
+ * A settlement may only return "already recorded" for the receipt the row holds. A row
+ * acknowledged before receipt references existed has nothing to compare, so a new receipt is
+ * never read as the same fact, and an accepted reconciliation that names no receipt at all is
+ * refused. The stranded read is the counterpart of the split-lease repair: it names the
+ * receipts whose contact step spent its last attempt, so a sweep can close them without
+ * dispatching the step again.
+ */
+test('a receipt identity is exact, and a stranded read finds a step whose attempts are spent', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+
+    const stepClaim = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.tasks.claim({
+        companyId: COMPANY_A,
+        runId: seeded.run.runId,
+        stepKey: OUTREACH_STEP!.stepKey,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 60_000,
+      }),
+    );
+    assert.equal(stepClaim.kind, 'claimed');
+    const claim = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.claim({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimedBy: 'worker.outreach.1',
+        claimedAt: CLAIMED_AT,
+        leaseMs: 60_000,
+        consentDigest: grant.consentDigest,
+      }),
+    );
+    assert.equal(claim.kind, 'claimed');
+    if (claim.kind !== 'claimed') return;
+
+    const accepted = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.recordResult({
+        companyId: COMPANY_A,
+        intentId: intent.intentId,
+        claimToken: claim.claimToken,
+        leaseGeneration: claim.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T01:14:30.000Z',
+        providerReceiptRef: 'receipt.fixture.1001',
+        requiresReconciliation: false,
+      }),
+    );
+    assert.equal(accepted.kind, 'recorded');
+    if (accepted.kind !== 'recorded') return;
+
+    // The step keeps its claim under an expired lease and spends its last attempt: nothing will
+    // ever find it as due work again.
+    await harness.prisma.coordinationTask.updateMany({
+      where: { companyId: COMPANY_A, taskId: seeded.tasks[0]!.taskId },
+      data: { attemptCount: seeded.tasks[0]!.maxAttempts, claimExpiresAt: new Date('2026-04-02T01:00:00.000Z') },
+    });
+
+    const stranded = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.listStrandedContacts(COMPANY_A),
+    );
+    assert.deepEqual(stranded.map((row) => row.intentId), [intent.intentId]);
+    assert.deepEqual(
+      (await harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.deliveries.listStrandedContacts(COMPANY_A, 1),
+      )).length,
+      1,
+      'the read is bounded by the page it was asked for',
+    );
+
+    // The same receipt again is the same fact; a different one is not.
+    const repeated = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: accepted.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T02:00:00.000Z',
+        providerReceiptRef: 'receipt.fixture.1001',
+      }),
+    );
+    assert.equal(repeated.kind, 'already_recorded');
+    assert.equal(repeated.intent?.acknowledgedAt, '2026-04-02T01:14:30.000Z');
+
+    // A row that names no receipt cannot be shown to be the same fact as a new one.
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: intent.intentId },
+      data: { providerReceiptRef: null },
+    });
+    const unnamed = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: seeded.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: accepted.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T02:05:00.000Z',
+        providerReceiptRef: 'receipt.fixture.1002',
+      }),
+    );
+    assert.equal(unnamed.kind, 'fenced', 'a missing reference is not a wildcard');
+    assert.equal(unnamed.intent?.providerReceiptRef, undefined, 'the recorded fact is not overwritten');
+
+    // An accepted reconciliation must name the receipt it records.
+    await assert.rejects(() =>
+      harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.deliveries.reconcile({
+          companyId: COMPANY_A,
+          caseId: seeded.caseId,
+          runId: seeded.run.runId,
+          intentId: intent.intentId,
+          expectedLeaseGeneration: accepted.intent.leaseGeneration,
+          state: 'accepted',
+          recordedAt: '2026-04-02T02:10:00.000Z',
+        }),
+      ),
+    );
+
+    // A settlement for another run of the case does not speak for this intent.
+    const other = await addRun(harness, { caseId: seeded.caseId, status: 'cancelled' });
+    const mismatched = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.deliveries.reconcile({
+        companyId: COMPANY_A,
+        caseId: seeded.caseId,
+        runId: other.run.runId,
+        intentId: intent.intentId,
+        expectedLeaseGeneration: accepted.intent.leaseGeneration,
+        state: 'accepted',
+        recordedAt: '2026-04-02T02:15:00.000Z',
+        providerReceiptRef: 'receipt.fixture.1003',
+      }),
+    );
+    assert.equal(mismatched.kind, 'fenced', 'the intent is bound to the run that owns it');
+
+    // Closing the step from the receipt leaves nothing stranded.
+    const recovered = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.tasks.completeRecovered({
+        companyId: COMPANY_A,
+        runId: seeded.run.runId,
+        stepKey: OUTREACH_STEP!.stepKey,
+        updatedAt: '2026-04-02T02:20:00.000Z',
+      }),
+    );
+    assert.equal(recovered.kind, 'recorded');
+    assert.deepEqual(
+      await harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.deliveries.listStrandedContacts(COMPANY_A),
+      ),
+      [],
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * Provider redeliveries are compared as instants, not as strings.
+ *
+ * A provider may send the same `at` value with an offset or without fractional seconds, and
+ * the stored column is normalised UTC. Reading that as a changed event would answer an
+ * ordinary redelivery with a conflict, while a genuinely different value must still be
+ * refused.
+ */
+test('a redelivered event with the same instant is a duplicate, and a changed event is a conflict', async () => {
+  const harness = await freshHarness();
+  try {
+    const event = buildInboxEvent({ eventId: 'event.fixture.redelivery' });
+    const record = (overrides: Record<string, unknown> = {}) =>
+      harness.store.transaction(COMPANY_A, (scope) =>
+        scope.coordination.evidence.recordInboxEvent({
+          companyId: COMPANY_A,
+          event: { ...event, ...overrides } as typeof event,
+        }),
+      );
+
+    const first = await record();
+    assert.equal(first.kind, 'recorded');
+    if (first.kind !== 'recorded') return;
+    assert.equal(first.event.receivedAt, ANSWERED_AT, 'the stored instant is normalised to UTC');
+
+    const redelivered = await record({ receivedAt: '2026-04-02T04:40:05+02:00' });
+    assert.equal(redelivered.kind, 'duplicate', 'the same instant written another way is the same event');
+
+    await assert.rejects(
+      () => record({ receivedAt: '2026-04-02T02:40:06.000Z' }),
+      (error: unknown) => errorCode(error) === 'conflict',
+      'a different instant is a changed event',
+    );
+    await assert.rejects(
+      () => record({ payloadDigest: `sha256:${'a2'.repeat(32)}` }),
+      (error: unknown) => errorCode(error) === 'conflict',
+      'a different payload digest is a changed event',
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * The received time of an answered result belongs to the publication.
+ *
+ * The evidence row is retention-limited, the publication is the customer-facing result: the
+ * time the merchant answered is written with the result so a reconnect still shows it after
+ * the evidence is purged. A publication recorded before the field existed has no time of its
+ * own, and the shipped backfill fills one only from the evidence that row names.
+ */
+test('an answered publication keeps its received time through retention, and a legacy row invents none', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: intent.intentId },
+      data: { state: 'accepted', acknowledgedAt: new Date(RECEIVED_AT) },
+    });
+
+    const recorded = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.recordEvidence({
+        companyId: COMPANY_A,
+        evidence: buildEvidence({
+          run: seeded.run,
+          caseId: seeded.caseId,
+          taskId: seeded.tasks[1]!.taskId,
+          intentId: intent.intentId,
+          answer: 'yes',
+        }),
+      }),
+    );
+    assert.equal(recorded.kind, 'recorded');
+    if (recorded.kind !== 'recorded') return;
+
+    const publication = buildPublication({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      outcome: 'answered',
+      answer: 'yes',
+      evidenceId: recorded.evidence.evidenceId,
+      answeredAt: recorded.evidence.receivedAt,
+    });
+    const published = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.publications.publish(publication),
+    );
+    assert.equal(published.kind, 'published');
+    assert.equal(published.publication.answeredAt, ANSWERED_AT, 'the received time is read back with the answer');
+
+    await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.purgeExpired({ companyId: COMPANY_A, now: '2026-06-01T00:00:00.000Z' }),
+    );
+    const kept = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.publications.findForRun(COMPANY_A, seeded.run.runId),
+    );
+    assert.equal(kept?.answer, 'yes');
+    assert.equal(kept?.answeredAt, ANSWERED_AT, 'the received time survives the evidence purge');
+    assert.equal(kept?.evidenceId, undefined);
+
+    // A row recorded before the column existed: the retained evidence is the only authority.
+    const legacyRun = await addRun(harness, { caseId: seeded.caseId, status: 'running' });
+    const legacyGrant = await grantConsent(harness, seeded);
+    const legacyIntent = buildDelivery({
+      run: legacyRun.run,
+      caseId: seeded.caseId,
+      taskId: legacyRun.tasks[0]!.taskId,
+      grantId: legacyGrant.consent.grantId,
+      proposalId: legacyGrant.proposalId,
+      consentDigest: legacyGrant.consentDigest,
+      sendKey: `outreach.send-${legacyRun.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(legacyIntent));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: legacyIntent.intentId },
+      data: { state: 'accepted', acknowledgedAt: new Date(RECEIVED_AT) },
+    });
+    const legacyEvidence = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.recordEvidence({
+        companyId: COMPANY_A,
+        evidence: buildEvidence({
+          run: legacyRun.run,
+          caseId: seeded.caseId,
+          taskId: legacyRun.tasks[1]!.taskId,
+          intentId: legacyIntent.intentId,
+          answer: 'no',
+        }),
+      }),
+    );
+    assert.equal(legacyEvidence.kind, 'recorded');
+    if (legacyEvidence.kind !== 'recorded') return;
+
+    const legacyPublication = buildPublication({
+      run: legacyRun.run,
+      caseId: seeded.caseId,
+      outcome: 'answered',
+      answer: 'no',
+      evidenceId: legacyEvidence.evidence.evidenceId,
+    });
+    // Written without the column, exactly as a row from before the migration stands.
+    await harness.prisma.outreachPublication.create({ data: publicationRow(legacyPublication) });
+    const before = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.publications.findForRun(COMPANY_A, legacyRun.run.runId),
+    );
+    assert.equal(before?.answeredAt, undefined, 'a legacy row carries no received time until it is backfilled');
+
+    const migrationSql = readFileSync(
+      join(__dirname, '../../../prisma/migrations/20261211094500_retain_publication_answered_at/migration.sql'),
+      'utf8',
+    );
+    const marker = migrationSql.indexOf('-- backfill:answeredAt');
+    assert.ok(marker >= 0, 'the migration marks its backfill statement');
+    const end = migrationSql.indexOf(';', marker);
+    assert.ok(end > marker, 'the backfill is one statement');
+    await harness.prisma.$executeRawUnsafe(migrationSql.slice(marker, end + 1));
+
+    const backfilled = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.publications.findForRun(COMPANY_A, legacyRun.run.runId),
+    );
+    assert.equal(
+      backfilled?.answeredAt,
+      ANSWERED_AT,
+      'the backfill takes the received time of the evidence the row names',
+    );
+
+    // A row whose evidence is gone keeps no time: publishedAt is not a received time.
+    const orphanRun = await addRun(harness, { caseId: seeded.caseId, status: 'cancelled' });
+    const orphan = buildPublication({
+      run: orphanRun.run,
+      caseId: seeded.caseId,
+      outcome: 'answered',
+      answer: 'yes',
+    });
+    await harness.prisma.outreachPublication.create({ data: publicationRow(orphan) });
+    await harness.prisma.$executeRawUnsafe(migrationSql.slice(marker, end + 1));
+    const orphaned = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.publications.findForRun(COMPANY_A, orphanRun.run.runId),
+    );
+    assert.equal(orphaned?.answeredAt, undefined, 'no received time is invented from another timestamp');
+  } finally {
+    await harness.close();
+  }
+});
+
+/**
+ * Retention removes the evidence row, not the record that a reply arrived.
+ *
+ * The inbox event is written in the same transaction as the evidence it produced and keeps
+ * its own received time afterwards. That is what lets a later pass say the merchant answered
+ * even when the normalized answer has been purged or was never interpreted.
+ */
+test('the inbox keeps the timely-reply disposition after its evidence is purged', async () => {
+  const harness = await freshHarness();
+  try {
+    const seeded = await seedRun(harness);
+    const grant = await grantConsent(harness, seeded);
+    const intent = buildDelivery({
+      run: seeded.run,
+      caseId: seeded.caseId,
+      taskId: seeded.tasks[0]!.taskId,
+      grantId: grant.consent.grantId,
+      proposalId: grant.proposalId,
+      consentDigest: grant.consentDigest,
+      sendKey: `outreach.send-${seeded.run.runId}`,
+    });
+    await harness.store.transaction(COMPANY_A, (scope) => scope.coordination.deliveries.prepare(intent));
+    await harness.prisma.outreachDelivery.updateMany({
+      where: { companyId: COMPANY_A, intentId: intent.intentId },
+      data: { state: 'accepted', acknowledgedAt: new Date(RECEIVED_AT) },
+    });
+
+    const event = buildInboxEvent({ intentId: intent.intentId, eventId: 'event.fixture.disposition' });
+    const inbox = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.recordInboxEvent({ companyId: COMPANY_A, event }),
+    );
+    assert.equal(inbox.kind, 'recorded');
+
+    const recorded = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.recordEvidence({
+        companyId: COMPANY_A,
+        evidence: buildEvidence({
+          run: seeded.run,
+          caseId: seeded.caseId,
+          taskId: seeded.tasks[1]!.taskId,
+          intentId: intent.intentId,
+          answer: 'yes',
+          providerEventId: 'event.fixture.disposition',
+        }),
+      }),
+    );
+    assert.equal(recorded.kind, 'recorded');
+    if (recorded.kind !== 'recorded') return;
+    await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.linkInboxEvent({
+        companyId: COMPANY_A,
+        providerAccountRef: PROVIDER_ACCOUNT,
+        eventId: 'event.fixture.disposition',
+        intentId: intent.intentId,
+        evidenceId: recorded.evidence.evidenceId,
+        state: 'attached',
+      }),
+    );
+
+    const purged = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.purgeExpired({ companyId: COMPANY_A, now: '2026-06-01T00:00:00.000Z' }),
+    );
+    assert.equal(purged, 1);
+
+    const answered = await harness.store.transaction(COMPANY_A, (scope) =>
+      scope.coordination.evidence.hasAttachedEvent(COMPANY_A, intent.intentId),
+    );
+    assert.equal(answered, true, 'the durable disposition survives retention');
+
+    // The row itself is the record: the dedupe key, the instant it arrived and the state stay,
+    // and only the reference to the purged evidence goes.
+    const kept = await harness.prisma.outreachInboxEvent.findFirst({
+      where: {
+        companyId: COMPANY_A,
+        providerAccountRef: PROVIDER_ACCOUNT,
+        eventId: 'event.fixture.disposition',
+      },
+    });
+    assert.equal(kept?.state, 'attached', 'a supported answer stays recorded as an answer');
+    assert.equal(kept?.receivedAt.toISOString(), ANSWERED_AT, 'the time it arrived is kept with it');
+    assert.equal(kept?.evidenceId, null, 'only the reference to the purged row goes');
   } finally {
     await harness.close();
   }

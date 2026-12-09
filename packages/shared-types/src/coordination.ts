@@ -313,11 +313,28 @@ export interface CoordinationCaseProjection {
   readonly question?: string;
   readonly merchantDisplayName?: string;
   readonly answer?: OutreachAnswer;
+  /** When the merchant's answer was received, kept with the publication it belongs to. */
+  readonly answeredAt?: string;
   readonly attribution?: { readonly merchantRef: string; readonly directoryVersion: string; readonly displayName: string };
   readonly evidenceId?: string;
   readonly publicationId?: string;
-  /** True when a send may have happened and is not acknowledged yet. */
+  /**
+   * True when a send may have happened and is not acknowledged yet, read across every run of
+   * the case rather than from the latest one, and never cleared by the fact that some result
+   * was published. A caller must not read this as a state; it is the case's outstanding
+   * effect.
+   */
   readonly pendingEffect: boolean;
+  /**
+   * True when the case keeps a durable record that the merchant's answer arrived and nothing
+   * has turned it into a result yet.
+   *
+   * The inbox event is that record: it survives retention, so this stays true after the
+   * evidence behind it is purged and after a reconnect. It lets a caller describe a received
+   * answer without reading an internal reason string, and lets a needs-review state that has
+   * no such record say so neutrally instead of implying a reply.
+   */
+  readonly receivedButUnprocessed?: boolean;
 }
 
 export interface RecordRunInput {
@@ -422,6 +439,13 @@ export interface CoordinationTaskRepository {
    * a recovered acknowledgement must be able to advance the work it unblocked.
    */
   completeRecovered(input: { readonly companyId: string; readonly runId: string; readonly stepKey: string; readonly updatedAt: string }): Promise<FencedTaskOutcome>;
-  /** Tasks a sweep must look at: ready now, or claimed with an expired lease. */
+  /**
+   * Tasks a sweep must look at: ready now, or claimed with an expired lease — and only those
+   * a claim could actually take.
+   *
+   * The run, case, ownership, attempt and dependency eligibility the claim re-checks is
+   * applied here too, before the page is cut. Otherwise a page of older work for closed runs
+   * or handed-off cases fills every sweep and newer work never becomes visible.
+   */
   listDue(companyId: string, now: string, limit?: number): Promise<readonly CoordinationTask[]>;
 }

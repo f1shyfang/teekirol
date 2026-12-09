@@ -64,6 +64,11 @@ export async function runsForCase(companyId, caseId) {
   return db().coordinationRun.findMany({ where: { companyId, caseId }, orderBy: { createdAt: 'asc' } });
 }
 
+/** Every consent row of one case: a replayed request must not add a second proposal. */
+export async function consentsForCase(companyId, caseId) {
+  return db().outreachConsent.findMany({ where: { companyId, caseId }, orderBy: { proposedAt: 'asc' } });
+}
+
 export async function deliveryForCase(companyId, caseId) {
   return db().outreachDelivery.findFirst({ where: { companyId, caseId }, orderBy: { preparedAt: 'desc' } });
 }

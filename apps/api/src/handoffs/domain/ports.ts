@@ -13,7 +13,10 @@ import type {
 
 import type { OperatorPrincipal } from './operator.js';
 
-import type { CoordinationOperatorView } from '../../coordination/ports.js';
+import type {
+  CoordinationOperatorView,
+  CoordinationReconciledView,
+} from '../../coordination/ports.js';
 
 /** Injection tokens. J binds one provider per token; nothing has a production default. */
 export const OPERATOR_AUTHENTICATOR = 'TEEKIROL_OPERATOR_AUTHENTICATOR';
@@ -223,9 +226,16 @@ export interface CoordinationOperatorPort {
     readonly actorId: string;
     readonly reason: string;
   }): Promise<CoordinationOperatorView | null>;
+  /**
+   * Ask the transport about this case's own sends, and report what the pass settled.
+   *
+   * The port is case-scoped on purpose: an operator action on one case may not reconcile,
+   * expire, purge or dispatch another case's work, so there is no company-wide sweep here.
+   * It answers with the case's updated view and the coordinator's own settlement count.
+   */
   reconcile(input: {
     readonly caseId: string;
     readonly actorId: string;
-  }): Promise<CoordinationOperatorView | null>;
+  }): Promise<CoordinationReconciledView | null>;
   releaseBlocker(caseId: string): Promise<string | null>;
 }

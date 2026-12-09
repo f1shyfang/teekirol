@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 import {
   buildConciergeReply,
   deterministicUuid,
@@ -22,7 +24,11 @@ import type {
 import type { CoordinationCoordinator, MaintenanceReport } from '@teekirol/workflow-engine/coordination';
 
 import type { ConciergeConfig } from '../concierge/config.js';
-import type { CoordinationOperatorView, VerifiedCaseContext } from './ports.js';
+import type {
+  CoordinationOperatorView,
+  CoordinationReconciledView,
+  VerifiedCaseContext,
+} from './ports.js';
 
 /**
  * The API's coordination adapter.
@@ -77,12 +83,25 @@ const SOURCE_SENTENCE =
   'Merchant inquiry: one directory merchant, emailed the exact question the customer approved.';
 
 /**
- * The merchant send a case still holds unresolved, read from the coordination records.
+ * What the customer reads when an earlier send is still unresolved.
  *
- * Releasing a case returns it to automation, and a claim fences future sends but cannot
- * recall one that may already have left. This reads the rows themselves, so a deployment
- * whose team keys are missing or whose team flow is switched off is held to the same rule as
- * one that has them: no coordinator is not evidence that nothing was sent.
+ * No new question may start while one disclosure to the merchant may still be in flight, so
+ * the panel says so and offers nothing to press until the send is settled. The copy names a
+ * send whose delivery is unconfirmed: it may have reached the merchant, so it never claims
+ * that a message left, and it never says nothing was sent about the case as a whole.
+ */
+const UNRESOLVED_SEND_DETAIL =
+  'We are still confirming an earlier message to this merchant. You can ask again once it is confirmed, or an adviser can check it.';
+
+/**
+ * What this case still holds potentially effective, read from the coordination records.
+ *
+ * The coordinator answers for the whole case, across every run it recorded, and it decides
+ * what counts: a prepared intent that cannot have left and an acknowledged or failed send are
+ * not effects anyone has to wait for. Nothing here re-decides that from a run status, so a
+ * cancelled run does not release a case whose send may still land, and a deployment whose team
+ * keys are missing or whose team flow is switched off is held to the same rule as one that has
+ * them: no coordinator is not evidence that nothing was sent.
  *
  * Callers pass the transaction scope they are already in, so the check runs under the
  * ServiceCase lock the coordination writers take rather than beside it.
@@ -90,30 +109,19 @@ const SOURCE_SENTENCE =
 export async function merchantEffectBlocker(input: {
   readonly companyId: string;
   readonly caseId: string;
-  readonly now: string;
   readonly coordination: CoordinationScope['coordination'];
 }): Promise<string | null> {
-  // Every delivery this case left unresolved, whichever run recorded it: a send that may have
-  // left and is not acknowledged is an effect release must wait for.
-  const unresolved = await input.coordination.deliveries.listUnresolved(input.companyId, input.now, 200);
-  for (const delivery of unresolved) {
-    if (delivery.caseId !== input.caseId) continue;
-    const run = await input.coordination.runs.findById(input.companyId, delivery.runId);
-    const blocker = releaseBlockerFor(delivery, run);
-    if (blocker !== null) return blocker;
-  }
-  // The latest run's delivery separately: a live lease hides an in-flight send from the
-  // unresolved list, and that is exactly the send release must not race.
-  const run = await input.coordination.runs.findLatestForCase(input.companyId, input.caseId);
-  if (run === null) return null;
-  const delivery = await input.coordination.deliveries.findForRun(input.companyId, run.runId);
-  return releaseBlockerFor(delivery, run);
+  return outstandingBlockerFor(
+    await input.coordination.deliveries.listOutstandingForCase(input.companyId, input.caseId),
+  );
 }
 
 interface CaseRecords {
   readonly consent: OutreachConsent | null;
   readonly run: CoordinationRun | null;
   readonly delivery: OutreachDelivery | null;
+  /** Every send this case left potentially effective, from any run. */
+  readonly outstanding: readonly OutreachDelivery[];
   readonly evidence: readonly OutreachEvidence[];
   readonly publication: OutreachPublication | null;
 }
@@ -127,6 +135,12 @@ interface CaseRecords {
 function refusalCopy(reason: string): { readonly outcome: CoordinationOutcome; readonly detail: string } {
   if (/feature flag|policy/i.test(reason)) {
     return { outcome: 'blocked', detail: 'This feature is not enabled on this deployment.' };
+  }
+  // The coordinator holds a new question while an earlier send of this case may still land.
+  // The earlier message may or may not have left, so the copy says what is unconfirmed and
+  // what happens next, without claiming a send the records do not prove.
+  if (/earlier message|reconciled before a new inquiry/i.test(reason)) {
+    return { outcome: 'blocked', detail: UNRESOLVED_SEND_DETAIL };
   }
   if (/operator owns|handoff|automation/i.test(reason)) {
     return {
@@ -146,7 +160,27 @@ function refusalCopy(reason: string): { readonly outcome: CoordinationOutcome; r
   if (/expired|closed|cancelled|declined|approved|does not exist|not open/i.test(reason)) {
     return { outcome: 'stale', detail: 'That approval is closed. Ask again to see fresh terms.' };
   }
-  return { outcome: 'blocked', detail: 'We could not start that question. Nothing was sent.' };
+  return { outcome: 'blocked', detail: 'We could not start that question, so no new message was sent.' };
+}
+
+/**
+ * A closed inquiry's own outcome, in the customer's words.
+ *
+ * A replayed initiation resolves to the question it named, so the customer is told what
+ * happened to that question instead of being shown a decision that is no longer open. The
+ * coordinator reports a granted approval that lapsed before maintenance marked it as expired,
+ * so the closing copy is read from that answer and not from a stored status that still looks
+ * open. Only an approval that was never granted can be described as decided by nobody: one
+ * that was granted may have reached the merchant first, and the copy does not deny it.
+ */
+function closedCopy(status: OutreachConsent['status']): string {
+  if (status === 'revoked' || status === 'declined') {
+    return 'That approval is closed. Ask again to see fresh terms.';
+  }
+  if (status === 'proposed') {
+    return 'That approval expired before you decided. Ask again to see fresh terms.';
+  }
+  return 'That approval expired. Ask again to see fresh terms.';
 }
 
 export class CoordinationService {
@@ -205,11 +239,16 @@ export class CoordinationService {
     const projection = records.consent === null && records.run === null
       ? undefined
       : await this.coordinator().status({ companyId: this.companyId, caseId });
-    const answeredEvidence = this.answeredEvidence(records);
+    const answeredAt = this.answeredAt(records);
 
     // Repair the transcript projection if a publication happened while this process was
     // down. It is keyed by the publication id, so a repeat writes nothing.
     await this.projectResults(caseId, records);
+
+    // A send this case left unresolved blocks a new question even when the invitation that
+    // started it is closed: two disclosures to one merchant must never overlap because the
+    // later inquiry looks quiet. The customer is told why, rather than left without a control.
+    const unresolved = records.outstanding.length > 0;
 
     return deriveCoordinationView({
       now,
@@ -218,7 +257,11 @@ export class CoordinationService {
         !terminal &&
         !operatorOwnsCase &&
         records.publication === null &&
+        !unresolved &&
         startable(records.consent, now),
+      ...(unresolved && records.publication === null
+        ? { availableDetail: UNRESOLVED_SEND_DETAIL }
+        : {}),
       consent: records.consent,
       recipient: await this.entry(),
       operatorOwnsCase: operatorOwnsCase || terminal,
@@ -226,7 +269,7 @@ export class CoordinationService {
       ...(records.delivery?.acknowledgedAt === undefined
         ? {}
         : { sentAt: records.delivery.acknowledgedAt }),
-      ...(answeredEvidence === null ? {} : { answeredAt: answeredEvidence.receivedAt }),
+      ...(answeredAt === null ? {} : { answeredAt }),
     });
   }
 
@@ -241,7 +284,12 @@ export class CoordinationService {
     const fixture = this.config.team.fixture;
     if (fixture === null) return this.result('blocked', 'No fixture merchant is configured.', context);
 
-    const before = (await this.read(context.caseId)).consent;
+    // An unresolved send of this case blocks a genuinely new question, and the coordinator
+    // decides that inside its own transaction, under the case lock, after it has looked the
+    // request id up. Reading it here instead would refuse a repeat of an initiation that has
+    // closed before that replay could be answered with the question it named, so the API asks
+    // no early question about outstanding effects and reports the coordinator's answer.
+    const before = await this.read(context.caseId);
     const outcome = await this.coordinator().propose({
       companyId: this.companyId,
       caseId: context.caseId,
@@ -249,8 +297,10 @@ export class CoordinationService {
       sessionBinding: context.sessionBinding,
       verificationId: context.verificationId,
       // The initiating request. A repeat of the same customer request resolves to the
-      // stored proposal instead of opening a second one.
-      requestId: requestId ?? `inquiry:${context.caseId}`,
+      // stored outcome instead of opening a second one. A request that names no id is a new
+      // initiation, so it gets a fresh one: reusing a per-case key would let a late retry
+      // land on a closed inquiry and be answered as though it were that inquiry.
+      requestId: requestId ?? randomUUID(),
       merchantRef: fixture.merchantRef,
     });
     if (outcome.kind === 'refused') {
@@ -258,12 +308,18 @@ export class CoordinationService {
       const copy = refusalCopy(outcome.reason);
       return this.result(copy.outcome, copy.detail, context);
     }
+    // The initiating request already produced an inquiry that has closed: the coordinator
+    // returns that proposal as it stands, so the customer is told what happened to the
+    // question they asked instead of being shown fresh terms under an old request.
+    if (outcome.kind === 'closed') {
+      return this.result('stale', closedCopy(outcome.status), context);
+    }
 
-    const already = before !== null && before.proposalId === outcome.proposalId;
+    const already = before.consent !== null && before.consent.proposalId === outcome.proposalId;
     return this.result(
       already ? 'already_recorded' : 'recorded',
       already
-        ? before?.status === 'active'
+        ? before.consent?.status === 'active'
           ? 'You already approved this question.'
           : 'The question is ready for your decision below.'
         : 'Check who we would contact, the exact question and when the approval expires.',
@@ -350,7 +406,7 @@ export class CoordinationService {
       this.log(`coordination: decline for case ${context.caseId} was not recorded (${outcome.kind})`);
       return this.result('not_available', 'That question is already closed.', context);
     }
-    return this.result('recorded', 'Nothing was sent. You can ask again at any time.', context);
+    return this.result('recorded', 'No message was sent for this question. You can ask again at any time.', context);
   }
 
   /** Cancel the inquiry. This stops future sends; it cannot recall a message that left. */
@@ -414,6 +470,9 @@ export class CoordinationService {
         : await this.coordinator().status({ companyId: this.companyId, caseId });
     const evidence =
       records.evidence.find((row) => row.state === 'accepted') ?? records.evidence.at(-1) ?? null;
+    // The send this case still holds, whether or not the run it belongs to is the latest one:
+    // an inquiry raised again after a closed one must not hide the earlier effect.
+    const outstanding = records.outstanding[0] ?? null;
 
     return {
       state: projection?.caseState ?? 'pending',
@@ -423,8 +482,8 @@ export class CoordinationService {
       consentStatus: records.consent?.status ?? null,
       consentExpiresAt: records.consent?.terms.expiresAt ?? null,
       consentedAt: records.consent?.consentedAt ?? null,
-      pendingEffect: projection?.pendingEffect ?? false,
-      deliveryState: records.delivery?.state ?? null,
+      pendingEffect: projection?.pendingEffect === true || outstanding !== null,
+      deliveryState: outstanding?.state ?? records.delivery?.state ?? null,
       publication: records.publication?.outcome ?? null,
       answer: evidence?.answer ?? null,
       evidenceState: evidence?.state ?? null,
@@ -433,14 +492,10 @@ export class CoordinationService {
         records.consent !== null &&
         (records.consent.status === 'proposed' || records.consent.status === 'active') &&
         records.publication === null,
-      canReconcile:
-        records.delivery !== null &&
-        (records.delivery.state === 'unknown' ||
-          records.delivery.state === 'review' ||
-          (records.delivery.state === 'in_flight' &&
-            (records.delivery.claimExpiresAt === undefined ||
-              Date.parse(records.delivery.claimExpiresAt) <= Date.parse(this.now())))),
-      releaseBlockedReason: releaseBlockerFor(records.delivery, records.run),
+      // The check resolves whatever this case left potentially effective, so the control is
+      // offered exactly when the coordinator's own query names something to settle.
+      canReconcile: outstanding !== null,
+      releaseBlockedReason: outstandingBlockerFor(records.outstanding),
     };
   }
 
@@ -466,22 +521,46 @@ export class CoordinationService {
   }
 
   /**
-   * Resolve an ambiguous send from the transport's own record.
+   * Resolve this case's ambiguous send from the transport's own record.
    *
-   * The sweep in the coordinator is the only reconciler: it looks the original key up and
-   * decides from the transport's answer. This method runs one pass for the company and
-   * returns what the records now say — it never infers delivery from a timeout.
+   * One case, one decision: the coordinator looks each outstanding key of this case up in the
+   * transport's record and decides from that answer, so the operator's explicit check reaches
+   * no other case and dispatches nothing. It never infers delivery from a timeout.
+   *
+   * What it reports is the settlement the coordinator counted, which is the only number that
+   * says what this call wrote: a receipt another pass recorded first is not this operator's
+   * settlement, so a before-and-after difference here is never turned into one. The case's own
+   * count before and after the pass is reported beside it as context, which is what lets the
+   * console say that something else had already settled the send.
    */
   async operatorReconcile(input: {
     readonly caseId: string;
     readonly actorId: string;
-  }): Promise<CoordinationOperatorView | null> {
-    const run = (await this.read(input.caseId)).run;
-    if (run !== null) {
-      await this.coordinator().maintenance(this.companyId);
-      this.log(`coordination: operator ${input.actorId} ran reconciliation for case ${input.caseId}`);
-    }
-    return this.operatorView(input.caseId);
+  }): Promise<CoordinationReconciledView | null> {
+    const before = await this.read(input.caseId);
+    if (before.consent === null && before.run === null) return null;
+
+    const report = await this.coordinator().reconcileCase(this.companyId, input.caseId);
+    const after = await this.read(input.caseId);
+    const view = await this.operatorView(input.caseId);
+    if (view === null) return null;
+    const outstandingBefore = before.outstanding.length;
+    const outstandingAfter = after.outstanding.length;
+    this.log(
+      `coordination: operator ${input.actorId} reconciled case ${input.caseId}: ` +
+        `${outstandingBefore} outstanding before, ${outstandingAfter} after, ` +
+        `${report.reconciled} settled by this check`,
+    );
+
+    return {
+      ...view,
+      reconciliation: {
+        caseId: input.caseId,
+        outstandingBefore,
+        outstandingAfter,
+        reconciled: report.reconciled,
+      },
+    };
   }
 
   /** Non-null when a send may be in flight or unresolved: operator release must wait. */
@@ -490,7 +569,6 @@ export class CoordinationService {
       merchantEffectBlocker({
         companyId: this.companyId,
         caseId,
-        now: this.now(),
         coordination: scope.coordination,
       }),
     );
@@ -529,14 +607,20 @@ export class CoordinationService {
   private async read(caseId: string): Promise<CaseRecords> {
     return this.options.store.transaction(this.companyId, async (scope) => {
       const consent = await scope.coordination.consents.findForCase(this.companyId, caseId);
+      // Read before the run: an unresolved send belongs to the case, not to whichever run is
+      // latest, and a case whose latest invitation closed must still report it.
+      const outstanding = await scope.coordination.deliveries.listOutstandingForCase(
+        this.companyId,
+        caseId,
+      );
       const run = await scope.coordination.runs.findLatestForCase(this.companyId, caseId);
       if (run === null) {
-        return { consent, run: null, delivery: null, evidence: [], publication: null };
+        return { consent, run: null, delivery: null, outstanding, evidence: [], publication: null };
       }
       const delivery = await scope.coordination.deliveries.findForRun(this.companyId, run.runId);
       const evidence = await scope.coordination.evidence.listForRun(this.companyId, run.runId);
       const publication = await scope.coordination.publications.findForRun(this.companyId, run.runId);
-      return { consent, run, delivery, evidence, publication };
+      return { consent, run, delivery, outstanding, evidence, publication };
     });
   }
 
@@ -546,13 +630,29 @@ export class CoordinationService {
     );
   }
 
+  /**
+   * When the merchant's answer was received, from the record that keeps it.
+   *
+   * The publication carries the received time, so a published answer keeps its own timestamp
+   * after its evidence row is purged and after a reconnect. Publications written before that
+   * field existed have no time of their own: for those, the evidence that publication names is
+   * the only authority left, and when it is gone the panel reports no time rather than taking
+   * one from a different answer.
+   */
+  private answeredAt(records: CaseRecords): string | null {
+    const publication = records.publication;
+    if (publication !== null && publication.answeredAt !== undefined) return publication.answeredAt;
+    return this.answeredEvidence(records)?.receivedAt ?? null;
+  }
+
   private answeredEvidence(records: CaseRecords): OutreachEvidence | null {
     const publication = records.publication;
-    if (publication !== null && publication.evidenceId !== undefined) {
-      const attributed = records.evidence.find((row) => row.evidenceId === publication.evidenceId);
-      if (attributed !== undefined) return attributed;
-    }
-    return records.evidence.find((row) => row.state === 'accepted') ?? null;
+    // Only the evidence the publication names can date the answer it publishes. Another
+    // accepted row of the same run may be a different answer with a different received time,
+    // so it is never chosen as a stand-in, and a publication with no evidence id of its own
+    // reports no time rather than borrowing one.
+    if (publication === null || publication.evidenceId === undefined) return null;
+    return records.evidence.find((row) => row.evidenceId === publication.evidenceId) ?? null;
   }
 
   /** The directory entry the configured release names, for the panel's recipient line. */
@@ -672,37 +772,39 @@ export function startable(consent: OutreachConsent | null, now: string): boolean
 }
 
 /**
- * Why operator release must wait: a send that may have left and is not acknowledged.
+ * Why operator release must wait: a send that may have left and is not settled.
  *
- * Release returns the case to automation, so it must not start while an effect could still
- * land. This mirrors the coordinator's own rule and is read-only; the coordinator remains
- * the only component that decides or reconciles an outcome.
+ * The list comes from the coordinator's case-wide query, which already excludes what cannot
+ * be an effect: a prepared intent that never left, an acknowledgement, and a terminal
+ * result. Nothing here re-decides that from a run status, so a cancelled run does not release
+ * a case whose send may still land, and an inquiry raised again later does not hide the send
+ * the earlier one left.
  */
-export function releaseBlockerFor(
-  delivery: OutreachDelivery | null,
-  run: { readonly status: string } | null,
-): string | null {
-  if (delivery === null) return null;
-  if (delivery.state === 'accepted') return null;
-  if (delivery.state === 'failed' || delivery.state === 'cancelled') return null;
-  if (run !== null && run.status === 'cancelled') return null;
-  return `Merchant send ${delivery.sendKey} is ${delivery.state} and not resolved. Reconcile it before releasing the case.`;
+export function outstandingBlockerFor(deliveries: readonly OutreachDelivery[]): string | null {
+  const [first] = deliveries;
+  if (first === undefined) return null;
+  const others = deliveries.length - 1;
+  return (
+    `Merchant send ${first.sendKey} is ${first.state} and not resolved` +
+    `${others === 0 ? '' : `, with ${others} more unresolved on this case`}. ` +
+    'Reconcile the case before releasing it.'
+  );
 }
 
 /** The next step an operator should take, in plain words, from the records alone. */
 export function operatorNextStep(records: {
   readonly consent: OutreachConsent | null;
-  readonly delivery: OutreachDelivery | null;
+  readonly outstanding: readonly OutreachDelivery[];
   readonly evidence: readonly OutreachEvidence[];
   readonly publication: OutreachPublication | null;
 }): string {
-  const { consent, delivery, evidence, publication } = records;
+  const { consent, evidence, publication, outstanding } = records;
   if (publication !== null) {
     return publication.outcome === 'answered'
       ? 'The merchant answer is published in the customer chat with its source. Nothing further is pending.'
       : 'The inquiry closed without a usable answer. Confirm the customer has what they need, then release or close the case.';
   }
-  if (delivery !== null && (delivery.state === 'in_flight' || delivery.state === 'unknown' || delivery.state === 'review')) {
+  if (outstanding.length > 0) {
     return 'The send may have left and is not acknowledged. Reconcile it from the transport before releasing the case.';
   }
   if (evidence.some((entry) => entry.state === 'pending_acknowledgement')) {
@@ -714,5 +816,7 @@ export function operatorNextStep(records: {
   if (consent.status === 'revoked' || consent.status === 'declined') {
     return 'The inquiry was cancelled before an answer. No further message will be sent.';
   }
-  return 'The approval expired before it was used. Nothing was sent.';
+  // A granted approval can have reached the merchant before it expired, so the operator is
+  // pointed at the record instead of being told that nothing was sent.
+  return 'The approval expired without a published answer. Check the case for a merchant reply, then release or close it.';
 }

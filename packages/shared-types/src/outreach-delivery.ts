@@ -127,7 +127,13 @@ export type OutreachDeliveryBlockReason =
   | 'ownership_handoff'
   | 'case_closed'
   | 'deadline_passed'
-  | 'attempts_exhausted';
+  | 'attempts_exhausted'
+  /**
+   * Another delivery for the same case may still have left the building. A cancelled or
+   * closed inquiry does not release its unresolved effect, so no new send may start while
+   * one is outstanding.
+   */
+  | 'unresolved_effect';
 
 export interface RecordOutreachDeliveryResultInput {
   readonly companyId: string;
@@ -144,17 +150,41 @@ export interface RecordOutreachDeliveryResultInput {
 
 export type OutreachDeliveryResultOutcome =
   | { readonly kind: 'recorded'; readonly intent: OutreachDelivery }
+  /**
+   * The stored row already carries this authoritative result, so this call wrote nothing.
+   * It is the same fact as `recorded` — callers may advance the dependent state, because a
+   * receipt is a fact about an effect that already happened — but they must not append a
+   * second acknowledgement for it.
+   */
+  | { readonly kind: 'already_recorded'; readonly intent: OutreachDelivery }
   | { readonly kind: 'fenced'; readonly intent: OutreachDelivery | null };
 
-/** The compare-and-set the reconciliation path uses, independent of any send claim. */
+/**
+ * The compare-and-set the reconciliation path uses, independent of any send claim.
+ *
+ * The intent is named together with the case and the run it belongs to, so a settlement
+ * cannot be written against a row that has since been bound elsewhere. An `accepted`
+ * reconciliation must carry the provider receipt it is asserting — a receipt is an identity,
+ * and a settlement that names none would claim a fact it cannot point at.
+ */
 export interface ReconcileOutreachDeliveryInput {
   readonly companyId: string;
+  readonly caseId: string;
+  readonly runId: string;
   readonly intentId: string;
   /** The generation the lookup was performed against. */
   readonly expectedLeaseGeneration: number;
-  readonly state: Extract<OutreachDeliveryState, 'accepted' | 'review'>;
+  /**
+   * The settled state. `accepted` records a receipt; `failed` records a send the provider
+   * proved did not leave, which settles the case's effect instead of holding it open; `review`
+   * records an outcome that still needs a person and keeps the effect outstanding.
+   */
+  readonly state: Extract<OutreachDeliveryState, 'accepted' | 'failed' | 'review'>;
   readonly recordedAt: string;
+  /** The receipt the provider named. Required, and non-empty, for an `accepted` result. */
   readonly providerReceiptRef?: string;
+  /** The not-before time of a bounded retry, for a send proved not to have left. */
+  readonly nextAttemptAt?: string;
   readonly reason?: string;
 }
 
@@ -171,7 +201,14 @@ export interface ReconcileOutreachDeliveryInput {
  * `recordResult` is fenced by the claim token, the generation and a lease that has not
  * expired. `reconcile` is a separate fenced compare-and-set for a send whose outcome was
  * looked up by its original key: it needs no fresh consent and no active automation flag,
- * because the effect it records has already happened.
+ * because the effect it describes has already happened, or provably did not. It settles an
+ * eligible `unknown`, `review` or `in_flight` row that is not acknowledged yet, for the case,
+ * run and generation the lookup was made against, and it treats a repeat of the *identical*
+ * authoritative receipt as already recorded rather than as a second result. Receipt identity
+ * is exact: a stored row with no receipt reference is not a wildcard that matches a new one,
+ * so only the same reference settles twice and a different one for the same send is fenced.
+ * A send the provider proves it never received settles as `failed`; that row no longer asks
+ * for reconciliation, so it stops holding the case open.
  */
 export interface OutreachDeliveryRepository {
   prepare(intent: OutreachDelivery): Promise<OutreachDelivery>;
@@ -184,15 +221,61 @@ export interface OutreachDeliveryRepository {
   recordResult(input: RecordOutreachDeliveryResultInput): Promise<OutreachDeliveryResultOutcome>;
   /** Record a looked-up outcome for a send that already left; fenced by generation only. */
   reconcile(input: ReconcileOutreachDeliveryInput): Promise<OutreachDeliveryResultOutcome>;
-  /** Mark an unacknowledged send for manual review after the bounded attempts are spent. */
+  /**
+   * Mark an unacknowledged send for manual review after the bounded attempts are spent.
+   *
+   * It is an unconditional write, so the caller decides eligibility: a sweep takes the case
+   * lock and re-reads the row, and marks review only while the generation it read is still
+   * current, still unacknowledged and still asking for reconciliation. A dispatch, a
+   * cancellation or an incoming receipt that moved the row in the meantime answers for it.
+   */
   markReview(input: {
     readonly companyId: string;
     readonly intentId: string;
     readonly recordedAt: string;
     readonly reason: string;
   }): Promise<OutreachDelivery>;
-  /** Intents a restart must look at: in flight with an expired lease, due retry, or unknown. */
+  /**
+   * Intents a restart must look up: unknown, in review, in flight with an expired lease, and
+   * a failed row that still asks for reconciliation.
+   *
+   * A known failure — a definitive provider rejection, on any attempt including the last —
+   * asks for no reconciliation and is excluded: looking it up again would turn a recorded fact
+   * into an unknown review. Its bounded retry, when policy allows one, is due work for the
+   * claim, not a lookup.
+   */
   listUnresolved(companyId: string, now: string, limit?: number): Promise<readonly OutreachDelivery[]>;
+  /**
+   * Every delivery of one case whose effect is not demonstrably accounted for, across all of
+   * its runs — the live run, a closed run, and a superseded inquiry.
+   *
+   * A row is outstanding while it is `unknown`, `review` or `in_flight`, or while it still
+   * asks for reconciliation, and it has no acknowledgement. Such a row may already have
+   * delivered a message, so cancelling the run or closing the case does not release it, and a
+   * fresh inquiry on the same case may not start beside it. Settled (`accepted`) receipts and
+   * demonstrably absent sends (`failed` with nothing to reconcile) are excluded: the caller
+   * can tell them apart from the returned rows' state, and this read never reports a
+   * prepared-but-never-sent intent as an effect.
+   *
+   * The read is company- and case-scoped, and the caller runs it while holding the case lock
+   * so it serialises with a dispatch or a cancellation of the same case.
+   */
+  listOutstandingForCase(companyId: string, caseId: string): Promise<readonly OutreachDelivery[]>;
+  /**
+   * Accepted receipts whose contact step was never closed, for the split-lease repair.
+   *
+   * A receipt and a step completion are two fenced writes with two separate leases, so a
+   * receipt can commit while the step completion is fenced. The step is then stranded over a
+   * send that demonstrably left — and a step whose attempts are spent is not due work at all,
+   * so no dispatch would ever notice it. This read names those rows so a sweep can close the
+   * step from the receipt, before it claims another task or calls the transport.
+   *
+   * Only a receipt that is acknowledged and accepted, on a live or non-final run that has
+   * published nothing, whose declared contact step is not completed, is returned. The
+   * eligibility is applied before the page is cut, so a backlog of stranded rows cannot hide
+   * newer work behind it.
+   */
+  listStrandedContacts(companyId: string, limit?: number): Promise<readonly OutreachDelivery[]>;
 }
 
 export const outreachInboxStateSchema = z.enum(['recorded', 'attached', 'quarantined']);
@@ -305,9 +388,12 @@ export type RecordOutreachEvidenceOutcome =
  * Evidence storage, including the inbox event that carries it.
  *
  * `recordInboxEvent` deduplicates on (companyId, providerAccountRef, eventId) and returns
- * the stored row on a repeat. A repeat that carries different parameters — another
- * payload, handle, principal or thread — is a conflict rather than a duplicate, so an
- * altered event cannot ride on an earlier event's dedupe record. `recordEvidence`
+ * the stored row on a repeat. A repeat that carries different parameters — another raw
+ * payload digest, reply handle, principal, thread, received instant, or an explicitly
+ * different send intent — is a conflict rather than a duplicate, so an altered event cannot
+ * ride on an earlier event's dedupe record. A repeat that names no send intent asserts no
+ * binding: the row may have been linked to its intent after the event was recorded, so an
+ * unchanged redelivery of the original callback is still a duplicate. `recordEvidence`
  * deduplicates on (companyId, dedupeKey), where the key is a digest of the provider
  * account and event id, and decides `pending_acknowledgement` from the delivery's current
  * state inside the same transaction, so the reply cannot be lost between the two writes.
@@ -347,6 +433,25 @@ export interface OutreachEvidenceRepository {
   }): Promise<OutreachEvidence | null>;
   /** Evidence held pending an acknowledgement, for the reconciliation sweep. */
   listPending(companyId: string, limit?: number): Promise<readonly OutreachEvidence[]>;
+  /**
+   * The evidence held pending an acknowledgement for one send intent.
+   *
+   * The receipt that releases it names one intent, so the read is scoped to that intent
+   * rather than to a page of the tenant's pending rows: another case's backlog cannot delay
+   * this answer's acceptance.
+   */
+  listPendingForIntent(companyId: string, intentId: string, limit?: number): Promise<readonly OutreachEvidence[]>;
+  /**
+   * True when an `attached` inbox event exists for one send intent.
+   *
+   * The inbox row outlives the evidence it produced: purging the evidence clears the
+   * reference and keeps the event, so this read still answers that an authenticated,
+   * correlated, timely reply arrived after the evidence behind it is gone. An `attached`
+   * event is a supported answer that passed every correlation and window check at intake; a
+   * `quarantined` or only `recorded` event is not an answer. It is an existence read on
+   * (company, intent, state), so it never pages a tenant's quarantined events to decide.
+   */
+  hasAttachedEvent(companyId: string, intentId: string): Promise<boolean>;
   /** Evidence whose retention window passed, for the purge sweep. */
   listExpired(companyId: string, now: string, limit?: number): Promise<readonly OutreachEvidence[]>;
   /** Delete the evidence past its retention window, in one bounded batch. */
@@ -363,6 +468,12 @@ export type OutreachPublicationOutcome = z.infer<typeof outreachPublicationOutco
  * Written once, keyed by (companyId, runId) and by a stable result id, so a retried join
  * projects the same update instead of publishing a second one. `attribution` names the
  * merchant and the directory release the answer came from.
+ *
+ * `answeredAt` is when the merchant's answer was received. It is written with the
+ * publication so the answer keeps its time after the evidence that produced it is purged,
+ * and it is absent for every outcome that carries no answer — and for a publication recorded
+ * before this field existed, which is why it is optional rather than required on an answered
+ * result.
  */
 export const outreachPublicationSchema = z
   .object({
@@ -383,6 +494,8 @@ export const outreachPublicationSchema = z
       .strict()
       .optional(),
     evidenceId: uuidSchema.optional(),
+    /** When the merchant's answer was received; only an answered result can carry it. */
+    answeredAt: timestampSchema.optional(),
     reason: explanationSchema.optional(),
     publishedAt: timestampSchema,
   })

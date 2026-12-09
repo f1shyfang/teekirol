@@ -16,18 +16,27 @@
  *    stable key and claim the delivery;
  * 5. call the transport outside every transaction;
  * 6. in one transaction: record the outcome fenced by the claim token and generation, accept
- *    the evidence held pending that acknowledgement, close the step and move the run.
+ *    the evidence held pending that acknowledgement, close the step and move the run — closing
+ *    the step from the receipt if the step's own lease was lost while the send was in flight.
  *
  * A claim that already won is treated as possibly in flight: its result is reconciled by
- * the same key, never by a second send. An ambiguous outcome is never read as a failure.
+ * the same key, never by a second send. An ambiguous outcome is never read as a failure, and
+ * an absence is a statement about a send only when the transport accounts for every send.
+ *
+ * Recovery follows the same rule. One settlement, under one case lock, records the receipt and
+ * then advances only what that fact unblocks: a live run waits for its answer, a run in review
+ * keeps its status while its acknowledged step and held answer are put in place for the
+ * operator's own resume, and a stopped run keeps its fact and changes nothing else.
  */
 import {
   OUTREACH_MESSAGE_SUBJECT,
   OUTREACH_PURPOSE,
+  OUTREACH_STEP_GRAPH,
   outreachConsentDigest,
   outreachDestinationDigest,
   sha256Hex,
   type CoordinationRun,
+  type CoordinationScope,
   type CoordinationTask,
   type OutreachConsent,
   type OutreachDelivery,
@@ -43,16 +52,18 @@ import {
   appendCoordinationAudit,
   failTask,
   lockCase,
-  openReview,
   openReviewInScope,
   publishResult,
+  publishResultInScope,
   readEvidence,
   releaseTask,
   transitionRun,
   transitionRunInScope,
+  type RunTarget,
   type TaskFence,
 } from './support.js';
 import type {
+  CaseReconcileReport,
   MaintenanceReport,
   OperatorReleaseInput,
   OperatorReleaseResult,
@@ -192,6 +203,30 @@ async function recordSendOutcome(
       ...(outcome.nextAttemptAt === undefined ? {} : { nextAttemptAt: outcome.nextAttemptAt }),
     });
 
+    if (recorded.kind !== 'recorded') {
+      // The claim lost its lease: another worker owns the intent and its outcome. Nothing
+      // else in this transaction may speak for that send — including the audit, which would
+      // otherwise state an acknowledgement no row holds. The recovery path records it once
+      // when it settles the effect.
+      return false;
+    }
+
+    // The cancellation, answer or handoff that may have raced the transport call is answered
+    // from the run as it stands now, read inside this transaction's case lock. The receipt is
+    // a fact about an effect that already happened, so it is recorded and audited either way.
+    const current = await scope.coordination.runs.findById(run.companyId, run.runId);
+    // A run that has since been bound to another case is not the run this receipt was written
+    // for, so it neither answers for this send nor has work the send can unblock.
+    const bound = current !== null && current.caseId === run.caseId;
+    const live = bound && (current.status === 'running' || current.status === 'waiting');
+    const inReview = bound && current.status === 'needs_review';
+    // A run in review is advanced only while it holds no result of its own: a publication
+    // already written under that status is the operator's record, not a step to reopen.
+    const published = inReview
+      ? (await scope.coordination.publications.findForRun(run.companyId, run.runId)) !== null
+      : false;
+    const advanceable = live || (inReview && !published);
+
     await appendCoordinationAudit(deps, scope, {
       companyId: run.companyId,
       caseId: run.caseId,
@@ -207,29 +242,61 @@ async function recordSendOutcome(
       actorKind: 'service',
       consentDigest: intent.consentDigest,
       sendKey: intent.sendKey,
-      reason: `the transport reported ${outcome.state}`,
-      ...(outcome.providerReceiptRef === undefined ? {} : { detail: { providerReceiptRef: outcome.providerReceiptRef } }),
+      // A known failure and an unknown outcome are not the same fact: one says the message
+      // did not leave, the other says nobody knows yet.
+      reason:
+        outcome.state === 'accepted'
+          ? 'the transport accepted the send'
+          : outcome.state === 'failed'
+            ? 'the transport reported a definitive failure: the message did not leave and nothing is left to reconcile'
+            : 'the transport reported an unknown outcome',
+      ...(outcome.providerReceiptRef === undefined && live
+        ? {}
+        : {
+            detail: {
+              ...(outcome.providerReceiptRef === undefined ? {} : { providerReceiptRef: outcome.providerReceiptRef }),
+              ...(live
+                ? {}
+                : { run: current?.status ?? 'missing', effect: 'recorded; the inquiry is not resumed' }),
+            },
+          }),
     });
 
-    if (recorded.kind !== 'recorded') {
-      // The claim lost its lease: another worker owns the intent and its outcome. Nothing
-      // else in this transaction may speak for that send.
-      return false;
-    }
-
     if (outcome.state === 'accepted') {
+      // Only a live run — or a run in review that an operator may still resume — has work this
+      // receipt can legitimately unblock. A cancelled, answered or inconclusive run keeps its
+      // fact, its audit, and every step, status and consent exactly as they were.
+      if (!advanceable) return true;
       await acceptPendingForIntentInScope(deps, scope, run.companyId, intent.intentId, now);
-      await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
-      await transitionRunInScope(deps, scope, {
-        companyId: run.companyId,
-        caseId: run.caseId,
-        runId: run.runId,
-        expected: ['running'],
-        status: 'waiting',
-        now,
-      });
+      const completed = await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
+      if (completed.kind !== 'recorded') {
+        // The send claim and the step claim are separate leases: this receipt won its own and
+        // lost the step's. Close the step from the receipt, so a step that consumed its last
+        // attempt is not left stranded over a message that demonstrably left.
+        await scope.coordination.tasks.completeRecovered({
+          companyId: run.companyId,
+          runId: run.runId,
+          stepKey: CONTACT_STEP_KEY,
+          updatedAt: now,
+        });
+      }
+      if (live) {
+        await transitionRunInScope(deps, scope, {
+          companyId: run.companyId,
+          caseId: run.caseId,
+          runId: run.runId,
+          expected: ['running'],
+          status: 'waiting',
+          now,
+        });
+      }
       return true;
     }
+
+    // A cancelled or otherwise terminal run keeps its steps as they are, for every kind of
+    // outcome: the failure or the unknown outcome is recorded and audited above, and nothing
+    // is spent, rescheduled or reopened behind the status the run already holds.
+    if (!advanceable) return true;
 
     if (outcome.state === 'failed' && outcome.nextAttemptAt !== undefined) {
       await scope.coordination.tasks.fail({ ...fence, updatedAt: now, nextEligibleAt: outcome.nextAttemptAt });
@@ -435,6 +502,21 @@ export async function dispatchOutreachStep(
   now: string,
 ): Promise<boolean> {
   const companyId = run.companyId;
+  const target: RunTarget = { companyId, caseId: run.caseId, runId: run.runId };
+
+  // A stored receipt is not a new send. The result write and the step completion are two
+  // fenced writes with two separate leases, so a receipt can commit while the step completion
+  // is fenced: the step is then stranded over a send that demonstrably left. Finish it from
+  // the receipt — before claiming the step, before spending an attempt and before the
+  // transport is touched — because a step whose attempts are spent is never due work, so
+  // nothing else would ever close it.
+  const stored = await deps.store.transaction(companyId, (scope) =>
+    scope.coordination.deliveries.findForRun(companyId, run.runId),
+  );
+  if (stored !== null && stored.acknowledgedAt !== undefined) {
+    await settleReceipt(deps, target, { kind: 'stored', intentId: stored.intentId }, now);
+    return false;
+  }
 
   const claimed = await claimStep(deps, run, stepKey);
   if (claimed === null) return false;
@@ -452,6 +534,14 @@ export async function dispatchOutreachStep(
     return false;
   }
   const consent = preflight.consent;
+
+  // The acknowledgement may have landed between the read above and this claim. That is still
+  // a send that left: close the step from the receipt instead of dispatching it again.
+  if (preflight.existing !== null && preflight.existing.acknowledgedAt !== undefined) {
+    const settled = await settleReceipt(deps, target, { kind: 'stored', intentId: preflight.existing.intentId }, now);
+    if (settled !== 'recorded' && settled !== 'already') await releaseTask(deps, fence, now);
+    return false;
+  }
 
   const [policy, directoryRef, entry, destination, authority] = await Promise.all([
     deps.policy.current({ companyId, purpose: OUTREACH_PURPOSE }),
@@ -555,23 +645,20 @@ export async function dispatchOutreachStep(
     return false;
   }
   if (committed.kind === 'blocked') {
+    // The acknowledgement can land between the preflight and this commit. That is a send that
+    // left, not a refusal: finish the step from the stored receipt instead of opening review.
+    if (committed.decision.reason === 'already_acknowledged') {
+      const settled = await settleStoredReceipt(deps, target, now);
+      if (settled !== 'recorded' && settled !== 'already') await releaseTask(deps, fence, now);
+      return false;
+    }
     await onGateBlocked(deps, run, fence, committed.decision, now);
     return false;
   }
   if (committed.kind === 'already_sent') {
-    await deps.store.transaction(companyId, async (scope) => {
-      await lockCase(scope, companyId, run.caseId);
-      await acceptPendingForIntentInScope(deps, scope, companyId, committed.intent.intentId, now);
-      await scope.coordination.tasks.complete({ ...fence, updatedAt: now });
-      await transitionRunInScope(deps, scope, {
-        companyId,
-        caseId: run.caseId,
-        runId: run.runId,
-        expected: ['running'],
-        status: 'waiting',
-        now,
-      });
-    });
+    // The claim found a stored acknowledgement: the message left, so nothing is sent again.
+    const settled = await settleStoredReceipt(deps, target, now);
+    if (settled !== 'recorded' && settled !== 'already') await releaseTask(deps, fence, now);
     return false;
   }
   if (committed.kind === 'requires_reconciliation') {
@@ -624,6 +711,9 @@ export async function dispatchOutreachStep(
   if (receipt.kind === 'rejected') {
     const canRetry = intent.attempt < intent.maxAttempts;
     const nextAttemptAt = canRetry ? new Date(Date.parse(completedAt) + deps.retryBackoffMs).toISOString() : undefined;
+    // A provider rejection is definitive: nothing left the building. Even on the last attempt
+    // the effect is settled — a `failed` row that asks for no reconciliation — so the case is
+    // not held by an unresolved blocker. The step fails and a person reviews what happened.
     await recordSendOutcome(
       deps,
       run,
@@ -631,8 +721,8 @@ export async function dispatchOutreachStep(
       intent,
       committed.claimToken,
       {
-        state: canRetry ? 'failed' : 'review',
-        requiresReconciliation: !canRetry,
+        state: 'failed',
+        requiresReconciliation: false,
         ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
       },
       completedAt,
@@ -661,6 +751,10 @@ export async function dispatchOutreachStep(
     }
     if (
       lookup.kind === 'not_found' &&
+      // An empty ledger is an answer about non-delivery only when the transport accounts for
+      // every send. Otherwise a retry could duplicate a message the provider simply has no
+      // row for, so the outcome stays unresolved for a person.
+      deps.transport.guarantees.absenceIsFinal === true &&
       deps.transport.guarantees.idempotentSend &&
       intent.attempt < intent.maxAttempts
     ) {
@@ -1044,56 +1138,132 @@ interface SweepRun {
   readonly deadline: string;
 }
 
-/**
- * Follow a looked-up send.
- *
- * The lookup proved the message left, so this path needs no fresh consent, no active
- * automation flag and no claim: it is a fenced compare-and-set against the generation the
- * lookup was made for, followed in the same transaction by accepting the evidence held for
- * that intent, closing the outreach step and moving the run on. A crash after the
- * acknowledgement but before the task or run update is therefore repaired by the next sweep.
- */
-async function followRecoveredSend(
-  deps: CoordinationDeps,
-  run: SweepRun,
-  intentId: string,
-  leaseGeneration: number,
-  providerReceiptRef: string,
-  now: string,
-): Promise<boolean> {
-  return deps.store.transaction(run.companyId, async (scope) => {
-    const caseState = await lockCase(scope, run.companyId, run.caseId);
-    if (caseState === null) return false;
-    const reconciled = await scope.coordination.deliveries.reconcile({
-      companyId: run.companyId,
-      intentId,
-      expectedLeaseGeneration: leaseGeneration,
-      state: 'accepted',
-      recordedAt: now,
-      providerReceiptRef,
-    });
-    const intent = reconciled.intent;
-    if (intent === null) return false;
+/** A send the provider proved it received, as the reconciliation paths record it. */
+/** What a settlement may assert about one send. */
+type ReceiptSettlement =
+  | {
+      /** A receipt the provider named for this send, at the generation it was looked up at. */
+      readonly kind: 'receipt';
+      readonly intentId: string;
+      readonly leaseGeneration: number;
+      readonly providerReceiptRef: string;
+    }
+  | {
+      /**
+       * Repair from the run's own stored acknowledgement, without claiming any identity.
+       *
+       * A row acknowledged before receipt references were stored has no reference to compare,
+       * so it can close its own contact step and release the answer held for it — but it is
+       * never read as the same fact as a receipt the provider names now.
+       */
+      readonly kind: 'stored';
+      readonly intentId: string;
+    };
 
-    await appendCoordinationAudit(deps, scope, {
+/** What one settlement did: a newly recorded fact, a verified prior one, or nothing. */
+type SettlementOutcome = 'recorded' | 'already' | 'fenced';
+
+/** The declared send step. It is the only step a recovered receipt may close. */
+const CONTACT_STEP_KEY = OUTREACH_STEP_GRAPH[0].stepKey;
+
+/**
+ * Settle one send under the case lock, and advance exactly what that fact unblocks.
+ *
+ * The intent, the run and the publication are read inside the lock, after any lookup: a
+ * cancellation may have raced the provider while the caller was asking, and this settlement
+ * must answer for the case as it stands now. The receipt itself is a fenced compare-and-set
+ * against the generation the lookup was made for; it needs no fresh consent, no active
+ * automation flag and no claim, because the effect it describes already happened.
+ *
+ * What advances depends on the run, and only on the run:
+ *
+ * - a live run accepts the answer held for the intent, closes its contact step from the
+ *   receipt and waits for the answer;
+ * - a run in review is not resumed. Its acknowledged contact step and its released answer are
+ *   put in place so an operator's own resume finds its evidence dependency satisfied, and its
+ *   status and authorization are untouched;
+ * - a cancelled, answered or inconclusive run keeps its fact and its audit and changes
+ *   nothing else: no run status, no step, no consent;
+ * - a run that has published a result is finished, so its fact is recorded and nothing about
+ *   it is reopened.
+ *
+ * A fenced write advances nothing, and the acknowledgement is audited once, after the write
+ * that recorded it, rather than on every sweep.
+ */
+async function settleReceiptInScope(
+  deps: CoordinationDeps,
+  scope: CoordinationScope,
+  run: RunTarget,
+  claim: ReceiptSettlement,
+  now: string,
+): Promise<SettlementOutcome> {
+  const intent = await scope.coordination.deliveries.findById(run.companyId, claim.intentId);
+  // The intent must be the one this case and run own, whatever the caller believed.
+  if (intent === null || intent.caseId !== run.caseId || intent.runId !== run.runId) return 'fenced';
+  const current = await scope.coordination.runs.findById(run.companyId, run.runId);
+  if (current === null || current.caseId !== run.caseId) return 'fenced';
+
+  let outcome: SettlementOutcome;
+  if (claim.kind === 'receipt') {
+    const reconciled = await scope.coordination.deliveries.reconcile({
       companyId: run.companyId,
       caseId: run.caseId,
       runId: run.runId,
-      taskId: intent.taskId,
-      occurredAt: now,
-      kind: 'send_acknowledged',
-      actorKind: 'service',
-      consentDigest: intent.consentDigest,
-      sendKey: intent.sendKey,
-      reason: 'the sweep resolved the send by its original key',
+      intentId: intent.intentId,
+      expectedLeaseGeneration: claim.leaseGeneration,
+      state: 'accepted',
+      recordedAt: now,
+      providerReceiptRef: claim.providerReceiptRef,
     });
-    await acceptPendingForIntentInScope(deps, scope, run.companyId, intentId, now);
-    await scope.coordination.tasks.completeRecovered({
-      companyId: run.companyId,
-      runId: run.runId,
-      stepKey: 'contact-merchant',
-      updatedAt: now,
-    });
+    if (reconciled.kind === 'fenced' || reconciled.intent === null) return 'fenced';
+    if (reconciled.kind === 'already_recorded') {
+      // The stored row already carries this exact receipt: nothing was written, so nothing is
+      // acknowledged a second time.
+      outcome = 'already';
+    } else {
+      await appendCoordinationAudit(deps, scope, {
+        companyId: run.companyId,
+        caseId: run.caseId,
+        runId: run.runId,
+        taskId: intent.taskId,
+        occurredAt: now,
+        kind: 'send_acknowledged',
+        actorKind: 'service',
+        consentDigest: intent.consentDigest,
+        sendKey: intent.sendKey,
+        reason: 'the provider receipt was recorded for the send it names',
+        ...(current.status === 'running' || current.status === 'waiting'
+          ? {}
+          : { detail: { run: current.status, effect: 'recorded; the inquiry is not resumed' } }),
+      });
+      outcome = 'recorded';
+    }
+  } else {
+    // Only a stored acknowledgement can be repaired, and only as itself.
+    if (intent.state !== 'accepted' || intent.acknowledgedAt === undefined) return 'fenced';
+    outcome = 'already';
+  }
+
+  // A published result is the customer's answer: the fact is recorded, and a finished inquiry
+  // is not reopened by a late receipt.
+  const publication = await scope.coordination.publications.findForRun(run.companyId, run.runId);
+  if (publication !== null) return outcome;
+
+  // Only a live run — or a run in review that an operator may still resume — has work this
+  // receipt can legitimately unblock. A cancelled, answered or inconclusive run keeps its
+  // fact, its audit, and every step, status and consent exactly as they were.
+  const live = current.status === 'running' || current.status === 'waiting';
+  if (!live && current.status !== 'needs_review') return outcome;
+
+  await acceptPendingForIntentInScope(deps, scope, run.companyId, intent.intentId, now);
+  await scope.coordination.tasks.completeRecovered({
+    companyId: run.companyId,
+    runId: run.runId,
+    stepKey: CONTACT_STEP_KEY,
+    updatedAt: now,
+  });
+
+  if (live) {
     await transitionRunInScope(deps, scope, {
       companyId: run.companyId,
       caseId: run.caseId,
@@ -1102,8 +1272,161 @@ async function followRecoveredSend(
       status: 'waiting',
       now,
     });
-    return true;
+  }
+  return outcome;
+}
+
+/** Settle one send in its own transaction, under the case lock. */
+async function settleReceipt(
+  deps: CoordinationDeps,
+  run: RunTarget,
+  claim: ReceiptSettlement,
+  now: string,
+): Promise<SettlementOutcome | 'aborted'> {
+  return deps.store.transaction(run.companyId, async (scope) => {
+    if ((await lockCase(scope, run.companyId, run.caseId)) === null) return 'aborted';
+    return settleReceiptInScope(deps, scope, run, claim, now);
   });
+}
+
+/** Repair the work a stored acknowledgement unblocks, reading that receipt under the lock. */
+async function settleStoredReceipt(
+  deps: CoordinationDeps,
+  run: RunTarget,
+  now: string,
+): Promise<SettlementOutcome | 'aborted'> {
+  const stored = await deps.store.transaction(run.companyId, (scope) =>
+    scope.coordination.deliveries.findForRun(run.companyId, run.runId),
+  );
+  if (stored === null || stored.acknowledgedAt === undefined) return 'fenced';
+  return settleReceipt(deps, run, { kind: 'stored', intentId: stored.intentId }, now);
+}
+
+/** What one lookup proved about a send key. */
+type SendLookupOutcome =
+  | { readonly kind: 'settled'; readonly providerReceiptRef: string }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'unresolved' };
+
+/**
+ * Ask the provider about one send key, and read the answer conservatively.
+ *
+ * This is the reconciliation rule the background sweep and the scoped operator action share:
+ * only a receipt that names the effect settles it, an absence is an answer at all only when
+ * the transport accounts for every send, and a lookup that throws, is unsupported or answers
+ * "unknown" proves nothing. A found answer with no receipt reference is not a receipt: it
+ * cannot be compared with anything stored, so it is treated as unresolved.
+ */
+async function lookupOutcome(deps: CoordinationDeps, companyId: string, sendKey: string): Promise<SendLookupOutcome> {
+  if (!deps.transport.guarantees.lookupSupported) return { kind: 'unresolved' };
+  try {
+    const lookup = await deps.transport.lookup({ companyId, sendKey });
+    if (lookup.kind === 'found') {
+      return lookup.providerReceiptRef.trim() === ''
+        ? { kind: 'unresolved' }
+        : { kind: 'settled', providerReceiptRef: lookup.providerReceiptRef };
+    }
+    if (lookup.kind === 'not_found') {
+      return deps.transport.guarantees.absenceIsFinal === true ? { kind: 'absent' } : { kind: 'unresolved' };
+    }
+    return { kind: 'unresolved' };
+  } catch {
+    // A lookup that throws proves nothing: the effect stays uncertain and stays in review.
+    return { kind: 'unresolved' };
+  }
+}
+
+/**
+ * Reconcile the outstanding sends of one case, and only those.
+ *
+ * This is the operation an operator's scoped reconcile action calls: it reads every effect
+ * this case never accounted for — whichever run recorded it, including a cancelled or
+ * superseded inquiry — asks the provider about each one by its original key, and records the
+ * receipts it can prove. It dispatches nothing, expires nothing, purges nothing, touches no
+ * other case and never re-enables a consent. The run and the intent are re-read inside the
+ * case lock after the lookup, so a cancellation that raced the provider is answered rather
+ * than overwritten: a receipt for a run that already stopped settles the fact and changes
+ * nothing else, a receipt for a live run finishes the contact step, and a run in review keeps
+ * its status while its held answer and contact step are put in place.
+ *
+ * Returns the number of the case's effects this call newly recorded, so the caller reports
+ * what happened instead of reporting the sweep's aggregate. A receipt the row already held is
+ * not counted: it settled nothing this call, even when the dependent state was repaired.
+ */
+export async function reconcileCaseEffects(
+  deps: CoordinationDeps,
+  companyId: string,
+  caseId: string,
+): Promise<CaseReconcileReport> {
+  // The read runs under the case lock, so it serialises with a dispatch or cancellation of the
+  // same case instead of reading beside them. The lookups happen outside the lock, because
+  // they call the provider.
+  const outstanding = await deps.store.transaction(companyId, async (scope) => {
+    if ((await lockCase(scope, companyId, caseId)) === null) return null;
+    return scope.coordination.deliveries.listOutstandingForCase(companyId, caseId);
+  });
+  if (outstanding === null) return { reconciled: 0 };
+
+  let reconciled = 0;
+  for (const intent of outstanding) {
+    // Only this case's own effect is settled, whatever the read returned.
+    if (intent.caseId !== caseId) continue;
+    const outcome = await lookupOutcome(deps, companyId, intent.sendKey);
+    // Only a proven receipt is an effect. This operation does not dispatch, so a proven
+    // absence, an unsupported lookup and an unresolvable one leave the effect as it is.
+    if (outcome.kind !== 'settled') continue;
+
+    // The clock is read here, after the lookup, so a settlement records the moment it happened
+    // rather than the moment the caller started.
+    const settled = await settleReceipt(
+      deps,
+      { companyId, caseId, runId: intent.runId },
+      {
+        kind: 'receipt',
+        intentId: intent.intentId,
+        leaseGeneration: intent.leaseGeneration,
+        providerReceiptRef: outcome.providerReceiptRef,
+      },
+      deps.clock.now(),
+    );
+    if (settled === 'recorded') reconciled += 1;
+  }
+  return { reconciled };
+}
+
+/**
+ * Whether a timely authenticated answer is durably recorded for one send.
+ *
+ * The inbox row is the minimal durable disposition: intake writes it in the same transaction
+ * as the evidence, and retention keeps it when the evidence row is purged. An `attached` event
+ * is a supported answer that passed every correlation and window check at intake, so it still
+ * proves the merchant answered after the evidence behind it is gone. A `quarantined` or only
+ * `recorded` event is not an answer. The read is an existence probe for one intent, so it is
+ * safe to run inside the case lock that decides the publication.
+ */
+async function hasTimelyReceiptInScope(
+  scope: CoordinationScope,
+  companyId: string,
+  intentId: string,
+): Promise<boolean> {
+  return scope.coordination.evidence.hasAttachedEvent(companyId, intentId);
+}
+
+/**
+ * A send whose effect is not demonstrably accounted for, read from the row itself.
+ *
+ * A settled receipt, a cancelled send and a failure that has nothing left to reconcile are
+ * excluded. An `unknown` or `review` row is outstanding because nobody knows yet. An
+ * `in_flight` row whose claim lease ran out is outstanding too, even though it does not ask
+ * for reconciliation: the message may have left and no lease is left to settle it.
+ */
+function isOutstandingSend(delivery: OutreachDelivery, now: string): boolean {
+  if (delivery.acknowledgedAt !== undefined) return false;
+  if (delivery.state === 'accepted' || delivery.state === 'cancelled') return false;
+  if (delivery.requiresReconciliation) return true;
+  if (delivery.state === 'unknown' || delivery.state === 'review') return true;
+  if (delivery.state !== 'in_flight') return false;
+  return delivery.claimExpiresAt === undefined || Date.parse(delivery.claimExpiresAt) <= Date.parse(now);
 }
 
 /**
@@ -1133,6 +1456,22 @@ export async function runMaintenance(deps: CoordinationDeps, companyId: string):
     if (purged < 100) break;
   }
 
+  // A split pair of leases can leave a stored receipt whose contact step was never closed:
+  // the receipt won its own lease and lost the step's, and if the step spent its last attempt
+  // no dispatch will ever see it again. Close those steps from the receipt before claiming any
+  // task and before the transport is touched.
+  const stranded = await deps.store.transaction(companyId, (scope) =>
+    scope.coordination.deliveries.listStrandedContacts(companyId),
+  );
+  for (const intent of stranded) {
+    await settleReceipt(
+      deps,
+      { companyId, caseId: intent.caseId, runId: intent.runId },
+      { kind: 'stored', intentId: intent.intentId },
+      now,
+    );
+  }
+
   const pending = await deps.store.transaction(companyId, (scope) =>
     scope.coordination.evidence.listPending(companyId),
   );
@@ -1160,112 +1499,188 @@ export async function runMaintenance(deps: CoordinationDeps, companyId: string):
       status: run.status,
       deadline: run.deadline,
     };
+    const target: RunTarget = { companyId: run.companyId, caseId: run.caseId, runId: run.runId };
 
     if (!deps.transport.guarantees.lookupSupported) {
-      if (intent.acknowledgedAt === undefined) {
-        await deps.store.transaction(companyId, (scope) =>
-          scope.coordination.deliveries.markReview({
+      // No lookup is available, so this row's outcome stays unknown and a person decides. The
+      // write is taken under the case lock and against the generation this sweep read: a
+      // dispatch, a cancellation, a callback or a settlement that moved the row in the
+      // meantime answers for it, rather than being overwritten by a stale sweep.
+      await deps.store.transaction(companyId, async (scope) => {
+        if ((await lockCase(scope, companyId, intent.caseId)) === null) return;
+        const current = await scope.coordination.runs.findById(companyId, intent.runId);
+        if (current === null || current.caseId !== intent.caseId) return;
+        // A cancelled run, a published run or an earlier sweep that already opened review has
+        // answered for this row: it is not marked or audited a second time.
+        if (current.status !== 'running' && current.status !== 'waiting') return;
+        const delivery = await scope.coordination.deliveries.findById(companyId, intent.intentId);
+        if (delivery === null) return;
+        if (delivery.caseId !== intent.caseId || delivery.runId !== intent.runId) return;
+        if (delivery.leaseGeneration !== intent.leaseGeneration) return;
+        // A known failure is a settled fact, not an unknown outcome: it asks for no
+        // reconciliation and is kept as the definitive record it is. An expired in-flight
+        // claim is outstanding all the same, because its message may already have left.
+        if (!isOutstandingSend(delivery, now)) return;
+        if (delivery.state !== 'review') {
+          await scope.coordination.deliveries.markReview({
             companyId,
-            intentId: intent.intentId,
+            intentId: delivery.intentId,
             recordedAt: now,
             reason: 'unresolved',
-          }),
-        );
-        await openReview(deps, sweepRun, 'an unacknowledged send needs review', now);
-      }
+          });
+        }
+        await openReviewInScope(deps, scope, sweepRun, 'an unacknowledged send needs review', now);
+      });
       continue;
     }
 
-    let lookup;
-    try {
-      lookup = await deps.transport.lookup({ companyId, sendKey: intent.sendKey });
-    } catch {
-      // A lookup that throws proves nothing: the effect stays uncertain and stays in review.
-      lookup = { kind: 'unknown' as const };
-    }
+    const lookup = await lookupOutcome(deps, companyId, intent.sendKey);
 
-    if (lookup.kind === 'found') {
-      if (await followRecoveredSend(deps, sweepRun, intent.intentId, intent.leaseGeneration, lookup.providerReceiptRef, now)) {
-        reconciled += 1;
-      }
+    if (lookup.kind === 'settled') {
+      // The run is re-read inside the settlement's case lock, so a cancellation that raced
+      // the provider is answered rather than overwritten.
+      const settled = await settleReceipt(
+        deps,
+        target,
+        {
+          kind: 'receipt',
+          intentId: intent.intentId,
+          leaseGeneration: intent.leaseGeneration,
+          providerReceiptRef: lookup.providerReceiptRef,
+        },
+        now,
+      );
+      if (settled === 'recorded') reconciled += 1;
       continue;
     }
 
-    if (lookup.kind === 'not_found') {
+    if (lookup.kind === 'absent') {
       if (intent.acknowledgedAt !== undefined) continue;
-      if (!deps.transport.guarantees.idempotentSend) {
-        await openReview(deps, sweepRun, 'the provider cannot deduplicate a retry, so the outcome needs review', now);
-        continue;
-      }
-      if (intent.attempt >= intent.maxAttempts) {
-        await deps.store.transaction(companyId, (scope) =>
-          scope.coordination.deliveries.markReview({
-            companyId,
-            intentId: intent.intentId,
-            recordedAt: now,
-            reason: 'attempts exhausted',
-          }),
-        );
-        await openReview(deps, sweepRun, 'the send was not delivered and its attempts are spent', now);
-        continue;
-      }
-      // A retry needs a fresh gate, a fresh claim and a due not-before time; the sweep only
-      // records the proof of absence and the delay, and the next dispatch decides.
-      await deps.store.transaction(companyId, (scope) =>
-        scope.coordination.deliveries.reconcile({
+      // The transport accounts for every send and has no row for this key, so the message did
+      // not leave. That settles the case's effect — the row stops asking for reconciliation
+      // and no longer holds a fresh inquiry — rather than leaving an unresolved blocker.
+      const canRetry = deps.transport.guarantees.idempotentSend && intent.attempt < intent.maxAttempts;
+      const nextAttemptAt = canRetry
+        ? new Date(Date.parse(now) + deps.retryBackoffMs).toISOString()
+        : undefined;
+      // The settlement is written under the case lock and against the row this lookup was made
+      // for, so a send another worker settled while the lookup ran keeps that settlement. Only
+      // the record this sweep writes here is reacted to: a settlement it did not make, and a
+      // cancelled run, are left exactly as they are.
+      await deps.store.transaction(companyId, async (scope) => {
+        if ((await lockCase(scope, companyId, intent.caseId)) === null) return;
+        const delivery = await scope.coordination.deliveries.findById(companyId, intent.intentId);
+        if (delivery === null) return;
+        if (delivery.caseId !== intent.caseId || delivery.runId !== intent.runId) return;
+        if (delivery.leaseGeneration !== intent.leaseGeneration) return;
+        if (!isOutstandingSend(delivery, now)) return;
+        const settled = await scope.coordination.deliveries.reconcile({
           companyId,
+          caseId: intent.caseId,
+          runId: intent.runId,
           intentId: intent.intentId,
           expectedLeaseGeneration: intent.leaseGeneration,
-          state: 'review',
+          state: 'failed',
           recordedAt: now,
-          reason: 'lookup proved no effect; a fresh gate decides whether to retry',
-        }),
-      );
-      await openReview(deps, sweepRun, 'the send was not delivered, so the inquiry waits for a fresh decision', now);
+          ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
+          reason: canRetry
+            ? 'lookup proved the send did not leave; the bounded retry is due later'
+            : 'lookup proved the send did not leave and the bounded attempts cannot be retried',
+        });
+        if (settled.kind !== 'recorded') return;
+        // A retry needs a fresh gate, a fresh claim and a due not-before time, so the next
+        // dispatch decides. Without that option a person does.
+        if (canRetry) return;
+        const current = await scope.coordination.runs.findById(companyId, intent.runId);
+        if (current === null || current.caseId !== intent.caseId) return;
+        if (current.status !== 'running' && current.status !== 'waiting') return;
+        await openReviewInScope(deps, scope, sweepRun, 'the send was not delivered and its attempts are spent', now);
+      });
       continue;
     }
 
-    if (intent.state !== 'review' && intent.acknowledgedAt === undefined) {
-      await openReview(deps, sweepRun, 'the send outcome could not be resolved', now);
-    }
+    // The lookup named no outcome. A person decides, but only for a send that is still the
+    // one this sweep read: under the case lock the run, the row and its generation are
+    // re-read, so a send another worker has just accepted, a cancelled run, and a sweep that
+    // already opened this review are each answered by the state they hold, not audited again.
+    await deps.store.transaction(companyId, async (scope) => {
+      if ((await lockCase(scope, companyId, intent.caseId)) === null) return;
+      const current = await scope.coordination.runs.findById(companyId, intent.runId);
+      if (current === null || current.caseId !== intent.caseId) return;
+      if (current.status !== 'running' && current.status !== 'waiting') return;
+      const delivery = await scope.coordination.deliveries.findById(companyId, intent.intentId);
+      if (delivery === null) return;
+      if (delivery.caseId !== intent.caseId || delivery.runId !== intent.runId) return;
+      if (delivery.leaseGeneration !== intent.leaseGeneration) return;
+      if (delivery.state === 'review') return;
+      if (!isOutstandingSend(delivery, now)) return;
+      await openReviewInScope(deps, scope, sweepRun, 'the send outcome could not be resolved', now);
+    });
   }
 
   const overdue = await deps.store.transaction(companyId, (scope) => scope.coordination.runs.listOverdue(companyId, now));
   let overdueRuns = 0;
   for (const run of overdue) {
-    const publication = await deps.store.transaction(companyId, (scope) =>
-      scope.coordination.publications.findForRun(companyId, run.runId),
-    );
-    if (publication !== null) {
-      await transitionRun(
+    const target: RunTarget = { companyId, caseId: run.caseId, runId: run.runId };
+    // One critical section per run: the receipt, the durable timely answer and the result are
+    // read and written under the case lock, so a callback, a purge or a recovery cannot insert
+    // a fact between the read and the write and be reported as silence.
+    const decided = await deps.store.transaction(companyId, async (scope) => {
+      if ((await lockCase(scope, companyId, run.caseId)) === null) return false;
+      const current = await scope.coordination.runs.findById(companyId, run.runId);
+      if (current === null || current.caseId !== run.caseId) return false;
+      if (current.status !== 'running' && current.status !== 'waiting') return false;
+
+      const publication = await scope.coordination.publications.findForRun(companyId, run.runId);
+      if (publication !== null) {
+        await transitionRunInScope(deps, scope, {
+          ...target,
+          expected: ['running', 'waiting'],
+          status: 'inconclusive',
+          now,
+        });
+        return true;
+      }
+
+      const intent = await scope.coordination.deliveries.findForRun(companyId, run.runId);
+      const effectPending = intent !== null && intent.acknowledgedAt === undefined && intent.state !== 'cancelled';
+      if (effectPending) {
+        await publishResultInScope(
+          deps,
+          scope,
+          target,
+          { outcome: 'needs_review', reason: 'the send was never acknowledged before the deadline', evidence: null },
+          now,
+        );
+        return true;
+      }
+      if (intent !== null && (await hasTimelyReceiptInScope(scope, companyId, intent.intentId))) {
+        // A timely authenticated answer is a durable fact, independent of whether its evidence
+        // survived retention or was ever interpreted. Reporting a silent merchant here would
+        // contradict the record, so the outcome says the answer arrived and needs a person.
+        await publishResultInScope(
+          deps,
+          scope,
+          target,
+          {
+            outcome: 'needs_review',
+            reason: 'the merchant answered before the deadline; the answer has not been interpreted',
+            evidence: null,
+          },
+          now,
+        );
+        return true;
+      }
+      await publishResultInScope(
         deps,
-        { companyId, caseId: run.caseId, runId: run.runId },
-        ['running', 'waiting'],
-        'inconclusive',
-        now,
-      );
-      continue;
-    }
-    const intent = await deps.store.transaction(companyId, (scope) =>
-      scope.coordination.deliveries.findForRun(companyId, run.runId),
-    );
-    const effectPending = intent !== null && intent.acknowledgedAt === undefined && intent.state !== 'cancelled';
-    if (effectPending) {
-      await publishResult(
-        deps,
-        { companyId, caseId: run.caseId, runId: run.runId },
-        { outcome: 'needs_review', reason: 'the send was never acknowledged before the deadline', evidence: null },
-        now,
-      );
-    } else {
-      await publishResult(
-        deps,
-        { companyId, caseId: run.caseId, runId: run.runId },
+        scope,
+        target,
         { outcome: 'inconclusive', reason: 'the merchant did not answer before the deadline', evidence: null },
         now,
       );
-    }
-    overdueRuns += 1;
+      return true;
+    });
+    if (decided) overdueRuns += 1;
   }
 
   const dispatched = await runAllDueWork(deps, companyId, now);
@@ -1301,12 +1716,13 @@ export async function runAllDueWork(deps: CoordinationDeps, companyId: string, n
 /**
  * Operator release: cancel the inquiry, or resume it after reconciling the effect.
  *
- * The whole decision happens under the case row's lock, in one transaction: the uncertain
- * intent is read in the same critical section that would move the run, so a release cannot
- * race a send. A claim alone grants no approval, and resuming requires that no send is
- * still unresolved — an uncertain effect is looked up by its key and refused when it cannot
- * be resolved. A resumed run still needs a fresh consent, ownership and policy at dispatch,
- * so release never restarts a send on its own.
+ * The whole decision happens under the case row's lock, in one transaction: the effects the
+ * case never accounted for are read in the same critical section that would move the run, so a
+ * release cannot race a send. A claim alone grants no approval, and resuming requires that the
+ * *case* holds no unresolved effect — one left by a cancelled or superseded run counts exactly
+ * as the live run's does — because resuming re-opens automated work beside a message that may
+ * still land. A resumed run still needs a fresh consent, ownership and policy at dispatch, so
+ * release never restarts a send on its own.
  */
 export async function releaseByOperator(
   deps: CoordinationDeps,
@@ -1322,10 +1738,14 @@ export async function releaseByOperator(
     if (run === null) return { kind: 'not_found' as const };
 
     const intent = await scope.coordination.deliveries.findForRun(input.companyId, run.runId);
-    const uncertain =
-      intent !== null &&
-      intent.acknowledgedAt === undefined &&
-      (intent.state === 'unknown' || intent.state === 'in_flight' || intent.state === 'review' || intent.state === 'prepared' || intent.state === 'failed');
+    // Resuming re-opens automated work, so it is held by every effect the *case* has not
+    // accounted for — the live run's send, one a cancelled run left behind, one a superseded
+    // invitation recorded. A single run's intent would release the case while an older message
+    // may still land.
+    const outstanding = await scope.coordination.deliveries.listOutstandingForCase(
+      input.companyId,
+      input.caseId,
+    );
 
     if (!input.resume) {
       const consent =
@@ -1361,8 +1781,12 @@ export async function releaseByOperator(
       return { kind: 'released' as const, runId: run.runId, state: 'cancelled' as const, uncertainIntent: intent };
     }
 
-    if (uncertain) {
-      return { kind: 'refused' as const, reason: 'the send outcome is still unknown; reconcile it before resuming', intent };
+    if (outstanding.length > 0) {
+      return {
+        kind: 'refused' as const,
+        reason: 'the case still holds a message that may have been sent; reconcile it before resuming',
+        intent: outstanding[0] ?? intent,
+      };
     }
 
     const transitioned = await transitionRunInScope(deps, scope, {

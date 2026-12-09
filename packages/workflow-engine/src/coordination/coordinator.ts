@@ -55,7 +55,7 @@ import {
   DEFAULT_RETRY_BACKOFF_MS,
   type CoordinationDeps,
 } from './deps.js';
-import { ingestTrustedReply, releaseByOperator, runAllDueWork, runMaintenance } from './dispatch.js';
+import { ingestTrustedReply, reconcileCaseEffects, releaseByOperator, runAllDueWork, runMaintenance } from './dispatch.js';
 import { assertOutreachPlan, instantiateOutreachTasks, OUTREACH_STEP_KEYS } from './plan.js';
 import type {
   CoordinationClock,
@@ -73,6 +73,7 @@ import { appendCoordinationAudit, lockCase } from './support.js';
 import type {
   CancelOutreachInput,
   CancelOutreachResult,
+  CaseReconcileReport,
   ConsentOutreachInput,
   ConsentOutreachResult,
   MaintenanceReport,
@@ -135,9 +136,6 @@ function notCurrentCase(state: CoordinationCaseGateState, now: string): string |
   return null;
 }
 
-/** How many closed inquiries one initiating request id may accumulate before it is spent. */
-const MAX_INITIATING_SLOTS = 16;
-
 export class CoordinationCoordinator {
   private readonly deps: CoordinationDeps;
 
@@ -176,8 +174,9 @@ export class CoordinationCoordinator {
    * release, the exact subject and question, the merchant principal, the permitted fields,
    * the policy release, the digest of the address the reference resolves to and an expiry;
    * its digest binds all of them. The request id is real idempotency data: a repeat with the
-   * same terms resolves to the stored proposal, and the same request with different terms
-   * is refused.
+   * same merchant and terms resolves to the stored proposal — including one that has since
+   * closed, which is reported as the outcome it produced — and a repeat that names another
+   * merchant or other terms is refused rather than reusing the key.
    */
   async propose(input: ProposeInquiryInput): Promise<ProposeInquiryResult> {
     const now = input.requestedAt ?? this.deps.clock.now();
@@ -232,32 +231,56 @@ export class CoordinationCoordinator {
       return await deps.store.transaction(input.companyId, async (scope) => {
         const state = await lockCase(scope, input.companyId, input.caseId);
         if (state === null) throw new CoordinatorRefusal('the case does not exist in this company');
-        const refusal = isOpenCase(state, now);
-        if (refusal !== null) throw new CoordinatorRefusal(refusal);
 
-        const initiating = await this.initiatingRequest(scope, {
-          companyId: input.companyId,
-          caseId: input.caseId,
-          requestId: input.requestId,
-          now,
-        });
-        const existing = initiating.existing;
+        // One customer request names one proposal for the life of the case, and that is
+        // resolved first: before the open-case gate, before the one-inquiry-at-a-time gate and
+        // before the case's unresolved effects. A repeat of an initiation the customer already
+        // decided — or let lapse — is answered with the outcome it produced, even when the case
+        // has since closed or another inquiry has taken its place. A late retry therefore
+        // cannot re-open an approval prompt, and it cannot mint fresh terms.
+        const existing = await scope.coordination.consents.findByRequest(
+          input.companyId,
+          input.caseId,
+          input.requestId,
+        );
         if (existing !== null) {
-          // The display expiry is frozen when the proposal is recorded and it is part of the
-          // digest, so a repeat is compared against *that* expiry rather than a new one: an
-          // unchanged request resolves to the proposal it produced, while a changed
-          // destination, policy release or payload still conflicts.
-          if (existing.consentDigest !== outreachConsentDigest(termsFor(existing.terms.expiresAt))) {
-            throw new CoordinatorRefusal('the request was already used for different terms');
+          // The request id names one inquiry for the life of the case, and that is what a
+          // repeat is answered with. It is not a way to repurpose the key: a repeat that names
+          // another merchant is a different question, so it is refused whether the stored
+          // inquiry is still open or has already closed.
+          if (input.merchantRef !== existing.terms.merchantRef) {
+            throw new CoordinatorRefusal('the request was already used for a different merchant');
+          }
+          if (this.isLiveConsent(existing, now)) {
+            // The display expiry is frozen when the proposal is recorded and it is part of
+            // the digest, so a repeat is compared against *that* expiry rather than a new
+            // one: an unchanged request resolves to the proposal it produced, while a
+            // changed destination, policy release or payload still conflicts.
+            if (existing.consentDigest !== outreachConsentDigest(termsFor(existing.terms.expiresAt))) {
+              throw new CoordinatorRefusal('the request was already used for different terms');
+            }
+            return {
+              kind: 'proposed' as const,
+              proposalId: existing.proposalId,
+              terms: existing.terms,
+              consentDigest: existing.consentDigest,
+              expiresAt: existing.terms.expiresAt,
+            };
           }
           return {
-            kind: 'proposed' as const,
+            kind: 'closed' as const,
             proposalId: existing.proposalId,
+            status: existing.status === 'active' ? 'expired' : existing.status,
             terms: existing.terms,
             consentDigest: existing.consentDigest,
             expiresAt: existing.terms.expiresAt,
+            reason: this.closedReason(existing),
           };
         }
+
+        // Everything below starts a new inquiry, so the case has to admit one.
+        const refusal = isOpenCase(state, now);
+        if (refusal !== null) throw new CoordinatorRefusal(refusal);
 
         // One inquiry at a time per verified case: a second open proposal, or a proposal
         // beside a live run, would let two disclosures race for one case.
@@ -273,12 +296,25 @@ export class CoordinationCoordinator {
           throw new CoordinatorRefusal('this case already has an inquiry in progress');
         }
 
+        // Closing an inquiry does not release an effect it may already have caused. Until the
+        // case's outstanding sends are settled, a fresh proposal beside them would race a
+        // message nobody has accounted for.
+        const outstanding = await scope.coordination.deliveries.listOutstandingForCase(
+          input.companyId,
+          input.caseId,
+        );
+        if (outstanding.length > 0) {
+          throw new CoordinatorRefusal(
+            'an earlier message for this case may have been sent and must be reconciled before a new inquiry starts',
+          );
+        }
+
         const proposalId = deps.ids.uuid();
         const consent = await scope.coordination.consents.recordProposal({
           companyId: input.companyId,
           caseId: input.caseId,
           proposalId,
-          requestId: initiating.requestId,
+          requestId: input.requestId,
           terms,
           consentDigest,
           proposedAt: now,
@@ -295,7 +331,7 @@ export class CoordinationCoordinator {
           detail: {
             proposalId,
             merchantRef: entry.merchantRef,
-            requestId: initiating.requestId,
+            requestId: input.requestId,
             sessionBinding: input.sessionBinding,
           },
         });
@@ -431,6 +467,18 @@ export class CoordinationCoordinator {
             expiresAt: consent.terms.expiresAt,
             alreadyConsented: true,
           };
+        }
+
+        // A new run must not start beside a message the case never accounted for: the effect
+        // may still be in flight, and a fresh disclosure would race it.
+        const outstanding = await scope.coordination.deliveries.listOutstandingForCase(
+          input.companyId,
+          input.caseId,
+        );
+        if (outstanding.length > 0) {
+          throw new CoordinatorRefusal(
+            'an earlier message for this case may have been sent and must be reconciled before a new inquiry starts',
+          );
         }
 
         const runId = deps.ids.uuid();
@@ -689,17 +737,23 @@ export class CoordinationCoordinator {
         run === null ? null : await scope.coordination.deliveries.findForRun(input.companyId, run.runId);
       const evidence = run === null ? [] : await scope.coordination.evidence.listForRun(input.companyId, run.runId);
 
-      // A send that may have left and is not acknowledged is the only pending effect the
-      // projection may report: a scheduled retry proves nothing left the building. A send
-      // the transport could not resolve is the same fact once it has stopped moving, so a
-      // review reports it instead of reading a stopped send as nothing having happened.
-      const pendingEffect =
+      // The case's outstanding effect, read across every run it recorded. A send that may have
+      // left belongs to the case, not to whichever run is latest: a cancelled or superseded
+      // inquiry keeps it, and a published result does not release it. A prepared intent that
+      // cannot have left and an acknowledged or proved-absent send are not effects.
+      const outstanding = await scope.coordination.deliveries.listOutstandingForCase(
+        input.companyId,
+        input.caseId,
+      );
+      const pendingEffect = outstanding.length > 0;
+
+      // A durable record that the merchant's answer arrived and nothing has turned it into a
+      // result yet. It is read from the inbox event, which retention keeps, so it survives the
+      // purge of the evidence behind it; a published answer is the result, so it is not this.
+      const receivedButUnprocessed =
         delivery !== null &&
-        delivery.acknowledgedAt === undefined &&
-        (delivery.state === 'prepared' ||
-          delivery.state === 'in_flight' ||
-          delivery.state === 'unknown' ||
-          delivery.requiresReconciliation);
+        (publication === null || publication.answer === undefined) &&
+        (await scope.coordination.evidence.hasAttachedEvent(input.companyId, delivery.intentId));
 
       const consentFields =
         consent === null
@@ -710,6 +764,7 @@ export class CoordinationCoordinator {
               question: consent.terms.question,
               merchantDisplayName: consent.terms.merchantDisplayName,
             };
+      const disposition = receivedButUnprocessed ? { receivedButUnprocessed: true } : {};
 
       if (consent === null && run === null) {
         return { caseState: 'pending', reason: 'no inquiry was requested', pendingEffect: false };
@@ -728,10 +783,12 @@ export class CoordinationCoordinator {
           ...consentFields,
           ...(run === null ? {} : { runId: run.runId }),
           ...(publication.answer === undefined ? {} : { answer: publication.answer }),
+          ...(publication.answeredAt === undefined ? {} : { answeredAt: publication.answeredAt }),
           ...(publication.attribution === undefined ? {} : { attribution: publication.attribution }),
           ...(publication.evidenceId === undefined ? {} : { evidenceId: publication.evidenceId }),
           publicationId: publication.publicationId,
-          pendingEffect: false,
+          pendingEffect,
+          ...disposition,
         };
       }
 
@@ -742,6 +799,7 @@ export class CoordinationCoordinator {
           ...consentFields,
           runId: run.runId,
           pendingEffect,
+          ...disposition,
         };
       }
       if (run !== null && run.status === 'needs_review') {
@@ -751,6 +809,7 @@ export class CoordinationCoordinator {
           ...consentFields,
           runId: run.runId,
           pendingEffect,
+          ...disposition,
         };
       }
       if (consent !== null && consent.status === 'proposed') {
@@ -762,7 +821,9 @@ export class CoordinationCoordinator {
         };
       }
       // A proposal that closed before any grant was made is a decision, not work in
-      // progress: the customer declined it, or its approval lapsed.
+      // progress: the customer declined it, or its approval lapsed. Nothing was sent by that
+      // proposal, but the case may still hold an earlier send nobody has accounted for, so the
+      // pending effect is reported rather than assumed away.
       if (consent !== null && (consent.status === 'declined' || consent.status === 'expired')) {
         return {
           caseState: 'cancelled',
@@ -772,7 +833,8 @@ export class CoordinationCoordinator {
               : 'the approval expired before it was decided, so nothing was sent',
           ...consentFields,
           ...(run === null ? {} : { runId: run.runId }),
-          pendingEffect: false,
+          pendingEffect,
+          ...disposition,
         };
       }
       if (delivery !== null && delivery.acknowledgedAt !== undefined) {
@@ -784,6 +846,7 @@ export class CoordinationCoordinator {
           ...consentFields,
           ...(run === null ? {} : { runId: run.runId }),
           pendingEffect,
+          ...disposition,
         };
       }
       return {
@@ -792,6 +855,7 @@ export class CoordinationCoordinator {
         ...consentFields,
         ...(run === null ? {} : { runId: run.runId }),
         pendingEffect,
+        ...disposition,
       };
     });
   }
@@ -804,6 +868,20 @@ export class CoordinationCoordinator {
   /** One maintenance pass: expiry, retention, reconciliation, overdue runs, due work. */
   async maintenance(companyId: string): Promise<MaintenanceReport> {
     return runMaintenance(this.deps, companyId);
+  }
+
+  /**
+   * Reconcile the outstanding sends of one case, and nothing else.
+   *
+   * The scoped counterpart of the sweep's reconciliation step: it looks up every effect this
+   * case never accounted for by its original key and records the receipts the provider
+   * proves. It does not expire consent, purge evidence, dispatch due work or touch another
+   * case, and it never re-enables a consent a cancellation closed. The report counts the
+   * effects this call settled for this case, so the caller can pass through what actually
+   * happened rather than an aggregate over the tenant.
+   */
+  async reconcileCase(companyId: string, caseId: string): Promise<CaseReconcileReport> {
+    return reconcileCaseEffects(this.deps, companyId, caseId);
   }
 
   /** The narrow trusted callback the caller hands over after verifying raw bytes. */
@@ -851,25 +929,15 @@ export class CoordinationCoordinator {
   }
 
   /**
-   * The initiating request id a proposal is recorded under, and any proposal already there.
+   * Why the proposal an initiating request already produced is closed.
    *
-   * One customer request names one proposal, so a retry resolves to what it produced. An
-   * inquiry that was declined, revoked or expired is closed for good, and a request that is
-   * allowed again afterwards takes the next free slot (`requestId#1`, `requestId#2`, ...)
-   * instead of inheriting a closed row: the new inquiry has its own initiating id and the
-   * closed one's status is never reported as the current decision.
+   * The reason is fixed text: it names the state the customer decided or let lapse, and it
+   * never restates the request as if it were still open.
    */
-  private async initiatingRequest(
-    scope: CoordinationScope,
-    input: { readonly companyId: string; readonly caseId: string; readonly requestId: string; readonly now: string },
-  ): Promise<{ readonly requestId: string; readonly existing: OutreachConsent | null }> {
-    for (let slot = 0; slot <= MAX_INITIATING_SLOTS; slot += 1) {
-      const requestId = slot === 0 ? input.requestId : `${input.requestId}#${slot}`;
-      const existing = await scope.coordination.consents.findByRequest(input.companyId, input.caseId, requestId);
-      if (existing === null) return { requestId, existing: null };
-      if (this.isLiveConsent(existing, input.now)) return { requestId, existing };
-    }
-    throw new CoordinatorRefusal('this case has closed too many inquiries under one request id');
+  private closedReason(consent: OutreachConsent): string {
+    if (consent.status === 'declined') return 'this request was declined, so nothing was sent';
+    if (consent.status === 'revoked') return 'the consent for this request was revoked';
+    return 'this request expired before it was decided, so nothing was sent';
   }
 
   /** True while a consent row is the case's open decision: undecided or granted, and unexpired. */

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://teekirol.dev/contracts/v1/outreach-publication.schema.json",
   "title": "Outreach publication",
-  "description": "The single customer-facing result of one run. It is written once per run and result id, so a retried join projects the same update. An inconclusive or needs_review outcome says so explicitly; a delivery receipt or a merchant claim never becomes an invented success.",
+  "description": "The single customer-facing result of one run. It is written once per run and result id, so a retried join projects the same update. An inconclusive or needs_review outcome says so explicitly; a delivery receipt or a merchant claim never becomes an invented success. answeredAt is when the merchant's answer was received, written with the publication so an answered result keeps its time after the evidence behind it is purged; it is absent for an outcome that carries no answer and on a publication recorded before the field existed.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -73,6 +73,9 @@
     },
     "evidenceId": {
       "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "answeredAt": {
+      "$ref": "common.schema.json#/$defs/timestamp"
     },
     "reason": {
       "$ref": "common.schema.json#/$defs/explanation"

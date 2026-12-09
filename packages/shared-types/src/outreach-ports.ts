@@ -71,10 +71,21 @@ export type OutreachLookupResult =
  * same send key cannot deliver twice, and `lookupSupported` means the transport can answer
  * "did key K leave?" after a timeout. Where both are false, an ambiguous outcome goes to
  * manual review instead of being retried.
+ *
+ * `absenceIsFinal` says whether `not_found` is an answer about the provider's record or only
+ * the absence of a row in a ledger that may not hold everything. It is optional and defaults
+ * to false, because an empty lookup proves only that the ledger has nothing to show: unless a
+ * transport declares that its lookup really accounts for every send, an absent lookup stays
+ * unresolved and a person decides, rather than the record asserting that nothing left.
  */
 export interface OutreachTransportPort {
   readonly transportId: string;
-  readonly guarantees: { readonly idempotentSend: boolean; readonly lookupSupported: boolean };
+  readonly guarantees: {
+    readonly idempotentSend: boolean;
+    readonly lookupSupported: boolean;
+    /** True only when a `not_found` lookup is proof that the send never happened. */
+    readonly absenceIsFinal?: boolean;
+  };
   send(request: OutreachSendRequest): Promise<OutreachSendReceipt>;
   lookup(input: { readonly companyId: string; readonly sendKey: string }): Promise<OutreachLookupResult>;
 }

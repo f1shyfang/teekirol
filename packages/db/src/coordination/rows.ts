@@ -281,6 +281,7 @@ export function toPublication(row: OutreachPublicationRow): OutreachPublication 
             },
           }),
       ...(row.evidenceId === null ? {} : { evidenceId: row.evidenceId }),
+      ...(row.answeredAt === null ? {} : { answeredAt: toIso(row.answeredAt) }),
       ...(row.reason === null ? {} : { reason: row.reason }),
       publishedAt: toIso(row.publishedAt),
     },

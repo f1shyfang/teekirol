@@ -64,6 +64,11 @@ export function createOutreachEvidenceRepository(context: RepositoryContext): Ou
    * while the step has not started and the answer has not expired. A late, cancelled,
    * conflicting or expired answer therefore matches nothing, and a step with a live claimant
    * or one already completed is left exactly as it is.
+   *
+   * A run in review is included. That state is not final: an operator may resume it, and the
+   * answer held for it has already been accepted. Opening the step now is inert — no claim
+   * matches a run in review — and it means a deliberate resume finds its evidence dependency
+   * ready instead of a step nothing would ever open.
    */
   async function wakeEvidenceTask(input: {
     readonly runId: string;
@@ -85,7 +90,7 @@ export function createOutreachEvidenceRepository(context: RepositoryContext): Ou
         AND t."state" = 'pending'
         AND r."companyId" = t."companyId"
         AND r."runId" = t."runId"
-        AND r."status" IN ('running', 'waiting')
+        AND r."status" IN ('running', 'waiting', 'needs_review')
         AND ${toDate(input.expiresAt)}::timestamptz > ${toDate(input.at)}::timestamptz
     `;
   }
@@ -122,13 +127,24 @@ export function createOutreachEvidenceRepository(context: RepositoryContext): Ou
       const stored = toInboxEvent(row);
       if (inserted.length === 1) return { kind: 'recorded', event: stored };
       // A replay of the same event is a duplicate. A replay that carries another payload,
-      // handle, principal or thread is an altered event and cannot ride the dedupe record.
+      // handle, principal, thread, instant or bound send is an altered event and cannot ride
+      // the dedupe record.
+      //
+      // The bound send is compared only when the redelivery names one: the row may have been
+      // linked to its intent after the event was first recorded, so an unchanged replay of the
+      // original unbound callback asserts no binding and is still a duplicate. An explicitly
+      // different intent is an altered event.
+      // The timestamp is compared as the instant it denotes, not as the string it arrived in:
+      // providers redeliver the same `at` value with another offset or without fractional
+      // seconds, and the stored column is normalised, so string equality would read an
+      // ordinary redelivery as a changed event.
       if (
         stored.payloadDigest !== event.payloadDigest ||
         stored.replyHandleDigest !== event.replyHandleDigest ||
         stored.merchantPrincipalRef !== event.merchantPrincipalRef ||
         stored.threadRef !== event.threadRef ||
-        stored.receivedAt !== event.receivedAt
+        Date.parse(stored.receivedAt) !== Date.parse(event.receivedAt) ||
+        (event.intentId !== undefined && (stored.intentId ?? null) !== event.intentId)
       ) {
         throw conflict('the provider event id is already recorded with different parameters', {
           eventId: event.eventId,
@@ -301,6 +317,32 @@ export function createOutreachEvidenceRepository(context: RepositoryContext): Ou
       return rows.map(toEvidence);
     },
 
+    async listPendingForIntent(
+      callCompanyId: string,
+      intentId: string,
+      limit = 50,
+    ): Promise<readonly OutreachEvidence[]> {
+      assertCompany(context, callCompanyId);
+      const rows = await tx.outreachEvidence.findMany({
+        where: { companyId, intentId, state: 'pending_acknowledgement' },
+        orderBy: [{ recordedAt: 'asc' }, { evidenceId: 'asc' }],
+        take: Math.min(limit, 200),
+      });
+      return rows.map(toEvidence);
+    },
+
+    async hasAttachedEvent(callCompanyId: string, intentId: string): Promise<boolean> {
+      assertCompany(context, callCompanyId);
+      // An existence probe on the durable disposition: the event row survives retention, and
+      // only an `attached` one is an answer. The tenant's quarantined events are never read
+      // to decide this.
+      const row = await tx.outreachInboxEvent.findFirst({
+        where: { companyId, intentId, state: 'attached' },
+        select: { eventId: true },
+      });
+      return row !== null;
+    },
+
     async purgeExpired(input): Promise<number> {
       assertCompany(context, input.companyId);
       const limit = Math.min(input.limit ?? 100, 200);
@@ -356,7 +398,7 @@ export function createOutreachPublicationRepository(context: RepositoryContext):
         INSERT INTO "OutreachPublication" (
           "publicationId", "resultId", "companyId", "caseId", "runId", "outcome", "answer",
           "attributionMerchantRef", "attributionDirectoryVersion", "attributionDisplayName",
-          "evidenceId", "reason", "publishedAt"
+          "evidenceId", "answeredAt", "reason", "publishedAt"
         ) VALUES (
           ${publication.publicationId}::uuid, ${publication.resultId}, ${companyId}::uuid,
           ${publication.caseId}::uuid, ${publication.runId}::uuid,
@@ -365,7 +407,9 @@ export function createOutreachPublicationRepository(context: RepositoryContext):
           ${publication.attribution?.merchantRef ?? null},
           ${publication.attribution?.directoryVersion ?? null},
           ${publication.attribution?.displayName ?? null},
-          ${publication.evidenceId ?? null}::uuid, ${publication.reason ?? null},
+          ${publication.evidenceId ?? null}::uuid,
+          ${publication.answeredAt === undefined ? null : toDate(publication.answeredAt)}::timestamptz,
+          ${publication.reason ?? null},
           ${toDate(publication.publishedAt)}::timestamptz
         )
         ON CONFLICT DO NOTHING

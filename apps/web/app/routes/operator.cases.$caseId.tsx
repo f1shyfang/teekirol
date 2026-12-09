@@ -3,7 +3,7 @@ import { json } from '@remix-run/node';
 import { Form, Link, useActionData, useLoaderData, useNavigation } from '@remix-run/react';
 import type { ReactNode } from 'react';
 
-import type { ApprovalView } from '../operator/api';
+import type { ApprovalView, CoordinationReconciliation } from '../operator/api';
 import {
   cancelCoordination,
   claimCase,
@@ -47,6 +47,7 @@ import {
   parameterValue,
   shortDigest,
   titleCase,
+  type Tone,
 } from '../operator/format';
 import { readOperatorSession } from '../operator/session';
 
@@ -161,10 +162,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
       );
     }
     case 'coordination-reconcile': {
-      return respond(
-        await reconcileCoordination(token, caseId),
-        'The merchant send was checked against the transport. The latest state is shown below.',
-      );
+      // The check names one case and reports what its own pass settled. A click that found
+      // nothing outstanding says so, and one whose send was settled elsewhere says that
+      // instead of claiming the send was resolved here.
+      const result = await reconcileCoordination(token, caseId);
+      if (!result.ok) return actionFailure(result);
+      return json(reconciliationNotice(result.data.reconciliation));
     }
     case 'transfer': {
       const reason = text(form, 'reason');
@@ -185,6 +188,50 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
 function respond(result: ApiResult<unknown>, notice: string) {
   if (result.ok) return json({ notice });
+  return actionFailure(result);
+}
+
+/**
+ * What the check actually settled, in the operator's words.
+ *
+ * The settlement count decides what the notice claims: a send another check or the background
+ * sweep settled first leaves the count at zero, so the notice says the send was already
+ * settled instead of taking the change in the case's own counts as this click's work. A send
+ * that stays unresolved is a warning, because the case is still held.
+ */
+function reconciliationNotice(reconciliation: CoordinationReconciliation): {
+  readonly notice: string;
+  readonly tone: Tone;
+} {
+  if (reconciliation.reconciled > 0) {
+    const settled =
+      reconciliation.reconciled === 1
+        ? 'The transport confirmed one merchant send.'
+        : `The transport confirmed ${reconciliation.reconciled} merchant sends.`;
+    return reconciliation.outstandingAfter === 0
+      ? { notice: `${settled} Nothing is outstanding on this case.`, tone: 'success' }
+      : {
+          notice: `${settled} ${reconciliation.outstandingAfter} still unresolved on this case.`,
+          tone: 'warning',
+        };
+  }
+  if (reconciliation.outstandingAfter > 0) {
+    return {
+      notice: 'The merchant send is still unresolved. It stays listed as pending on this case.',
+      tone: 'warning',
+    };
+  }
+  if (reconciliation.outstandingBefore > 0) {
+    return {
+      notice: 'The merchant send was settled before this check. Nothing is outstanding now.',
+      tone: 'success',
+    };
+  }
+  return { notice: 'No merchant send was outstanding, so nothing changed.', tone: 'success' };
+}
+
+/** The failure the operator console renders for a refused action. */
+function actionFailure(result: Extract<ApiResult<unknown>, { readonly ok: false }>) {
   if (result.status === 401) return json({ state: 'signed_out' as const });
   return json({ problem: result.message });
 }
@@ -288,7 +335,10 @@ export default function CaseDetailRoute() {
         </Alert>
       ) : null}
       {actionData !== undefined && 'notice' in actionData ? (
-        <Alert tone="success" title={actionData.notice} />
+        <Alert
+          tone={'tone' in actionData ? actionData.tone : 'success'}
+          title={actionData.notice}
+        />
       ) : null}
 
       <Panel id="next-step" title="Next step">

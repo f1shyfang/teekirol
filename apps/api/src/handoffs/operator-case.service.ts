@@ -36,7 +36,7 @@ import type {
   OperatorRuntime,
   OperationReviewPort,
 } from './domain/ports.js';
-import type { CoordinationOperatorView } from '../coordination/ports.js';
+import type { CoordinationOperatorView, CoordinationReconciledView } from '../coordination/ports.js';
 import {
   buildQueueView,
   normalizeQueueLimit,
@@ -669,11 +669,19 @@ export class OperatorCaseService {
     });
   }
 
-  /** Ask the transport to resolve an ambiguous send by its original key. */
+  /**
+   * Check this case's merchant send against the transport.
+   *
+   * The action names one authorized case, and the port settles nothing outside it: no
+   * maintenance pass, no expiry, no dispatch and no other case's work rides along with an
+   * operator's click. What the audit records is the pass this case actually had: the
+   * settlement count is the coordinator's own, so a send a background sweep or another
+   * operator's check settled first is recorded as that, not as this click's result.
+   */
   async reconcileCoordination(
     principal: OperatorPrincipal,
     caseId: string,
-  ): Promise<OperatorResult<CoordinationOperatorView>> {
+  ): Promise<OperatorResult<CoordinationReconciledView>> {
     return this.run(async () => {
       const snapshot = await this.loadSnapshot(principal, caseId);
       if (!snapshot.ok) return snapshot;
@@ -683,20 +691,23 @@ export class OperatorCaseService {
       if (this.coordination === null) {
         return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was changed.');
       }
-      const view = await this.coordination.reconcile({ caseId, actorId: principal.actor.actorId });
-      if (view === null) return notFound('No merchant inquiry is recorded for this case.');
+      const result = await this.coordination.reconcile({ caseId, actorId: principal.actor.actorId });
+      if (result === null) return notFound('No merchant inquiry is recorded for this case.');
       await this.recordAudit({
         companyId: principal.companyId,
         caseId,
         kind: 'operation_reconciled',
         actorId: principal.actor.actorId,
         details: {
-          coordination: 'reconciled',
-          deliveryState: view.deliveryState,
-          pendingEffect: view.pendingEffect,
+          coordination: 'reconcile_requested',
+          outstandingBefore: result.reconciliation.outstandingBefore,
+          outstandingAfter: result.reconciliation.outstandingAfter,
+          reconciled: result.reconciliation.reconciled,
+          deliveryState: result.deliveryState,
+          pendingEffect: result.pendingEffect,
         },
       });
-      return ok(view);
+      return ok(result);
     });
   }
 

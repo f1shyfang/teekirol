@@ -59,8 +59,35 @@ export interface CoordinationOperatorView {
   readonly nextStep: string;
   readonly canCancel: boolean;
   readonly canReconcile: boolean;
-  /** Release is refused while a send may be in flight or is unreconciled. */
+  /** Release is refused while a send this case left may still be effective. */
   readonly releaseBlockedReason: string | null;
+}
+
+/**
+ * What one explicit operator reconciliation reports.
+ *
+ * `reconciled` is the coordinator's own count of the effects its pass settled — the receipts
+ * it recorded, and the ones it confirmed were already recorded — so a settlement background
+ * maintenance or a concurrent check won is never credited to this operator's click.
+ *
+ * `outstandingBefore` and `outstandingAfter` are this case's own state around the pass, read
+ * from its coordination records. They are context for the notice, not the settlement count:
+ * a case that went from one outstanding send to none with `reconciled` at zero was settled by
+ * something else, and reads that way.
+ */
+export interface CoordinationReconciliation {
+  readonly caseId: string;
+  /** Sends this case left potentially effective when the operator asked. */
+  readonly outstandingBefore: number;
+  /** Sends it still holds potentially effective after the coordinator's pass. */
+  readonly outstandingAfter: number;
+  /** Effects the coordinator's pass reported settling for this case, and only those. */
+  readonly reconciled: number;
+}
+
+/** What one reconciliation answers with: the case's view flattened, plus its own pass. */
+export interface CoordinationReconciledView extends CoordinationOperatorView {
+  readonly reconciliation: CoordinationReconciliation;
 }
 
 /** Injection tokens the composition root binds. */

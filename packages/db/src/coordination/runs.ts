@@ -554,18 +554,77 @@ export function createCoordinationTaskRepository(context: RepositoryContext): Co
     async listDue(callCompanyId: string, now: string, limit = 25): Promise<readonly CoordinationTask[]> {
       assertCompany(context, callCompanyId);
       const instant = toDate(now);
+      const page = Math.min(limit, 200);
+      // The eligibility a claim re-checks is applied before the page is cut. A terminal run,
+      // a handed-off case or a step whose attempts or dependencies are spent is not work a
+      // sweep can do, so letting those rows occupy the page would starve newer inquiries for
+      // as long as the older rows exist.
+      const candidates = await tx.$queryRaw<{ taskId: string }[]>`
+        SELECT t."taskId" AS "taskId"
+        FROM "CoordinationTask" t
+        JOIN "CoordinationRun" r
+          ON r."companyId" = t."companyId" AND r."runId" = t."runId"
+        JOIN "ServiceCase" c
+          ON c."companyId" = t."companyId" AND c."caseId" = r."caseId"
+        WHERE t."companyId" = ${companyId}::uuid
+          AND (
+            (
+              t."state" = 'ready'
+              AND (t."nextEligibleAt" IS NULL OR t."nextEligibleAt" <= ${instant}::timestamptz)
+            )
+            OR (
+              t."state" = 'claimed'
+              AND t."claimExpiresAt" IS NOT NULL
+              AND t."claimExpiresAt" <= ${instant}::timestamptz
+            )
+          )
+          AND t."attemptCount" < t."maxAttempts"
+          AND t."capability" = CASE t."role"
+            WHEN 'outreach' THEN 'outreach.send'::"CoordinationCapability"
+            ELSE 'evidence.interpret'::"CoordinationCapability"
+          END
+          AND t."projection" = CASE t."role"
+            WHEN 'outreach' THEN 'task.outreach'::"CoordinationProjection"
+            ELSE 'task.evidence'::"CoordinationProjection"
+          END
+          AND r."status" IN ('running', 'waiting')
+          AND r."deadline" > ${instant}::timestamptz
+          AND c."status" NOT IN ('closed', 'resolved')
+          AND c."ownerKind" = 'automation'
+          AND c."automationPaused" = false
+          AND NOT EXISTS (
+            SELECT 1 FROM "HandoffRecord" h
+            WHERE h."companyId" = c."companyId"
+              AND h."caseId" = c."caseId"
+              AND h."status" IN ('accepted', 'in_progress')
+          )
+          -- every declared dependency must exist, not merely none may be incomplete
+          AND CARDINALITY(t."dependsOn") = (
+            SELECT count(*) FROM "CoordinationTask" d
+            WHERE d."companyId" = t."companyId"
+              AND d."runId" = t."runId"
+              AND d."stepKey" = ANY(t."dependsOn")
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM "CoordinationTask" d
+            WHERE d."companyId" = t."companyId"
+              AND d."runId" = t."runId"
+              AND d."stepKey" = ANY(t."dependsOn")
+              AND d."state" <> 'completed'
+          )
+        ORDER BY t."updatedAt" ASC, t."taskId" ASC
+        LIMIT ${page}
+      `;
+      if (candidates.length === 0) return [];
+      // The selected page is read back through the same mapper every other read uses, in the
+      // order the query decided.
+      const position = new Map(candidates.map((row, index) => [row.taskId, index]));
       const rows = await tx.coordinationTask.findMany({
-        where: {
-          companyId,
-          OR: [
-            { state: 'ready', OR: [{ nextEligibleAt: null }, { nextEligibleAt: { lte: instant } }] },
-            { state: 'claimed', claimExpiresAt: { lte: instant } },
-          ],
-        },
-        orderBy: [{ updatedAt: 'asc' }, { taskId: 'asc' }],
-        take: Math.min(limit, 200),
+        where: { companyId, taskId: { in: candidates.map((row) => row.taskId) } },
       });
-      return rows.map(toTask);
+      return rows
+        .sort((left, right) => (position.get(left.taskId) ?? 0) - (position.get(right.taskId) ?? 0))
+        .map(toTask);
     },
   };
 }

@@ -36,7 +36,9 @@ export type OutreachGateBlockReason =
   | 'authority_missing'
   | 'policy_changed'
   | 'directory_changed'
-  | 'already_acknowledged';
+  | 'already_acknowledged'
+  /** Another message for this case may already have left and is not accounted for. */
+  | 'unresolved_effect';
 
 export type OutreachGateDecision =
   | { readonly kind: 'allowed' }

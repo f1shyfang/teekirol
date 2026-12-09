@@ -8,6 +8,7 @@
 import type {
   CoordinationCaseProjection,
   CoordinationTask,
+  OutreachConsentStatus,
   OutreachConsentTerms,
   OutreachEvidence,
 } from '@teekirol/shared-types';
@@ -32,6 +33,22 @@ export type ProposeInquiryResult =
       readonly terms: OutreachConsentTerms;
       readonly consentDigest: string;
       readonly expiresAt: string;
+    }
+  /**
+   * The initiating request already produced a proposal that is now closed: declined by the
+   * customer, revoked, or lapsed. The stored proposal is returned as it stands — the same id,
+   * the same terms, the same digest — and nothing new is written, so a late retry of an old
+   * request cannot re-open a prompt the customer already answered. A genuinely new inquiry
+   * has to arrive under a new request id.
+   */
+  | {
+      readonly kind: 'closed';
+      readonly proposalId: string;
+      readonly status: OutreachConsentStatus;
+      readonly terms: OutreachConsentTerms;
+      readonly consentDigest: string;
+      readonly expiresAt: string;
+      readonly reason: string;
     }
   | { readonly kind: 'refused'; readonly reason: string };
 
@@ -112,5 +129,18 @@ export type OperatorReleaseResult =
   | { readonly kind: 'released'; readonly runId: string; readonly state: 'running' | 'cancelled' }
   | { readonly kind: 'refused'; readonly reason: string }
   | { readonly kind: 'not_found' };
+
+/**
+ * What one scoped reconciliation of a single case actually did.
+ *
+ * `reconciled` counts the receipts this call newly recorded for the case. A receipt the stored
+ * row already carried is not counted, even when this call repaired the dependent state around
+ * it: nothing new was settled, and a caller that reported it would claim work it did not do.
+ * Nothing else is reported because nothing else happens: no dispatch, no expiry, no retention
+ * sweep, no other case.
+ */
+export interface CaseReconcileReport {
+  readonly reconciled: number;
+}
 
 export type { CoordinationCaseProjection };

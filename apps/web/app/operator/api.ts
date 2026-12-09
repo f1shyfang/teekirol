@@ -267,6 +267,26 @@ export interface CoordinationOperatorView {
   readonly releaseBlockedReason: string | null;
 }
 
+/**
+ * What one explicit check of this case's merchant send reports.
+ *
+ * Mirrors `CoordinationReconciliation` in `apps/api/src/coordination/ports.ts`. `reconciled`
+ * is the count the coordinator's own pass settled, so it never credits this click with a send
+ * something else resolved first; the before and after counts are this case's own state around
+ * the pass, which is what lets the notice tell the two apart.
+ */
+export interface CoordinationReconciliation {
+  readonly caseId: string;
+  readonly outstandingBefore: number;
+  readonly outstandingAfter: number;
+  readonly reconciled: number;
+}
+
+/** What one reconciliation answers with: the updated view and the pass that produced it. */
+export interface CoordinationReconciledView extends CoordinationOperatorView {
+  readonly reconciliation: CoordinationReconciliation;
+}
+
 export interface CaseOwnershipState {
   readonly caseId: string;
   readonly companyId: string;
@@ -373,8 +393,8 @@ export function cancelCoordination(
 export function reconcileCoordination(
   token: string,
   caseId: string,
-): Promise<ApiResult<CoordinationOperatorView>> {
-  return request<CoordinationOperatorView>(
+): Promise<ApiResult<CoordinationReconciledView>> {
+  return request<CoordinationReconciledView>(
     token,
     `/operator/cases/${encodeURIComponent(caseId)}/coordination/reconcile`,
     { method: 'POST' },

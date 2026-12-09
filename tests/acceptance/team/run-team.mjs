@@ -99,6 +99,8 @@ import {
 import {
   bookingOperations,
   closeDb,
+  consentsForCase,
+  coordinationCounts,
   coordinationForCase,
   coordinationTablesPresent,
   defaultSentinels,
@@ -459,6 +461,23 @@ function derivedAddress(receipt, label) {
     `derived ${address.threadRef}, receipt ${receipt.threadRef}`,
   );
   return address;
+}
+
+/**
+ * The same instant as an ordinary relay writes it: a real UTC offset, whole seconds.
+ *
+ * The API stores an instant, so the canonical UTC form of this string is the row it writes.
+ * A redelivery of the identical bytes therefore has to deduplicate against that row instead
+ * of conflicting on the spelling of the timestamp.
+ */
+function offsetTimestamp(at) {
+  const shifted = new Date(at.getTime() + 11 * 3_600_000).toISOString();
+  return `${shifted.slice(0, 19)}+11:00`;
+}
+
+/** The other spelling a relay uses for an instant: UTC without a fractional part. */
+function secondsTimestamp(at) {
+  return `${new Date(Math.floor(at.getTime() / 1000) * 1000).toISOString().slice(0, 19)}Z`;
 }
 
 async function waitForDelivery(fixtureDir, caseId, label, { timeoutMs = 25_000 } = {}) {
@@ -898,7 +917,10 @@ async function duplicateScenario(fixtureDir) {
   const receipt = sendForCase(fixtureDir, client.caseId);
   if (!check('a send receipt exists to answer', receipt !== null)) return;
   const eventId = `evt.${RUN}.dup`;
-  const receivedAt = new Date().toISOString();
+  // The provider's own spelling of the instant: an offset and no fractional seconds. The
+  // same signed bytes are then delivered twice, so the event has to deduplicate against the
+  // instant its own row holds rather than conflict with it.
+  const receivedAt = offsetTimestamp(new Date());
   const address = derivedAddress(receipt, 'duplicates');
   const payload = callbackPayload({
     replyHandle: address.handle,
@@ -912,6 +934,7 @@ async function duplicateScenario(fixtureDir) {
   const replay = await postCallback(signed);
   assertEqual('the first signed delivery is accepted', firstDelivery.status, 202);
   assertEqual('the first signed delivery is recorded', firstDelivery.body?.status, 'accepted');
+  assertEqual('the replayed signed bytes are not refused over their timestamp', replay.status, 202);
   assertEqual('the replayed delivery is accepted as a duplicate', replay.body?.status, 'duplicate');
   await waitForPublication(client.caseId, 'duplicate delivery');
   const duplicatePanel = coordinationSectionText((await openChat(client.session)).body);
@@ -923,13 +946,93 @@ async function duplicateScenario(fixtureDir) {
     label: 'duplicates',
     body: 'No',
     eventId: `evt.${RUN}.late`,
-    receivedAt: new Date().toISOString(),
+    // The same instant in the other ordinary spelling: UTC, whole seconds, no milliseconds.
+    receivedAt: secondsTimestamp(new Date()),
   });
+  assertEqual('a whole-second UTC timestamp is an authenticated callback time', late.response.status, 202);
   assertEqual('a second reply after the answer is quarantined', late.response.body?.status, 'quarantined');
   const afterLate = await panel(client);
   assertEqual('the quarantined reply cannot reopen the answer', statusOf(afterLate.view)?.answer?.value, 'yes');
   assertEqual('the quarantined reply leaves one ledger message', sendsOf(fixtureDir).length, sentBefore + 1);
   assertEqual('the quarantined reply leaves one publication', (await publicationsForCase(COMPANY_ID, client.caseId)).length, 1);
+}
+
+// ------------------------------------------- 4b. a replayed browser initiation key
+
+/**
+ * The request id a rendered inquiry control carries is the customer's own idempotency key.
+ *
+ * A repeat resolves to the proposal that request produced, and once that proposal is declined
+ * the key is spent: resubmitting the same rendered control has to answer with the decision it
+ * already has instead of reopening an approval prompt the customer dismissed. Asking again is
+ * a fresh render with its own key, and it must not duplicate the earlier contact.
+ */
+async function initiationKeyScenario(fixtureDir) {
+  section('4b. A replayed browser initiation key keeps the decision it already has');
+
+  const sendsBefore = sendsOf(fixtureDir).length;
+  const client = await openVerifiedCustomer('Please ask the studio about step-free entry, in case I decide twice.');
+  const page = await openChat(client.session);
+  const controls = discoverControls(page.body);
+  if (!check('the chat page renders the inquiry control for the initiation key case', controls.inquiry !== null)) return;
+  const rendered = controlFields(controls.inquiry);
+  check(
+    'the rendered inquiry control carries its own request id',
+    typeof rendered.requestId === 'string' && rendered.requestId.length > 0,
+    `fields ${JSON.stringify(rendered)}`,
+  );
+
+  const asked = await submitForm(client.session, rendered);
+  client.session = asked.session ?? client.session;
+  assertOneOf('the rendered inquiry control starts the inquiry', asked.status, [302, 303]);
+  const first = await requireProposal(client, 'the initiation key scenario');
+  if (first === null) return;
+
+  if (!(await declineViaForm(client, 'initiation key'))) return;
+  assertEqual('the declined inquiry reads as cancelled', statusOf((await panel(client)).view)?.state, 'cancelled');
+  const declinedRows = await consentsForCase(COMPANY_ID, client.caseId);
+  assertEqual('a decline leaves exactly one proposal on the case', declinedRows.length, 1);
+  assertEqual('the proposal is recorded as declined', declinedRows[0]?.status, 'declined');
+  assertEqual('a declined inquiry creates no run', (await runsForCase(COMPANY_ID, client.caseId)).length, 0);
+  assertEqual('a declined inquiry sends nothing', sendsOf(fixtureDir).length, sendsBefore);
+
+  // The same rendered control, resubmitted unchanged: same request id, same fields.
+  const replayed = await submitForm(client.session, rendered);
+  client.session = replayed.session ?? client.session;
+  // The chat route answers a closed inquiry with `stale` as a 409 and re-renders the page with
+  // the server's own sentence, so the browser is told the decision it already has.
+  assertEqual('the replayed request id is answered with the closed decision', replayed.status, 409);
+  const afterReplay = await panel(client);
+  assertEqual('the replayed request id reopens no proposal', proposalOf(afterReplay.view), null);
+  assertEqual('the case still reads as cancelled after the replay', statusOf(afterReplay.view)?.state, 'cancelled');
+  const replayedRows = await consentsForCase(COMPANY_ID, client.caseId);
+  assertEqual('the replay adds no proposal', replayedRows.length, 1);
+  assertEqual('the replay leaves the declined decision alone', replayedRows[0]?.proposalId, declinedRows[0]?.proposalId);
+  assertEqual('the replayed request sends nothing', sendsOf(fixtureDir).length, sendsBefore);
+
+  // Asking again is a new render, so a new key: an explicit second decision.
+  const nextPage = await openChat(client.session);
+  const nextControls = discoverControls(nextPage.body);
+  if (!check('the chat page renders a fresh inquiry control after the decline', nextControls.inquiry !== null)) return;
+  const nextRendered = controlFields(nextControls.inquiry);
+  check(
+    'the fresh control carries a request id of its own',
+    typeof nextRendered.requestId === 'string' && nextRendered.requestId !== rendered.requestId,
+    `first ${JSON.stringify(rendered.requestId)}, second ${JSON.stringify(nextRendered.requestId)}`,
+  );
+  const askedAgain = await submitForm(client.session, nextRendered);
+  client.session = askedAgain.session ?? client.session;
+  assertOneOf('the fresh request id starts the new inquiry', askedAgain.status, [302, 303]);
+  const second = proposalOf((await panel(client)).view);
+  if (check('the new inquiry has its own proposal', second !== null)) {
+    check(
+      'the new proposal is not the declined one',
+      second.proposalId !== first.proposalId,
+      `declined ${first.proposalId}, new ${second.proposalId}`,
+    );
+  }
+  assertEqual('the case holds the declined proposal and the new one', (await consentsForCase(COMPANY_ID, client.caseId)).length, 2);
+  assertEqual('asking again duplicated no contact', sendsOf(fixtureDir).length, sendsBefore);
 }
 
 // ----------------------------------------------------------- 5. callback authentication matrix
@@ -1316,9 +1419,9 @@ async function unsupportedReplyScenario(fixtureDir) {
   const panelText = coordinationSectionText(page.body);
   assertIncludes('the customer sees that a person must check the reply', panelText, 'Needs a person to check');
   assertIncludes(
-    'the customer is told an adviser will review it and nothing is sent',
+    'the customer is told an adviser will check and no message will be sent',
     panelText,
-    'An adviser will review the reply.',
+    'An adviser will check what happened. Nothing is sent to the merchant in the meantime.',
   );
   assertEqual('the customer sees no answer text', countOf(panelText, ANSWER_TEXT), 0);
   assertNotIncludes('the customer page carries no part of the body', page.body, sentinel);
@@ -1945,6 +2048,320 @@ async function failpointScenario(rootDir) {
   }
 }
 
+// ------------- 14. a settled receipt, an authorised cancellation and a handback
+
+/**
+ * The authoritative receipt, the operator cancellation it survives, and the handback.
+ *
+ * Two inquiries are prepared the same way on one fixture: the send leaves the fixture
+ * transport and the process dies before the acknowledgement is stored
+ * (`after_send_before_ack`), so each delivery is left `in_flight` under the claim of the
+ * worker that died. Both restarts run with a claim lease far longer than this scenario and a
+ * long maintenance interval, so the ordinary sweep cannot be the thing that settles either
+ * send: it only looks at an `in_flight` row once its claim has expired, and neither expiry is
+ * reached here. Due work cannot re-dispatch them for the same reason, because the contact
+ * step's own lease is live as well.
+ *
+ * The operator then claims the first case and cancels the inquiry that carries the receipt,
+ * before anything is reconciled: the decision is recorded, the send is still a pending
+ * effect, and the console refuses the handback. The case-scoped check settles that one
+ * receipt and keeps the cancellation, and only then does the ordinary handback succeed. A
+ * second check of the same case reports that it settled nothing, so an effect is counted as
+ * settled once rather than once per click.
+ *
+ * The second inquiry is the isolation evidence, and it is why a merely declined case would
+ * not do: its send is the same kind of proven receipt a tenant-wide sweep would settle, yet
+ * the first case's check reports one send outstanding, not two, and leaves the second case's
+ * records exactly as its crash left them. Only a check that names the second case settles it.
+ *
+ * Every wait here is bounded by a value the server wrote: the pause marker. Nothing is
+ * rewritten in SQL, no clock is faked and no timer is guessed at.
+ */
+async function receiptSettlementScenario(fixtureDir) {
+  section('14. A settled receipt lets the operator hand back the inquiry they cancelled');
+
+  const slowSweep = { CONCIERGE_CLAIM_LEASE_MS: '600000', CONCIERGE_RECOVERY_INTERVAL_MS: '3600000' };
+
+  const settled = await pauseSendAndCrash(fixtureDir, join(fixtureDir, 'crash-settled'), slowSweep, {
+    greeting: 'Ask the studio about step-free entry; the app will crash.',
+    label: 'the receipt-bearing inquiry',
+  });
+  if (settled === null) return;
+  const other = await pauseSendAndCrash(fixtureDir, join(fixtureDir, 'crash-other'), slowSweep, {
+    greeting: 'Ask the studio about step-free entry from a second conversation.',
+    label: 'the independently prepared inquiry',
+  });
+  if (other === null) return;
+
+  // Both inquiries are still where their crashes left them, and every check below is a
+  // difference against this state.
+  const sentBefore = sendsOf(fixtureDir).length;
+  assertEqual('the fixture holds one send for each prepared inquiry', sentBefore, 2);
+  const countsBefore = await coordinationCounts(COMPANY_ID);
+  for (const [label, prepared] of [
+    ['the receipt-bearing inquiry', settled],
+    ['the independently prepared inquiry', other],
+  ]) {
+    const held = await deliveryForCase(COMPANY_ID, prepared.client.caseId);
+    check(
+      `the restarts left the send for the operator, not for the sweep: ${label}`,
+      held?.state === 'in_flight' && held?.acknowledgedAt === null,
+      `state ${JSON.stringify(held?.state)}, acknowledgedAt ${JSON.stringify(held?.acknowledgedAt)}`,
+    );
+  }
+
+  const before = await operatorCase(settled.client.caseId);
+  assertEqual('the operator console reads the crashed inquiry', before.status, 200);
+  assertOneOf('the console shows the send as unacknowledged', before.detail?.coordination?.deliveryState, [
+    'in_flight',
+    'unknown',
+    'review',
+  ]);
+  assertEqual('the console reports the send as a pending effect', before.detail?.coordination?.pendingEffect, true);
+  assertEqual('the console offers the case-scoped check', before.detail?.coordination?.canReconcile, true);
+
+  const claim = await operatorRequest('POST', `/operator/cases/${settled.client.caseId}/claim`, {
+    expectedClaimVersion: before.detail.ownership.claimVersion,
+  });
+  assertEqual('the operator claims the case', claim.status, 200);
+  const owned = await operatorCase(settled.client.caseId);
+  assertEqual('the console refuses the handback while the send is unresolved', owned.detail?.ownership?.release?.allowed, false);
+  assertEqual('the refusal is the unresolved merchant send', owned.detail?.ownership?.release?.reason, 'coordination_pending');
+  assertMatches(
+    'the refusal names the check that has to come first',
+    owned.detail?.ownership?.release?.detail,
+    /Reconcile the case before releasing it/,
+  );
+  assertEqual('the console does not offer the handback yet', owned.detail?.capabilities?.canRelease, false);
+
+  // The authorised cancellation of the very inquiry that carries the receipt. It stops future
+  // work; the send that may already have left stays a pending effect.
+  const cancelled = await operatorRequest('POST', `/operator/cases/${settled.client.caseId}/coordination/cancel`, {
+    reason: 'Rehearsal: the customer asked us to stop, so an authorised operator cancels the inquiry.',
+  });
+  assertEqual('an authorised operator cancels the receipt-bearing inquiry', cancelled.status, 200);
+  assertEqual('the cancelled inquiry reads as cancelled', cancelled.body?.data?.state, 'cancelled');
+  assertEqual('the cancelled inquiry still holds its pending effect', cancelled.body?.data?.pendingEffect, true);
+  const runsAfterCancel = await runsForCase(COMPANY_ID, settled.client.caseId);
+  assertEqual('the cancellation stopped the inquiry', runsAfterCancel.length, 1);
+  assertEqual('the run is cancelled, not removed', runsAfterCancel[0]?.status, 'cancelled');
+  const heldAfterCancel = await deliveryForCase(COMPANY_ID, settled.client.caseId);
+  assertEqual('the cancellation cannot recall the send', heldAfterCancel?.state, 'in_flight');
+  assertEqual('the cancelled inquiry still has no acknowledgement', heldAfterCancel?.acknowledgedAt, null);
+  assertEqual('the cancellation kept the one receipt', sendsForCase(fixtureDir, settled.client.caseId).length, 1);
+  assertEqual('the cancellation sent no message of its own', sendsOf(fixtureDir).length, sentBefore);
+
+  const afterCancel = await operatorCase(settled.client.caseId);
+  assertEqual('the console still reads the inquiry as cancelled', afterCancel.detail?.coordination?.state, 'cancelled');
+  assertEqual('the console still reports the pending effect', afterCancel.detail?.coordination?.pendingEffect, true);
+  assertEqual('the console still refuses the handback', afterCancel.detail?.ownership?.release?.allowed, false);
+  assertEqual('the console still offers no release control', afterCancel.detail?.capabilities?.canRelease, false);
+  assertEqual(
+    'the console names the unresolved send as the reason',
+    afterCancel.detail?.coordination?.nextStep,
+    'The send may have left and is not acknowledged. Reconcile it from the transport before releasing the case.',
+  );
+  await waitForPanelState(settled.client, 'cancelled', 'cancelled settlement inquiry');
+  assertEqual(
+    'the cancelled inquiry reports the send as a pending effect',
+    statusOf((await panel(settled.client)).view)?.pendingEffect,
+    true,
+  );
+  assertEqual('the cancelled inquiry invents no answer', statusOf((await panel(settled.client)).view)?.answer, null);
+
+  // The case-scoped check. It answers with the case's own view and the pass beside it.
+  const reconciled = await operatorRequest('POST', `/operator/cases/${settled.client.caseId}/coordination/reconcile`, {});
+  assertEqual('the case-scoped reconcile succeeds', reconciled.status, 200);
+  assertEqual(
+    'the reconcile answers for the case it was asked about',
+    reconciled.body?.data?.reconciliation?.caseId,
+    settled.client.caseId,
+  );
+  assertEqual('the reconcile records the transport receipt as accepted', reconciled.body?.data?.deliveryState, 'accepted');
+  assertEqual('the reconciled case has no pending effect', reconciled.body?.data?.pendingEffect, false);
+  assertEqual(
+    'the reconcile counts the one send this case left',
+    reconciled.body?.data?.reconciliation?.outstandingBefore,
+    1,
+  );
+  assertEqual('the reconcile settles that one send', reconciled.body?.data?.reconciliation?.reconciled, 1);
+  assertEqual(
+    'the reconcile leaves nothing outstanding on the case',
+    reconciled.body?.data?.reconciliation?.outstandingAfter,
+    0,
+  );
+  assertEqual('the reconcile keeps the cancellation it found', reconciled.body?.data?.state, 'cancelled');
+
+  const settledRow = await deliveryForCase(COMPANY_ID, settled.client.caseId);
+  assertEqual('the durable send is accepted', settledRow?.state, 'accepted');
+  check(
+    'the durable send carries its acknowledgement time',
+    settledRow?.acknowledgedAt !== null && settledRow?.acknowledgedAt !== undefined,
+    `acknowledgedAt ${JSON.stringify(settledRow?.acknowledgedAt)}`,
+  );
+  const acknowledgedAt = settledRow?.acknowledgedAt ? new Date(settledRow.acknowledgedAt).toISOString() : null;
+  assertEqual('the settled send keeps the recorded key', settledRow?.sendKey, settled.receipt.sendKey);
+  assertEqual('the reconcile kept the one receipt', sendsForCase(fixtureDir, settled.client.caseId).length, 1);
+  assertEqual('the reconcile sent no message of its own', sendsOf(fixtureDir).length, sentBefore);
+  const runsAfterReconcile = await runsForCase(COMPANY_ID, settled.client.caseId);
+  assertEqual('the reconcile adds no run', runsAfterReconcile.length, 1);
+  assertEqual('the reconcile does not resume the inquiry it settled', runsAfterReconcile[0]?.status, 'cancelled');
+  await waitForPanelState(settled.client, 'cancelled', 'settled cancellation');
+  const settledPanel = statusOf((await panel(settled.client)).view);
+  assertEqual('the settled inquiry invents no answer', settledPanel?.answer, null);
+  assertEqual('the settled inquiry reports no pending effect', settledPanel?.pendingEffect, false);
+
+  // The second inquiry is the isolation evidence: the same kind of proven receipt sat there
+  // while the first case was checked, and the check did not count it, settle it or move it.
+  const otherHeld = await deliveryForCase(COMPANY_ID, other.client.caseId);
+  assertEqual('the case-scoped reconcile left the other send in flight', otherHeld?.state, 'in_flight');
+  assertEqual('the case-scoped reconcile left the other send unacknowledged', otherHeld?.acknowledgedAt, null);
+  assertEqual('the other inquiry keeps its one receipt', sendsForCase(fixtureDir, other.client.caseId).length, 1);
+  assertEqual('the other inquiry published nothing', (await publicationsForCase(COMPANY_ID, other.client.caseId)).length, 0);
+  const otherConsole = await operatorCase(other.client.caseId);
+  assertEqual('the other case still reports its pending effect', otherConsole.detail?.coordination?.pendingEffect, true);
+  assertEqual('the other case still waits for its own check', otherConsole.detail?.coordination?.canReconcile, true);
+
+  // Nothing but the one settlement changed: a pass that reached further would have expired a
+  // consent, purged evidence, opened a review or written a publication somewhere.
+  const countsAfter = await coordinationCounts(COMPANY_ID);
+  for (const key of ['runs', 'tasks', 'consents', 'deliveries', 'inbox', 'evidence', 'publications']) {
+    assertEqual(`the cancellation and the case-scoped check created no ${key} row`, countsAfter[key], countsBefore[key]);
+  }
+
+  // The same check again: it succeeds and settles nothing, so the effect is counted once.
+  const reconciledAgain = await operatorRequest('POST', `/operator/cases/${settled.client.caseId}/coordination/reconcile`, {});
+  assertEqual('the repeated check still succeeds', reconciledAgain.status, 200);
+  assertEqual(
+    'the repeated check answers for the same case',
+    reconciledAgain.body?.data?.reconciliation?.caseId,
+    settled.client.caseId,
+  );
+  assertEqual('the repeated check settles nothing again', reconciledAgain.body?.data?.reconciliation?.reconciled, 0);
+  assertEqual(
+    'the repeated check finds nothing outstanding',
+    reconciledAgain.body?.data?.reconciliation?.outstandingBefore,
+    0,
+  );
+  assertEqual(
+    'the repeated check leaves nothing outstanding',
+    reconciledAgain.body?.data?.reconciliation?.outstandingAfter,
+    0,
+  );
+  const repeatedRow = await deliveryForCase(COMPANY_ID, settled.client.caseId);
+  assertEqual('the repeated check rewrites no acknowledgement', repeatedRow?.acknowledgedAt ? new Date(repeatedRow.acknowledgedAt).toISOString() : null, acknowledgedAt);
+  assertEqual('the repeated check keeps the send accepted', repeatedRow?.state, 'accepted');
+  assertEqual('the repeated check wrote no second receipt', sendsOf(fixtureDir).length, sentBefore);
+
+  const settledDetail = await operatorCase(settled.client.caseId);
+  assertEqual('the console offers the handback once the receipt settles the send', settledDetail.detail?.ownership?.release?.allowed, true);
+  assertEqual('the console offers the release control', settledDetail.detail?.capabilities?.canRelease, true);
+  assertEqual('the console reads the settled send', settledDetail.detail?.coordination?.deliveryState, 'accepted');
+  assertEqual('the console reads no pending effect before the handback', settledDetail.detail?.coordination?.pendingEffect, false);
+  const release = await operatorRequest('POST', `/operator/cases/${settled.client.caseId}/release`, {
+    expectedClaimVersion: settledDetail.detail.ownership.claimVersion,
+    note: 'Rehearsal: handing back after the receipt settled the send.',
+  });
+  assertEqual('a receipt-settled case can be handed back', release.status, 200);
+  // The release answers with the flat ownership state — `data.owner`, `data.claimVersion`,
+  // `data.automatedWritesPaused` — not the detail view's nested `ownership` block.
+  assertEqual('the release answers for the case it was asked about', release.body?.data?.caseId, settled.client.caseId);
+  assertEqual('the case returns to automation', release.body?.data?.owner?.kind, 'automation');
+  assertEqual('the handed-back case resumes automated writes', release.body?.data?.automatedWritesPaused, false);
+  assertEqual(
+    'the release accepts the claim version it was given',
+    release.body?.data?.claimVersion,
+    settledDetail.detail.ownership.claimVersion + 1,
+  );
+  const handedBack = await operatorCase(settled.client.caseId);
+  assertEqual('the handed-back case has no pending effect', handedBack.detail?.coordination?.pendingEffect, false);
+  assertEqual('the handback sent no second message', sendsOf(fixtureDir).length, sentBefore);
+  assertEqual('the handback left the other inquiry untouched', sendsForCase(fixtureDir, other.client.caseId).length, 1);
+
+  // Only a check that names the second case settles its receipt: the effect was provable the
+  // whole time, so a pass that looked at the tenant would have settled it earlier.
+  const otherReconciled = await operatorRequest('POST', `/operator/cases/${other.client.caseId}/coordination/reconcile`, {});
+  assertEqual('the other inquiry has a proven receipt of its own to settle', otherReconciled.status, 200);
+  assertEqual(
+    'the other check answers for its own case',
+    otherReconciled.body?.data?.reconciliation?.caseId,
+    other.client.caseId,
+  );
+  assertEqual(
+    'the other check counts its own one outstanding send',
+    otherReconciled.body?.data?.reconciliation?.outstandingBefore,
+    1,
+  );
+  assertEqual('the other check settles one effect', otherReconciled.body?.data?.reconciliation?.reconciled, 1);
+  const otherSettled = await deliveryForCase(COMPANY_ID, other.client.caseId);
+  assertEqual('the other send is accepted once its own case is checked', otherSettled?.state, 'accepted');
+  assertEqual('the fixture still holds exactly the two prepared sends', sendsOf(fixtureDir).length, sentBefore);
+
+  await stop(api);
+  api = null;
+}
+
+/**
+ * One inquiry paused after the fixture transport recorded its send, then a real crash.
+ *
+ * The API is started armed with the pause, the customer's consent reaches the fixture
+ * transport, the marker proves the send was recorded before the process is killed, and the
+ * restart that follows is deliberately not armed, so the delivery is left exactly as the
+ * crash left it: `in_flight` under the claim of the worker that died.
+ */
+async function pauseSendAndCrash(fixtureDir, markerDir, overrides, { greeting, label }) {
+  await startApi(fixtureDir, { ...failpointEnv(markerDir, 'after_send_before_ack'), ...overrides });
+  const client = await openVerifiedCustomer(greeting);
+  if (!(await startInquiry(client, label))) return null;
+  const proposal = await requireProposal(client, label);
+  if (proposal === null) return null;
+
+  const trigger = coordinationConsent(client.session, {
+    caseId: client.caseId,
+    proposalId: proposal.proposalId,
+    consentDigest: proposal.consentDigest,
+  }).catch((error) => ({ error: error instanceof Error ? error.message : String(error) }));
+  const marker = await awaitMarker(markerDir, 'after_send_before_ack');
+  if (marker === null) {
+    check(
+      `the API pauses after the fixture transport recorded the send: ${label}`,
+      false,
+      `no after_send_before_ack.reached marker appeared in ${markerDir}`,
+    );
+    await stop(api);
+    api = null;
+    await trigger;
+    return null;
+  }
+  await stop(api, 'SIGKILL');
+  api = null;
+  const killed = await trigger;
+  check(
+    `the killed request died inside the send window: ${label}`,
+    killed?.error !== undefined,
+    'the request completed instead of dying with the process',
+  );
+
+  const sends = sendsForCase(fixtureDir, client.caseId);
+  const receipt = sendForCase(fixtureDir, client.caseId);
+  if (
+    !check(
+      `the transport recorded exactly one send before the crash: ${label}`,
+      receipt !== null && sends.length === 1,
+      `receipts ${JSON.stringify(sends.map((row) => row.sendKey))}`,
+    )
+  ) {
+    return null;
+  }
+
+  await startApi(fixtureDir, overrides);
+  assertEqual(`the restart created no second send: ${label}`, sendsForCase(fixtureDir, client.caseId).length, 1);
+  const atCrash = await deliveryForCase(COMPANY_ID, client.caseId);
+  assertEqual(`the crash left the send unacknowledged: ${label}`, atCrash?.acknowledgedAt, null);
+  assertEqual(`the crash left the send claimed by the worker that died: ${label}`, atCrash?.state, 'in_flight');
+  return { client, receipt };
+}
+
 // ---------------------------------------------------------------------------------- main
 
 async function main() {
@@ -1966,10 +2383,12 @@ async function main() {
   const groupB = join(root, 'group-b');
   const groupC = join(root, 'group-c');
   const groupD = join(root, 'group-d');
+  const groupE = join(root, 'group-e');
   mkdirSync(groupA, { recursive: true });
   mkdirSync(groupB, { recursive: true });
   mkdirSync(groupC, { recursive: true });
   mkdirSync(groupD, { recursive: true });
+  mkdirSync(groupE, { recursive: true });
 
   try {
     await startAi();
@@ -1988,6 +2407,7 @@ async function main() {
 
     const happy = await happyPathScenario(groupA);
     await duplicateScenario(groupA);
+    await initiationKeyScenario(groupA);
     await callbackBoundaryScenario(groupA);
     await authorityScenario(groupA);
     await revocationScenario(groupA);
@@ -2036,6 +2456,11 @@ async function main() {
 
     section('13. Crash windows');
     await failpointScenario(root);
+
+    // The receipts two crashes leave behind, the authorised cancellation that must survive
+    // them and the handback that follows: one fixture, two paused sends, a slow sweep and a
+    // lease that outlives the scenario.
+    await receiptSettlementScenario(groupE);
   } finally {
     await stop(web);
     await stop(api);
