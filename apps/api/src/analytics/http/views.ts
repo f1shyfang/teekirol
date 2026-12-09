@@ -338,6 +338,7 @@ export interface TrendView {
   readonly rankingAllowed: boolean;
   readonly rankingSuppressedBy?: string;
   readonly watermark: string;
+  readonly cohortRevision: string;
   readonly thresholds: { readonly minCurrentCount: number; readonly minCountIncrease: number; readonly minShareGainPp: number };
   readonly mapping: { readonly taxonomyId: string; readonly version: string };
   readonly prior: WindowView;
@@ -352,6 +353,7 @@ function toTrendView(trend: OverviewRecord['trend']): TrendView {
     rankingAllowed: trend.rankingAllowed,
     ...(trend.rankingSuppressedBy === undefined ? {} : { rankingSuppressedBy: trend.rankingSuppressedBy }),
     watermark: trend.watermark,
+    cohortRevision: trend.inputDigest,
     thresholds: {
       minCurrentCount: trend.thresholds.minCurrentCount,
       minCountIncrease: trend.thresholds.minCountIncrease,
@@ -553,7 +555,7 @@ export interface AssessmentView {
   readonly kind: QaAssessmentKind;
   readonly state: QaAssessmentState;
   readonly rubric: { readonly id: string; readonly version: string };
-  readonly evaluator: { readonly build: string; readonly rulesVersion: string; readonly language: string };
+  readonly evaluator: { readonly build: string; readonly rulesVersion: string; readonly language: string; readonly projectionVersion?: string };
   readonly asOf: string;
   readonly evaluatedAt: string;
   readonly total:
@@ -608,6 +610,7 @@ export interface SubjectView {
   readonly assignment: AssignmentView | null;
   readonly overrides: readonly {
     readonly overrideId: string;
+    readonly effective: boolean;
     readonly state: TopicAssignmentState;
     readonly topicId?: string;
     readonly reason: string;
@@ -630,6 +633,8 @@ export interface SubjectView {
   readonly truncated: boolean;
   readonly capabilities: {
     readonly canReviewAssessment: boolean;
+    readonly canDisputeAssessment: boolean;
+    readonly canRegradeAssessment: boolean;
     readonly canOverrideTopic: boolean;
     readonly canDisposeHold: boolean;
   };
@@ -700,6 +705,7 @@ export function toSubjectView(viewer: AnalyticsViewer, record: SubjectAnalyticsR
             evaluator: {
               build: record.assessment.evaluator.build,
               rulesVersion: record.assessment.evaluator.rulesVersion,
+              ...(record.assessment.evaluator.projectionVersion === undefined ? {} : { projectionVersion: record.assessment.evaluator.projectionVersion }),
               language: record.assessment.evaluator.language,
             },
             asOf: record.assessment.asOf,
@@ -737,6 +743,7 @@ export function toSubjectView(viewer: AnalyticsViewer, record: SubjectAnalyticsR
           },
     overrides: record.overrides.map((override) => ({
       overrideId: override.overrideId,
+      effective: override.overrideId === record.effectiveOverrideId,
       state: override.state,
       ...(override.topicId === undefined ? {} : { topicId: override.topicId }),
       reason: override.reason,
@@ -784,6 +791,8 @@ export function toSubjectView(viewer: AnalyticsViewer, record: SubjectAnalyticsR
     truncated: record.truncated,
     capabilities: {
       canReviewAssessment: hasAnalyticsCapability(viewer.capabilities, 'qa_adjudication'),
+      canDisputeAssessment: !provisional && hasAnalyticsCapability(viewer.capabilities, 'qa_dispute'),
+      canRegradeAssessment: !provisional && hasAnalyticsCapability(viewer.capabilities, 'qa_regrade'),
       canOverrideTopic: hasAnalyticsCapability(viewer.capabilities, 'taxonomy_adjudication'),
       canDisposeHold: !provisional && hasAnalyticsCapability(viewer.capabilities, 'billing_review'),
     },
@@ -803,6 +812,7 @@ export interface ProposalView {
   readonly reasonCode: string;
   readonly window: AnalyticsWindow;
   readonly evidenceGeneration: number;
+  readonly evidenceRevision?: string;
   readonly driver: DriverView | null;
   readonly supportingCaseIds: readonly string[];
   readonly withheldSupportingCases: number;
@@ -824,6 +834,8 @@ export interface ProposalView {
     readonly decidedAt: string;
   }[];
   readonly reviewable: boolean;
+  readonly editable: boolean;
+  readonly proposedOwnerActorId?: string;
   readonly versions: readonly VersionView[];
 }
 
@@ -841,7 +853,8 @@ export function toProposalView(viewer: AnalyticsViewer, record: ProposalRecord):
   const readable = withheldSupportingCases === 0 && supportingCaseIds.length > 0 &&
     record.revision.evidence.length > 0 &&
     record.revision.evidence.every((pointer) => pointer.sourceVersion !== 'restricted');
-  const canReview = hasAnalyticsCapability(viewer.capabilities, 'coaching_review');
+  const isAuthor = viewer.principal.actor.actorId === record.proposal.submitterActorId;
+  const canReview = !isAuthor && hasAnalyticsCapability(viewer.capabilities, 'coaching_review');
 
   return {
     proposalId: record.proposal.proposalId,
@@ -852,6 +865,7 @@ export function toProposalView(viewer: AnalyticsViewer, record: ProposalRecord):
     reasonCode: record.proposal.reasonCode,
     window: record.proposal.window,
     evidenceGeneration: record.evidenceGeneration,
+    ...(readable && record.evidenceRevision !== undefined ? { evidenceRevision: record.evidenceRevision } : {}),
     driver: record.driver === null ? null : toDriverView(viewer, record.driver),
     supportingCaseIds,
     withheldSupportingCases,
@@ -870,19 +884,31 @@ export function toProposalView(viewer: AnalyticsViewer, record: ProposalRecord):
       revision: review.revision,
       decision: review.decision,
       reviewerActorId: review.reviewerActorId,
-      // A decision's rationale is about the same indivisible draft, so it follows the draft.
-      reason: readable ? review.reason : '',
+      reason: canReadReviewRationale(viewer, record.historySources?.get(review.reviewId)) ? review.reason : '',
       decidedAt: review.decidedAt,
     })),
+    ...(readable && record.revision.proposedOwnerActorId !== undefined
+      ? { proposedOwnerActorId: record.revision.proposedOwnerActorId } : {}),
+    editable: readable && record.evidenceRevision !== undefined && isAuthor &&
+      hasAnalyticsCapability(viewer.capabilities, 'coaching_author') && record.proposal.state === 'edits_requested',
     reviewable:
       canReview &&
       readable &&
+      record.evidenceRevision !== undefined &&
       record.proposal.state !== 'accepted' &&
       record.proposal.state !== 'rejected' &&
       record.proposal.state !== 'superseded' &&
       record.proposal.revision === record.revision.revision,
     versions: record.versions.map(toVersionView),
   };
+}
+
+function canReadReviewRationale(
+  viewer: AnalyticsViewer,
+  sources: { readonly caseIds: readonly string[]; readonly retained: boolean } | undefined,
+): boolean {
+  return sources?.retained === true && sources.caseIds.length > 0 &&
+    readableCaseIds(viewer, sources.caseIds).length === sources.caseIds.length;
 }
 
 /** The subject of a detail route, as the service resolves it from the path. */

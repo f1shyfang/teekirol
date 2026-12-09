@@ -409,12 +409,15 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
     log: (line) => log(`analytics fee proof: ${line}`),
   });
 
+  const coachAuthor = analytics.sessions.find((entry) => entry.capabilities.includes('coaching_author'))?.actorId ??
+    config.operator.actorId;
   const fixtureLedger = options.ledger;
   const port = createPgAnalyticsOperatorPort({
     store,
     grants,
     enabled: analytics.enabled,
     feeProof,
+    coachAuthorActorId: coachAuthor,
     ...(options.ledger === null ? {} : {
       effectProof: {
         async read({ tx, companyId, caseId, operationId, operationKey, parametersDigest, reference }) {
@@ -628,7 +631,7 @@ export function createAnalyticsWiring(options: AnalyticsWiringOptions): Analytic
       try {
         const drafts = await port.coachingDrafts(companyId);
         for (const draft of drafts) {
-          await worker.recordPatternEvidence({ draft, agreement: null, submitterActorId: config.operator.actorId });
+          await worker.recordPatternEvidence({ draft, agreement: null, submitterActorId: coachAuthor });
         }
       } catch (error) {
         errors.push(`coaching drafts: ${describe(error)}`);

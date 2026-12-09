@@ -13,7 +13,7 @@
  */
 import { randomUUID } from 'node:crypto';
 
-import { type RepositoryContext } from '../context.js';
+import type { RepositoryContext, TransactionClient } from '../context.js';
 import { contractViolation } from '../errors.js';
 
 export interface BackfillSummary {
@@ -76,6 +76,45 @@ const RUN_COLUMNS = `
   "pagesCompleted", "casesScanned", "messagesScanned", "provisionalScanned",
   "casesComplete", "messagesComplete", "sourceCaseCount", "sourceMessageCount"
 `;
+
+/**
+ * Compare canonical ids in a single statement snapshot. Capture makes a concurrent committed
+ * insert visible with its subject, including inserts behind a cursor. A gap forces that side to
+ * restart from the beginning before completion can be recorded.
+ */
+export async function readInventoryReconciliation(tx: TransactionClient, companyId: string) {
+  const [row] = await tx.$queryRaw<{
+    cases: number; unlinked: number; missingCases: boolean; missingProvisionals: boolean;
+  }[]>`
+    WITH missing_cases AS (
+      SELECT 1 FROM "ServiceCase" c
+      WHERE c."companyId" = ${companyId}::uuid AND NOT EXISTS (
+        SELECT 1 FROM "AnalyticsSubject" s
+        WHERE s."companyId" = c."companyId" AND s."caseId" = c."caseId" AND s."retiredAt" IS NULL
+      ) AND NOT EXISTS (
+        SELECT 1 FROM "AnalyticsDeletionFence" f WHERE f."companyId" = c."companyId"
+          AND (f."scope" = 'company' OR (f."scope" = 'case' AND f."scopeId" = lower(c."caseId"::text)))
+      )
+    ), missing_provisionals AS (
+      SELECT 1 FROM "CaseMessage" m
+      WHERE m."companyId" = ${companyId}::uuid AND m."caseId" IS NULL AND m."direction" = 'inbound'
+        AND NOT EXISTS (
+          SELECT 1 FROM "AnalyticsSubject" s
+          WHERE s."companyId" = m."companyId" AND s."messageId" = m."messageId" AND s."retiredAt" IS NULL
+        ) AND NOT EXISTS (
+          SELECT 1 FROM "AnalyticsDeletionFence" f WHERE f."companyId" = m."companyId" AND f."scope" = 'company'
+        )
+    )
+    SELECT
+      (SELECT count(*) FROM "ServiceCase" c WHERE c."companyId" = ${companyId}::uuid)::int AS "cases",
+      (SELECT count(*) FROM "CaseMessage" m WHERE m."companyId" = ${companyId}::uuid
+        AND m."caseId" IS NULL AND m."direction" = 'inbound')::int AS "unlinked",
+      EXISTS (SELECT 1 FROM missing_cases) AS "missingCases",
+      EXISTS (SELECT 1 FROM missing_provisionals) AS "missingProvisionals"
+  `;
+  if (row === undefined) throw contractViolation('inventory reconciliation did not return its source population');
+  return row;
+}
 
 export function createInventory(context: RepositoryContext): AnalyticsInventory {
   const companyId = context.companyId;
@@ -281,20 +320,20 @@ export function createInventory(context: RepositoryContext): AnalyticsInventory 
           }
         }
 
+        const source = await readInventoryReconciliation(context.tx, companyId);
+        if (run.casesComplete && run.messagesComplete) {
+          if (source.missingCases) run = { ...run, casesComplete: false, cursorCaseId: null, casesScanned: 0 };
+          if (source.missingProvisionals) run = {
+            ...run, messagesComplete: false, cursorMessageId: null, messagesScanned: 0, provisionalScanned: 0,
+          };
+        }
         const finished = run.casesComplete && run.messagesComplete;
-        const counts = await context.tx.$queryRaw<{ cases: bigint; unlinked: bigint }[]>`
-          SELECT
-            (SELECT count(*) FROM "ServiceCase" c WHERE c."companyId" = ${companyId}::uuid)::bigint AS "cases",
-            (SELECT count(*) FROM "CaseMessage" m
-             WHERE m."companyId" = ${companyId}::uuid AND m."caseId" IS NULL
-               AND m."direction" = 'inbound')::bigint AS "unlinked"
-        `;
         run = {
           ...run,
           state: finished ? 'completed' : 'running',
           pagesCompleted: run.pagesCompleted + (advanced ? 1 : 0),
-          sourceCaseCount: Number(counts[0]?.cases ?? 0n),
-          sourceMessageCount: Number(counts[0]?.unlinked ?? 0n),
+          sourceCaseCount: source.cases,
+          sourceMessageCount: source.unlinked,
         };
         await context.tx.$queryRaw`
           UPDATE "AnalyticsBackfillRun"

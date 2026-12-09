@@ -27,7 +27,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   if (token === null) return json({ state: 'signed_out' as const });
 
   const result = await loadProvisional(token, messageId);
-  if (result.ok) return json({ state: 'ready' as const, view: result.data });
+  if (result.ok) return json({ state: 'ready' as const, view: result.data }, { headers: { 'Cache-Control': 'no-store' } });
   if (result.status === 401) return json({ state: 'signed_out' as const });
   if (result.status === 403) return json({ state: 'forbidden' as const });
   if (result.status === 404) return json({ state: 'not_found' as const });
@@ -37,6 +37,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
     retryHref: `/operator/coach/provisional/${encodeURIComponent(messageId)}`,
   });
 }
+
+export const headers = () => ({ 'Cache-Control': 'no-store' });
 
 export default function CoachProvisionalRoute() {
   const data = useLoaderData<typeof loader>();

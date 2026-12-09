@@ -262,9 +262,9 @@ export function draftCoachingProposals(input: CoachingDraftInput): CoachingDraft
     baseline: `Prior week ${priorCount}/${priorDenominator}, current week ${currentCount}/${currentDenominator}; comparable offers ${comparables}, fee questions ${feeQuestions}, omissions ${findings}.`,
     recommendation:
       'State the quoted fee, with its amount and currency, in the booking offer before asking the customer to confirm the change.',
-    trialMetric: `Comparable offers followed by a fee question divided by all comparable offers, measured over two adjacent seven-day windows with the omitted-fee subset reported separately. Baseline ${feeQuestions}/${comparables}.`,
+    trialMetric: `Comparable offers followed by a fee question divided by all comparable offers, measured over two adjacent seven-day windows with the omitted-fee subset reported separately. Baseline ${feeQuestions}/${comparables}. For each trial window, recheck that the quoted amount and currency are accurate against the in-force quote before comparing follow-up rates.`,
     limitations:
-      'Counts describe association, not cause. Offers without a trusted delivery receipt, with incomplete visible terms, without an in-force quote or with an unfinished follow-up interval are excluded. No employee-level finding follows from this pattern, and a volume change alone warrants investigation.',
+      `Of ${comparables} comparable offers, ${comparables - findings} had no omission finding. Controls include offers that displayed the in-force fee and offers where the first substantive response did not ask about it. ${excludedOffers.length} offers lacked comparable proof. Counts describe association. The trial includes quoted offers.`,
     supportingCases,
     evidence,
     channelMix: mixOf(citedCases.map((fact) => fact.channel)),

@@ -128,6 +128,7 @@ export interface TrendView {
   readonly rankingAllowed: boolean;
   readonly rankingSuppressedBy?: string;
   readonly watermark: string;
+  readonly cohortRevision: string;
   readonly thresholds: {
     readonly minCurrentCount: number;
     readonly minCountIncrease: number;
@@ -207,7 +208,7 @@ export interface AssessmentView {
   readonly kind: string;
   readonly state: string;
   readonly rubric: { readonly id: string; readonly version: string };
-  readonly evaluator: { readonly build: string; readonly rulesVersion: string; readonly language: string };
+  readonly evaluator: { readonly build: string; readonly rulesVersion: string; readonly language: string; readonly projectionVersion?: string };
   readonly asOf: string;
   readonly evaluatedAt: string;
   readonly total:
@@ -242,6 +243,7 @@ export interface SubjectView {
   } | null;
   readonly overrides: readonly {
     readonly overrideId: string;
+    readonly effective: boolean;
     readonly state: TopicState;
     readonly topicId?: string;
     readonly reason: string;
@@ -280,6 +282,8 @@ export interface SubjectView {
   readonly truncated: boolean;
   readonly capabilities: {
     readonly canReviewAssessment: boolean;
+    readonly canDisputeAssessment: boolean;
+    readonly canRegradeAssessment: boolean;
     readonly canOverrideTopic: boolean;
     readonly canDisposeHold: boolean;
   };
@@ -294,6 +298,7 @@ export interface ProposalView {
   readonly reasonCode: string;
   readonly window: { readonly from: string; readonly to: string };
   readonly evidenceGeneration: number;
+  readonly evidenceRevision?: string;
   readonly driver: DriverView | null;
   readonly supportingCaseIds: readonly string[];
   readonly withheldSupportingCases: number;
@@ -314,6 +319,8 @@ export interface ProposalView {
     readonly decidedAt: string;
   }[];
   readonly reviewable: boolean;
+  readonly editable: boolean;
+  readonly proposedOwnerActorId?: string;
   readonly versions: readonly VersionView[];
 }
 
@@ -370,7 +377,11 @@ export interface ReviewBinding {
 export function reviewAssessment(
   token: string,
   caseId: string,
-  binding: ReviewBinding & { readonly disposition: 'affirmed' | 'corrected' | 'insufficient_evidence' },
+  binding: ReviewBinding & {
+    readonly assessmentId: string;
+    readonly disposition: 'affirmed' | 'corrected' | 'insufficient_evidence' | 'disputed' | 'regrade_requested';
+    readonly targetRubric?: { readonly id: string; readonly version: string };
+  },
 ): Promise<ApiResult<ReviewReceiptView>> {
   return request<ReviewReceiptView>(token, `/analytics/cases/${encodeURIComponent(caseId)}/assessment-reviews`, {
     method: 'POST',
@@ -409,10 +420,23 @@ export function disposeHold(
   );
 }
 
+export function reviseProposal(
+  token: string,
+  proposalId: string,
+  binding: Omit<ReviewBinding, 'reason'> & {
+    readonly evidenceRevision: string; readonly recommendation: string; readonly trialMetric: string;
+  },
+): Promise<ApiResult<ReviewReceiptView>> {
+  return request<ReviewReceiptView>(token, `/analytics/proposals/${encodeURIComponent(proposalId)}/revisions`, {
+    method: 'POST',
+    body: JSON.stringify(binding),
+  });
+}
+
 export function reviewProposal(
   token: string,
   proposalId: string,
-  binding: ReviewBinding & { readonly decision: 'accept' | 'reject' | 'request_edits' },
+  binding: ReviewBinding & { readonly decision: 'accept' | 'reject' | 'request_edits'; readonly evidenceRevision: string },
 ): Promise<ApiResult<ReviewReceiptView>> {
   return request<ReviewReceiptView>(token, `/analytics/proposals/${encodeURIComponent(proposalId)}/reviews`, {
     method: 'POST',

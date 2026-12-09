@@ -169,6 +169,7 @@ export async function recordReplyBasis(context: RepositoryContext, input: ReplyB
       "companyId", "replyMessageId", "caseId", "claimKind", "operationId", "operationKey",
       "observedAttemptNumber", "observedStatus", "observedStatusDetail", "observedReference",
       "observedRequiresReconciliation", "observedParametersDigest", "claimDigest",
+      "observedSlot", "expectedNextStep",
       "observedAt", "recordedAt", "sourceGeneration"
     ) VALUES (
       ${basis.companyId}::uuid, ${basis.replyMessageId}::uuid, ${basis.caseId}::uuid,
@@ -179,6 +180,8 @@ export async function recordReplyBasis(context: RepositoryContext, input: ReplyB
       ${basis.observedReference ?? null}, ${basis.observedRequiresReconciliation ?? null},
       ${basis.observedParametersDigest ?? null},
       ${basis.claimDigest},
+      ${basis.observedSlot === undefined ? null : JSON.stringify(basis.observedSlot)}::jsonb,
+      ${basis.expectedNextStep === undefined ? null : JSON.stringify(basis.expectedNextStep)}::jsonb,
       ${new Date(basis.observedAt)}::timestamptz, ${new Date(basis.recordedAt)}::timestamptz,
       ${basis.sourceGeneration}
     )
@@ -201,7 +204,7 @@ export async function findReplyBasis(
     SELECT "companyId", "replyMessageId", "caseId", "claimKind", "operationId", "operationKey",
            "observedAttemptNumber", "observedStatus", "observedStatusDetail", "observedReference",
            "observedRequiresReconciliation", "observedParametersDigest", "claimDigest",
-           "observedAt", "recordedAt", "sourceGeneration"
+           "observedAt", "recordedAt", "sourceGeneration", "observedSlot", "expectedNextStep"
     FROM "AnalyticsReplyBasis"
     WHERE "companyId" = ${companyId}::uuid AND "replyMessageId" = ${replyMessageId}::uuid
   `;
@@ -251,6 +254,7 @@ export async function captureOutboundReply(
     companyId: context.companyId,
     reply,
     observation: declared?.observedOperation ?? null,
+    expectedNextStep: declared?.expectedNextStep,
     sourceGeneration: generation,
   });
   if (basis !== null) {

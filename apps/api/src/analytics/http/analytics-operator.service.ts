@@ -9,6 +9,7 @@ import {
   type HoldDispositionCommand,
   type OverviewPage,
   type ProposalReviewCommand,
+  type ProposalRevisionCommand,
   type PublicationCommand,
   type ReviewOutcome,
   type TopicOverrideCommand,
@@ -33,6 +34,7 @@ import {
   toSubjectView,
   type OverviewView,
   type ProposalView,
+  type ProofView,
   type ReadinessView,
   type SubjectView,
 } from './views.js';
@@ -74,7 +76,16 @@ export class AnalyticsOperatorService {
     if (!scope.ok) return scope;
     try {
       const record = await this.port.overview({ companyId: principal.companyId, interval, page });
-      return ok(toOverviewView(analyticsViewer(principal, scope.value), record));
+      const view = toOverviewView(analyticsViewer(principal, scope.value), record);
+      const examples = view.drivers.flatMap((driver) => driver.examples).filter((example) => example.proof.length > 0);
+      if (examples.length > 0) {
+        await this.port.recordEvidenceRead?.({
+          companyId: principal.companyId, actorId: principal.actor.actorId, purpose: 'topic_examples',
+          caseIds: examples.map((example) => example.caseId),
+          versions: [...view.versions, ...examples.flatMap((example) => sourcePins(example.proof))],
+        });
+      }
+      return ok(view);
     } catch {
       return unavailable();
     }
@@ -121,16 +132,36 @@ export class AnalyticsOperatorService {
 
   /** One proposal revision. The draft is withheld whole when a cited case is unreadable. */
   async proposal(principal: OperatorPrincipal, proposalId: string): Promise<OperatorResult<ProposalView>> {
-    const scope = await this.scope(principal, 'coaching_review');
+    const scope = await this.scope(principal);
     if (!scope.ok) return scope;
-    let record;
+    const canReview = hasAnalyticsCapability(scope.value, 'coaching_review');
+    const canAuthor = hasAnalyticsCapability(scope.value, 'coaching_author');
+    if (!canReview && !canAuthor) return forbidden('You do not have access to this proposal.');
     try {
-      record = await this.port.proposal({ companyId: principal.companyId, proposalId });
+      const record = await this.port.proposal({ companyId: principal.companyId, proposalId });
+      if (record === null || (!canReview && record.proposal.submitterActorId !== principal.actor.actorId)) {
+        return notFound('Proposal not found.');
+      }
+      const view = toProposalView(analyticsViewer(principal, scope.value), record);
+      const rationale = view.history.filter((review) => review.reason.length > 0);
+      if (view.evidence.length > 0 || rationale.length > 0) {
+        const historyCases = rationale.flatMap((review) => record.historySources?.get(review.reviewId)?.caseIds ?? []);
+        await this.port.recordEvidenceRead?.({
+          companyId: principal.companyId, actorId: principal.actor.actorId, purpose: 'proposal_detail',
+          caseIds: [...(view.evidence.length > 0 ? view.supportingCaseIds : []), ...historyCases],
+          versions: [
+            ...view.versions,
+            ...sourcePins(view.evidence),
+            ...rationale.map((review) => ({
+              kind: 'proposal_review', id: review.reviewId, version: String(review.revision),
+            })),
+          ],
+        });
+      }
+      return ok(view);
     } catch {
       return unavailable();
     }
-    if (record === null) return notFound('Proposal not found.');
-    return ok(toProposalView(analyticsViewer(principal, scope.value), record));
   }
 
   async reviewAssessment(
@@ -138,7 +169,9 @@ export class AnalyticsOperatorService {
     caseId: string,
     command: Omit<AssessmentReviewCommand, 'companyId' | 'actorId' | 'caseId'>,
   ): Promise<OperatorResult<ReviewReceiptRecord>> {
-    const scope = await this.scope(principal, 'qa_adjudication');
+    const capability = command.disposition === 'disputed' ? 'qa_dispute'
+      : command.disposition === 'regrade_requested' ? 'qa_regrade' : 'qa_adjudication';
+    const scope = await this.scope(principal, capability);
     if (!scope.ok) return scope;
     if (!caseReadAuthorized(principal, caseId)) {
       return forbidden('You do not have access to this case.');
@@ -191,7 +224,8 @@ export class AnalyticsOperatorService {
       return unavailable();
     }
     if (record === null) return notFound('Proposal not found.');
-    const replay = record.history.some((review) => review.requestKey === command.requestKey);
+    const prior = record.history.find((review) => review.requestKey === command.requestKey);
+    const replay = prior !== undefined;
     if (!replay && record.revision.revision !== command.revision) {
       return fail({
         code: 'stale_claim',
@@ -202,8 +236,11 @@ export class AnalyticsOperatorService {
     if (!replay && (record.proposal.state === 'accepted' || record.proposal.state === 'rejected' || record.proposal.state === 'superseded')) {
       return conflict('That proposal already has a decision.', `It is ${record.proposal.state}.`);
     }
-    const readable = readableCaseIds(analyticsViewer(principal, scope.value), record.revision.supportingCases);
-    if (readable.length !== record.revision.supportingCases.length) {
+    const sources = prior === undefined
+      ? record.revision.supportingCases
+      : record.historySources?.get(prior.reviewId)?.caseIds ?? [];
+    const readable = readableCaseIds(analyticsViewer(principal, scope.value), sources);
+    if (sources.length === 0 || readable.length !== sources.length) {
       return forbidden(
         'You cannot review this draft.',
         'It cites cases you do not have read authority over, so the draft cannot be published to you in full.',
@@ -227,11 +264,35 @@ export class AnalyticsOperatorService {
     );
   }
 
+  async reviseProposal(
+    principal: OperatorPrincipal,
+    proposalId: string,
+    command: Omit<ProposalRevisionCommand, 'companyId' | 'actorId' | 'proposalId'>,
+  ): Promise<OperatorResult<ReviewReceiptRecord>> {
+    const scope = await this.scope(principal, 'coaching_author');
+    if (!scope.ok) return scope;
+    if (this.port.reviseProposal === undefined) return unavailable();
+    try {
+      const proposal = await this.port.proposal({ companyId: principal.companyId, proposalId });
+      if (proposal === null) return notFound('Proposal not found.');
+      if (proposal.proposal.submitterActorId !== principal.actor.actorId ||
+          readableCaseIds(analyticsViewer(principal, scope.value), proposal.revision.supportingCases).length !==
+            proposal.revision.supportingCases.length) {
+        return forbidden('You do not have access to revise this proposal.');
+      }
+      return this.commit(() => this.port.reviseProposal!({
+        ...command, companyId: principal.companyId, actorId: principal.actor.actorId, proposalId,
+      }));
+    } catch {
+      return unavailable();
+    }
+  }
+
   async disposeHold(
     principal: OperatorPrincipal,
     caseId: string,
     holdId: string,
-    command: Omit<HoldDispositionCommand, 'companyId' | 'actorId' | 'caseId' | 'holdId'>,
+    command: Omit<HoldDispositionCommand, 'companyId' | 'actorId' | 'caseId' | 'holdId' | 'canAdjudicateDispute'>,
   ): Promise<OperatorResult<ReviewReceiptRecord>> {
     const scope = await this.scope(principal, 'billing_review');
     if (!scope.ok) return scope;
@@ -245,6 +306,7 @@ export class AnalyticsOperatorService {
         actorId: principal.actor.actorId,
         caseId,
         holdId,
+        ...(hasAnalyticsCapability(scope.value, 'billing_adjudication') ? { canAdjudicateDispute: true } : {}),
       }),
     );
   }
@@ -314,17 +376,36 @@ export class AnalyticsOperatorService {
     if (subject.kind === 'provisional' && !provisionalMessageIsGranted(capabilities, subject.messageId)) {
       return forbidden('You do not have access to this unclaimed conversation.');
     }
-    let record;
     try {
-      record = await this.port.subject({ companyId: principal.companyId, subject });
+      const record = await this.port.subject({ companyId: principal.companyId, subject });
+      if (record === null) {
+        return notFound(subject.kind === 'case' ? 'Case not found.' : 'Conversation not found.');
+      }
+      const view = toSubjectView(analyticsViewer(principal, capabilities), record);
+      const proof = view.assessment?.findings.flatMap((finding) => finding.evidence) ?? [];
+      const topicEvidence = view.assignment?.candidates.some((candidate) => candidate.phrase !== undefined) ?? false;
+      const editorial = [...record.reviews, ...record.overrides].flatMap((row) => row.evidence)
+        .filter((pointer) => pointer.sourceVersion !== 'restricted');
+      const hasEvidence = proof.length > 0 || topicEvidence || view.holds.length > 0 || editorial.length > 0;
+      if (hasEvidence) {
+        await this.port.recordEvidenceRead?.({
+          companyId: principal.companyId, actorId: principal.actor.actorId,
+          ...(subject.kind === 'case'
+            ? { purpose: 'case_detail', caseIds: [subject.caseId] }
+            : { purpose: 'provisional_detail', caseIds: [], provisionalMessageId: subject.messageId }),
+          versions: [
+            ...view.versions,
+            ...sourcePins([...proof, ...editorial]),
+            ...(view.assignment === null ? [] : [{
+              kind: 'topic_assignment', id: view.assignment.assignmentId, version: String(view.assignment.revision),
+            }]),
+          ],
+        });
+      }
+      return ok(view);
     } catch {
       return unavailable();
     }
-    if (record === null) {
-      // A subject in another company is reported as missing, so ids cannot be probed.
-      return notFound(subject.kind === 'case' ? 'Case not found.' : 'Conversation not found.');
-    }
-    return ok(toSubjectView(analyticsViewer(principal, capabilities), record));
   }
 
   /**
@@ -358,6 +439,12 @@ export class AnalyticsOperatorService {
         return forbidden('You cannot decide this one.');
     }
   }
+}
+
+function sourcePins(proof: readonly ProofView[]) {
+  return proof.map((pointer) => ({
+    kind: pointer.source, id: pointer.sourceId, version: pointer.sourceVersion,
+  }));
 }
 
 function unavailable<T>(): OperatorResult<T> {

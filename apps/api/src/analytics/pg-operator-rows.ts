@@ -159,6 +159,7 @@ export interface AssessmentRow {
   readonly evaluatorBuild: string;
   readonly rulesVersion: string;
   readonly promptVersion: string | null;
+  readonly projectionVersion?: string | null;
   readonly language: string;
   readonly inputDigest: string;
   readonly asOf: Date;
@@ -282,6 +283,7 @@ export function toAssessment(
       build: row.evaluatorBuild,
       rulesVersion: row.rulesVersion,
       ...(row.promptVersion === null ? {} : { promptVersion: row.promptVersion }),
+      ...(row.projectionVersion == null ? {} : { projectionVersion: row.projectionVersion }),
       language: row.language,
     },
     inputDigest: row.inputDigest,

@@ -137,6 +137,7 @@ export interface WorkerHandoff {
 
 export interface WorkerHold extends ResolutionHold {
   readonly dispositionKind: string | null;
+  readonly dispositionRecordedAt?: string;
 }
 
 export interface WorkerEntitlement {
@@ -172,6 +173,7 @@ export type WorkerSnapshotIncomplete =
   | 'transcript_truncated'
   | 'lifecycle_over_limit'
   | 'source_expired'
+  | 'reply_source_expired'
   | 'merchant_history_unreadable'
   | 'retention_unscheduled'
   | 'subject_retired'
@@ -203,6 +205,7 @@ export interface WorkerSnapshot {
   readonly merchantOutstanding: number | null;
   readonly merchantBlocker: string | null;
   readonly incomplete: readonly WorkerSnapshotIncomplete[];
+  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly requestId?: string };
   readonly definitions: {
     readonly rubrics: readonly RubricVersion[];
     readonly taxonomies: readonly TaxonomyVersion[];

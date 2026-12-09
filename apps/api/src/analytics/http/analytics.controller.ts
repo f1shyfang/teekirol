@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
 
 import type { OperatorPrincipal } from '../../handoffs/domain/operator.js';
 import type { ApiEnvelope } from '../../handoffs/http/wire.js';
@@ -10,11 +10,15 @@ import type { OverviewView, ProposalView, ReadinessView, SubjectView } from './v
 import {
   parseOverviewQuery,
   readAssessmentDisposition,
+  readAssessmentId,
+  readAssessmentTarget,
   readEvidenceGeneration,
   readHoldDispositionKind,
   readHoldRevision,
   readObject,
   readProposalDecision,
+  readProposalEdits,
+  readProposalEvidenceRevision,
   readPublication,
   readReason,
   readRequestKey,
@@ -46,6 +50,7 @@ export class AnalyticsController {
   }
 
   @Get('overview')
+  @Header('Cache-Control', 'no-store')
   async overview(
     @Operator() principal: OperatorPrincipal,
     @Query() query: Readonly<Record<string, unknown>>,
@@ -55,6 +60,7 @@ export class AnalyticsController {
   }
 
   @Get('cases/:caseId')
+  @Header('Cache-Control', 'no-store')
   async caseDetail(
     @Operator() principal: OperatorPrincipal,
     @Param('caseId') caseId: string,
@@ -64,6 +70,7 @@ export class AnalyticsController {
 
   /** Provisional detail: a separate grant, and it names the messages it covers. */
   @Get('provisional/:messageId')
+  @Header('Cache-Control', 'no-store')
   async provisionalDetail(
     @Operator() principal: OperatorPrincipal,
     @Param('messageId') messageId: string,
@@ -72,6 +79,7 @@ export class AnalyticsController {
   }
 
   @Get('proposals/:proposalId')
+  @Header('Cache-Control', 'no-store')
   async proposal(
     @Operator() principal: OperatorPrincipal,
     @Param('proposalId') proposalId: string,
@@ -88,11 +96,14 @@ export class AnalyticsController {
     @Body() body: unknown,
   ): Promise<ApiEnvelope<ReviewReceiptRecord>> {
     const request = readObject(body);
+    const disposition = readAssessmentDisposition(request);
     const command = {
-      revision: readRevision(request),
+      assessmentId: readAssessmentId(request),
+      revision: readHoldRevision(request),
       evidenceGeneration: readEvidenceGeneration(request),
       requestKey: readRequestKey(request),
-      disposition: readAssessmentDisposition(request),
+      disposition,
+      ...readAssessmentTarget(request, disposition),
       reason: readReason(request),
     };
     return unwrap(await this.analytics.reviewAssessment(principal, caseId, command));
@@ -119,6 +130,22 @@ export class AnalyticsController {
   }
 
   /** Coaching review of exactly one proposal revision. A decision only; nothing executes. */
+  @Post('proposals/:proposalId/revisions')
+  @HttpCode(200)
+  async reviseProposal(
+    @Operator() principal: OperatorPrincipal,
+    @Param('proposalId') proposalId: string,
+    @Body() body: unknown,
+  ): Promise<ApiEnvelope<ReviewReceiptRecord>> {
+    const request = readObject(body);
+    return unwrap(await this.analytics.reviseProposal(principal, proposalId, {
+      revision: readRevision(request),
+      evidenceGeneration: readEvidenceGeneration(request),
+      requestKey: readRequestKey(request),
+      ...readProposalEdits(request),
+    }));
+  }
+
   @Post('proposals/:proposalId/reviews')
   @HttpCode(200)
   async reviewProposal(
@@ -133,6 +160,10 @@ export class AnalyticsController {
       requestKey: readRequestKey(request),
       decision: readProposalDecision(request),
       reason: readReason(request),
+      ...(() => {
+        const evidenceRevision = readProposalEvidenceRevision(request);
+        return evidenceRevision === undefined ? {} : { evidenceRevision };
+      })(),
     };
     return unwrap(await this.analytics.reviewProposal(principal, proposalId, command));
   }

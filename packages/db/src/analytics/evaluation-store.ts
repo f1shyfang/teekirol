@@ -228,6 +228,7 @@ export interface SnapshotHandoff {
 export interface SnapshotHold extends ResolutionHold {
   /** The disposition kind of the deciding revision, or null while nothing was decided. */
   readonly dispositionKind: string | null;
+  readonly dispositionRecordedAt?: string;
 }
 
 /** The current entitlement projection and the decision it points at. */
@@ -267,6 +268,7 @@ export type SnapshotIncomplete =
   | 'transcript_truncated'
   | 'lifecycle_over_limit'
   | 'source_expired'
+  | 'reply_source_expired'
   | 'merchant_history_unreadable'
   | 'retention_unscheduled'
   | 'subject_retired'
@@ -302,6 +304,7 @@ export interface EvaluationSnapshot {
   /** The coordination module's own refusal sentence, when it named one. */
   readonly merchantBlocker: string | null;
   readonly incomplete: readonly SnapshotIncomplete[];
+  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly requestId?: string };
   readonly definitions: {
     readonly rubrics: readonly RubricVersion[];
     readonly taxonomies: readonly TaxonomyVersion[];
@@ -1096,15 +1099,18 @@ export function createAnalyticsEvaluationStore(
         dispositionId: string | null;
         sourceGeneration: number;
         dispositionKind: string | null;
+        dispositionRecordedAt: Date | null;
       }[]
     >`
       SELECT h."companyId", h."holdId", h."caseId", h."messageId", h."canonicalMessageId",
              h."deliveryId", h."deliveryAuthenticated", h."state"::text AS "state",
              h."openedAt", h."dispositionRevision", h."dispositionedAt", h."dispositionId",
-             h."sourceGeneration", d."kind"::text AS "dispositionKind"
+             h."sourceGeneration", d."kind"::text AS "dispositionKind", d."decidedAt" AS "dispositionRecordedAt"
       FROM "AnalyticsResolutionHold" h
       LEFT JOIN "AnalyticsHoldDisposition" d
-        ON d."companyId" = h."companyId" AND d."dispositionId" = h."dispositionId"
+        ON d."companyId" = h."companyId" AND d."caseId" = h."caseId" AND d."holdId" = h."holdId"
+        AND d."revision" = h."dispositionRevision"
+        AND (d."dispositionId" = h."dispositionId" OR (h."state" = 'open' AND d."kind" = 'remain_disputed'))
       WHERE h."companyId" = ${companyId}::uuid AND h."caseId" = ${caseId}::uuid
       ORDER BY h."openedAt", h."holdId"
     `;
@@ -1123,6 +1129,7 @@ export function createAnalyticsEvaluationStore(
       ...(row.dispositionId === null ? {} : { dispositionId: row.dispositionId }),
       sourceGeneration: row.sourceGeneration,
       dispositionKind: row.dispositionKind,
+      ...(row.dispositionRecordedAt === null ? {} : { dispositionRecordedAt: toIso(row.dispositionRecordedAt) }),
     }));
   }
 
@@ -1264,6 +1271,30 @@ export function createAnalyticsEvaluationStore(
       deletionEpoch: fence.tombstoneEpoch,
       scope: fence.tombstoneScope,
     });
+  }
+
+  async function qaRubricPin(
+    claim: EvaluationClaim,
+  ): Promise<EvaluationSnapshot['qaRubricPin']> {
+    if (claim.component !== 'qa') return undefined;
+    const assessment = await context.tx.analyticsAssessment.findFirst({
+      where: { companyId, subjectId: claim.subjectId, state: 'published' },
+      orderBy: { revision: 'desc' },
+      select: { assessmentId: true, rubricId: true, rubricVersion: true, rubricDigest: true, reviewRevision: true },
+    });
+    if (assessment === null) return undefined;
+    const request = await context.tx.analyticsAssessmentReview.findFirst({
+      where: {
+        companyId, assessmentId: assessment.assessmentId, evidenceGeneration: claim.generation,
+        revision: assessment.reviewRevision, disposition: 'regrade_requested',
+      },
+    });
+    if (request?.targetRubricId != null && request.targetRubricVersion !== null && request.targetRubricDigest !== null) {
+      return { id: request.targetRubricId, version: request.targetRubricVersion, digest: request.targetRubricDigest, requestId: request.reviewId };
+    }
+    return assessment.rubricDigest.length === 0 ? undefined : {
+      id: assessment.rubricId, version: assessment.rubricVersion, digest: assessment.rubricDigest,
+    };
   }
 
   return {
@@ -1453,6 +1484,7 @@ export function createAnalyticsEvaluationStore(
                  "operationKey", "observedAttemptNumber", "observedStatus"::text AS "observedStatus",
                  "observedStatusDetail"::text AS "observedStatusDetail", "observedReference",
                  "observedRequiresReconciliation", "observedParametersDigest", "claimDigest",
+                 "observedSlot", "expectedNextStep",
                  "observedAt", "recordedAt", "sourceGeneration"
           FROM "AnalyticsReplyBasis"
           WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
@@ -1491,16 +1523,23 @@ export function createAnalyticsEvaluationStore(
       const retainedTurns = turns.filter((turn) =>
         !deletedSources.has(turn.messageId.toLowerCase()) && Date.parse(turn.createdAt) > minimumSourceTime,
       );
-      if (schedule !== null && retainedTurns.length !== turns.length) incomplete.push('source_expired');
+      if (schedule !== null && retainedTurns.length !== turns.length) {
+        incomplete.push('source_expired');
+        if (retainedTurns.filter((turn) => turn.direction === 'outbound').length !==
+            turns.filter((turn) => turn.direction === 'outbound').length) incomplete.push('reply_source_expired');
+      }
       turns = retainedTurns;
 
+      const qaPin = await qaRubricPin(input.claim);
       const rubricRows = await context.tx.$queryRaw<RubricRow[]>`
         SELECT "companyId", "rubricId", "version", "status"::text AS "status", "ownerActorId",
                "languages", "workflows", "criteria", "definitionDigest", "effectiveFrom",
                "effectiveTo", "publishedAt", "createdAt"
         FROM "AnalyticsRubricVersion"
         WHERE "companyId" = ${companyId}::uuid AND "status" = 'published'
-        ORDER BY "effectiveFrom" DESC
+        ORDER BY (
+          "rubricId" = coalesce(${qaPin?.id ?? null}, '') AND "version" = coalesce(${qaPin?.version ?? null}, '')
+        ) DESC, "effectiveFrom" DESC
         LIMIT 50
       `;
       const taxonomyRows = await context.tx.$queryRaw<TaxonomyRow[]>`
@@ -1560,6 +1599,7 @@ export function createAnalyticsEvaluationStore(
         merchantOutstanding,
         merchantBlocker,
         incomplete,
+        ...(qaPin === undefined ? {} : { qaRubricPin: qaPin }),
         definitions: {
           rubrics: rubricRows.map(toRubricVersion),
           taxonomies: taxonomyRows.map(toTaxonomyVersion),
@@ -1592,8 +1632,15 @@ export function createAnalyticsEvaluationStore(
       `;
       const priorId = previous[0]?.assessmentId;
       const revision = (previous[0]?.revision ?? 0) + 1;
-      const kind =
-        priorId === undefined ? 'initial' : publicationReason(input.audit.reasonCode) === 'regrade' ? 'regrade' : 'correction';
+      const qaPin = await qaRubricPin(input.claim);
+      const regradeRequestId = qaPin?.requestId;
+      const publicationIsRegrade = publicationReason(input.audit.reasonCode) === 'regrade';
+      if (publicationIsRegrade !== (regradeRequestId !== undefined) || (qaPin !== undefined &&
+          (qaPin.id !== input.definitions.rubricId || qaPin.version !== input.definitions.rubricVersion ||
+            qaPin.digest !== input.definitions.rubricDigest))) {
+        throw stale('the assessment rubric pin no longer matches the scheduled work', { subjectId: input.claim.subjectId });
+      }
+      const kind = priorId === undefined ? 'initial' : regradeRequestId === undefined ? 'correction' : 'regrade';
       const assessmentId = randomUUID();
       const evaluatedAt = new Date(input.evaluatedAt);
       const asOf = new Date(input.asOf);
@@ -1644,9 +1691,9 @@ export function createAnalyticsEvaluationStore(
         INSERT INTO "AnalyticsAssessment" (
           "assessmentId", "companyId", "subjectId", "generation", "revision", "kind", "state",
           "supersedesAssessmentId", "definitions", "rubricId", "rubricVersion", "rubricDigest",
-          "evaluatorBuild", "rulesVersion", "promptVersion", "language", "inputDigest",
+          "evaluatorBuild", "rulesVersion", "promptVersion", "projectionVersion", "language", "inputDigest",
           "asOf", "evaluatedAt", "findings", "totalState", "totalTenths", "unscoredReason",
-          "reviewRevision", "publishedAt"
+          "reviewRevision", "publishedAt", "regradeRequestId"
         ) VALUES (
           ${assessmentId}::uuid, ${companyId}::uuid, ${input.claim.subjectId}::uuid,
           ${input.claim.generation}, ${revision}, ${kind}::"AnalyticsAssessmentKind", 'published',
@@ -1654,13 +1701,13 @@ export function createAnalyticsEvaluationStore(
           ${input.definitions.rubricId}, ${input.definitions.rubricVersion},
           ${input.definitions.rubricDigest ?? ''},
           ${input.evaluator.build}, ${input.evaluator.rulesVersion},
-          ${input.evaluator.promptVersion ?? null}, ${input.language}, ${input.inputDigest},
+          ${input.evaluator.promptVersion ?? null}, ${input.evaluator.projectionVersion ?? null}, ${input.language}, ${input.inputDigest},
           ${asOf}::timestamptz, ${evaluatedAt}::timestamptz,
           ${JSON.stringify(input.findings)}::jsonb,
           ${total.kind}::"AnalyticsTotalState",
           ${total.kind === 'scored' ? Math.round(total.score * 10) : null},
           ${total.kind === 'unscored' ? total.reason : null},
-          0, ${now}::timestamptz
+          0, ${now}::timestamptz, ${regradeRequestId ?? null}::uuid
         )
       `;
 
@@ -1775,10 +1822,11 @@ export function createAnalyticsEvaluationStore(
           revision: number;
           unitCount: number;
           inputDigest: string | null;
+          decisionGeneration: number | null;
         }[]
       >`
         SELECT e."state"::text AS "state", e."currentDecisionId", e."revision", e."unitCount",
-               d."inputDigest"
+               d."inputDigest", d."generation" AS "decisionGeneration"
         FROM "AnalyticsEntitlement" e
         LEFT JOIN "AnalyticsShadowDecision" d
           ON d."companyId" = e."companyId" AND d."decisionId" = e."currentDecisionId"
@@ -1787,7 +1835,8 @@ export function createAnalyticsEvaluationStore(
       `;
       const row = current[0];
       // A replay of the same facts is the same answer: no new revision and no new unit.
-      if (row !== undefined && row.inputDigest === input.inputDigest && row.state === input.state) {
+      if (row !== undefined && row.inputDigest === input.inputDigest && row.state === input.state &&
+          row.decisionGeneration === input.claim.generation) {
         await settleClaim({
           claim: input.claim,
           outcome: 'done',

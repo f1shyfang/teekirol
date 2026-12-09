@@ -20,9 +20,10 @@ import type {
   HandlingBucket,
   TurnProvenance,
 } from '@teekirol/shared-types';
-import { handlingBucket, turnProvenanceSchema } from '@teekirol/shared-types';
+import { handlingBucket, parametersDigest, turnProvenanceSchema } from '@teekirol/shared-types';
 import {
   DEFAULT_CLAIM_LEASE_MS,
+  Prisma,
   type AnalyticsRepositories,
   type ConciergeStore,
   type RepositoryContext,
@@ -30,9 +31,11 @@ import {
   createAnalyticsRepositories,
   createCoordinationRepositories,
   isConciergePersistenceError,
+  readInventoryReconciliation,
 } from '@teekirol/db';
 
 import type { FeeProofPort } from './fee-proof-fixture.js';
+import { COACH_FIXTURE_EVALUATOR } from './reply-issuance.js';
 import type { OverviewPage, ReviewOutcome } from './http/ports.js';
 import type {
   AnalyticsReadinessReason,
@@ -50,7 +53,7 @@ const TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 20_000 } as const;
 
 /** The projection this port reads, pinned on every report and record it answers. */
 export const PROJECTION_ID = 'analytics-projection';
-export const PROJECTION_VERSION = '1.0.0';
+export const PROJECTION_VERSION = COACH_FIXTURE_EVALUATOR.projectionVersion;
 
 /** The columns of one inventory ticket, so every subject read selects the same shape. */
 export const SUBJECT_COLUMNS = `"subjectId", "companyId", "subjectKind"::text AS "subjectKind",
@@ -151,6 +154,7 @@ export interface PgAnalyticsContext {
   /** The typed, scoped proof a fee reducer may bind, or null when nothing was pinned. */
   readonly feeProof: FeeProofPort | null;
   withCompany<T>(companyId: string, work: (scope: ScopeRepositories) => Promise<T>): Promise<T>;
+  withCompanySnapshot<T>(companyId: string, work: (scope: ScopeRepositories) => Promise<T>): Promise<T>;
   /** Every table this port reads an evidence pointer out of, filtered to what is still held. */
   retainerFor(
     tx: TransactionClient,
@@ -221,18 +225,61 @@ export interface PgAnalyticsContext {
    * source generation, the open holds and the decision's proof, and re-reads the fixture ledger. Any
    * doubt withdraws the unit from the view; the decision history stays visible in the ledger.
    */
+  readIndependentEffect(input: Parameters<EffectProofPort['read']>[0]): Promise<boolean>;
   verifyEligibleUnit(input: {
     readonly tx: TransactionClient;
     readonly companyId: string;
     readonly caseId: string;
     readonly sourceGeneration: number;
-    readonly entitlement: AnalyticsEntitlement;
+    readonly entitlement: Pick<AnalyticsEntitlement, 'currentDecisionId'>;
+    readonly asOf?: string;
   }): Promise<UnitVerification>;
+}
+
+export interface ProposalSourceVersion {
+  readonly caseId: string;
+  readonly subjectId: string;
+  readonly sourceGeneration: number;
+  readonly deletionEpoch: number;
+}
+
+export async function proposalSourceVersions(
+  tx: TransactionClient, companyId: string, caseIds: readonly string[], lock = false,
+): Promise<readonly ProposalSourceVersion[] | null> {
+  const ids = [...new Set(caseIds)].sort();
+  if (ids.length === 0 || ids.length !== caseIds.length) return null;
+  const rows = await tx.$queryRaw<ProposalSourceVersion[]>`
+    SELECT "caseId", "subjectId", "sourceGeneration", "deletionEpoch"
+    FROM "AnalyticsSubject"
+    WHERE "companyId" = ${companyId}::uuid AND "caseId" = ANY(${ids}::uuid[]) AND "retiredAt" IS NULL
+    ORDER BY "caseId"
+    ${lock ? Prisma.sql`FOR SHARE` : Prisma.empty}
+  `;
+  return rows.length === ids.length && rows.every((row, index) => row.caseId === ids[index]) ? rows : null;
+}
+
+export function proposalEvidenceRevision(
+  proposalId: string, revision: number, manifest: readonly ProposalSourceVersion[], evidence: unknown,
+): string {
+  return parametersDigest({ proposalId, revision, manifest, evidence });
+}
+
+export function historicalReviewCases(manifest: unknown): readonly string[] {
+  if (!Array.isArray(manifest) || manifest.length === 0) return [];
+  const caseIds: string[] = [];
+  for (const entry of manifest) {
+    if (typeof entry !== 'object' || entry === null || typeof entry.caseId !== 'string' ||
+        typeof entry.subjectId !== 'string' || !Number.isInteger(entry.sourceGeneration) ||
+        !Number.isInteger(entry.deletionEpoch) || caseIds.includes(entry.caseId)) return [];
+    caseIds.push(entry.caseId);
+  }
+  return caseIds;
 }
 
 interface RetentionIndex {
   readonly links: Map<string, boolean>;
-  readonly liveMessages: Set<string>;
+  readonly sourceIds: Set<string>;
+  readonly liveMessages: Map<string, string>;
 }
 
 export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): PgAnalyticsContext {
@@ -247,6 +294,7 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
   function withCompany<T>(
     companyId: string,
     work: (scope: ScopeRepositories) => Promise<T>,
+    isolationLevel?: Prisma.TransactionIsolationLevel,
   ): Promise<T> {
     if (typeof companyId !== 'string' || companyId.length === 0) {
       return Promise.reject(new TypeError('a company id is required for every analytics call'));
@@ -263,7 +311,19 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
         analytics: createAnalyticsRepositories(context),
         coordination: createCoordinationRepositories(context),
       });
-    }, TRANSACTION_OPTIONS);
+    }, { ...TRANSACTION_OPTIONS, ...(isolationLevel === undefined ? {} : { isolationLevel }) });
+  }
+
+  async function withCompanySnapshot<T>(companyId: string, work: (scope: ScopeRepositories) => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await withCompany(companyId, work, Prisma.TransactionIsolationLevel.RepeatableRead);
+      } catch (error) {
+        const retryable = error instanceof Prisma.PrismaClientKnownRequestError &&
+          (error.code === 'P2034' || (error.code === 'P2010' && error.meta?.code === '40001'));
+        if (!retryable || attempt >= 2) throw error;
+      }
+    }
   }
 
   /**
@@ -281,17 +341,20 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     asOf: string,
   ): Promise<RetentionIndex> {
     const links = await tx.$queryRaw<
-      { source: string; sourceId: string; expiresAt: Date | null; deletedAt: Date | null }[]
+      { source: string; sourceId: string; sourceVersion: string; expiresAt: Date | null; deletedAt: Date | null }[]
     >`
-      SELECT "source", "sourceId", "expiresAt", "deletedAt"
+      SELECT "source", "sourceId", "sourceVersion", "expiresAt", "deletedAt"
       FROM "AnalyticsEvidenceLink"
       WHERE "companyId" = ${companyId}::uuid AND "subjectId" = ${subjectRow.subjectId}::uuid
     `;
     const index = new Map<string, boolean>();
+    const sourceIds = new Set<string>();
     const expiry = Date.parse(asOf);
     for (const row of links) {
       const live = row.deletedAt === null && (row.expiresAt === null || row.expiresAt.getTime() > expiry);
-      const key = `${row.source}:${row.sourceId}`;
+      const source = `${row.source}:${row.sourceId}`;
+      sourceIds.add(source);
+      const key = `${source}:${row.sourceVersion}`;
       index.set(key, live && index.get(key) !== false);
     }
     const [schedule] = await tx.$queryRaw<{ sourceDays: number }[]>`
@@ -300,17 +363,21 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     const cutoff = new Date(expiry - (schedule?.sourceDays ?? 0) * 86_400_000);
     const messages =
       subjectRow.caseId === null
-        ? await tx.$queryRaw<{ messageId: string }[]>`
-            SELECT "messageId" FROM "CaseMessage"
+        ? await tx.$queryRaw<{ messageId: string; createdAt: Date }[]>`
+            SELECT "messageId", "createdAt" FROM "CaseMessage"
             WHERE "companyId" = ${companyId}::uuid AND "messageId" = ${subjectRow.messageId}::uuid
               AND "createdAt" > ${cutoff}::timestamptz
           `
-        : await tx.$queryRaw<{ messageId: string }[]>`
-            SELECT "messageId" FROM "CaseMessage"
+        : await tx.$queryRaw<{ messageId: string; createdAt: Date }[]>`
+            SELECT "messageId", "createdAt" FROM "CaseMessage"
             WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${subjectRow.caseId}::uuid
               AND "createdAt" > ${cutoff}::timestamptz
           `;
-    return { links: index, liveMessages: new Set(messages.map((row) => row.messageId)) };
+    return {
+      links: index,
+      sourceIds,
+      liveMessages: new Map(messages.map((row) => [row.messageId, row.createdAt.toISOString()])),
+    };
   }
 
   async function retainerFor(
@@ -321,9 +388,12 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
   ): Promise<RetainEvidence> {
     const index = await retentionIndex(tx, companyId, subjectRow, asOf);
     return (pointer) => {
-      const linked = index.links.get(`${pointer.source}:${pointer.sourceId}`);
-      if (pointer.source === 'case_message' && pointer.messageId !== undefined) {
-        return linked !== false && index.liveMessages.has(pointer.messageId);
+      const source = `${pointer.source}:${pointer.sourceId}`;
+      const linked = index.links.get(`${source}:${pointer.sourceVersion}`);
+      if (pointer.source === 'case_message') {
+        const message = pointer.messageId ?? pointer.sourceId;
+        return message === pointer.sourceId && (linked === true || (linked === undefined && !index.sourceIds.has(source))) &&
+          index.liveMessages.get(message) === pointer.sourceVersion;
       }
       if (linked !== undefined) return linked;
       // The restriction marker this port itself writes is not a source claim.
@@ -465,6 +535,7 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
       }
       const index = await retentionIndex(tx, companyId, subjectRow, asOf);
       for (const [key, value] of index.links) live.set(`${caseId}|${key}`, value);
+      for (const [message, revision] of index.liveMessages) live.set(`${caseId}|message|${message}:${revision}`, true);
     }
     return (pointer) => {
       // The restriction marker this port writes in place of a lost citation is not a source claim,
@@ -472,7 +543,9 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
       if (pointer.source === 'audit_event' && pointer.sourceVersion === 'restricted') return true;
       if (pointer.caseId === undefined) return false;
       if (live.get(pointer.caseId) === false) return false;
-      return live.get(`${pointer.caseId}|${pointer.source}:${pointer.sourceId}`) === true;
+      const linked = live.get(`${pointer.caseId}|${pointer.source}:${pointer.sourceId}:${pointer.sourceVersion}`) === true;
+      return linked && (pointer.source !== 'case_message' ||
+        live.get(`${pointer.caseId}|message|${pointer.sourceId}:${pointer.sourceVersion}`) === true);
     };
   }
 
@@ -734,23 +807,8 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     `;
     const row = rows[0];
     if (row === undefined || row.state !== 'completed' || !row.casesComplete || !row.messagesComplete) return false;
-    const [scan] = await tx.$queryRaw<{ missing: boolean }[]>`
-      SELECT EXISTS (
-        SELECT 1 FROM "ServiceCase" c
-        WHERE c."companyId" = ${companyId}::uuid AND NOT EXISTS (
-          SELECT 1 FROM "AnalyticsSubject" s
-          WHERE s."companyId" = c."companyId" AND s."caseId" = c."caseId" AND s."retiredAt" IS NULL
-        )
-      ) OR EXISTS (
-        SELECT 1 FROM "CaseMessage" m
-        WHERE m."companyId" = ${companyId}::uuid AND m."caseId" IS NULL AND m."direction" = 'inbound'
-          AND NOT EXISTS (
-            SELECT 1 FROM "AnalyticsSubject" s
-            WHERE s."companyId" = m."companyId" AND s."messageId" = m."messageId" AND s."retiredAt" IS NULL
-          )
-      ) AS "missing"
-    `;
-    return scan?.missing === false;
+    const scan = await readInventoryReconciliation(tx, companyId);
+    return !scan.missingCases && !scan.missingProvisionals;
   }
 
   /**
@@ -821,9 +879,11 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     readonly companyId: string;
     readonly caseId: string;
     readonly sourceGeneration: number;
-    readonly entitlement: AnalyticsEntitlement;
+    readonly entitlement: Pick<AnalyticsEntitlement, 'currentDecisionId'>;
+    readonly asOf?: string;
   }): Promise<UnitVerification> {
     const { tx, companyId, caseId, entitlement } = input;
+    const at = input.asOf === undefined ? clock() : new Date(input.asOf);
     const coordination = createCoordinationRepositories({
       tx,
       companyId,
@@ -832,6 +892,31 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     });
     const gate = await coordination.cases.lock(companyId, caseId);
     if (gate === null) return { ok: false, detail: 'the case is not visible in this company' };
+    const [current] = await tx.$queryRaw<{ decisionId: string | null }[]>`
+      SELECT "currentDecisionId" AS "decisionId"
+      FROM "AnalyticsEntitlement"
+      WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
+        AND "state" = 'eligible' AND "unitCount" = 1
+      FOR SHARE
+    `;
+    if (current === undefined || current.decisionId === null || current.decisionId !== entitlement.currentDecisionId) {
+      return { ok: false, detail: 'the case has no matching current unit' };
+    }
+    const [deleted] = await tx.$queryRaw<{ fenced: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM "AnalyticsDeletionFence" f
+        JOIN "AnalyticsSubject" s ON s."companyId" = f."companyId" AND s."caseId" = ${caseId}::uuid
+        WHERE f."companyId" = ${companyId}::uuid AND (
+          f."scope" = 'company' OR
+          (f."scope" = 'case' AND f."scopeId" = lower(s."caseId"::text)) OR
+          (f."scope" = 'subject' AND f."scopeId" = lower(s."subjectId"::text))
+        )
+      ) AS "fenced"
+    `;
+    if (deleted?.fenced !== false) return { ok: false, detail: 'the source has a deletion fence' };
+    const unresolved = await coordination.deliveries.listOutstandingForCase(companyId, caseId);
+    if (unresolved.length > 0) return { ok: false, detail: 'an outstanding merchant delivery is unresolved' };
+
 
     // The generation may have moved between the entitlement read and the lock.
     const generations = await tx.$queryRaw<{ sourceGeneration: number }[]>`
@@ -866,7 +951,9 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
              d."authority", d."evaluatedAt"
       FROM "AnalyticsShadowDecision" d
       WHERE d."companyId" = ${companyId}::uuid
-        AND d."decisionId" = ${entitlement.currentDecisionId ?? NIL_UUID}::uuid
+        AND d."caseId" = ${caseId}::uuid
+        AND d."decisionId" = ${current.decisionId}::uuid
+        AND d."asOf" <= ${at}::timestamptz AND d."recordedAt" <= ${at}::timestamptz
     `;
     const decision = decisions[0];
     if (decision === undefined || decision.state !== 'eligible' || decision.unitCount !== 1) {
@@ -902,10 +989,9 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     addProof('dispatch_authorization', authority.dispatchAuthorizationId);
     addProof('operation', authority.operationId);
     addProof('confirmation', authority.confirmationId);
-    if (proof.length === 0) {
+    if (proof.length !== 3) {
       return { ok: false, detail: 'the decision cites no confirmation or dispatch record' };
     }
-    const at = clock();
     const links = await tx.$queryRaw<
       { source: string; sourceId: string; expiresAt: Date | null; deletedAt: Date | null }[]
     >`
@@ -932,31 +1018,8 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
       };
     }
 
-    /*
-     * A subject's generation advances whenever any source it holds changes, and an expired QA or
-     * Topic citation is one of those changes. The unit rests on the proof checked above, so only a
-     * change that touched the decision itself — a message, an operation, a confirmation, a hold, a
-     * lifecycle transition — makes this decision one taken against an older input. Derived-evidence
-     * expiry is not such a change, and comparing instants is what tells them apart here.
-     */
     if (decision.generation !== generation) {
-      const moved = await tx.$queryRaw<{ moved: boolean }[]>`
-        SELECT EXISTS (
-          SELECT 1
-          FROM "AnalyticsChangeEvent" e
-          WHERE e."companyId" = ${companyId}::uuid
-            AND (e."caseId" = ${caseId}::uuid OR e."messageId" IN (
-              SELECT "messageId" FROM "CaseMessage"
-              WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
-            ))
-            AND e."kind" NOT IN ('evidence_expired', 'definition_published')
-            AND e."occurredAt" > ${decision.evaluatedAt}::timestamptz
-          LIMIT 1
-        ) AS "moved"
-      `;
-      if (moved[0]?.moved === true) {
-        return { ok: false, detail: 'the decision was evaluated against an older input generation' };
-      }
+      return { ok: false, detail: 'the decision was evaluated against an older input generation' };
     }
 
     if (effectProof === undefined) {
@@ -994,6 +1057,8 @@ export function createPgAnalyticsContext(options: PgAnalyticsContextOptions): Pg
     limits,
     feeProof,
     withCompany,
+    withCompanySnapshot,
+    readIndependentEffect: async (input) => effectProof !== undefined && await effectProof.read(input) === 'verified',
     verifyEligibleUnit,
     readReadiness,
     readDefinitionPins,

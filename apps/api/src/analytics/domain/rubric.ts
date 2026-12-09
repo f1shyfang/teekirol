@@ -88,6 +88,7 @@ export interface NextStepFacts {
   readonly namesActor: boolean;
   readonly namesTiming: boolean;
   readonly omissionDependsOnMissingContent: boolean;
+  readonly missingSourceReason?: 'voice_span_withheld' | 'expected_proof_missing';
   /**
    * False when the reader knows the turn has no retained issuance record.
    *
@@ -491,7 +492,10 @@ function assessTurn(
   if (!languageSupported) return findingFor(criterion, turn, 'abstain_language', context, issues);
   // A withheld segment or an unprovable order is a gap in the record, never an omission in
   // the reply: the turn abstains and the findings that are known are preserved.
-  if (nextStep.omissionDependsOnMissingContent) {
+  if (nextStep.missingSourceReason === 'expected_proof_missing') {
+    return findingFor(criterion, turn, 'abstain_missing_proof', context, issues);
+  }
+  if (nextStep.omissionDependsOnMissingContent || nextStep.missingSourceReason === 'voice_span_withheld') {
     return findingFor(criterion, turn, 'abstain_voice', context, issues);
   }
   if (!turn.orderingProvable) return findingFor(criterion, turn, 'abstain_ordering', context, issues);
@@ -710,6 +714,8 @@ function digestOf(input: RubricEvaluationInput, turns: readonly RubricTurnFacts[
                       observedStatus: turn.claim.basis.observedStatus,
                       observedStatusDetail: turn.claim.basis.observedStatusDetail,
                       observedReference: turn.claim.basis.observedReference,
+                      observedSlot: turn.claim.basis.observedSlot,
+                      expectedNextStep: turn.claim.basis.expectedNextStep,
                       observedRequiresReconciliation: turn.claim.basis.observedRequiresReconciliation,
                       observedAt: turn.claim.basis.observedAt,
                     },
@@ -724,6 +730,7 @@ function digestOf(input: RubricEvaluationInput, turns: readonly RubricTurnFacts[
               namesActor: turn.nextStep.namesActor,
               namesTiming: turn.nextStep.namesTiming,
               omissionDependsOnMissingContent: turn.nextStep.omissionDependsOnMissingContent,
+              missingSourceReason: turn.nextStep.missingSourceReason,
               issuanceRecorded: turn.nextStep.issuanceRecorded,
             },
       evidence: {

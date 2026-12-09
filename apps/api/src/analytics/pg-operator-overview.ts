@@ -154,14 +154,14 @@ export interface PgOverviewReaders {
   pins(tx: TransactionClient, companyId: string): ReturnType<PgAnalyticsContext['readDefinitionPins']>;
 }
 
-export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverviewReaders {
-  const { clock, limits, withCompany } = context;
+export function createPgOverviewReaders(context: PgAnalyticsContext, proposedOwnerActorId?: string): PgOverviewReaders {
+  const { clock, limits, withCompanySnapshot } = context;
 
   async function readiness(input: {
     readonly companyId: string;
   }): Promise<AnalyticsReadinessRecord> {
     const asOf = clock().toISOString();
-    return withCompany(input.companyId, ({ tx }) =>
+    return withCompanySnapshot(input.companyId, ({ tx }) =>
       context.readReadiness(tx, input.companyId, asOf),
     );
   }
@@ -174,7 +174,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     const { companyId, interval } = input;
     const asOf = clock().toISOString();
     const page = pageOf(input.page);
-    return withCompany(companyId, async ({ tx }) => {
+    return withCompanySnapshot(companyId, async ({ tx }) => {
       const readinessRecord = await context.readReadiness(tx, companyId, asOf);
       const pins = await context.readDefinitionPins(tx, companyId);
       const coverage = await buildCoverage(tx, companyId, interval, pins.rubric);
@@ -210,8 +210,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     const day = 86_400_000;
     const until = Math.floor(Date.parse(asOf) / day) * day;
     const interval = { from: new Date(until - 7 * day).toISOString(), to: new Date(until).toISOString() };
-    return withCompany(companyId, async ({ tx }) => {
-      await tx.$executeRaw`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+    return withCompanySnapshot(companyId, async ({ tx }) => {
       const ready = await context.backfillComplete(tx, companyId);
       if (!ready) return [];
       const pins = await context.readDefinitionPins(tx, companyId);
@@ -261,6 +260,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
         definitions: { taxonomyId: pins.taxonomy.id, taxonomyVersion: pins.taxonomy.version, taxonomyDigest: pins.taxonomy.digest },
         pattern: FEE_PATTERN,
         feeDriverTopicId: feeDriver.topicId,
+        ...(proposedOwnerActorId === undefined ? {} : { proposedOwnerActorId }),
       }).drafts;
     });
   }
@@ -571,6 +571,8 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     readonly primaryChannel: string;
     readonly sourceGeneration: number | null;
     readonly workState: string | null;
+    readonly workGeneration: number | null;
+    readonly workError: string | null;
     readonly assignmentGeneration: number | null;
     readonly assignmentState: string | null;
     readonly assignmentTopicId: string | null;
@@ -583,26 +585,34 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     tx: TransactionClient,
     companyId: string,
     window: AnalyticsWindow,
+    asOf: string,
   ): Promise<TrendTicketRow[]> {
     return tx.$queryRaw<TrendTicketRow[]>`
       SELECT c."caseId", c."createdAt", c."primaryChannel"::text AS "primaryChannel",
-             s."sourceGeneration", w."state"::text AS "workState",
-             a."generation" AS "assignmentGeneration", a."state"::text AS "assignmentState",
-             a."primaryTopicId" AS "assignmentTopicId",
-             a."unknownReason"::text AS "assignmentUnknownReason",
+             s."sourceGeneration", w."state"::text AS "workState", w."generation" AS "workGeneration", w."lastError" AS "workError",
+             a."generation" AS "assignmentGeneration", coalesce(o."state", a."state")::text AS "assignmentState",
+             CASE WHEN o."overrideId" IS NULL THEN a."primaryTopicId" ELSE o."topicId" END AS "assignmentTopicId",
+             CASE WHEN o."overrideId" IS NULL THEN a."unknownReason"::text
+                  WHEN o."state" = 'ambiguous' THEN 'phrase_ambiguity'
+                  WHEN o."state" = 'insufficient' THEN 'insufficient_material'
+                  WHEN o."state" = 'unknown' THEN 'no_phrase_matched'
+                  ELSE NULL END AS "assignmentUnknownReason",
              a."taxonomyId" AS "assignmentTaxonomyId",
              a."taxonomyVersion" AS "assignmentTaxonomyVersion"
       FROM "ServiceCase" c
       LEFT JOIN "AnalyticsSubject" s
         ON s."companyId" = c."companyId" AND s."caseId" = c."caseId" AND s."retiredAt" IS NULL
       LEFT JOIN LATERAL (
-        SELECT x."generation", x."state", x."primaryTopicId", x."unknownReason",
+        SELECT x."assignmentId", x."generation", x."state", x."primaryTopicId", x."unknownReason",
                x."taxonomyId", x."taxonomyVersion"
         FROM "AnalyticsTopicAssignment" x
         WHERE x."companyId" = c."companyId" AND x."subjectId" = s."subjectId"
         ORDER BY x."revision" DESC
         LIMIT 1
       ) a ON true
+      LEFT JOIN LATERAL "Analytics_effective_topic_override"(
+        c."companyId", s."subjectId", a."assignmentId", ${new Date(asOf)}::timestamptz
+      ) o ON true
       LEFT JOIN "AnalyticsWorkItem" w
         ON w."companyId" = c."companyId" AND w."subjectId" = s."subjectId"
           AND w."component" = 'topic'
@@ -620,10 +630,16 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
    * later change has overtaken is stale, and a case with no assignment and no queued work is
    * missing; those keep a window out of ranking without dropping the ticket from its denominator.
    */
-  function trendTicket(row: TrendTicketRow): TrendTicketFacts {
+  function trendTicket(row: TrendTicketRow, mapping: TrendMapping): TrendTicketFacts {
     const channel = asChannel(row.primaryChannel);
     if (channel === null) {
       throw new TypeError(`case ${row.caseId} has a primary channel outside the contract`);
+    }
+    if (row.workState === 'unscored' && row.workGeneration === row.sourceGeneration && row.workError === 'source_expired') {
+      return {
+        caseId: row.caseId, createdAt: row.createdAt.toISOString(), primaryChannel: channel, work: 'terminal',
+        assignment: { state: 'insufficient', unknownReason: 'source_expired', taxonomyId: mapping.taxonomyId, version: mapping.version },
+      };
     }
     const settled =
       row.workState === 'done' || row.workState === 'unscored' || row.workState === 'exhausted';
@@ -676,10 +692,10 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       version: taxonomy?.version ?? '',
       digest: taxonomy?.digest ?? '',
     };
-    const watermark = await watermarkOf(tx, companyId, asOf);
+    const watermark = asOf;
     const [priorRows, currentRows] = await Promise.all([
-      windowTickets(tx, companyId, prior),
-      windowTickets(tx, companyId, current),
+      windowTickets(tx, companyId, prior, asOf),
+      windowTickets(tx, companyId, current, asOf),
     ]);
     const facts = (window: AnalyticsWindow, rows: readonly TrendTicketRow[]): TrendWindowFacts => ({
       window,
@@ -688,7 +704,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       // A partly scanned inventory is never presented as a complete window.
       inventoryReconciled: inventoryComplete,
       scanned: inventoryComplete ? 'complete' : 'partial',
-      tickets: rows.map(trendTicket),
+      tickets: rows.map((row) => trendTicket(row, mapping)),
     });
     return compareTopicWindows({
       companyId,
@@ -698,20 +714,6 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       prior: facts(prior, priorRows),
       current: facts(current, currentRows),
     });
-  }
-
-  async function watermarkOf(
-    tx: TransactionClient,
-    companyId: string,
-    asOf: string,
-  ): Promise<string> {
-    const rows = await tx.$queryRaw<{ completedAt: Date | null }[]>`
-      SELECT "completedAt" FROM "AnalyticsBackfillRun"
-      WHERE "companyId" = ${companyId}::uuid AND "state" = 'completed'
-      ORDER BY "completedAt" DESC NULLS LAST
-      LIMIT 1
-    `;
-    return rows[0]?.completedAt?.toISOString() ?? asOf;
   }
 
   // -------------------------------------------------------------------------
@@ -736,6 +738,24 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
           if (example.example === null) uncertainty.push(example.detail);
           else examples.push(example.example);
           controls.push(...example.controls);
+        }
+        if (FEE_QUESTION_TOPIC_IDS.some((topicId) => topicId === driver.topicId) && trend.current.total <= 100) {
+          const [source] = await tx.$queryRaw<{ available: boolean }[]>`
+            SELECT EXISTS (
+              SELECT 1 FROM "AnalyticsRetentionSchedule" WHERE "companyId" = ${companyId}::uuid
+            ) AS "available"
+          `;
+          if (source?.available === true) {
+            const rows = await windowTickets(tx, companyId, trend.current.window, asOf);
+            for (const row of rows) {
+              if (controls.length >= 20) break;
+              if (driver.supportingCaseIds.slice(0, limits.examples).includes(row.caseId)) continue;
+              const scope = await context.scopeOfCase(tx, companyId, row.caseId, asOf);
+              if (scope === null) continue;
+              const fee = await feeReduction(tx, companyId, row.caseId, scope, asOf);
+              controls.push(...feeControls(fee, row.caseId).slice(0, 20 - controls.length));
+            }
+          }
         }
       } else {
         uncertainty.push(
@@ -856,9 +876,17 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
     const fee = await feeReduction(tx, companyId, caseId, scope, asOf);
     const statement =
       fee === null
-        ? `Cited under the pinned taxonomy; channel ${channel}; eligibility ${row.entitlement ?? 'not evaluated'}.`
+        ? `Cited under the pinned taxonomy; channel ${channel}.`
         : `${fee.metric.comparableOffers} comparable offers, ${fee.metric.omissionFindings} omission findings, ` +
-          `${fee.excluded.length} offers excluded; channel ${channel}; eligibility ${row.entitlement ?? 'not evaluated'}.`;
+          `${fee.excluded.length} offers excluded; channel ${channel}.`;
+    return {
+      example: { caseId, channel, workflow: row.workflow as Workflow, statement, proof },
+      controls: feeControls(fee, caseId),
+      detail: '',
+    };
+  }
+
+  function feeControls(fee: FeeDisclosureReduction | null, caseId: string): DriverControlRecord[] {
     const controls: DriverControlRecord[] = [];
     for (const excluded of (fee?.excluded ?? []).slice(0, limits.examples)) {
       controls.push({
@@ -877,11 +905,7 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
           : `offer ${offer.offerId} was comparable with no fee question inside ${FEE_PATTERN.followUpHours}h`,
       });
     }
-    return {
-      example: { caseId, channel, workflow: row.workflow as Workflow, statement, proof },
-      controls,
-      detail: '',
-    };
+    return controls;
   }
 
   /**
@@ -1236,9 +1260,8 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
   ): Promise<ShadowSummaryRecord> {
     const from = new Date(interval.from);
     const to = new Date(interval.to);
-    const counts = await tx.$queryRaw<{ state: string; count: bigint; units: bigint }[]>`
-      SELECT e."state"::text AS "state", count(*)::bigint AS "count",
-             coalesce(sum(e."unitCount"), 0)::bigint AS "units"
+    const counts = await tx.$queryRaw<{ state: string; count: bigint }[]>`
+      SELECT e."state"::text AS "state", count(*)::bigint AS "count"
       FROM "AnalyticsEntitlement" e
       JOIN "ServiceCase" c ON c."companyId" = e."companyId" AND c."caseId" = e."caseId"
       WHERE e."companyId" = ${companyId}::uuid
@@ -1253,11 +1276,33 @@ export function createPgOverviewReaders(context: PgAnalyticsContext): PgOverview
       eligible: 0,
       retracted: 0,
     };
-    let currentUnits = 0;
     for (const row of counts) {
       if (row.state in byState) byState[row.state as ShadowDecisionState] = Number(row.count);
-      currentUnits += Number(row.units);
     }
+    const candidates = await tx.$queryRaw<{
+      caseId: string;
+      sourceGeneration: number;
+      currentDecisionId: string | null;
+    }[]>`
+      SELECT e."caseId", e."currentDecisionId", s."sourceGeneration"
+      FROM "AnalyticsEntitlement" e
+      JOIN "ServiceCase" c ON c."companyId" = e."companyId" AND c."caseId" = e."caseId"
+      JOIN "AnalyticsSubject" s ON s."companyId" = e."companyId" AND s."caseId" = e."caseId"
+      WHERE e."companyId" = ${companyId}::uuid AND e."state" = 'eligible' AND e."unitCount" = 1
+        AND c."createdAt" >= ${from}::timestamptz AND c."createdAt" < ${to}::timestamptz
+      ORDER BY e."caseId"
+    `;
+    let currentUnits = 0;
+    for (const candidate of candidates) {
+      const verified = await context.verifyEligibleUnit({
+        tx, companyId, caseId: candidate.caseId, sourceGeneration: candidate.sourceGeneration,
+        entitlement: candidate.currentDecisionId === null ? {} : { currentDecisionId: candidate.currentDecisionId },
+        asOf,
+      });
+      if (verified.ok) currentUnits += 1;
+    }
+    byState.hold += Math.max(0, byState.eligible - currentUnits);
+    byState.eligible = currentUnits;
     const cursor = page.cursor === undefined ? null : readCursor(page.cursor, 'shadow');
     const after =
       cursor === null

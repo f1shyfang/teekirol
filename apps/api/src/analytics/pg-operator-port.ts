@@ -48,6 +48,7 @@
  *    publishes a draft that was stored first through `saveDefinitionDraft`; an unstored version is
  *    reported stale instead of being created on the fly.
  */
+import { randomUUID } from 'node:crypto';
 import type { AnalyticsInterval, AnalyticsSubject } from '@teekirol/shared-types';
 import type { CoachDraft } from './domain/coaching.js';
 
@@ -57,9 +58,11 @@ import { capabilitiesFromFixtureGrants } from './http/capabilities.js';
 import type {
   AnalyticsOperatorPort,
   AssessmentReviewCommand,
+  EvidenceRead,
   HoldDispositionCommand,
   OverviewPage,
   ProposalReviewCommand,
+  ProposalRevisionCommand,
   PublicationCommand,
   ReviewOutcome,
   TopicOverrideCommand,
@@ -112,6 +115,7 @@ export interface PgAnalyticsOperatorPortOptions {
    * charge or billing capability. Without it, no fee omission is ever claimed.
    */
   readonly feeProof?: FeeProofPort;
+  readonly coachAuthorActorId?: string;
   /** The injected UTC clock: every as-of instant and deadline comparison uses it. */
   readonly clock?: () => Date;
   readonly limits?: {
@@ -147,7 +151,7 @@ export function createPgAnalyticsOperatorPort(
     ...(options.clock === undefined ? {} : { clock: options.clock }),
     ...(options.limits === undefined ? {} : { limits: options.limits }),
   });
-  const overview = createPgOverviewReaders(context);
+  const overview = createPgOverviewReaders(context, options.coachAuthorActorId);
   const subjects = createPgSubjectReaders(context, overview);
   const commands = createPgAnalyticsCommands(context);
 
@@ -190,9 +194,46 @@ export function createPgAnalyticsOperatorPort(
     return subjects.proposal(input);
   }
 
+  async function recordEvidenceRead(read: EvidenceRead): Promise<void> {
+    await context.withCompany(read.companyId, async ({ tx }) => {
+      // Serialize evidence read publication with explicit deletion for this tenant.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${read.companyId}, 0))`;
+      const caseIds = [...new Set(read.caseIds)].sort();
+      const messageId = read.provisionalMessageId ?? null;
+      const [check] = await tx.$queryRaw<{ permitted: boolean }[]>`
+        SELECT NOT EXISTS (
+          SELECT 1 FROM "AnalyticsDeletionFence" f WHERE f."companyId" = ${read.companyId}::uuid AND (
+            f."scope" = 'company' OR
+            (f."scope" = 'case' AND EXISTS (
+              SELECT 1 FROM unnest(${caseIds}::uuid[]) AS c("id") WHERE f."scopeId" = lower(c."id"::text)
+            )) OR
+            (f."scope" = 'subject' AND EXISTS (
+              SELECT 1 FROM "AnalyticsSubject" s
+              WHERE s."companyId" = f."companyId" AND f."scopeId" = lower(s."subjectId"::text)
+                AND (s."caseId" = ANY(${caseIds}::uuid[]) OR s."messageId" = ${messageId}::uuid)
+            ))
+          )
+        ) AS "permitted"
+      `;
+      if (check?.permitted !== true) throw new Error('Evidence was removed before access could be recorded.');
+      const versions = [...new Map(read.versions.map((pin) => [
+        JSON.stringify([pin.kind, pin.id, pin.version]),
+        { kind: pin.kind, id: pin.id, version: pin.version },
+      ])).values()];
+      await tx.analyticsEvidenceReadAudit.create({
+        data: {
+          auditId: randomUUID(), companyId: read.companyId, actorId: read.actorId,
+          purpose: read.purpose, occurredAt: context.clock(), caseIds,
+          provisionalMessageId: messageId, versions,
+        },
+      });
+    });
+  }
+
   return {
     capabilities,
     readiness,
+    recordEvidenceRead,
     overview: readOverview,
     coachingDrafts: overview.coachingDrafts,
     subject,
@@ -200,6 +241,7 @@ export function createPgAnalyticsOperatorPort(
     reviewAssessment: (command: AssessmentReviewCommand) => commands.reviewAssessment(command),
     overrideTopic: (command: TopicOverrideCommand) => commands.overrideTopic(command),
     reviewProposal: (command: ProposalReviewCommand) => commands.reviewProposal(command),
+    reviseProposal: (command: ProposalRevisionCommand) => commands.reviseProposal(command),
     disposeHold: (command: HoldDispositionCommand) => commands.disposeHold(command),
     publishDefinition: (command: PublicationCommand): Promise<ReviewOutcome<ReviewReceiptRecord>> =>
       commands.publishDefinition(command),

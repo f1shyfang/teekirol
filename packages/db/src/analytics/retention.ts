@@ -14,6 +14,7 @@
  * fail-closed read the evaluation store refuses a second scan with. Expiry stays a different fact
  * from deletion: a schedule that ran out is not a tombstone.
  */
+import { Prisma } from '@prisma/client';
 import type { AnalyticsDeletionEpoch, AnalyticsRetention } from '@teekirol/shared-types';
 import {
   analyticsDeletionEpochSchema,
@@ -418,18 +419,19 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
     //    operational record, and it is still retained.
     const reviews = await context.tx.$executeRaw`
       WITH unsupported AS (
-        SELECT DISTINCT r."proposalId" AS "proposalId", r."revision" AS "revision"
-        FROM "AnalyticsProposalRevision" r
-        WHERE r."companyId" = ${companyId}::uuid
+        SELECT v."reviewId"
+        FROM "AnalyticsProposalReview" v
+        JOIN "AnalyticsProposalRevision" r USING ("companyId", "proposalId", "revision")
+        WHERE v."companyId" = ${companyId}::uuid AND v."reason" <> ${EVIDENCE_WITHHELD}
           AND r."evidence" @> '[{"sourceVersion": "restricted"}]'::jsonb
+        ORDER BY v."decidedAt", v."reviewId"
+        LIMIT ${limit} FOR UPDATE OF v SKIP LOCKED
       )
       UPDATE "AnalyticsProposalReview" v
       SET "reason" = ${EVIDENCE_WITHHELD}
       FROM unsupported u
       WHERE v."companyId" = ${companyId}::uuid
-        AND v."proposalId" = u."proposalId"
-        AND v."revision" = u."revision"
-        AND v."reason" <> ${EVIDENCE_WITHHELD}
+        AND v."reviewId" = u."reviewId"
     `;
 
     // 5. A draft whose basis is gone is not a draft anyone can act on: it is superseded, so no
@@ -459,6 +461,115 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
       WHERE p."companyId" = ${companyId}::uuid
         AND p."proposalId" = u."proposalId"
         AND p."state" IN ('draft', 'submitted', 'edits_requested', 'accepted')
+    `;
+
+    // Review text and pointers are disposable. Decision state and request binding survive.
+    const editorialFamilies = [
+      { table: 'AnalyticsAssessmentReview', id: 'reviewId', at: 'decidedAt', on: 's."subjectId" = v."subjectId"', predicate: 'TRUE', reason: EVIDENCE_WITHHELD },
+      { table: 'AnalyticsTopicOverride', id: 'overrideId', at: 'createdAt', on: 's."subjectId" = v."subjectId"', predicate: 'TRUE', reason: EVIDENCE_WITHHELD },
+      { table: 'AnalyticsHoldDisposition', id: 'dispositionId', at: 'decidedAt', on: 's."caseId" = v."caseId"', predicate: 'TRUE', reason: EVIDENCE_WITHHELD },
+      {
+        table: 'AnalyticsLifecycleEvent', id: 'eventId', at: 'recordedAt', on: 's."caseId" = v."caseId"',
+        predicate: `v."kind" IN ('regrade_requested', 'adjudication_recorded', 'dispute_resolved', 'dispute_opened', 'correction_recorded')`,
+        reason: null,
+      },
+    ] as const;
+    await context.tx.$executeRaw`SELECT set_config('teekirol.analytics_redact', 'yes', true)`;
+    for (const family of editorialFamilies) {
+      // SQL identifiers come only from the fixed family definitions above.
+      const table = Prisma.raw(`"${family.table}"`);
+      const id = Prisma.raw(`"${family.id}"`);
+      const atColumn = Prisma.raw(`"${family.at}"`);
+      await context.tx.$executeRaw`
+        WITH due AS (
+          SELECT v.${id} AS "id"
+          FROM ${table} v
+          JOIN "AnalyticsSubject" s ON s."companyId" = v."companyId" AND ${Prisma.raw(family.on)}
+          WHERE v."companyId" = ${companyId}::uuid AND ${Prisma.raw(family.predicate)}
+            AND (${subjects}::uuid[] IS NULL OR s."subjectId" = ANY(${subjects}::uuid[]))
+            AND (v."reason" IS DISTINCT FROM ${family.reason}::text OR v."evidence" <> '[]'::jsonb)
+            AND (
+              EXISTS (
+                SELECT 1 FROM "AnalyticsDeletionFence" f
+                WHERE f."companyId" = v."companyId" AND (
+                  f."scope" = 'company' OR
+                  (f."scope" = 'case' AND f."scopeId" = lower(s."caseId"::text)) OR
+                  (f."scope" = 'subject' AND f."scopeId" = lower(s."subjectId"::text))
+                )
+              )
+              OR EXISTS (
+                SELECT 1 FROM "AnalyticsRetentionSchedule" schedule
+                WHERE schedule."companyId" = v."companyId"
+                  AND v.${atColumn} <= ${at}::timestamptz - schedule."derivedDays" * interval '1 day'
+              )
+              OR EXISTS (
+                SELECT 1 FROM jsonb_array_elements(v."evidence") AS x("pointer")
+                JOIN "AnalyticsEvidenceLink" l
+                  ON l."companyId" = v."companyId" AND l."subjectId" = s."subjectId"
+                  AND l."source" = x."pointer"->>'source'
+                  AND lower(l."sourceId") = lower(x."pointer"->>'sourceId')
+                  AND (x."pointer"->>'sourceVersion' IS NULL OR l."sourceVersion" = x."pointer"->>'sourceVersion')
+                WHERE l."deletedAt" IS NOT NULL OR l."expiresAt" <= ${at}::timestamptz
+              )
+            )
+          ORDER BY v.${atColumn}, v.${id}
+          LIMIT ${limit} FOR UPDATE OF v SKIP LOCKED
+        )
+        UPDATE ${table} v SET "reason" = ${family.reason}, "evidence" = '[]'::jsonb
+        FROM due
+        WHERE v."companyId" = ${companyId}::uuid AND v.${id} = due."id"
+      `;
+    }
+    await context.tx.$executeRaw`SELECT set_config('teekirol.analytics_redact', '', true)`;
+
+    await context.tx.$executeRaw`
+      WITH due AS (
+        SELECT a."snapshotId" FROM "AnalyticsSnapshot" a
+        JOIN "AnalyticsSubject" s USING ("companyId", "subjectId")
+        WHERE a."companyId" = ${companyId}::uuid AND (a."manifest" IS NOT NULL OR a."lastMessageId" IS NOT NULL)
+          AND (${subjects}::uuid[] IS NULL OR s."subjectId" = ANY(${subjects}::uuid[]))
+          AND ((a."expiresAt" IS NOT NULL AND a."expiresAt" <= ${at}::timestamptz) OR a."deletedAt" IS NOT NULL OR EXISTS (
+            SELECT 1 FROM "AnalyticsDeletionFence" f
+            WHERE f."companyId" = s."companyId" AND (
+              f."scope" = 'company' OR (f."scope" = 'case' AND f."scopeId" = lower(s."caseId"::text))
+              OR (f."scope" = 'subject' AND f."scopeId" = lower(s."subjectId"::text))
+            )
+          ))
+        ORDER BY a."createdAt", a."snapshotId"
+        LIMIT ${limit} FOR UPDATE OF a SKIP LOCKED
+      )
+      UPDATE "AnalyticsSnapshot" a
+      SET "manifest" = NULL, "lastMessageId" = NULL, "deletedAt" = coalesce(a."deletedAt", ${at}::timestamptz)
+      FROM due
+      WHERE a."companyId" = ${companyId}::uuid AND a."snapshotId" = due."snapshotId"
+    `;
+
+
+    await context.tx.$executeRaw`
+      WITH due AS (
+        SELECT a."auditId"
+        FROM "AnalyticsEvidenceReadAudit" a
+        WHERE a."companyId" = ${companyId}::uuid
+          AND (cardinality(a."caseIds") > 0 OR a."provisionalMessageId" IS NOT NULL OR a."versions" <> '[]'::jsonb)
+          AND EXISTS (
+            SELECT 1 FROM "AnalyticsDeletionFence" f
+            WHERE f."companyId" = a."companyId" AND (
+              f."scope" = 'company' OR
+              (f."scope" = 'case' AND EXISTS (
+                SELECT 1 FROM unnest(a."caseIds") AS c("caseId") WHERE f."scopeId" = lower(c."caseId"::text)
+              )) OR
+              (f."scope" = 'subject' AND EXISTS (
+                SELECT 1 FROM "AnalyticsSubject" s
+                WHERE s."companyId" = a."companyId" AND f."scopeId" = lower(s."subjectId"::text)
+                  AND (s."caseId" = ANY(a."caseIds") OR s."messageId" = a."provisionalMessageId")
+              ))
+            )
+          )
+        ORDER BY a."occurredAt", a."auditId" LIMIT ${limit} FOR UPDATE OF a SKIP LOCKED
+      )
+      UPDATE "AnalyticsEvidenceReadAudit" a
+      SET "caseIds" = ARRAY[]::uuid[], "provisionalMessageId" = NULL, "versions" = '[]'::jsonb
+      FROM due WHERE a."companyId" = ${companyId}::uuid AND a."auditId" = due."auditId"
     `;
 
     return { assessments, assignments, revisions, reviews, proposals };
@@ -796,7 +907,7 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
     async sweepExpiredAudit(input = {}) {
       const at = input.at === undefined ? context.clock() : new Date(input.at);
       const limit = Math.min(Math.max(input.limit ?? 500, 1), 5_000);
-      return context.tx.$executeRaw`
+      const epochs = await context.tx.$executeRaw`
         WITH due AS (
           SELECT a."epoch"
           FROM "AnalyticsDeletionEpoch" a
@@ -811,6 +922,21 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
         USING due
         WHERE a."companyId" = ${companyId}::uuid AND a."epoch" = due."epoch"
       `;
+      const reads = await context.tx.$executeRaw`
+        WITH due AS (
+          SELECT a."auditId"
+          FROM "AnalyticsEvidenceReadAudit" a
+          JOIN "AnalyticsRetentionSchedule" s USING ("companyId")
+          WHERE a."companyId" = ${companyId}::uuid
+            AND a."occurredAt" <= ${at}::timestamptz - s."auditDays" * interval '1 day'
+          ORDER BY a."occurredAt", a."auditId"
+          LIMIT ${limit} FOR UPDATE OF a SKIP LOCKED
+        )
+        DELETE FROM "AnalyticsEvidenceReadAudit" a
+        USING due
+        WHERE a."companyId" = ${companyId}::uuid AND a."auditId" = due."auditId"
+      `;
+      return epochs + reads;
     },
 
     async readSubjectFence(input): Promise<SubjectDeletionFence | null> {

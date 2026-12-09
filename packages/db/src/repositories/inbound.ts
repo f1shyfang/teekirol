@@ -231,6 +231,10 @@ export function createDeliveryRepository(context: RepositoryContext): InboundDel
   };
 }
 
+async function setAssociationClock(context: RepositoryContext): Promise<void> {
+  await context.tx.$executeRaw`SELECT set_config('teekirol.analytics_associated_at', ${context.clock().toISOString()}, true)`;
+}
+
 export function createMessageRepository(context: RepositoryContext): CaseMessageRepository {
   return {
     async recordInbound(input: InboundMessage): Promise<DeliveryOutcome> {
@@ -270,6 +274,8 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
           delivery: { ...message.delivery, receivedAt: receipt.receivedAt.toISOString() },
         };
       }
+
+      if (message.caseId !== undefined) await setAssociationClock(context);
 
       const appended = await context.tx.$queryRaw<{ messageId: string }[]>`
         INSERT INTO "CaseMessage" (
@@ -594,6 +600,7 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
 
     async attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean> {
       assertCompany(context, companyId);
+      await setAssociationClock(context);
       const result = await context.tx.caseMessage.updateMany({
         where: { companyId, messageId, caseId: null },
         data: { caseId },

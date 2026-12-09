@@ -475,7 +475,7 @@ function readFailpoint(
  * same actor made. Adding a third session would be a deployment decision, so this list is
  * deliberately fixed.
  */
-const ANALYTICS_ACTOR_SESSIONS = ['READER', 'REVIEWER'] as const;
+const ANALYTICS_ACTOR_SESSIONS = ['READER', 'REVIEWER', 'AUTHOR'] as const;
 
 /** A session token shorter than this is not worth calling a credential. */
 const ANALYTICS_TOKEN_MINIMUM = 32;
@@ -562,7 +562,7 @@ function loadAnalyticsConfig(
   if (!enabled) {
     if (anySessionValue) {
       issues.push(
-        'CONCIERGE_ANALYTICS_READER_* or CONCIERGE_ANALYTICS_REVIEWER_* is set without CONCIERGE_ANALYTICS_ENABLED: the local analytics sessions are only honoured when the option is on',
+        'A CONCIERGE_ANALYTICS_READER_*, CONCIERGE_ANALYTICS_REVIEWER_* or CONCIERGE_ANALYTICS_AUTHOR_* variable is set without CONCIERGE_ANALYTICS_ENABLED: the local analytics sessions are only honoured when the option is on',
       );
     }
     return { enabled, worker, sessions: [] };
@@ -573,6 +573,7 @@ function loadAnalyticsConfig(
     const prefix = `CONCIERGE_ANALYTICS_${actor}`;
     const read = (suffix: string): string => env[`${prefix}${suffix}`]?.trim() ?? '';
     const token = read('_TOKEN');
+    if (actor === 'AUTHOR' && suffixes.every((suffix) => read(suffix) === '')) continue;
     if (token === '') {
       issues.push(`${prefix}_TOKEN is required when fixture analytics is enabled: each local actor session carries its own token`);
       continue;
@@ -617,15 +618,11 @@ function loadAnalyticsConfig(
     });
   }
 
-  if (sessions.length === 2) {
-    if (sessions[0].actorId === sessions[1].actorId) {
-      issues.push(
-        'the two analytics actor sessions must name different actors: coaching and billing review must come from someone other than the submitter',
-      );
-    }
-    if (sessions[0].token === sessions[1].token) {
-      issues.push('the two analytics actor sessions must authenticate with different tokens');
-    }
+  if (new Set(sessions.map((session) => session.actorId)).size !== sessions.length) {
+    issues.push('analytics actor sessions must name different actors: coaching and billing review must come from someone other than the submitter');
+  }
+  if (new Set(sessions.map((session) => session.token)).size !== sessions.length) {
+    issues.push('analytics actor sessions must authenticate with different tokens');
   }
 
   return { enabled, worker, sessions };

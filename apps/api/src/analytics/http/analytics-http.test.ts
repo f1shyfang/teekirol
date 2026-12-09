@@ -638,6 +638,7 @@ function expectFailure(error: unknown, status: number, code: string): void {
 
 function reviewBody(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
+    assessmentId: ASSESSMENT,
     revision: 2,
     evidenceGeneration: 3,
     requestKey: 'coach-review-1',
@@ -852,6 +853,7 @@ describe('analytics route boundary', () => {
 
     const [command] = calls.assessments;
     assert.equal(command.revision, 2);
+    assert.equal(command.assessmentId, ASSESSMENT);
     assert.equal(command.evidenceGeneration, 3);
     assert.equal(command.requestKey, 'coach-review-1');
     assert.equal(command.actorId, REVIEWER, 'the actor is the session principal, not the body');
@@ -944,6 +946,7 @@ describe('analytics route boundary', () => {
 
     const independent = fakePort({ outcome: { kind: 'not_independent', detail: 'You submitted this draft.' } });
     const selfReview = await new AnalyticsOperatorService(independent.port).reviewAssessment(reviewer, CASE_A, {
+      assessmentId: ASSESSMENT,
       revision: 2,
       evidenceGeneration: 3,
       requestKey: 'coach-review-4',

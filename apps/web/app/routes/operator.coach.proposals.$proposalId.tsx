@@ -7,7 +7,7 @@ import type { ReactNode } from 'react';
 
 import type { ApiResult } from '../operator/api';
 import type { ProposalView, ReviewReceiptView } from '../operator/analytics-api';
-import { loadProposal, reviewProposal } from '../operator/analytics-api';
+import { loadProposal, reviewProposal, reviseProposal } from '../operator/analytics-api';
 import { DriverCard, ProofList } from '../operator/analytics-components';
 import { DISPOSITION_LABELS, PROPOSAL_STATE_LABELS, PROPOSAL_STATE_TONES } from '../operator/analytics-format';
 import { AccessDeniedState, Alert, LoadErrorState, Panel, SignedOutState, StatusBadge } from '../operator/components';
@@ -34,7 +34,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   if (token === null) return json({ state: 'signed_out' as const });
 
   const result = await loadProposal(token, proposalId);
-  if (result.ok) return json({ state: 'ready' as const, view: result.data, requestKey: `coach-${randomUUID()}` });
+  if (result.ok) return json({ state: 'ready' as const, view: result.data, requestKey: `coach-${randomUUID()}` }, { headers: { 'Cache-Control': 'no-store' } });
   if (result.status === 401) return json({ state: 'signed_out' as const });
   if (result.status === 403) return json({ state: 'forbidden' as const });
   if (result.status === 404) return json({ state: 'not_found' as const });
@@ -45,6 +45,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   });
 }
 
+export const headers = () => ({ 'Cache-Control': 'no-store' });
+
 export async function action({ request, params }: ActionFunctionArgs) {
   const token = readOperatorSession(request);
   if (token === null) return json({ state: 'signed_out' as const });
@@ -54,21 +56,38 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const decision = text(form, 'decision');
   const revision = Number(text(form, 'revision'));
   const evidenceGeneration = Number(text(form, 'evidenceGeneration'));
+  const evidenceRevision = text(form, 'evidenceRevision');
   const requestKey = text(form, 'requestKey');
   const reason = text(form, 'reason');
 
-  if (decision !== 'accept' && decision !== 'reject' && decision !== 'request_edits') {
-    return json({ problem: 'Choose what this review decides.' });
-  }
   if (!Number.isInteger(revision) || revision < 1 || !Number.isInteger(evidenceGeneration) || evidenceGeneration < 1) {
     return json({ problem: 'Reload the draft: the revision this form was built from is missing.' });
   }
-  if (requestKey.length === 0) return json({ problem: 'Reload the draft: the request key is missing.' });
+  if (requestKey.length === 0 || !/^sha256:[0-9a-f]{64}$/.test(evidenceRevision)) {
+    return json({ problem: 'Reload the draft to review the current evidence.' });
+  }
+  if (text(form, 'intent') === 'revise') {
+    const recommendation = text(form, 'recommendation');
+    const trialMetric = text(form, 'trialMetric');
+    if (recommendation.length === 0 || trialMetric.length === 0) {
+      return json({ problem: 'Complete the revised recommendation and trial metric.' });
+    }
+    const saved = await reviseProposal(token, proposalId, {
+      revision, evidenceGeneration, evidenceRevision, requestKey, recommendation, trialMetric,
+    });
+    if (saved.ok) return json({ notice: 'Revision submitted for review.', tone: 'success' as const });
+    if (saved.status === 401) return json({ state: 'signed_out' as const });
+    return json({ problem: saved.detail ?? saved.message });
+  }
+  if (decision !== 'accept' && decision !== 'reject' && decision !== 'request_edits') {
+    return json({ problem: 'Choose what this review decides.' });
+  }
   if (reason.length === 0) return json({ problem: 'Record what you checked before deciding.' });
 
   const result: ApiResult<ReviewReceiptView> = await reviewProposal(token, proposalId, {
     revision,
     evidenceGeneration,
+    evidenceRevision,
     requestKey,
     reason,
     decision,
@@ -187,6 +206,12 @@ export default function CoachProposalRoute() {
               <dt>Trial metric</dt>
               <dd>{view.text.trialMetric}</dd>
             </div>
+            {view.proposedOwnerActorId === undefined ? null : (
+              <div className="operator-data-row">
+                <dt>Proposed owner</dt>
+                <dd className="operator-code">{view.proposedOwnerActorId}</dd>
+              </div>
+            )}
             <div className="operator-data-row">
               <dt>Limitations</dt>
               <dd>{view.text.limitations}</dd>
@@ -198,6 +223,27 @@ export default function CoachProposalRoute() {
           </p>
         </Panel>
       )}
+
+      {view.editable && view.text !== null ? (
+        <Panel id="coach-proposal-edit" title="Revise the recommendation">
+          <Form method="post" className="coach-form">
+            <input type="hidden" name="intent" value="revise" />
+            <input type="hidden" name="revision" value={view.revision} />
+            <input type="hidden" name="evidenceGeneration" value={view.evidenceGeneration} />
+            <input type="hidden" name="evidenceRevision" value={view.evidenceRevision} />
+            <input type="hidden" name="requestKey" value={data.requestKey} />
+            <div className="operator-field">
+              <label htmlFor="proposal-recommendation">Recommendation</label>
+              <textarea id="proposal-recommendation" name="recommendation" required maxLength={2000} defaultValue={view.text.recommendation} />
+            </div>
+            <div className="operator-field">
+              <label htmlFor="proposal-metric">Trial metric</label>
+              <textarea id="proposal-metric" name="trialMetric" required maxLength={2000} defaultValue={view.text.trialMetric} />
+            </div>
+            <SubmitButton>Submit revision</SubmitButton>
+          </Form>
+        </Panel>
+      ) : null}
 
       <Panel id="coach-proposal-evidence" title="Supporting cases and evidence">
         <ul className="operator-list">
@@ -251,6 +297,7 @@ export default function CoachProposalRoute() {
           <Form method="post" className="coach-form">
             <input type="hidden" name="revision" value={view.revision} />
             <input type="hidden" name="evidenceGeneration" value={view.evidenceGeneration} />
+            <input type="hidden" name="evidenceRevision" value={view.evidenceRevision ?? ''} />
             <input type="hidden" name="requestKey" value={data.requestKey} />
             <p className="coach-binding">
               Revision {view.revision} · evidence generation {view.evidenceGeneration}

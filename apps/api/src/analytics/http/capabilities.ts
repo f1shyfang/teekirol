@@ -23,9 +23,13 @@ export const ANALYTICS_CAPABILITIES = [
   'rubric_publication',
   'taxonomy_publication',
   'qa_adjudication',
+  'qa_dispute',
+  'qa_regrade',
   'taxonomy_adjudication',
   'coaching_review',
+  'coaching_author',
   'billing_review',
+  'billing_adjudication',
 ] as const;
 
 export type AnalyticsCapability = (typeof ANALYTICS_CAPABILITIES)[number];

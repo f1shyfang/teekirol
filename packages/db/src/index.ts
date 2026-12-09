@@ -27,6 +27,7 @@ export { createCoordinationRepositories } from './coordination/scope.js';
 export type { AnalyticsRepositories } from './analytics/scope.js';
 export { createAnalyticsRepositories } from './analytics/scope.js';
 export type { AnalyticsChangeJournal } from './analytics/changes.js';
+export { readInventoryReconciliation } from './analytics/inventory.js';
 export type { AnalyticsInventory, BackfillSummary, InventoryCounts } from './analytics/inventory.js';
 export type {
   AnalyticsEvaluationRunner,

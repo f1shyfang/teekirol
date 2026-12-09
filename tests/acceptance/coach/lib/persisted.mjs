@@ -515,7 +515,12 @@ export async function runPersistedSections(input) {
       COHORT.race.caseId,
       FIXTURE_NOW,
     );
-    const raceOutbound = outboundDocument(MANUFACTURER, COHORT.race, COHORT.race.caseId);
+    const raceOutbound = {
+      ...outboundDocument(MANUFACTURER, COHORT.race, COHORT.race.caseId),
+      resolutionClaim: { kind: 'next_step', summary: 'Confirm the remaining choice.' },
+      content: { kind: 'text', text: 'Please reply here by noon with the option you want.' },
+    };
+    const knownCustomerStep = { actor: 'customer', deadlinePhrase: 'by noon', observedAt: FIXTURE_NOW };
     const neighbourCase = caseDocument(NEIGHBOUR, COHORT.neighbour);
     const neighbourInbound = inboundDocument(
       NEIGHBOUR,
@@ -527,7 +532,9 @@ export async function runPersistedSections(input) {
     await store.transaction(MANUFACTURER, async (scope) => {
       await scope.cases.insert(raceCase);
       await scope.messages.recordInbound(raceInbound);
-      await scope.messages.recordOutbound(raceOutbound);
+      await scope.messages.recordOutbound(raceOutbound, {
+        authorKind: 'automation', expectedNextStep: knownCustomerStep,
+      });
       const definitions = definitionsFor(shared, MANUFACTURER, FIXTURE_NOW);
       await scope.analytics.definitions.publishRubric(definitions.rubric);
       await scope.analytics.definitions.publishTaxonomy(definitions.taxonomy);
@@ -545,7 +552,7 @@ export async function runPersistedSections(input) {
         messageId: uuidFor('e0e0e0e0', 9),
         resolutionClaim: { kind: 'next_step', summary: 'Confirm the remaining choice.' },
         content: { kind: 'text', text: 'Please reply here by noon with the option you want.' },
-      });
+      }, { authorKind: 'automation', expectedNextStep: knownCustomerStep });
       await scope.analytics.definitions.publishRubric(definitionsFor(shared, NEIGHBOUR, FIXTURE_NOW).rubric);
     });
 
@@ -1209,12 +1216,14 @@ export async function runCoverageCohort({ url, run }) {
         content: { kind: 'text', text: index < 6 || index === 8
           ? 'Please reply here by noon with the option you want.' : 'Thank you for your message.' },
       };
+      const expectedNextStep = baseline.resolutionClaim.kind === 'next_step'
+        ? { actor: 'customer', deadlinePhrase: 'by noon', observedAt: baseline.createdAt } : undefined;
       if (slot.kind === 'ai' || slot.kind === 'mixed') {
-        await messages.recordOutbound(baseline, { authorKind: 'automation' });
+        await messages.recordOutbound(baseline, { authorKind: 'automation', expectedNextStep });
       }
       if (slot.kind === 'human' || slot.kind === 'mixed') {
         await messages.recordOutbound({ ...baseline, messageId: uuidFor('fdc2300d', index) },
-          { authorKind: 'operator', authorActorId: OWNER_ACTOR });
+          { authorKind: 'operator', authorActorId: OWNER_ACTOR, expectedNextStep });
       }
       if (index === 9) await messages.recordOutbound(baseline);
     });
@@ -1287,6 +1296,44 @@ export async function runCoverageCohort({ url, run }) {
       { before: expected, cases: 10, provisional: 1, attached: true, revisions: 2, attachments: 1 },
       { before: actual, cases: after.cases.total, provisional: after.provisional.total, attached, ...attachedRows },
       'The canonical attachment and two delivery replays produce a single revised case result.', [schema, caseId, provisionals[0].messageId]);
+    const repairTenant = '27b448ad-7a48-40c9-ad10-4db0a95e9df7';
+    const repairIds = [1, 5, 8].map((index) => uuidFor('fdc2400a', index));
+    await store.ensureCompany({ companyId: repairTenant, name: 'Synthetic cursor reconciliation' });
+    const addRepairCase = (caseId) => store.transaction(repairTenant, ({ cases }) => {
+      const document = caseDocument(repairTenant, { caseId });
+      return cases.insert({
+        ...document,
+        participants: document.participants.map((participant, index) => ({
+          ...participant, participantId: uuidFor('fdc2400f', 2 * repairIds.indexOf(caseId) + index),
+        })),
+      });
+    });
+    await addRepairCase(repairIds[1]);
+    await addRepairCase(repairIds[2]);
+    const pageRepair = (arguments_) => store.transaction(repairTenant, ({ analytics }) =>
+      analytics.inventory.runBackfill({ pageSize: 1, ...arguments_ }));
+    const firstRepair = await pageRepair({ maxPages: 1 });
+    await addRepairCase(repairIds[0]);
+    // An imported row behind the cursor has no inventory entry. Ordinary concurrently captured
+    // writes already carry their subject, so explicitly remove only this fixture entry.
+    await client.analyticsSubject.deleteMany({ where: { companyId: repairTenant, caseId: repairIds[0] } });
+    await pageRepair({ runId: firstRepair.runId, maxPages: 1 });
+    const endOfCasePage = await pageRepair({ runId: firstRepair.runId, maxPages: 1 });
+    const restart = await pageRepair({ runId: firstRepair.runId, maxPages: 1 });
+    const repaired = await pageRepair({ runId: firstRepair.runId, maxPages: 10 });
+    const sourceCases = await client.serviceCase.findMany({
+      where: { companyId: repairTenant }, select: { caseId: true }, orderBy: { caseId: 'asc' },
+    });
+    const indexedCases = await client.analyticsSubject.findMany({
+      where: { companyId: repairTenant }, select: { caseId: true }, orderBy: { caseId: 'asc' },
+    });
+    add('coach.coverage.backfill-restarts-for-a-canonical-gap',
+      { initial: repairIds[1], endOfCases: [true, repairIds[2]], restart: ['running', null],
+        complete: 'completed', source: repairIds, index: repairIds },
+      { initial: firstRepair.cursorCaseId, endOfCases: [endOfCasePage.casesComplete, endOfCasePage.cursorCaseId],
+        restart: [restart.state, restart.cursorCaseId], complete: repaired.state,
+        source: sourceCases.map((entry) => entry.caseId), index: indexedCases.map((entry) => entry.caseId) },
+      'The final anti-join sees a canonical case behind the stored cursor. The same scoped run restarts and completes only after the independently queried source ids equal the indexed ids.');
     checks.push(...await runTranscriptBoundary({ client, companyId: tenant, store, shared, makeRuntime, makeWorker }));
   } catch (error) {
     add('coach.coverage.persisted-run', { completed: true }, { completed: false },
@@ -1345,7 +1392,7 @@ async function runTranscriptBoundary({ client, companyId, store, shared, makeRun
       ...reply, createdAt: fixtureInstant(-2_000),
       content: { kind: 'text', text: 'Please reply here by noon with the option you want.' },
       resolutionClaim: { kind: 'next_step', summary: 'Reply here by noon.' },
-    }, { authorKind: 'automation' });
+    }, { authorKind: 'automation', expectedNextStep: { actor: 'customer', deadlinePhrase: 'by noon', observedAt: fixtureInstant(-2_000) } });
   });
   // The current writer forbids this premature confirmation. A historical import supplies
   // the independently retained statement and its producer's pre-issuance observation.

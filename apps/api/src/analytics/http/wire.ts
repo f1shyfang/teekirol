@@ -54,6 +54,16 @@ export function readEvidenceGeneration(body: Readonly<Record<string, unknown>>):
   );
 }
 
+/** Opaque revision that binds all contributing proposal evidence. */
+export function readProposalEvidenceRevision(body: Readonly<Record<string, unknown>>): string | undefined {
+  const value = body.evidenceRevision;
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(value)) {
+    badRequest('The proposal evidence revision is invalid.', 'Reload the proposal before reviewing it.');
+  }
+  return value;
+}
+
 /** Idempotency key: a retried request returns the recorded decision instead of a second one. */
 export function readRequestKey(body: Readonly<Record<string, unknown>>): string {
   const value = body.requestKey;
@@ -75,12 +85,46 @@ export function readReason(body: Readonly<Record<string, unknown>>, maximum = 50
   return value;
 }
 
+export function readAssessmentId(body: Readonly<Record<string, unknown>>): string {
+  const id = body.assessmentId;
+  if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+    badRequest('The assessment reference is invalid.', 'Reload the case before reviewing the result.');
+  }
+  return id.toLowerCase();
+}
+
+export function readAssessmentTarget(body: Readonly<Record<string, unknown>>, disposition: QaReviewDisposition) {
+  if (disposition !== 'regrade_requested') {
+    if (body.targetRubric !== undefined) badRequest('A target rubric is only used for versioned regrades.', 'Remove the target to record a review or dispute.');
+    return {};
+  }
+  const scope = readObject(body.targetRubric);
+  const { id, version } = scope;
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_.-]{1,64}$/.test(id) ||
+      typeof version !== 'string' || !/^[a-zA-Z0-9_.-]{1,20}$/.test(version)) {
+    badRequest('The target rubric is invalid.', 'Name a published rubric and its version.');
+  }
+  return { targetRubric: { id, version } };
+}
+
 export function readAssessmentDisposition(body: Readonly<Record<string, unknown>>): QaReviewDisposition {
   const parsed = qaReviewDispositionSchema.safeParse(body.disposition);
   if (!parsed.success) {
-    badRequest('The review disposition is not valid.', 'disposition must be affirmed, corrected or insufficient_evidence.');
+    badRequest('The review disposition is not valid.', 'Choose a review, dispute or versioned regrade.');
   }
   return parsed.data;
+}
+
+export function readProposalEdits(body: Readonly<Record<string, unknown>>) {
+  const evidenceRevision = readProposalEvidenceRevision(body);
+  if (evidenceRevision === undefined) badRequest('The evidence revision is missing.', 'Reload the draft and try again.');
+  const recommendation = body.recommendation;
+  const trialMetric = body.trialMetric;
+  if (typeof recommendation !== 'string' || recommendation.trim().length === 0 || recommendation.length > 2000 ||
+      typeof trialMetric !== 'string' || trialMetric.trim().length === 0 || trialMetric.length > 2000) {
+    badRequest('Complete both revised fields.', 'Use one to 2,000 characters per field.');
+  }
+  return { evidenceRevision, recommendation, trialMetric };
 }
 
 export function readProposalDecision(body: Readonly<Record<string, unknown>>): CoachingReviewDecision {

@@ -192,6 +192,8 @@ export const PROPOSAL_STATE_TONES: Readonly<Record<string, Tone>> = {
 };
 
 export const DISPOSITION_LABELS: Readonly<Record<string, string>> = {
+  disputed: 'Disputed',
+  regrade_requested: 'Versioned regrade queued',
   affirmed: 'Affirmed',
   corrected: 'Corrected',
   insufficient_evidence: 'Insufficient evidence',

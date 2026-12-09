@@ -90,6 +90,7 @@ model Company {
   analyticsTaxonomies    AnalyticsTaxonomyVersion[]
   analyticsAgreements    AnalyticsAgreementVersion[]
   analyticsRetention     AnalyticsRetentionSchedule?
+  analyticsEvidenceReads AnalyticsEvidenceReadAudit[]
   analyticsCheckpoint    AnalyticsCaptureCheckpoint?
   analyticsDeletionEpochs AnalyticsDeletionEpoch[]
   analyticsDeletionClock  AnalyticsDeletionClock?
@@ -1186,6 +1187,8 @@ enum AnalyticsTopicUnknownReason {
 }
 
 enum AnalyticsQaReviewDisposition {
+  disputed
+  regrade_requested
   affirmed
   corrected
   insufficient_evidence
@@ -1564,6 +1567,7 @@ model AnalyticsAssessment {
   evaluatorBuild         String                  @db.VarChar(120)
   rulesVersion           String                  @db.VarChar(20)
   promptVersion          String?                 @db.VarChar(40)
+  projectionVersion      String?                 @db.VarChar(20)
   language               String                  @db.VarChar(10)
   inputDigest            String                  @db.VarChar(71)
   asOf                   DateTime                @db.Timestamptz(3)
@@ -1574,6 +1578,7 @@ model AnalyticsAssessment {
   totalTenths            Int?
   unscoredReason         String?                 @db.VarChar(64)
   reviewRevision         Int                     @default(0)
+  regradeRequestId       String?                  @db.Uuid
   createdAt              DateTime                @default(now()) @db.Timestamptz(3)
   publishedAt            DateTime?               @db.Timestamptz(3)
   retractedAt            DateTime?               @db.Timestamptz(3)
@@ -1582,6 +1587,7 @@ model AnalyticsAssessment {
   reviews AnalyticsAssessmentReview[]
 
   @@unique([companyId, assessmentId])
+  @@unique([companyId, regradeRequestId])
   @@unique([companyId, subjectId, revision])
   @@unique([companyId, subjectId, generation, rubricId, rubricVersion, evaluatorBuild, rulesVersion], map: "AnalyticsAssessment_subject_generation_key")
   @@index([companyId, subjectId, evaluatedAt])
@@ -1601,7 +1607,11 @@ model AnalyticsAssessmentReview {
   evidence           Json
   /// Idempotency key: a retried request returns the recorded decision.
   requestKey         String                       @db.VarChar(120)
-  supersedesReviewId String?                      @db.Uuid
+  requestDigest      String?                      @db.VarChar(71)
+  targetRubricId      String?                      @db.VarChar(64)
+  targetRubricVersion String?                      @db.VarChar(20)
+  targetRubricDigest  String?                      @db.VarChar(71)
+  supersedesReviewId  String?                      @db.Uuid
   decidedAt          DateTime                     @db.Timestamptz(3)
   createdAt          DateTime                     @default(now()) @db.Timestamptz(3)
 
@@ -1655,12 +1665,17 @@ model AnalyticsTopicOverride {
   reason            String                    @db.VarChar(500)
   evidence          Json
   priorAssignmentId String?                   @db.Uuid
+  requestKey        String?                   @db.VarChar(120)
+  requestDigest     String?                   @db.VarChar(71)
+  sourceGeneration  Int?
+  baseRevision      Int?
   createdAt         DateTime                  @db.Timestamptz(3)
   revokedAt         DateTime?                 @db.Timestamptz(3)
 
   subject AnalyticsSubject @relation(fields: [companyId, subjectId], references: [companyId, subjectId], onDelete: Cascade)
 
   @@unique([companyId, overrideId])
+  @@unique([companyId, requestKey])
   @@index([companyId, subjectId, createdAt])
 }
 
@@ -1706,7 +1721,11 @@ model AnalyticsProposalRevision {
 
   proposal AnalyticsCoachingProposal @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
 
+  editRequestKey       String?  @db.VarChar(120)
+  editRequestDigest    String?  @db.VarChar(71)
+
   @@id([companyId, proposalId, revision])
+  @@unique([companyId, editRequestKey])
 }
 
 /// Exactly one terminal decision per proposal revision.
@@ -1721,6 +1740,7 @@ model AnalyticsProposalReview {
   reason           String                    @db.VarChar(500)
   requestKey       String                    @db.VarChar(120)
   requestDigest    String?                    @db.VarChar(71)
+  sourceSnapshot   Json?
   decidedAt        DateTime                  @db.Timestamptz(3)
 
   proposal AnalyticsCoachingProposal @relation(fields: [companyId, proposalId], references: [companyId, proposalId], onDelete: Cascade)
@@ -1898,6 +1918,8 @@ model AnalyticsReplyBasis {
   observedReference              String?              @db.VarChar(200)
   observedRequiresReconciliation Boolean?
   observedParametersDigest       String?              @db.VarChar(71)
+  observedSlot                   Json?
+  expectedNextStep               Json?
   claimDigest                    String               @db.VarChar(71)
   observedAt                     DateTime             @db.Timestamptz(3)
   recordedAt                     DateTime             @db.Timestamptz(3)
@@ -2054,4 +2076,20 @@ model AnalyticsJob {
   @@unique([companyId, jobId])
   @@unique([companyId, kind, requestKey])
   @@index([companyId, state, nextEligibleAt])
+}
+
+/// Actor-scoped proof access metadata. The audit never stores source text or rationale.
+model AnalyticsEvidenceReadAudit {
+  auditId              String   @id @db.Uuid
+  companyId            String   @db.Uuid
+  actorId              String   @db.Uuid
+  purpose              String   @db.VarChar(30)
+  occurredAt           DateTime @db.Timestamptz(3)
+  caseIds              String[] @db.Uuid
+  provisionalMessageId String?  @db.Uuid
+  versions             Json
+
+  company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
+
+  @@index([companyId, occurredAt, auditId])
 }

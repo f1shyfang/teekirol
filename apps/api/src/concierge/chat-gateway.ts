@@ -825,6 +825,8 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           claim,
           kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
           observedOperation: operation,
+          observedProposal: proposal,
+          operationObservedAt: now,
         });
       }
     }
@@ -833,6 +835,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     const stored = outcome.operation === null
       ? null
       : await this.repositories.operations.findById(companyId, outcome.operation.operationId);
+    const operationObservedAt = this.options.clock.now();
     const claim: ResolutionClaim = stored === null
       ? { kind: 'next_step', summary: outcome.detail }
       : resolutionClaimForOperation(stored);
@@ -840,7 +843,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       text: outcome.detail,
       claim,
       kind: claim.kind === 'action_confirmed' ? 'readback' : 'text',
-      ...(stored === null ? {} : { observedOperation: stored }),
+      ...(stored === null ? {} : { observedOperation: stored, observedProposal: proposal, operationObservedAt }),
     });
   }
 
@@ -1256,6 +1259,10 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       heldVerificationId?: string;
       /** The operation this turn was composed from, as it read it. */
       observedOperation?: Operation;
+      observedProposal?: ActionProposal;
+      operationObservedAt?: string;
+      expectedNextStep?: NonNullable<OutboundProducer['expectedNextStep']>;
+
     },
   ): Promise<OutboundMessage> {
     const sentAt = this.options.clock.now();
@@ -1271,11 +1278,24 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     });
     // The gateway is the assistant: it declares itself, and states the operation revision
     // it read when it composed this turn. Anything else about the turn stays unknown.
+    const observed = input.observedOperation;
+    const proposal = input.observedProposal;
+    const parameters = proposal?.parameters as { toSlot?: { date?: string; startTime?: string } } | undefined;
+    const target = proposal?.proposalId === observed?.proposalId &&
+      proposal?.parametersDigest === observed?.parametersDigest ? parameters?.toSlot : undefined;
+    const slot = target?.date !== undefined && target.startTime !== undefined
+      ? { date: target.date, startTime: target.startTime } : undefined;
+    const step = input.expectedNextStep ?? (input.claim.kind === 'action_confirmed' && observed?.status === 'confirmed'
+      ? { actor: 'none' as const, observedAt: input.operationObservedAt ?? sentAt }
+      : input.claim.kind === 'pending_update' && observed !== undefined
+        ? { actor: input.claim.reason === 'awaiting_approval' ? 'operator' as const : 'automatic' as const, observedAt: input.operationObservedAt ?? sentAt }
+        : undefined);
     const producer: OutboundProducer = {
       authorKind: 'automation',
       ...(input.observedOperation === undefined
         ? {}
-        : { observedOperation: observeOperation(input.observedOperation, sentAt) }),
+        : { observedOperation: observeOperation(input.observedOperation, input.operationObservedAt ?? sentAt, slot) }),
+      ...(step === undefined ? {} : { expectedNextStep: step }),
     };
     return this.repositories.messages.recordOutbound(reply, input.heldVerificationId, producer);
   }
@@ -1294,6 +1314,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         claim: { kind: 'next_step', summary: 'The customer still needs to enter the verification code.' },
         kind: 'text',
         heldVerificationId: latest.verification.verificationId,
+        expectedNextStep: { actor: 'customer', deadline: latest.verification.expiresAt, observedAt: this.options.clock.now() },
       });
     }
     if (latest !== null && (latest.verification.status === 'locked' || latest.verification.status === 'failed')) {
@@ -1338,6 +1359,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       claim: { kind: 'next_step', summary: 'A verification code was sent.' },
       kind: 'text',
       heldVerificationId: started.verification.verificationId,
+      expectedNextStep: { actor: 'customer', deadline: started.verification.expiresAt, observedAt: this.options.clock.now() },
     });
   }
 

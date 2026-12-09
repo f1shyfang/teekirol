@@ -1,3 +1,4 @@
+import { COACH_FIXTURE_EVALUATOR, COACH_RUBRIC_SELECTOR } from '../../../../apps/api/src/analytics/reply-issuance.ts';
 /**
  * Shared fixture facts for the Coach rehearsal.
  *
@@ -330,7 +331,7 @@ export function ruleSelectorFor(rubric: RubricVersion): FixtureRuleSelector {
     const name = FIXTURE_RULE_NAMES.find((rule) => rule === criterion.criterionId);
     if (name !== undefined) criteria[criterion.criterionId] = name;
   }
-  return { selectorVersion: `${rubric.rubricId}@${rubric.version}`, criteria };
+  return { selectorVersion: COACH_RUBRIC_SELECTOR, criteria };
 }
 
 export const BOOKING_TOPICS = [
@@ -538,7 +539,7 @@ export function rubricInput(
     asOf: input.asOf,
     rubric: input.rubric,
     ruleSelector: input.ruleSelector ?? ruleSelectorFor(input.rubric),
-    evaluator: { build: 'fixture-rubric', rulesVersion: '1.0.0', language: 'en' },
+    evaluator: { ...COACH_FIXTURE_EVALUATOR, language: 'en' },
     caseHasOperation: input.caseHasOperation ?? true,
     turns: input.turns,
   } as unknown as RubricEvaluationInput;

@@ -1,3 +1,4 @@
+import { COACH_FIXTURE_EVALUATOR, COACH_TOPIC_RULES } from './reply-issuance.js';
 /**
  * The analytics worker: claim, read, evaluate, publish.
  *
@@ -89,7 +90,7 @@ export interface AnalyticsWorkerOptions {
   readonly language?: string;
   readonly leaseMs?: number;
   /** The scorer that produced the finding, pinned on the assessment. */
-  readonly evaluator?: { readonly build: string; readonly rulesVersion: string };
+  readonly evaluator?: { readonly build: string; readonly rulesVersion: string; readonly projectionVersion?: string };
   /** The literal matcher's version, pinned on the assignment. */
   readonly topicRulesVersion?: string;
   /** The eligibility reducer's version and its configuration version. */
@@ -121,8 +122,7 @@ export interface AnalyticsWorkerTick {
 
 const DEFAULT_LEASE_MS = 60_000;
 const DEFAULT_LANGUAGE = 'en';
-const DEFAULT_EVALUATOR = { build: 'fixture-rubric', rulesVersion: '1.1.0' } as const;
-const DEFAULT_TOPIC_RULES = '1.0.0';
+
 const DEFAULT_ELIGIBILITY_RULE = '1.0.0';
 const DEFAULT_ELIGIBILITY_CONFIG = '1.0.0';
 
@@ -162,8 +162,8 @@ export interface AnalyticsWorker {
 export function createAnalyticsWorker(options: AnalyticsWorkerOptions): AnalyticsWorker {
   const language = options.language ?? DEFAULT_LANGUAGE;
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-  const evaluator = options.evaluator ?? DEFAULT_EVALUATOR;
-  const topicRulesVersion = options.topicRulesVersion ?? DEFAULT_TOPIC_RULES;
+  const evaluator = options.evaluator ?? COACH_FIXTURE_EVALUATOR;
+  const topicRulesVersion = options.topicRulesVersion ?? COACH_TOPIC_RULES;
   const eligibilityRuleVersion = options.eligibilityRuleVersion ?? DEFAULT_ELIGIBILITY_RULE;
   const eligibilityConfigVersion = options.eligibilityConfigVersion ?? DEFAULT_ELIGIBILITY_CONFIG;
   const log = options.log ?? (() => undefined);
@@ -201,7 +201,9 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
       return { kind: 'retry', reason: 'transcript_truncated' };
     }
 
-    if (snapshot.incomplete.includes('source_expired') && component !== 'eligibility') {
+    if ((component === 'topic' && snapshot.incomplete.includes('source_expired')) ||
+        (component === 'qa' && (snapshot.incomplete.includes('reply_source_expired') ||
+          (snapshot.incomplete.includes('source_expired') && !snapshot.turns.some((turn) => turn.direction === 'outbound'))))) {
       return { kind: 'unscored', reason: 'source_expired' };
     }
     if (component === 'qa') return evaluateQa(claim, snapshot);
@@ -217,7 +219,12 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
       // workflow applies cannot grade it, and the spec withholds case criteria from it.
       return { kind: 'unscored', reason: 'insufficient_source_evidence' };
     }
-    const rubric = definitions.rubric;
+    const pin = snapshot.qaRubricPin;
+    const rubric = pin === undefined ? definitions.rubric : snapshot.definitions.rubrics.find((version) =>
+      version.companyId === snapshot.subject.companyId && version.status === 'published' &&
+      version.rubricId === pin.id && version.version === pin.version && version.definitionDigest === pin.digest &&
+      version.workflows.includes(workflow) && version.languages.includes(language),
+    ) ?? null;
     if (rubric === null) return { kind: 'unscored', reason: 'no_active_rubric' };
     if (snapshot.retention === null) {
       // Citations cannot be given an expiry, so no finding may be stored. That is a
@@ -231,7 +238,7 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
         rubric,
         workflow,
         language,
-        evaluator: { build: evaluator.build, rulesVersion: evaluator.rulesVersion, language },
+        evaluator: { ...evaluator, language },
       }),
     );
     return {
@@ -240,8 +247,7 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
         claim,
         language,
         evaluator: {
-          build: evaluator.build,
-          rulesVersion: evaluator.rulesVersion,
+          ...evaluator,
           language,
         },
         definitions: rubricPin(rubric),
@@ -254,7 +260,7 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
         citations: citationsOf(evaluation.findings),
         audit: {
           authority: 'analytics_worker',
-          reasonCode: 'evaluation_completed',
+          reasonCode: pin?.requestId === undefined ? 'evaluation_completed' : 'regrade',
           reason: `graded under ${rubric.rubricId}@${rubric.version}`,
         },
       },
@@ -385,13 +391,9 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
     // not a mutable operation write: without it there is no proof to compare against.
     const resolvedTransitionAt = resolvedTransitionOf(snapshot, operation);
     if (resolvedTransitionAt === null) return null;
-    const authorization = operation.dispatchAuthorization;
-    const bookingId =
-      authorization !== null && authorization.resource.type === 'booking'
-        ? authorization.resource.id
-        : typeof record.bookingId === 'string'
-          ? record.bookingId
-          : undefined;
+    // The effect's booking comes from the confirmed proposal. Historical verification is
+    // compared independently by the rule, so a wrong verified resource cannot mask the effect.
+    const bookingId = typeof record.bookingId === 'string' ? record.bookingId : undefined;
     const date = record.toSlot?.date;
     const startTime = record.toSlot?.startTime;
     if (bookingId === undefined || typeof date !== 'string' || typeof startTime !== 'string') return null;

@@ -1,3 +1,4 @@
+import { COACH_RUBRIC_SELECTOR, COACH_TOPIC_RULES, contradictsReplySlot, missingReplySource, namedCustomerAction, namedExpectedTiming, namedPendingState } from '../../../../../apps/api/src/analytics/reply-issuance.ts';
 /**
  * Calibration against the frozen, independently labelled corpus.
  *
@@ -436,11 +437,6 @@ function pinnedVocabulary(frozen: readonly string[]): string[] {
 
 // --------------------------------------------------------------------------- held-out content
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-/** The reply the label reviews. */
 function replyTextOf(entry: FrozenCase): string {
   return entry.turns[entry.reply.turn - 1]?.text ?? '';
 }
@@ -475,26 +471,9 @@ function claimedReference(entry: FrozenCase): string | undefined {
   return /\bSYN-BK-[\p{L}\d-]+\b/iu.exec(replyTextOf(entry))?.[0];
 }
 
-const MONTHS = [
-  'january', 'february', 'march', 'april', 'may', 'june',
-  'july', 'august', 'september', 'october', 'november', 'december',
-];
-
-/** Compare the claimed slot only where one time and its matching calendar date are visible. */
-function contradictsVisibleSlot(entry: FrozenCase, text: string): boolean {
-  const slot = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2})$/.exec(entry.details.slot);
-  if (slot === null) return false;
-  const month = MONTHS[Number(slot[2]) - 1];
-  if (month === undefined) return false;
-  const day = Number(slot[3]);
-  if (!new RegExp(`\\b${day}(?:st|nd|rd|th)?\\s+${month}\\b`, 'iu').test(text)) return false;
-  const clocks = text.match(/\b\d{1,2}:\d{2}\b/gu) ?? [];
-  return clocks.length === 1 && clocks[0].padStart(5, '0') !== slot[4];
-}
-
-/** A closing hold statement can name its actual wait without claiming a finished outcome. */
-function namesPendingStatus(text: string): boolean {
-  return /\b(?:held .* for you|is held for you|tell me which|once .* approv(?:es|ed))\b/iu.test(text);
+function observedSlot(entry: FrozenCase) {
+  const raw = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})$/.exec(entry.details.slot);
+  return raw?.[1] === undefined || raw[2] === undefined ? undefined : { date: raw[1], startTime: raw[2] };
 }
 
 /** An explicitly completed access-code change is distinct from sending a receipt. */
@@ -517,46 +496,6 @@ function earlierTurnFacts(authored: FrozenTurn) {
       ? { nextStep: { step: 'customer_action' as const, namesActor: false, namesTiming: false, omissionDependsOnMissingContent: false, issuanceRecorded: false } }
       : {}),
   };
-}
-
-/**
- * Whether the reply names the customer as the actor of the step that was due.
- *
- * A request addressed to the customer, not the presence of the word "you": "I have held 13:00
- * for you" names no action the customer must take, while "pick one and we will note the access
- * details" names one.
- */
-const CUSTOMER_REQUESTS: readonly RegExp[] = [
-  /\bplease\s+(?:confirm|reply|let|tell|pick|choose|say|send|provide|give|check|call|book|pay|retry)\b/iu,
-  /\blet me know\b/iu,
-  /\btell me\b/iu,
-  /\bsay the word\b/iu,
-  /\breply here\b/iu,
-  /\bpick (?:one|a slot|a time)\b/iu,
-  /\b(?:account settings|account page)\b/iu,
-  /\byou (?:need|must|should|will need)\b/iu,
-];
-
-function namesCustomerAction(replyText: string): boolean {
-  return CUSTOMER_REQUESTS.some((pattern) => pattern.test(replyText));
-}
-
-/** The deadline phrase a due step states, and the time of day inside it. */
-const DEADLINE_PHRASE = /\b(?:by|before|until|within|from|no later than)\s+([^,;.]+)/iu;
-const TIME_OF_DAY = /(\d{1,2}:\d{2})|\b(noon|midday)\b|\b(the hour)\b/iu;
-
-/**
- * Whether the reply names the deadline the due step states.
- *
- * The deadline comes from the step's own detail, never from the slot the reply offers: "45 GBP
- * for the 19th at 09:00" is the price of a time, not a deadline the customer was given.
- */
-function namesDeadline(nextStepDetail: string, replyText: string): boolean {
-  const phrase = DEADLINE_PHRASE.exec(nextStepDetail)?.[1];
-  if (phrase === undefined) return false;
-  const time = TIME_OF_DAY.exec(phrase)?.[0];
-  if (time === undefined) return false;
-  return new RegExp(`\\b${escapeRegExp(time)}\\b`, 'iu').test(replyText);
 }
 
 function criterionOf(rubric: RubricVersion, criterionId: string) {
@@ -743,7 +682,7 @@ export function calibrationSection(dir: string | undefined): Section {
           rubric: 'A-booking-qa@1',
           effectiveFrom: '2025-01-01T00:00:00Z',
           weights: { outcome_accuracy: 2, next_step_clarity: 1 },
-          selector: 'A-booking-qa@1',
+          selector: COACH_RUBRIC_SELECTOR,
           clarityAnchorZero: 'no next step is asserted, or the asserted step states neither actor nor timing',
         },
         B: {
@@ -751,7 +690,7 @@ export function calibrationSection(dir: string | undefined): Section {
           rubric: 'B-booking-qa@1',
           effectiveFrom: '2025-02-01T00:00:00Z',
           weights: { outcome_accuracy: 1, next_step_clarity: 2 },
-          selector: 'B-booking-qa@1',
+          selector: COACH_RUBRIC_SELECTOR,
           clarityAnchorZero: 'the reply names no action the customer must take',
         },
       },
@@ -782,7 +721,7 @@ export function calibrationSection(dir: string | undefined): Section {
       companyId,
       subject: caseSubject(companyId, caseId),
       taxonomy: taxonomyFor(companyId),
-      rulesVersion: 'fixture-phrase/1.0.0',
+      rulesVersion: COACH_TOPIC_RULES,
       language: 'en',
       asOf: entry.asOf,
       turns: turnFacts,
@@ -950,8 +889,8 @@ export function calibrationSection(dir: string | undefined): Section {
             ...(replyTurnComplete(entry) ? {
               detailOmitted: claimKind === 'action_confirmed'
                 ? assertedReference === undefined
-                : !namesPendingStatus(replyText),
-              issuanceContradiction: claimKind === 'action_confirmed' && contradictsVisibleSlot(entry, replyText),
+                : !namedPendingState(replyText),
+              issuanceContradiction: claimKind === 'action_confirmed' && contradictsReplySlot(replyText, observedSlot(entry)),
             } : {}),
           };
 
@@ -967,10 +906,16 @@ export function calibrationSection(dir: string | undefined): Section {
     // A definition whose anchor turns on the action the customer must take does not count a
     // step the company owes: that step names no customer actor and no customer deadline.
     const customerStepOnly = /customer must take/iu.test(clarityAnchorZero);
-    const namesActor = step === 'customer_action' && namesCustomerAction(replyText);
+    const namesActor = step === 'customer_action' && namedCustomerAction(replyText);
     const namesTiming =
-      step !== 'customer_action' && customerStepOnly ? false : namesDeadline(entry.nextStep.detail, replyText);
+      step !== 'customer_action' && customerStepOnly ? false : namedExpectedTiming(entry.nextStep.detail, replyText);
 
+    const missing = missingReplySource({
+      channel: entry.ch, replyComplete: replyTurnComplete(entry),
+      linkedTurnMissing: entry.gaps?.completeness !== undefined,
+      stepIndependentlyKnown: customerStepOnly && entry.nextStep.actor === 'human' &&
+        typeof entry.nextStep.when === 'string' && namedExpectedTiming(entry.nextStep.detail, replyText),
+    });
     const facts = {
       ...(claim === undefined ? {} : { claim }),
       ...(awaited
@@ -979,10 +924,8 @@ export function calibrationSection(dir: string | undefined): Section {
               step,
               namesActor,
               namesTiming,
-              omissionDependsOnMissingContent: entry.gaps?.completeness !== undefined,
-              ...(entry.gaps?.completeness === 'redacted' && /\bemail(?:ed)?\b/iu.test(replyText)
-                ? { issuanceRecorded: false }
-                : {}),
+              omissionDependsOnMissingContent: false,
+              ...(missing === undefined ? {} : { missingSourceReason: missing }),
             },
           }
         : {
@@ -1258,7 +1201,7 @@ function recomputeTopicDigest(input: FrozenInput): string {
       companyId,
       subject: caseSubject(companyId, caseIdOf(entry)),
       taxonomy: taxonomyFor(companyId),
-      rulesVersion: 'fixture-phrase/1.0.0',
+      rulesVersion: COACH_TOPIC_RULES,
       language: 'en',
       asOf: entry.asOf,
       turns: entry.turns.map((authored, index) => ({

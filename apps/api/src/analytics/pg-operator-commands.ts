@@ -24,6 +24,7 @@ import { readPointers } from './pg-operator-rows.js';
  *   and re-checked against the record's own case before they are written.
  */
 import type {
+  AnalyticsEvidencePointer,
   AnalyticsReasonCode,
   CoachingReviewDecision,
   HoldDispositionKind,
@@ -36,7 +37,6 @@ import {
   proposalStateAfterDecision,
   rubricVersionSchema,
   taxonomyVersionSchema,
-  topicAssignmentStateSchema,
 } from '@teekirol/shared-types';
 import { isConciergePersistenceError, type TransactionClient } from '@teekirol/db';
 
@@ -44,14 +44,15 @@ import type {
   AssessmentReviewCommand,
   HoldDispositionCommand,
   ProposalReviewCommand,
+  ProposalRevisionCommand,
   PublicationCommand,
   ReviewOutcome,
   TopicOverrideCommand,
 } from './http/ports.js';
 import type { ReviewReceiptRecord } from './http/read-models.js';
 import type { PgAnalyticsContext } from './pg-operator-context.js';
-import { boundedReason, randomId } from './pg-operator-context.js';
-import type { AssignmentRow, HoldRow, ProposalRevisionRow } from './pg-operator-rows.js';
+import { boundedReason, historicalReviewCases, proposalEvidenceRevision, proposalSourceVersions, randomId } from './pg-operator-context.js';
+import type { HoldRow, ProposalRevisionRow } from './pg-operator-rows.js';
 import type {
   CoachingMaintenanceCommand,
   CoachingMaintenanceReport,
@@ -62,6 +63,7 @@ export interface PgAnalyticsCommands {
   reviewAssessment(command: AssessmentReviewCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   overrideTopic(command: TopicOverrideCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   reviewProposal(command: ProposalReviewCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
+  reviseProposal(command: ProposalRevisionCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   disposeHold(command: HoldDispositionCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   publishDefinition(command: PublicationCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   saveDefinitionDraft(command: DefinitionDraftCommand): Promise<ReviewReceiptRecord>;
@@ -96,122 +98,113 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
   async function reviewAssessment(
     command: AssessmentReviewCommand,
   ): Promise<ReviewOutcome<ReviewReceiptRecord>> {
-    return withCompany<ReviewOutcome<ReviewReceiptRecord>>(command.companyId, async ({ tx }) => {
-      const scope = await context.scopeOfCase(
-        tx,
-        command.companyId,
-        command.caseId,
-        clock().toISOString(),
-      );
-      const subjectRow = await context.subjectOfCase(tx, command.companyId, command.caseId);
-      if (scope === null || subjectRow === null) {
-        return staleOutcome(0, 'This case has no analytics ticket yet.');
+    const digest = parametersDigest({ ...command });
+    return withCompany<ReviewOutcome<ReviewReceiptRecord>>(command.companyId, async ({ tx, analytics, coordination }) => {
+      const replay = async (): Promise<ReviewOutcome<ReviewReceiptRecord> | null> => {
+        const prior = await existingReview(tx, command.companyId, command.requestKey);
+        if (prior === null) return null;
+        return prior.requestDigest === digest
+          ? { kind: 'committed', record: prior.receipt }
+          : { kind: 'conflict', detail: 'That request key was already used for a different review.' };
+      };
+      const gate = await coordination.cases.lock(command.companyId, command.caseId);
+      const replayed = await replay();
+      if (replayed !== null) return replayed;
+      const subject = await context.subjectOfCase(tx, command.companyId, command.caseId);
+      if (gate === null || subject === null) return staleOutcome(0, 'This case has no analytics ticket yet.');
+      const scope = await context.scopeOfCase(tx, command.companyId, command.caseId, clock().toISOString());
+      const fence = await analytics.retention.readSubjectFence({ subjectId: subject.subjectId });
+      if (scope === null || fence?.tombstoneEpoch != null) return staleOutcome(0, 'The assessment source is no longer available.');
+      const assessment = await tx.analyticsAssessment.findFirst({
+        where: { companyId: command.companyId, subjectId: subject.subjectId, state: 'published' },
+        orderBy: { revision: 'desc' },
+      });
+      if (assessment === null) return staleOutcome(0, 'No published result exists for this case yet.');
+      if (assessment.assessmentId !== command.assessmentId || assessment.reviewRevision !== command.revision ||
+          subject.sourceGeneration !== command.evidenceGeneration || assessment.generation !== subject.sourceGeneration) {
+        return staleOutcome(assessment.reviewRevision, 'The assessment or its evidence has changed.');
       }
-      const assessments = await tx.$queryRaw<
-        { assessmentId: string; revision: number; reviewRevision: number }[]
-      >`
-        SELECT "assessmentId", "revision", "reviewRevision"
-        FROM "AnalyticsAssessment"
-        WHERE "companyId" = ${command.companyId}::uuid AND "subjectId" = ${subjectRow.subjectId}::uuid
-          AND "state" = 'published'
-        ORDER BY "revision" DESC
-        LIMIT 1
-      `;
-      const assessment = assessments[0];
-      if (assessment === undefined) {
-        return staleOutcome(0, 'No published result exists for this case yet.');
+      const latest = await tx.analyticsAssessmentReview.findFirst({
+        where: { companyId: command.companyId, assessmentId: assessment.assessmentId },
+        orderBy: { revision: 'desc' },
+      });
+      if (latest?.disposition === 'regrade_requested') {
+        return { kind: 'conflict', detail: 'This assessment already has a queued versioned regrade.' };
       }
-      if (subjectRow.sourceGeneration !== command.evidenceGeneration) {
-        return staleOutcome(
-          assessment.reviewRevision,
-          `The evidence is now at generation ${subjectRow.sourceGeneration}, not the one reviewed.`,
-        );
+      const unresolved = latest?.disposition === 'disputed' ? latest : null;
+      const target = command.targetRubric;
+      const regrade = command.disposition === 'regrade_requested';
+      if (regrade && (target === undefined || unresolved !== null)) {
+        return { kind: 'conflict', detail: 'A versioned regrade needs a target rubric and a settled QA review.' };
       }
-      if (assessment.reviewRevision !== command.revision) {
-        return staleOutcome(assessment.reviewRevision, 'That review revision is no longer current.');
-      }
-      const evidence = await context.retainedPointers(
-        tx,
-        command.companyId,
-        subjectRow.subjectId,
-        scope,
-        5,
-      );
-      if (evidence.length === 0) {
-        return {
-          kind: 'not_independent',
-          detail:
-            'The evidence this result rests on is no longer retained, so the decision cannot be made from the stored records.',
-        };
-      }
-      const replay = await existingReview(tx, command.companyId, command.requestKey);
-      if (replay !== null) {
-        if (
-          replay.assessmentId !== assessment.assessmentId ||
-          replay.revision !== command.revision + 1 ||
-          replay.disposition !== command.disposition ||
-          replay.reviewerActorId !== command.actorId
-        ) {
-          return {
-            kind: 'conflict',
-            detail: 'That request key was already used for a different review.',
-          };
+      if (!regrade && target !== undefined) return { kind: 'conflict', detail: 'Only a regrade names a rubric.' };
+      const rubric = target === undefined ? null : await tx.analyticsRubricVersion.findUnique({
+        where: { companyId_rubricId_version: { companyId: command.companyId, rubricId: target.id, version: target.version } },
+      });
+      if (regrade) {
+        const ticket = await tx.serviceCase.findFirst({
+          where: { companyId: command.companyId, caseId: command.caseId }, select: { workflow: true },
+        });
+        if (rubric === null || rubric.status !== 'published' || rubric.publishedAt === null ||
+            rubric.publishedAt > clock() || ticket === null || !rubric.workflows.includes(ticket.workflow) ||
+            !rubric.languages.includes(assessment.language) ||
+            (rubric.rubricId === assessment.rubricId && rubric.version === assessment.rubricVersion)) {
+          return { kind: 'conflict', detail: 'Choose a different published rubric that covers this case and language.' };
         }
-        return { kind: 'committed', record: replay.receipt };
       }
+      if (unresolved !== null && command.disposition === 'disputed') {
+        return { kind: 'conflict', detail: 'This assessment already has an open dispute.' };
+      }
+      if (unresolved !== null && unresolved.reviewerActorId === command.actorId) {
+        return { kind: 'not_independent', detail: 'A different adjudicator must decide this dispute.' };
+      }
+      const assessmentEvidence = Array.isArray(assessment.findings)
+        ? assessment.findings.flatMap((finding) =>
+            typeof finding === 'object' && finding !== null && 'evidence' in finding ? readPointers(finding.evidence) : [])
+        : [];
+      const original = unresolved === null ? assessmentEvidence : readPointers(unresolved.evidence);
+      const retained = original.filter(scope.retain);
+      if (original.length === 0 || retained.length !== original.length ||
+          (unresolved !== null && unresolved.evidenceGeneration !== subject.sourceGeneration)) {
+        return { kind: 'not_independent', detail: 'The evidence being reviewed is no longer fully retained.' };
+      }
+      const evidence = retained.slice(0, 5);
       const reviewId = randomId();
       const decidedAt = clock();
       const inserted = await tx.$queryRaw<{ reviewId: string }[]>`
         INSERT INTO "AnalyticsAssessmentReview" (
           "reviewId", "companyId", "assessmentId", "subjectId", "revision", "disposition",
-          "reviewerActorId", "reason", "evidenceGeneration", "evidence", "requestKey", "decidedAt"
+          "reviewerActorId", "reason", "evidenceGeneration", "evidence", "requestKey", "requestDigest",
+          "supersedesReviewId", "targetRubricId", "targetRubricVersion", "targetRubricDigest", "decidedAt"
         ) VALUES (
-          ${reviewId}::uuid, ${command.companyId}::uuid, ${assessment.assessmentId}::uuid,
-          ${subjectRow.subjectId}::uuid, ${command.revision + 1},
-          ${command.disposition}::"AnalyticsQaReviewDisposition", ${command.actorId}::uuid,
-          ${boundedReason(command.reason)}, ${command.evidenceGeneration},
-          ${JSON.stringify(evidence)}::jsonb, ${command.requestKey}, ${decidedAt}::timestamptz
+          ${reviewId}::uuid, ${command.companyId}::uuid, ${assessment.assessmentId}::uuid, ${subject.subjectId}::uuid,
+          ${command.revision + 1}, ${command.disposition}::"AnalyticsQaReviewDisposition", ${command.actorId}::uuid,
+          ${boundedReason(command.reason)}, ${command.evidenceGeneration}, ${JSON.stringify(evidence)}::jsonb,
+          ${command.requestKey}, ${digest}, ${unresolved?.reviewId ?? null}::uuid,
+          ${rubric?.rubricId ?? null}, ${rubric?.version ?? null}, ${rubric?.definitionDigest ?? null}, ${decidedAt}::timestamptz
         )
-        ON CONFLICT ("companyId", "requestKey") DO NOTHING
-        RETURNING "reviewId"
+        ON CONFLICT DO NOTHING RETURNING "reviewId"
       `;
       if (inserted.length === 0) {
-        const raced = await existingReview(tx, command.companyId, command.requestKey);
-        if (raced === null) {
-          return { kind: 'conflict', detail: 'That request key could not be recorded.' };
-        }
-        return { kind: 'committed', record: raced.receipt };
+        return (await replay()) ?? staleOutcome(assessment.reviewRevision, 'Another reviewer claimed this revision first.');
       }
-      const advanced = await tx.$queryRaw<{ reviewRevision: number }[]>`
-        UPDATE "AnalyticsAssessment"
-        SET "reviewRevision" = "reviewRevision" + 1
-        WHERE "companyId" = ${command.companyId}::uuid
-          AND "assessmentId" = ${assessment.assessmentId}::uuid
-          AND "reviewRevision" = ${assessment.reviewRevision}
-        RETURNING "reviewRevision"
-      `;
-      if (advanced.length === 0) throw new ConflictRace();
-      if (command.disposition === 'corrected') {
-        // A correction is a new result and only the evaluator may publish one. The request queues
-        // that work; it never presents the reviewer's words as a replacement score.
-        await context.enqueueComponent(
-          tx,
-          command.companyId,
-          subjectRow.subjectId,
-          'qa',
-          subjectRow.sourceGeneration,
-        );
+      const advanced = await tx.analyticsAssessment.updateMany({
+        where: { companyId: command.companyId, assessmentId: assessment.assessmentId, reviewRevision: assessment.reviewRevision },
+        data: { reviewRevision: { increment: 1 } },
+      });
+      if (advanced.count !== 1) throw new ConflictRace();
+      if (command.disposition === 'corrected' || regrade) {
+        await context.enqueueComponent(tx, command.companyId, subject.subjectId, 'qa', subject.sourceGeneration);
+        await tx.analyticsWorkItem.updateMany({
+          where: { companyId: command.companyId, subjectId: subject.subjectId, component: 'qa' },
+          data: { attemptCount: 0, lastError: null },
+        });
       }
       return {
         kind: 'committed',
         record: {
-          kind: 'qa_assessment_review',
-          recordId: reviewId,
-          revision: command.revision + 1,
-          state: command.disposition,
-          decidedAt: decidedAt.toISOString(),
-          actorId: command.actorId,
-          replayed: false,
+          kind: 'qa_assessment_review', recordId: reviewId, revision: command.revision + 1,
+          state: command.disposition, decidedAt: decidedAt.toISOString(), actorId: command.actorId, replayed: false,
         },
       };
     }).catch((error: unknown) => {
@@ -229,123 +222,80 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
   async function overrideTopic(
     command: TopicOverrideCommand,
   ): Promise<ReviewOutcome<ReviewReceiptRecord>> {
-    return withCompany<ReviewOutcome<ReviewReceiptRecord>>(command.companyId, async ({ tx }) => {
-      const subjectRow = await context.subjectOfCase(tx, command.companyId, command.caseId);
-      const scope = await context.scopeOfCase(
-        tx,
-        command.companyId,
-        command.caseId,
-        clock().toISOString(),
-      );
-      if (subjectRow === null || scope === null) {
-        return staleOutcome(0, 'This case has no analytics ticket yet.');
-      }
-      if (subjectRow.sourceGeneration !== command.evidenceGeneration) {
-        return staleOutcome(
-          command.revision,
-          `The evidence is now at generation ${subjectRow.sourceGeneration}, not the one reviewed.`,
-        );
-      }
-      const state = topicAssignmentStateSchema.parse(command.state);
-      if (state === 'assigned' && command.topicId === undefined) {
-        return { kind: 'conflict', detail: 'An override to a topic has to name the topic.' };
-      }
-      if (state !== 'assigned' && command.topicId !== undefined) {
-        return { kind: 'conflict', detail: 'An override that names no topic cannot also name one.' };
-      }
-      const assignments = await tx.$queryRaw<AssignmentRow[]>`
-        SELECT "assignmentId", "companyId", "subjectId", "generation", "revision",
-               "supersedesAssignmentId", "definitions", "taxonomyId", "taxonomyVersion",
-               "rulesVersion", "inputDigest", "state"::text AS "state", "primaryTopicId",
-               "unknownReason"::text AS "unknownReason", "candidates", "assignedAt", "createdAt"
-        FROM "AnalyticsTopicAssignment"
-        WHERE "companyId" = ${command.companyId}::uuid AND "subjectId" = ${subjectRow.subjectId}::uuid
-        ORDER BY "revision" DESC
-        LIMIT 1
-      `;
-      const assignment = assignments[0];
-      if (assignment === undefined) return staleOutcome(0, 'This case has no topic assignment yet.');
-      if (assignment.revision !== command.revision) {
-        return staleOutcome(assignment.revision, 'That assignment revision is no longer current.');
-      }
-      const evidence = await context.retainedPointers(
-        tx,
-        command.companyId,
-        subjectRow.subjectId,
-        scope,
-        5,
-      );
-      if (evidence.length === 0) {
-        return {
-          kind: 'not_independent',
-          detail:
-            'No retained evidence supports an override of this classification, so the decision cannot be recorded.',
-        };
-      }
-      const previous = await tx.$queryRaw<
-        {
-          overrideId: string;
-          state: string;
-          topicId: string | null;
-          authorActorId: string;
-          createdAt: Date;
-        }[]
-      >`
-        SELECT "overrideId", "state"::text AS "state", "topicId", "authorActorId", "createdAt"
-        FROM "AnalyticsTopicOverride"
-        WHERE "companyId" = ${command.companyId}::uuid AND "assignmentId" = ${assignment.assignmentId}::uuid
-          AND "revokedAt" IS NULL
-        ORDER BY "createdAt" DESC
-        LIMIT 1
-      `;
-      const prior = previous[0];
-      if (prior !== undefined) {
-        const identical =
-          prior.state === state &&
-          (prior.topicId ?? undefined) === command.topicId &&
-          prior.authorActorId === command.actorId;
-        if (identical) {
-          return {
-            kind: 'committed',
-            record: {
-              kind: 'topic_override',
-              recordId: prior.overrideId,
-              revision: assignment.revision,
-              state,
-              decidedAt: prior.createdAt.toISOString(),
-              actorId: command.actorId,
-              replayed: true,
-            },
-          };
+    const digest = parametersDigest({ ...command });
+    return withCompany<ReviewOutcome<ReviewReceiptRecord>>(command.companyId, async ({ tx, analytics, coordination }) => {
+      const replay = async (): Promise<ReviewOutcome<ReviewReceiptRecord> | null> => {
+        const row = await tx.analyticsTopicOverride.findUnique({
+          where: { companyId_requestKey: { companyId: command.companyId, requestKey: command.requestKey } },
+        });
+        if (row === null) return null;
+        if (row.requestDigest !== digest || row.baseRevision === null) {
+          return { kind: 'conflict', detail: 'That request key was already used for a different override.' };
         }
         return {
-          kind: 'conflict',
-          detail: 'This assignment revision already carries a different override.',
+          kind: 'committed',
+          record: {
+            kind: 'topic_override', recordId: row.overrideId, revision: row.baseRevision,
+            state: row.state, decidedAt: row.createdAt.toISOString(), actorId: row.authorActorId, replayed: true,
+          },
         };
+      };
+      const gate = await coordination.cases.lock(command.companyId, command.caseId);
+      const prior = await replay();
+      if (prior !== null) return prior;
+      const subject = await context.subjectOfCase(tx, command.companyId, command.caseId);
+      if (gate === null || subject === null) return staleOutcome(0, 'This case has no analytics ticket yet.');
+      const fence = await analytics.retention.readSubjectFence({ subjectId: subject.subjectId });
+      const scope = await context.scopeOfCase(tx, command.companyId, command.caseId, clock().toISOString());
+      if (scope === null || fence?.tombstoneEpoch != null) return staleOutcome(0, 'The classification source has expired.');
+      const assignment = await tx.analyticsTopicAssignment.findFirst({
+        where: { companyId: command.companyId, subjectId: subject.subjectId }, orderBy: { revision: 'desc' },
+      });
+      if (assignment === null) return staleOutcome(0, 'This case has no topic assignment yet.');
+      if (assignment.revision !== command.revision || subject.sourceGeneration !== command.evidenceGeneration ||
+          assignment.generation !== subject.sourceGeneration) {
+        return staleOutcome(assignment.revision, 'The assignment or the evidence it classified has changed.');
       }
+      if ((command.state === 'assigned') !== (command.topicId !== undefined)) {
+        return { kind: 'conflict', detail: 'Only an assigned result names a topic.' };
+      }
+      if (command.topicId !== undefined) {
+        const taxonomy = await tx.analyticsTaxonomyVersion.findUnique({
+          where: { companyId_taxonomyId_version: {
+            companyId: command.companyId, taxonomyId: assignment.taxonomyId, version: assignment.taxonomyVersion,
+          } },
+        });
+        if (taxonomy === null || !Array.isArray(taxonomy.topics) || !taxonomy.topics.some(
+          (topic) => typeof topic === 'object' && topic !== null && 'topicId' in topic && topic.topicId === command.topicId,
+        )) return { kind: 'conflict', detail: 'The requested topic is outside this assignment’s taxonomy.' };
+      }
+      const evidence = (await context.retainedPointers(tx, command.companyId, subject.subjectId, scope, 50))
+        .filter((pointer) => pointer.source === 'case_message').slice(0, 5);
+      if (evidence.length === 0) return { kind: 'not_independent', detail: 'No retained message supports the override.' };
       const overrideId = randomId();
-      const createdAt = clock();
-      await tx.$queryRaw`
+      const decidedAt = clock();
+      const rows = await tx.$queryRaw<{ overrideId: string }[]>`
         INSERT INTO "AnalyticsTopicOverride" (
           "overrideId", "companyId", "subjectId", "assignmentId", "state", "topicId",
-          "authorActorId", "reason", "evidence", "createdAt"
+          "authorActorId", "reason", "evidence", "createdAt", "requestKey", "requestDigest",
+          "sourceGeneration", "baseRevision"
         ) VALUES (
-          ${overrideId}::uuid, ${command.companyId}::uuid, ${subjectRow.subjectId}::uuid,
-          ${assignment.assignmentId}::uuid, ${state}::"AnalyticsTopicState",
+          ${overrideId}::uuid, ${command.companyId}::uuid, ${subject.subjectId}::uuid,
+          ${assignment.assignmentId}::uuid, ${command.state}::"AnalyticsTopicState",
           ${command.topicId ?? null}, ${command.actorId}::uuid, ${boundedReason(command.reason)},
-          ${JSON.stringify(evidence)}::jsonb, ${createdAt}::timestamptz
+          ${JSON.stringify(evidence)}::jsonb, ${decidedAt}::timestamptz, ${command.requestKey}, ${digest},
+          ${subject.sourceGeneration}, ${assignment.revision}
         )
+        ON CONFLICT DO NOTHING RETURNING "overrideId"
       `;
+      if (rows.length === 0) {
+        return (await replay()) ?? { kind: 'conflict', detail: 'This assignment revision already carries an override.' };
+      }
       return {
         kind: 'committed',
         record: {
-          kind: 'topic_override',
-          recordId: overrideId,
-          revision: assignment.revision,
-          state,
-          decidedAt: createdAt.toISOString(),
-          actorId: command.actorId,
-          replayed: false,
+          kind: 'topic_override', recordId: overrideId, revision: assignment.revision,
+          state: command.state, decidedAt: decidedAt.toISOString(), actorId: command.actorId, replayed: false,
         },
       };
     }).catch((error: unknown) => mapPersistenceFailure(error, command.revision));
@@ -354,6 +304,84 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
   // -------------------------------------------------------------------------
   // Coaching review
   // -------------------------------------------------------------------------
+
+  async function reviseProposal(command: ProposalRevisionCommand): Promise<ReviewOutcome<ReviewReceiptRecord>> {
+    const requestDigest = parametersDigest({ ...command });
+    return withCompany<ReviewOutcome<ReviewReceiptRecord>>(command.companyId, async ({ tx }) => {
+      const [proposal] = await tx.$queryRaw<{ revision: number; state: string; submitterActorId: string }[]>`
+        SELECT "revision", "state"::text AS "state", "submitterActorId"
+        FROM "AnalyticsCoachingProposal"
+        WHERE "companyId" = ${command.companyId}::uuid AND "proposalId" = ${command.proposalId}::uuid
+        FOR UPDATE
+      `;
+      if (proposal === undefined) return staleOutcome(command.revision, 'This proposal does not exist.');
+      if (proposal.submitterActorId !== command.actorId) {
+        return { kind: 'not_independent', detail: 'Only the draft author can submit the requested revision.' };
+      }
+      const replay = async (): Promise<ReviewOutcome<ReviewReceiptRecord> | null> => {
+        const row = await tx.analyticsProposalRevision.findUnique({
+          where: { companyId_editRequestKey: { companyId: command.companyId, editRequestKey: command.requestKey } },
+        });
+        if (row === null) return null;
+        if (row.editRequestDigest !== requestDigest || row.proposalId !== command.proposalId) {
+          return { kind: 'conflict', detail: 'This request key was used for another revision.' };
+        }
+        return {
+          kind: 'committed',
+          record: {
+            kind: 'coaching_proposal_revision', recordId: row.proposalId, revision: row.revision, state: 'submitted',
+            actorId: row.authorActorId, decidedAt: row.createdAt.toISOString(), replayed: true,
+          },
+        };
+      };
+      const previous = await replay();
+      if (previous !== null) return previous;
+      if (proposal.revision !== command.revision || proposal.state !== 'edits_requested') {
+        return staleOutcome(proposal.revision, 'The requested revision changed before submission.');
+      }
+      const draft = await tx.analyticsProposalRevision.findFirst({
+        where: { companyId: command.companyId, proposalId: command.proposalId }, orderBy: { revision: 'desc' },
+      });
+      if (draft === null || draft.revision + 1 !== proposal.revision) {
+        return staleOutcome(proposal.revision, 'The proposal no longer has this revision available to edit.');
+      }
+      const manifest = await proposalSourceVersions(tx, command.companyId, draft.supportingCases, true);
+      if (manifest === null || command.evidenceGeneration !== Math.min(...manifest.map((entry) => entry.sourceGeneration)) ||
+          command.evidenceRevision !== proposalEvidenceRevision(command.proposalId, draft.revision, manifest, draft.evidence)) {
+        return staleOutcome(proposal.revision, 'The evidence changed before the revised proposal was submitted.');
+      }
+      const retain = await context.proposalRetainer(tx, command.companyId, draft.supportingCases, clock().toISOString());
+      const pointers = readPointers(draft.evidence);
+      if (pointers.length === 0 || pointers.some((pointer) => pointer.sourceVersion === 'restricted' || !retain(pointer))) {
+        return staleOutcome(proposal.revision, 'The evidence is no longer retained.');
+      }
+      const at = clock();
+      const rows = await tx.$queryRaw<{ revision: number }[]>`
+        INSERT INTO "AnalyticsProposalRevision" (
+          "companyId", "proposalId", "revision", "observedPattern", "baseline", "recommendation",
+          "trialMetric", "limitations", "supportingCases", "evidence", "proposedOwnerActorId",
+          "authorActorId", "createdAt", "editRequestKey", "editRequestDigest"
+        ) VALUES (
+          ${command.companyId}::uuid, ${command.proposalId}::uuid, ${proposal.revision}, ${draft.observedPattern},
+          ${draft.baseline}, ${boundedCoachingText(command.recommendation)}, ${boundedCoachingText(command.trialMetric)},
+          ${draft.limitations}, ${draft.supportingCases}::text[], ${JSON.stringify(draft.evidence)}::jsonb,
+          ${draft.proposedOwnerActorId}::uuid, ${command.actorId}::uuid, ${at}::timestamptz, ${command.requestKey}, ${requestDigest}
+        ) ON CONFLICT DO NOTHING RETURNING "revision"
+      `;
+      if (rows.length === 0) return (await replay()) ?? staleOutcome(proposal.revision, 'Another revision was submitted.');
+      await tx.analyticsCoachingProposal.updateMany({
+        where: { companyId: command.companyId, proposalId: command.proposalId, state: 'edits_requested', revision: proposal.revision },
+        data: { state: 'submitted', updatedAt: at },
+      });
+      return {
+        kind: 'committed',
+        record: {
+          kind: 'coaching_proposal_revision', recordId: command.proposalId, revision: proposal.revision,
+          state: 'submitted', actorId: command.actorId, decidedAt: at.toISOString(), replayed: false,
+        },
+      };
+    }).catch((error: unknown) => mapPersistenceFailure(error, command.revision));
+  }
 
   async function reviewProposal(
     command: ProposalReviewCommand,
@@ -379,29 +407,25 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
       }
       const reason = boundedReason(command.reason);
       const requestDigest = parametersDigest({
-        proposalId: command.proposalId, actorId: command.actorId, revision: command.revision,
-        evidenceGeneration: command.evidenceGeneration, decision: command.decision, reason,
+        companyId: command.companyId, proposalId: command.proposalId, actorId: command.actorId,
+        revision: command.revision, evidenceGeneration: command.evidenceGeneration,
+        evidenceRevision: command.evidenceRevision ?? null, decision: command.decision, reason: command.reason,
       });
-      const decided = await tx.$queryRaw<
-        { reviewId: string; proposalId: string; revision: number; decision: string; reviewerActorId: string; decidedAt: Date; reason: string; requestDigest: string | null }[]
-      >`
-        SELECT "reviewId", "proposalId", "revision", "decision"::text AS "decision", "reviewerActorId", "decidedAt", "reason", "requestDigest"
-        FROM "AnalyticsProposalReview"
-        WHERE "companyId" = ${command.companyId}::uuid AND "requestKey" = ${command.requestKey}
-      `;
-      const existing = decided[0];
-      if (existing !== undefined) {
-        if (
-          existing.proposalId !== command.proposalId ||
-          (existing.requestDigest === null ? existing.reason !== reason : existing.requestDigest !== requestDigest) ||
-          existing.revision !== command.revision ||
-          existing.decision !== command.decision ||
-          existing.reviewerActorId !== command.actorId
-        ) {
-          return {
-            kind: 'conflict',
-            detail: 'That request key was already used for a different decision.',
-          };
+      const replay = async (): Promise<ReviewOutcome<ReviewReceiptRecord> | null> => {
+        const [existing] = await tx.$queryRaw<{
+          reviewId: string; proposalId: string; revision: number; decision: string;
+          reviewerActorId: string; decidedAt: Date; requestDigest: string | null; sourceSnapshot: unknown;
+        }[]>`
+          SELECT "reviewId", "proposalId", "revision", "decision"::text AS "decision", "reviewerActorId",
+                 "decidedAt", "requestDigest", "sourceSnapshot"
+          FROM "AnalyticsProposalReview"
+          WHERE "companyId" = ${command.companyId}::uuid AND "requestKey" = ${command.requestKey}
+        `;
+        if (existing === undefined) return null;
+        if (existing.proposalId !== command.proposalId || existing.revision !== command.revision ||
+            existing.decision !== command.decision || existing.reviewerActorId !== command.actorId ||
+            existing.requestDigest !== requestDigest || historicalReviewCases(existing.sourceSnapshot).length === 0) {
+          return { kind: 'conflict', detail: 'That request key was used for a different or unbound review.' };
         }
         return {
           kind: 'committed',
@@ -411,11 +435,13 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
             revision: existing.revision,
             state: proposalStateAfterDecision(command.decision),
             decidedAt: existing.decidedAt.toISOString(),
-            actorId: command.actorId,
+            actorId: existing.reviewerActorId,
             replayed: true,
           },
         };
-      }
+      };
+      const prior = await replay();
+      if (prior !== null) return prior;
       if (proposal.revision !== command.revision) {
         return staleOutcome(proposal.revision, 'The draft changed after you read it.');
       }
@@ -431,15 +457,10 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           AND "revision" = ${command.revision}
       `;
       if (draft === undefined) return staleOutcome(proposal.revision, 'The requested draft no longer exists.');
-      const [generation] = await tx.$queryRaw<{ generation: number }[]>`
-        SELECT coalesce(min("sourceGeneration"), 1)::int AS "generation"
-        FROM (
-          SELECT "sourceGeneration" FROM "AnalyticsSubject"
-          WHERE "companyId" = ${command.companyId}::uuid AND "caseId" = ANY(${draft.supportingCases}::uuid[])
-          FOR SHARE
-        ) scoped
-      `;
-      if (generation?.generation !== command.evidenceGeneration) {
+      const manifest = await proposalSourceVersions(tx, command.companyId, draft.supportingCases, true);
+      if (manifest === null ||
+          command.evidenceGeneration !== Math.min(...manifest.map((entry) => entry.sourceGeneration)) ||
+          command.evidenceRevision !== proposalEvidenceRevision(command.proposalId, command.revision, manifest, draft.evidence)) {
         return staleOutcome(proposal.revision, 'The supporting evidence changed before the review.');
       }
       const pointers = readPointers(draft.evidence);
@@ -452,18 +473,18 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
       const inserted = await tx.$queryRaw<{ reviewId: string }[]>`
         INSERT INTO "AnalyticsProposalReview" (
           "reviewId", "companyId", "proposalId", "revision", "decision", "reviewerActorId",
-          "submitterActorId", "reason", "requestKey", "requestDigest", "decidedAt"
+          "submitterActorId", "reason", "requestKey", "requestDigest", "sourceSnapshot", "decidedAt"
         ) VALUES (
           ${reviewId}::uuid, ${command.companyId}::uuid, ${command.proposalId}::uuid,
           ${command.revision}, ${command.decision}::"AnalyticsReviewDecision",
           ${command.actorId}::uuid, ${proposal.submitterActorId}::uuid,
-          ${reason}, ${command.requestKey}, ${requestDigest}, ${decidedAt}::timestamptz
+          ${reason}, ${command.requestKey}, ${requestDigest}, ${JSON.stringify(manifest)}::jsonb, ${decidedAt}::timestamptz
         )
         ON CONFLICT ("companyId", "requestKey") DO NOTHING
         RETURNING "reviewId"
       `;
       if (inserted.length === 0) {
-        return { kind: 'conflict', detail: 'That request key was already used for a different decision.' };
+        return (await replay()) ?? { kind: 'conflict', detail: 'Another review claimed that request key.' };
       }
       const state = proposalStateAfterDecision(command.decision as CoachingReviewDecision);
       const updated = await tx.$queryRaw<{ revision: number }[]>`
@@ -532,21 +553,18 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           `The evidence is now at generation ${subjectRow.sourceGeneration}, not the one reviewed.`,
         );
       }
-      const evidence = await context.retainedPointers(
-        tx,
-        command.companyId,
-        subjectRow.subjectId,
-        scope,
-        4,
-      );
+      const fence = await analytics.retention.readSubjectFence({ subjectId: subjectRow.subjectId });
+      if (fence?.tombstoneEpoch != null) return staleOutcome(hold.dispositionRevision, 'The hold evidence is no longer retained.');
       const holdPointer = heldTurnPointer(hold);
-      // The message under review cannot corroborate itself: a clearance needs something else that
-      // is still retained, or it is the reviewer's own reading of the disputed turn.
-      const corroborating = evidence.filter((pointer) =>
-        pointer.source === 'operation' || pointer.source === 'operation_attempt' ||
-        pointer.source === 'dispatch_authorization' || pointer.source === 'confirmation');
-
       const clears = command.kind === 'clear_harmless' || command.kind === 'clear_corroborated';
+      const previous = await tx.analyticsHoldDisposition.findFirst({
+        where: { companyId: command.companyId, holdId: hold.holdId }, orderBy: { revision: 'desc' },
+      });
+      if (clears && previous?.kind === 'remain_disputed' &&
+          (!command.canAdjudicateDispute || command.actorId === previous.reviewerActorId)) {
+        return { kind: 'not_independent', detail: 'A different authorized adjudicator must resolve the disputed hold.' };
+      }
+      const corroborating = clears ? await clearanceProof(tx, command, hold, scope.retain) : [];
       if (clears && corroborating.length === 0) {
         return {
           kind: 'not_independent',
@@ -554,10 +572,8 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
             'A clearance needs independent corroboration; the held turn cannot corroborate itself and no other retained record does.',
         };
       }
-      const pointers = [holdPointer, ...(corroborating.length === 0 ? evidence : corroborating)].slice(
-        0,
-        5,
-      );
+      const evidence = clears ? corroborating : await context.retainedPointers(tx, command.companyId, subjectRow.subjectId, scope, 4);
+      const pointers = [holdPointer, ...evidence].slice(0, 5);
       const outcome = await analytics.holds
         .dispose({
           holdId: command.holdId,
@@ -569,18 +585,12 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           evidence: pointers.map((pointer) => ({
             source: pointer.source,
             sourceId: pointer.sourceId,
+            sourceVersion: pointer.sourceVersion,
+            structured: pointer.structured ?? { retained: true },
             caseId: command.caseId,
           })),
           requestKey: command.requestKey,
-          requestDigest: parametersDigest({
-            holdId: command.holdId,
-            caseId: command.caseId,
-            actorId: command.actorId,
-            revision: command.revision,
-            evidenceGeneration: command.evidenceGeneration,
-            kind: command.kind,
-            reason: boundedReason(command.reason),
-          }),
+          requestDigest: holdRequestDigest(command),
           decidedAt: clock().toISOString(),
         })
         .catch((error: unknown) => {
@@ -652,6 +662,78 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
         opened_at: hold.openedAt.toISOString(),
       },
     };
+  }
+
+  async function clearanceProof(
+    tx: TransactionClient,
+    command: HoldDispositionCommand,
+    hold: HoldRow,
+    retain: (pointer: AnalyticsEvidencePointer) => boolean,
+  ): Promise<readonly AnalyticsEvidencePointer[]> {
+    if (!hold.deliveryAuthenticated) return [];
+    const at = clock();
+    const [basis] = await tx.$queryRaw<{
+      operationId: string; operationKey: string; parametersDigest: string; reference: string;
+      confirmationId: string; authorizationId: string; subjectId: string;
+    }[]>`
+      SELECT o."operationId", o."operationKey", o."parametersDigest", o."externalReference" AS "reference",
+             a."confirmationId", a."authorizationId", s."subjectId"
+      FROM "AnalyticsLifecycleEvent" e
+      JOIN "Operation" o ON o."companyId" = e."companyId" AND o."caseId" = e."caseId"
+        AND e."evidence" @> jsonb_build_array(jsonb_build_object(
+          'source', 'operation', 'sourceId', o."operationId"::text, 'sourceVersion', o."parametersDigest"
+        ))
+      JOIN "ActionProposalRecord" p ON p."companyId" = o."companyId" AND p."caseId" = o."caseId"
+        AND p."proposalId" = o."proposalId" AND p."parametersDigest" = o."parametersDigest"
+      JOIN "AnalyticsDispatchAuthorization" a ON a."companyId" = o."companyId" AND a."caseId" = o."caseId"
+        AND a."operationId" = o."operationId" AND a."operationKey" = o."operationKey" AND a."proposalId" = p."proposalId"
+        AND a."confirmationParametersDigest" = o."parametersDigest"
+      JOIN "AnalyticsConfirmationBinding" b ON b."companyId" = a."companyId" AND b."caseId" = a."caseId"
+        AND b."confirmationId" = a."confirmationId" AND b."proposalId" = a."proposalId"
+        AND b."subjectActorId" = a."subjectActorId" AND b."parametersDigest" = a."confirmationParametersDigest"
+      JOIN "AnalyticsSubject" s ON s."companyId" = e."companyId" AND s."caseId" = e."caseId" AND s."retiredAt" IS NULL
+      WHERE e."companyId" = ${command.companyId}::uuid AND e."caseId" = ${command.caseId}::uuid
+        AND e."kind" IN ('case_resolved', 'case_re_resolved') AND e."recordedAt" <= ${at}::timestamptz
+        AND e."effectiveAt" <= ${at}::timestamptz
+        AND (
+          (${command.kind} = 'clear_harmless' AND e."effectiveAt" <= ${hold.openedAt}::timestamptz)
+          OR (${command.kind} = 'clear_corroborated' AND e."effectiveAt" >= ${hold.openedAt}::timestamptz)
+        )
+        AND o."status" = 'confirmed' AND o."requiresReconciliation" = false AND o."externalReference" IS NOT NULL
+        AND a."resourceType" = 'booking' AND a."resourceId"::text = p."parameters"->>'bookingId'
+        AND a."actorKind" = 'customer' AND a."actorId" = a."subjectActorId" AND a."confirmationActorId" = a."subjectActorId"
+        AND b."confirmedByKind" = 'customer' AND b."confirmedByActorId" = a."confirmationActorId"
+        AND a."action" = o."action" AND a."action" = ANY(a."permittedActions")
+        AND a."verification"->'confirmation'->>'authorized' = 'true'
+        AND a."verification"->'dispatch'->>'authorized' = 'true'
+        AND a."confirmedAt" >= (a."verification"->'confirmation'->>'validFrom')::timestamptz
+        AND a."confirmedAt" < (a."verification"->'confirmation'->>'expiresAt')::timestamptz
+        AND a."dispatchAt" >= (a."verification"->'dispatch'->>'validFrom')::timestamptz
+        AND a."dispatchAt" < (a."verification"->'dispatch'->>'expiresAt')::timestamptz
+      ORDER BY e."effectiveAt" DESC, e."eventId", a."dispatchAt" DESC LIMIT 1
+    `;
+    if (basis === undefined || !await context.readIndependentEffect({
+      tx, companyId: command.companyId, caseId: command.caseId, operationId: basis.operationId,
+      operationKey: basis.operationKey, parametersDigest: basis.parametersDigest, reference: basis.reference,
+    })) return [];
+    const links = await tx.$queryRaw<{ source: string; sourceId: string; sourceVersion: string }[]>`
+      SELECT "source", "sourceId", "sourceVersion" FROM "AnalyticsEvidenceLink"
+      WHERE "companyId" = ${command.companyId}::uuid AND "subjectId" = ${basis.subjectId}::uuid
+        AND (("source" = 'operation' AND "sourceId" = ${basis.operationId} AND "sourceVersion" = ${basis.parametersDigest})
+          OR ("source" = 'confirmation' AND "sourceId" = ${basis.confirmationId})
+          OR ("source" = 'dispatch_authorization' AND "sourceId" = ${basis.authorizationId}))
+        AND "deletedAt" IS NULL AND "expiresAt" > ${at}::timestamptz
+      ORDER BY "source", "sourceVersion"
+    `;
+    const proof = new Map<string, AnalyticsEvidencePointer>();
+    for (const link of links) {
+      const pointer = {
+        ...link, source: link.source as AnalyticsEvidencePointer['source'],
+        caseId: command.caseId, structured: { matching_operation: basis.operationId },
+      };
+      if (retain(pointer)) proof.set(link.source, pointer);
+    }
+    return proof.size === 3 ? [...proof.values()] : [];
   }
 
   function holdFailure(error: unknown, currentRevision: number): ReviewOutcome<ReviewReceiptRecord> {
@@ -1000,6 +1082,7 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
     reviewAssessment,
     overrideTopic,
     reviewProposal,
+    reviseProposal,
     disposeHold,
     publishDefinition,
     saveDefinitionDraft,
@@ -1017,10 +1100,7 @@ async function existingReview(
   requestKey: string,
 ): Promise<
   | {
-      readonly assessmentId: string;
-      readonly revision: number;
-      readonly disposition: string;
-      readonly reviewerActorId: string;
+      readonly requestDigest: string | null;
       readonly receipt: ReviewReceiptRecord;
     }
   | null
@@ -1028,25 +1108,22 @@ async function existingReview(
   const rows = await tx.$queryRaw<
     {
       reviewId: string;
-      assessmentId: string;
       revision: number;
       disposition: string;
       reviewerActorId: string;
       decidedAt: Date;
+      requestDigest: string | null;
     }[]
   >`
-    SELECT "reviewId", "assessmentId", "revision", "disposition"::text AS "disposition",
-           "reviewerActorId", "decidedAt"
+    SELECT "reviewId", "revision", "disposition"::text AS "disposition",
+           "reviewerActorId", "decidedAt", "requestDigest"
     FROM "AnalyticsAssessmentReview"
     WHERE "companyId" = ${companyId}::uuid AND "requestKey" = ${requestKey}
   `;
   const row = rows[0];
   if (row === undefined) return null;
   return {
-    assessmentId: row.assessmentId,
-    revision: row.revision,
-    disposition: row.disposition,
-    reviewerActorId: row.reviewerActorId,
+    requestDigest: row.requestDigest,
     receipt: {
       kind: 'qa_assessment_review',
       recordId: row.reviewId,
@@ -1057,6 +1134,27 @@ async function existingReview(
       replayed: true,
     },
   };
+}
+
+function boundedCoachingText(value: string): string {
+  return value.trim().slice(0, 2_000)
+    .replace(/\b(?:https?:\/\/|www\.)[^\s<>]+/giu, '[link withheld]')
+    .replace(/\b[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+/gu, '[contact withheld]')
+    .replace(/(?:\+\d[\d(). -]{6,}\d|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b)/gu, '[contact withheld]')
+    .replace(/(\b(?:password|token|secret|otp|pin|(?:verification|access|gate|door)\s+code)(?:\s+(?:is|was)\s+|\s*[:=]\s*))([A-Z0-9_-]{3,})/giu,
+      '$1[credential withheld]');
+}
+
+function holdRequestDigest(command: HoldDispositionCommand): string {
+  return parametersDigest({
+    holdId: command.holdId,
+    caseId: command.caseId,
+    actorId: command.actorId,
+    revision: command.revision,
+    evidenceGeneration: command.evidenceGeneration,
+    kind: command.kind,
+    reason: boundedReason(command.reason),
+  });
 }
 
 async function replayHoldDisposition(
@@ -1070,12 +1168,12 @@ async function replayHoldDisposition(
     revision: number;
     evidenceGeneration: number;
     kind: string;
-    reason: string;
+    requestDigest: string;
     decidedAt: Date;
     reviewerActorId: string;
   }[]>`
     SELECT "dispositionId", "caseId", "holdId", "revision", "evidenceGeneration",
-           "kind"::text AS "kind", "reason", "decidedAt", "reviewerActorId"
+           "kind"::text AS "kind", "requestDigest", "decidedAt", "reviewerActorId"
     FROM "AnalyticsHoldDisposition"
     WHERE "companyId" = ${command.companyId}::uuid AND "requestKey" = ${command.requestKey}
   `;
@@ -1083,7 +1181,7 @@ async function replayHoldDisposition(
   if (row.caseId !== command.caseId || row.holdId !== command.holdId ||
       row.reviewerActorId !== command.actorId || row.revision !== command.revision + 1 ||
       row.evidenceGeneration !== command.evidenceGeneration || row.kind !== command.kind ||
-      row.reason !== boundedReason(command.reason)) {
+      row.requestDigest !== holdRequestDigest(command)) {
     return { kind: 'conflict', detail: 'That request key was already used for a different disposition.' };
   }
   const state = row.kind === 'remain_disputed'

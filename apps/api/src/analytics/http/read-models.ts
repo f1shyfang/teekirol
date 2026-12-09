@@ -215,6 +215,7 @@ export interface SubjectAnalyticsRecord {
   readonly reviews: readonly QaAssessmentReview[];
   readonly assignment: TopicAssignment | null;
   readonly overrides: readonly TopicOverride[];
+  readonly effectiveOverrideId?: string;
   readonly holds: readonly ResolutionHold[];
   readonly dispositions: readonly HoldDisposition[];
   readonly entitlement: AnalyticsEntitlement | null;
@@ -229,6 +230,11 @@ export interface ProposalRecord {
   readonly proposal: CoachingProposal;
   readonly revision: CoachingProposalRevision;
   readonly history: readonly CoachingProposalReview[];
+  readonly evidenceRevision?: string;
+  readonly historySources?: ReadonlyMap<string, {
+    readonly caseIds: readonly string[];
+    readonly retained: boolean;
+  }>;
   readonly driver: DriverRecord | null;
   readonly evidenceGeneration: number;
   readonly versions: readonly VersionPinRecord[];
@@ -240,6 +246,7 @@ export interface ReviewReceiptRecord {
     | 'qa_assessment_review'
     | 'topic_override'
     | 'coaching_proposal_review'
+    | 'coaching_proposal_revision'
     | 'hold_disposition'
     | 'rubric_publication'
     | 'taxonomy_publication';

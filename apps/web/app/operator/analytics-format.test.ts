@@ -77,6 +77,7 @@ function trend(overrides: Partial<TrendView> = {}): TrendView {
     ready: true,
     rankingAllowed: true,
     watermark: '2026-12-08T00:00:00.000Z',
+    cohortRevision: `sha256:${'1'.repeat(64)}`,
     thresholds: { minCurrentCount: 5, minCountIncrease: 3, minShareGainPp: 10 },
     mapping: { taxonomyId: 'taxonomy-booking', version: '1.0.0' },
     prior: windowView(),

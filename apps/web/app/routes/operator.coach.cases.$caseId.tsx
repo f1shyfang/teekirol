@@ -44,7 +44,7 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   if (token === null) return json({ state: 'signed_out' as const });
 
   const result = await loadSubject(token, caseId);
-  if (result.ok) return json({ state: 'ready' as const, view: result.data, requestKey: `coach-${randomUUID()}` });
+  if (result.ok) return json({ state: 'ready' as const, view: result.data, requestKey: `coach-${randomUUID()}` }, { headers: { 'Cache-Control': 'no-store' } });
   if (result.status === 401) return json({ state: 'signed_out' as const });
   if (result.status === 403) return json({ state: 'forbidden' as const });
   if (result.status === 404) return json({ state: 'not_found' as const });
@@ -55,6 +55,8 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
   });
 }
 
+export const headers = () => ({ 'Cache-Control': 'no-store' });
+
 export async function action({ request, params }: ActionFunctionArgs) {
   const token = readOperatorSession(request);
   if (token === null) return json({ state: 'signed_out' as const });
@@ -63,7 +65,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const form = await request.formData();
   const intent = text(form, 'intent');
   const binding = {
-    revision: readInteger(form, 'revision'),
+    revision: readInteger(form, 'revision', intent === 'assessment-review' || intent === 'assessment-regrade' || intent === 'hold-disposition' ? 0 : 1),
     evidenceGeneration: readInteger(form, 'evidenceGeneration'),
     requestKey: text(form, 'requestKey'),
     reason: text(form, 'reason'),
@@ -81,11 +83,12 @@ export async function action({ request, params }: ActionFunctionArgs) {
   switch (intent) {
     case 'assessment-review': {
       const disposition = text(form, 'disposition');
-      if (disposition !== 'affirmed' && disposition !== 'corrected' && disposition !== 'insufficient_evidence') {
+      if (disposition !== 'affirmed' && disposition !== 'corrected' && disposition !== 'insufficient_evidence' && disposition !== 'disputed') {
         return json({ problem: 'Choose what this review decides.' });
       }
       return respond(
         await reviewAssessment(token, caseId, {
+          assessmentId: text(form, 'assessmentId'),
           revision: binding.revision,
           evidenceGeneration: binding.evidenceGeneration,
           requestKey: binding.requestKey,
@@ -94,6 +97,19 @@ export async function action({ request, params }: ActionFunctionArgs) {
         }),
         'Review recorded against this assessment revision.',
       );
+    }
+    case 'assessment-regrade': {
+      const id = text(form, 'rubricId');
+      const version = text(form, 'rubricVersion');
+      if (id.length === 0 || version.length === 0) return json({ problem: 'Name the published rubric and version.' });
+      return respond(await reviewAssessment(token, caseId, {
+        ...binding,
+        revision: binding.revision,
+        evidenceGeneration: binding.evidenceGeneration,
+        assessmentId: text(form, 'assessmentId'),
+        disposition: 'regrade_requested',
+        targetRubric: { id, version },
+      }), 'Versioned regrade queued.');
     }
     case 'topic-override': {
       const state = text(form, 'state');
@@ -170,9 +186,10 @@ function optionalText(form: FormData, name: string): string | undefined {
   return value.length === 0 ? undefined : value;
 }
 
-function readInteger(form: FormData, name: string): number | null {
-  const value = Number(text(form, name));
-  return Number.isInteger(value) && value >= 1 ? value : null;
+function readInteger(form: FormData, name: string, minimum = 1): number | null {
+  const raw = text(form, name);
+  const value = Number(raw);
+  return raw.length > 0 && Number.isSafeInteger(value) && value >= minimum ? value : null;
 }
 
 function SubmitButton({ children, disabled = false }: { children: ReactNode; disabled?: boolean }) {
@@ -282,14 +299,38 @@ export default function CoachCaseRoute() {
       <SubjectMetaPanel subject={subject} />
 
       <AssessmentPanel subject={subject} />
-      {subject.assessment === null || !subject.capabilities.canReviewAssessment ? null : (
+      {subject.assessment !== null && subject.capabilities.canRegradeAssessment ? (
+        <Panel id="coach-assessment-regrade" title="Request a versioned regrade">
+          <Form method="post" className="coach-form">
+            <BindingFields revision={subject.assessment.reviewRevision} evidenceGeneration={subject.evidenceGeneration} requestKey={requestKey + '-regrade'}>
+              <input type="hidden" name="intent" value="assessment-regrade" />
+              <input type="hidden" name="assessmentId" value={subject.assessment.assessmentId} />
+            </BindingFields>
+            <div className="operator-field">
+              <label htmlFor="regrade-rubric">Published rubric ID</label>
+              <input id="regrade-rubric" name="rubricId" defaultValue={subject.assessment.rubric.id} maxLength={64} required />
+            </div>
+            <div className="operator-field">
+              <label htmlFor="regrade-version">Published version</label>
+              <input id="regrade-version" name="rubricVersion" maxLength={20} required />
+            </div>
+            <div className="operator-field">
+              <label htmlFor="regrade-reason">Reason for the regrade</label>
+              <textarea id="regrade-reason" name="reason" maxLength={500} required />
+            </div>
+            <SubmitButton>Queue regrade</SubmitButton>
+          </Form>
+        </Panel>
+      ) : null}
+      {subject.assessment === null || (!subject.capabilities.canReviewAssessment && !subject.capabilities.canDisputeAssessment) ? null : (
         <Panel
           id="coach-assessment-review"
           title="Record a QA review"
-          description="A review affirms, corrects or finds insufficient evidence. It never changes a case, an operation or a policy."
+          description="Record a dispute or decide it after checking the cited evidence."
         >
           <Form method="post" className="coach-form">
-            <BindingFields revision={subject.assessment.revision} evidenceGeneration={subject.evidenceGeneration} requestKey={requestKey}>
+            <BindingFields revision={subject.assessment.reviewRevision} evidenceGeneration={subject.evidenceGeneration} requestKey={requestKey}>
+              <input type="hidden" name="assessmentId" value={subject.assessment.assessmentId} />
               <input type="hidden" name="intent" value="assessment-review" />
             </BindingFields>
             <p className="coach-binding">
@@ -298,12 +339,13 @@ export default function CoachCaseRoute() {
             </p>
             <div className="operator-field">
               <label htmlFor="assessment-disposition">Decision</label>
-              <select id="assessment-disposition" name="disposition" defaultValue="affirmed">
-                {(['affirmed', 'corrected', 'insufficient_evidence'] as const).map((disposition) => (
+              <select id="assessment-disposition" name="disposition" defaultValue={subject.capabilities.canReviewAssessment ? 'affirmed' : 'disputed'}>
+                {(subject.capabilities.canReviewAssessment ? ['affirmed', 'corrected', 'insufficient_evidence'] : []).map((disposition) => (
                   <option key={disposition} value={disposition}>
                     {DISPOSITION_LABELS[disposition]}
                   </option>
                 ))}
+                {subject.capabilities.canDisputeAssessment ? <option value="disputed">Open a dispute</option> : null}
               </select>
             </div>
             <div className="operator-field">
@@ -327,6 +369,24 @@ export default function CoachCaseRoute() {
       )}
 
       <TopicPanel subject={subject} />
+      {subject.overrides.length === 0 ? null : (
+        <Panel id="coach-topic-history" title="Topic override history">
+          <ul className="operator-list">
+            {subject.overrides.map((override) => (
+              <li key={override.overrideId} className="operator-list-item">
+                <div className="operator-list-item-head">
+                  <h3 className="coach-driver-title">{override.topicId ?? titleCase(override.state)}</h3>
+                  <StatusBadge tone={override.effective ? 'success' : 'neutral'}>
+                    {override.effective ? 'Current' : 'Historical'}
+                  </StatusBadge>
+                </div>
+                <p>{override.reason}</p>
+                <p className="operator-field-help">{formatTimestamp(override.createdAt)}</p>
+              </li>
+            ))}
+          </ul>
+        </Panel>
+      )}
       {subject.assignment === null || !subject.capabilities.canOverrideTopic ? null : (
         <Panel
           id="coach-topic-override"
@@ -469,6 +529,9 @@ export default function CoachCaseRoute() {
                 <p className="operator-field-help">
                   Revision {review.revision} · evidence generation {review.evidenceGeneration}
                 </p>
+                {review.evidenceGeneration !== subject.evidenceGeneration ? (
+                  <p className="operator-field-help">The case evidence has changed since this review.</p>
+                ) : null}
               </li>
             ))}
           </ul>

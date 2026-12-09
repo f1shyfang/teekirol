@@ -43,6 +43,7 @@ export const analyticsEvaluatorSchema = z
     /** Rule set or model identifier. */
     build: z.string().min(1).max(120),
     rulesVersion: analyticsDefinitionVersionSchema,
+    projectionVersion: analyticsDefinitionVersionSchema.optional(),
     /** Prompt/schema version when a model was used; absent for the deterministic slice. */
     promptVersion: z.string().min(1).max(40).optional(),
     language: z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/),
@@ -177,7 +178,7 @@ export function verifyAssessmentTotal(
 // QA review
 // ---------------------------------------------------------------------------
 
-export const qaReviewDispositionSchema = z.enum(['affirmed', 'corrected', 'insufficient_evidence']);
+export const qaReviewDispositionSchema = z.enum(['affirmed', 'corrected', 'insufficient_evidence', 'disputed', 'regrade_requested']);
 
 export type QaReviewDisposition = z.infer<typeof qaReviewDispositionSchema>;
 

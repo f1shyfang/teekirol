@@ -61,6 +61,7 @@ const READER_ACTOR = '22222222-2222-4222-8222-222222222201';
 const REVIEWER_ACTOR = '22222222-2222-4222-8222-222222222202';
 const SUBMITTER_ACTOR = '22222222-2222-4222-8222-222222222203';
 const OPERATOR_ACTOR = '22222222-2222-4222-8222-222222222204';
+const AUTHOR_ACTOR = '22222222-2222-4222-8222-222222222205';
 const BOOKING_ID = '33333333-3333-4333-8333-333333333301';
 const PROPOSAL_EDITS = '55555555-5555-4555-8555-555555555501';
 const PROPOSAL_SELF = '55555555-5555-4555-8555-555555555502';
@@ -73,6 +74,7 @@ const TENANT_B_CASE = '77777777-7777-4777-8777-777777777701';
 const READER_TOKEN = 'coach-reader-synthetic-token-0000000000000001';
 const REVIEWER_TOKEN = 'coach-reviewer-synthetic-token-00000000000002';
 const OPERATOR_TOKEN = 'coach-operator-synthetic-token-0000000000003';
+const AUTHOR_TOKEN = 'coach-author-synthetic-token-0000000000000004';
 
 const TAXONOMY = { taxonomyId: 'support_topics', version: '1.0.0' };
 const FEE_TOPIC = 'move_fee_question';
@@ -167,7 +169,7 @@ async function request(base, path, { token, cookie, method = 'GET', body } = {})
   } catch {
     json = null;
   }
-  return { status: response.status, text, json };
+  return { status: response.status, text, json, cache: response.headers.get('cache-control') };
 }
 
 function sessionCookie(token) {
@@ -355,10 +357,9 @@ const RECEIPT_PREFIX = 'synthetic-receipt-';
 /**
  * The offers of the fee-detail case.
  *
- * Six offers reach the customer and are comparable; three of them are followed by a fee
- * question the offer did not answer. One offer shows the fee, one is never asked about, one
- * is asked about only after the 24-hour interval has closed. A sent-only message and an offer
- * composed before its quote was in force are the two excluded controls.
+ * Six offers are delivered with an in-force quote. The first three omit the fee and are
+ * followed by a fee question. The fourth already shows the fee, and two other cases have
+ * non-fee replies. The separate failed delivery and late quote controls are excluded.
  */
 function feeOfferSpecs() {
   const base = Date.parse('2026-03-10T08:00:00.000Z');
@@ -383,7 +384,7 @@ function feeOfferSpecs() {
   }
   add({
     name: 'fee-shown',
-    caseId: FEE_DETAIL_CASE,
+    caseId: currentFeeCases[3],
     composedAt: at(13),
     deliveredAt: delivered(at(13)),
     text: SHOWN_OFFER_TEXT,
@@ -392,44 +393,30 @@ function feeOfferSpecs() {
     questionAt: at(14),
     control: 'already-present',
   });
-  add({
-    name: 'no-question',
-    caseId: currentFeeCases[3],
-    composedAt: at(30),
-    deliveredAt: delivered(at(30)),
-    text: OMITTED_OFFER_TEXT,
-    quoteId: 'fee-quote-main',
-    termsRevision: 'fee-terms-1',
-    questionAt: null,
-    control: 'never-asked',
-  });
-  add({
-    name: 'late-question',
-    caseId: currentFeeCases[4],
-    composedAt: at(35),
-    deliveredAt: delivered(at(35)),
-    text: OMITTED_OFFER_TEXT,
-    quoteId: 'fee-quote-main',
-    termsRevision: 'fee-terms-1',
-    questionAt: at(62),
-    control: 'late',
-  });
+  for (const [index, caseId] of currentOtherCases.slice(0, 2).entries()) {
+    const composedAt = at(34 + index * 3);
+    add({
+      name: `non-fee-response-${index + 1}`, caseId, composedAt, deliveredAt: delivered(composedAt),
+      text: OMITTED_OFFER_TEXT, quoteId: 'fee-quote-main', termsRevision: 'fee-terms-1',
+      questionAt: at(35 + index * 3), followUpText: 'Thanks for confirming the time.', control: 'non-fee',
+    });
+  }
   return specs;
 }
 
-function sentOnlySpec() {
+function failedOfferSpec() {
   return {
-    name: 'sent-only',
-    composedAt: isoAt(19),
+    name: 'failed-offer',
+    composedAt: isoAt(32),
     text: OMITTED_OFFER_TEXT,
   };
 }
 
 function missingQuoteSpec() {
-  const composedAt = isoAt(20);
+  const composedAt = isoAt(40);
   return {
     name: 'missing-quote',
-    caseId: FEE_DETAIL_CASE,
+    caseId: currentOtherCases[2],
     composedAt,
     deliveredAt: new Date(Date.parse(composedAt) + 60_000).toISOString(),
     text: SHOWN_OFFER_TEXT,
@@ -451,13 +438,13 @@ function feeProofDocument(receipts) {
       quoteId: 'fee-quote-late',
       revision: 'fee-terms-2',
       money: { amountMinor: 2500, currency: 'AUD' },
-      effectiveFrom: isoAt(21),
+      effectiveFrom: isoAt(42),
     },
   ];
   return {
     version: 'fee_proof/v1',
     companyId: COMPANY_A,
-    cases: currentFeeCases.map((caseId) => ({
+    cases: [...new Set(receipts.map((receipt) => receipt.caseId))].map((caseId) => ({
       caseId, threadId: caseId, bookingId: BOOKING_ID, quotes,
       offers: receipts.filter((receipt) => receipt.caseId === caseId).map((receipt) => ({
         offerMessageId: receipt.offerMessageId,
@@ -513,6 +500,25 @@ async function createBoundOffer(client, spec) {
       updatedAt: spec.composedAt,
     },
   });
+  if (spec.observeSlot !== undefined) {
+    const { createConciergeStore } = apiRequire('@teekirol/db');
+    const store = createConciergeStore({ prisma: client, clock: () => new Date(spec.composedAt) });
+    await store.transaction(COMPANY_A, ({ messages }) => messages.recordOutbound({
+      contractVersion: '1.0', companyId: COMPANY_A, caseId: spec.caseId, messageId,
+      to: { channel: 'web_chat', address: 'synthetic-reply-context' },
+      content: { kind: 'readback', text: spec.text }, status: 'sent', createdAt: spec.composedAt,
+      resolutionClaim: { kind: 'action_confirmed', operationId, externalReference: receiptId },
+    }, {
+      authorKind: 'automation',
+      observedOperation: {
+        operationId, caseId: spec.caseId, operationKey: `synthetic-${spec.name}-operation`,
+        parametersDigest: PARAMETERS_DIGEST, attemptNumber: 1, status: 'confirmed', statusDetail: 'dispatched',
+        reference: receiptId, requiresReconciliation: false, observedAt: spec.composedAt, slot: spec.observeSlot,
+      },
+      expectedNextStep: { actor: 'none', observedAt: spec.composedAt },
+    }));
+    return { offerMessageId, receiptId, deliveredAt: spec.deliveredAt };
+  }
   await createMessage(client, {
     messageId,
     companyId: COMPANY_A,
@@ -572,7 +578,7 @@ async function seedFeeCase(client) {
         channel: 'web_chat',
         address: 'synthetic-customer@example.test',
         contentKind: 'text',
-        text: FEE_QUESTION_TEXT,
+        text: spec.followUpText ?? FEE_QUESTION_TEXT,
         createdAt: spec.questionAt,
         recordedAt: COACH_REVIEW_CLOCK,
       });
@@ -580,12 +586,12 @@ async function seedFeeCase(client) {
   }
   const missing = missingQuoteSpec();
   receipts.push(await createBoundOffer(client, missing));
-  const sent = sentOnlySpec();
+  const sent = failedOfferSpec();
   const sentMessageId = nextMessageId();
   await createMessage(client, {
     messageId: sentMessageId,
     companyId: COMPANY_A,
-    caseId: FEE_DETAIL_CASE,
+    caseId: currentFeeCases[4],
     direction: 'outbound',
     channel: 'web_chat',
     address: 'synthetic-customer@example.test',
@@ -595,7 +601,7 @@ async function seedFeeCase(client) {
     receivedAt: null,
     contentKind: 'text',
     text: sent.text,
-    status: 'sent',
+    status: 'failed',
     resolutionClaimKind: 'action_confirmed',
     createdAt: sent.composedAt,
     recordedAt: COACH_REVIEW_CLOCK,
@@ -697,7 +703,7 @@ async function createProposal(client, { proposalId, submitterActorId, revision, 
       recommendation: text.recommendation,
       trialMetric: text.trialMetric,
       limitations: text.limitations,
-      supportingCases: [...DRAFT_CASES],
+      supportingCases: [...new Set(evidence.map((entry) => entry.caseId))],
       evidence,
       proposedOwnerActorId: null,
       authorActorId: submitterActorId,
@@ -767,14 +773,19 @@ function analyticsEnv(scopedUrl, fixtureDir, feeProofFile) {
     CONCIERGE_ANALYTICS_READER_TOKEN: READER_TOKEN,
     CONCIERGE_ANALYTICS_READER_ID: READER_ACTOR,
     CONCIERGE_ANALYTICS_READER_NAME: 'Synthetic reader',
-    CONCIERGE_ANALYTICS_READER_CAPABILITIES: 'aggregate_read,coaching_review,provisional_evidence',
+    CONCIERGE_ANALYTICS_READER_CAPABILITIES: 'aggregate_read,coaching_review,provisional_evidence,qa_dispute,qa_adjudication',
     CONCIERGE_ANALYTICS_READER_CASES: PERMITTED_CASE,
     CONCIERGE_ANALYTICS_READER_PROVISIONAL: PROVISIONAL_MESSAGE,
     CONCIERGE_ANALYTICS_REVIEWER_TOKEN: REVIEWER_TOKEN,
     CONCIERGE_ANALYTICS_REVIEWER_ID: REVIEWER_ACTOR,
     CONCIERGE_ANALYTICS_REVIEWER_NAME: 'Synthetic reviewer',
-    CONCIERGE_ANALYTICS_REVIEWER_CAPABILITIES: 'aggregate_read,coaching_review,taxonomy_adjudication',
-    CONCIERGE_ANALYTICS_REVIEWER_CASES: currentFeeCases.join(','),
+    CONCIERGE_ANALYTICS_REVIEWER_CAPABILITIES: 'aggregate_read,coaching_review,taxonomy_adjudication,qa_adjudication,qa_regrade,rubric_publication',
+    CONCIERGE_ANALYTICS_REVIEWER_CASES: [...currentFeeCases, ...currentOtherCases, priorFeeCase, ...REPLY_PROBE_CASES].join(','),
+    CONCIERGE_ANALYTICS_AUTHOR_TOKEN: AUTHOR_TOKEN,
+    CONCIERGE_ANALYTICS_AUTHOR_ID: AUTHOR_ACTOR,
+    CONCIERGE_ANALYTICS_AUTHOR_NAME: 'Synthetic coaching author',
+    CONCIERGE_ANALYTICS_AUTHOR_CAPABILITIES: 'coaching_author',
+    CONCIERGE_ANALYTICS_AUTHOR_CASES: DRAFT_CASES.join(','),
   };
 }
 
@@ -1212,12 +1223,20 @@ async function reviewsSection({ apiUrl, client, schema, evidence }) {
   });
   const generation = evidenceGeneration(subjects);
   const businessBefore = await businessCounts(client, schema);
-  const post = (proposalId, body) =>
-    request(apiUrl, `/analytics/proposals/${proposalId}/reviews`, {
+  const evidencePins = new Map();
+  const post = async (proposalId, body) => {
+    let evidenceRevision = body.evidenceRevision ?? evidencePins.get(body.requestKey);
+    if (evidenceRevision === undefined) {
+      const read = await request(apiUrl, `/analytics/proposals/${proposalId}`, { token: REVIEWER_TOKEN });
+      evidenceRevision = read.json?.data?.evidenceRevision;
+      if (typeof evidenceRevision === 'string') evidencePins.set(body.requestKey, evidenceRevision);
+    }
+    return request(apiUrl, `/analytics/proposals/${proposalId}/reviews`, {
       token: REVIEWER_TOKEN,
       method: 'POST',
-      body,
+      body: { ...body, evidenceRevision },
     });
+  };
 
   const seeded = await client.analyticsCoachingProposal.findFirst({
     where: { companyId: COMPANY_A, proposalId: PROPOSAL_EDITS },
@@ -1495,6 +1514,87 @@ async function reviewsSection({ apiUrl, client, schema, evidence }) {
 // Fee disclosure through the persisted driver
 // ---------------------------------------------------------------------------
 
+async function reviewedMaintenanceDraft({ apiUrl, webUrl, client, schema, outDir, receipts, offerControls }) {
+  const draft = await client.analyticsCoachingProposal.findFirstOrThrow({
+    where: { companyId: COMPANY_A, patternId: 'fee_disclosure' },
+  });
+  const proposalPath = `/analytics/proposals/${draft.proposalId}`;
+  const review = (body, token = REVIEWER_TOKEN) =>
+    request(apiUrl, `${proposalPath}/reviews`, { token, method: 'POST', body });
+  const read = (token = REVIEWER_TOKEN) => request(apiUrl, proposalPath, { token });
+  const data = (entry) => entry.json?.data;
+  const initial = await read();
+  const sourceBefore = await businessCounts(client, schema);
+  const binding = (entry) => ({
+    revision: data(entry)?.revision, evidenceGeneration: data(entry)?.evidenceGeneration, evidenceRevision: data(entry)?.evidenceRevision,
+  });
+  const editRequest = { ...binding(initial), decision: 'request_edits', requestKey: 'coach-actual-draft-edits',
+    reason: 'Keep the accuracy recheck and specify which delivered offers the trial counts.' };
+  const asked = await review(editRequest);
+  const authorView = await read(AUTHOR_TOKEN);
+  const page = await request(webUrl, `/operator/coach/proposals/${draft.proposalId}`, { cookie: sessionCookie(AUTHOR_TOKEN) });
+  const revise = { ...binding(authorView), requestKey: 'coach-actual-draft-revision',
+    recommendation: 'Include the quoted amount and currency before asking the customer to confirm the booking change.',
+    trialMetric: 'For two adjacent seven-day windows, divide equivalent delivered offers followed by a fee question by all comparable delivered offers. Report omissions separately and check each stated amount and currency against the in-force quote.' };
+  const wrongActor = await request(apiUrl, `${proposalPath}/revisions`, { token: REVIEWER_TOKEN, method: 'POST', body: revise });
+  const posted = await fetch(`${webUrl}/operator/coach/proposals/${draft.proposalId}`, {
+    method: 'POST', headers: { cookie: sessionCookie(AUTHOR_TOKEN) },
+    body: new URLSearchParams({ ...revise, intent: 'revise', revision: String(revise.revision), evidenceGeneration: String(revise.evidenceGeneration) }),
+  });
+  const postedText = await posted.text();
+  const reviewer = await read();
+  const accept = { ...binding(reviewer), decision: 'accept', requestKey: 'coach-actual-draft-accept',
+    reason: 'The revised trial names the risk set, the omission report and the quote accuracy check.' };
+  const stale = await review({ ...accept, revision: 1, requestKey: 'coach-actual-draft-stale' });
+  const self = await review(accept, AUTHOR_TOKEN);
+  const accepted = await review(accept);
+  const exactAccept = await review(accept);
+  const exactEdit = await request(apiUrl, `${proposalPath}/revisions`, { token: AUTHOR_TOKEN, method: 'POST', body: revise });
+  const changedEdit = await request(apiUrl, `${proposalPath}/revisions`, {
+    token: AUTHOR_TOKEN, method: 'POST', body: { ...revise, trialMetric: 'Changed text with the old key.' },
+  });
+  const sourceAfter = await businessCounts(client, schema);
+  const revisions = await client.analyticsProposalRevision.findMany({
+    where: { companyId: COMPANY_A, proposalId: draft.proposalId }, orderBy: { revision: 'asc' },
+  });
+  const history = await reviewRows(client, draft.proposalId);
+  const packet = {
+    fixtureOnly: true, window: DRAFT_WINDOW,
+    scenario: { cases: [...currentFeeCases, ...currentOtherCases], countedComparable: 6, feeQuestion: 4, omissions: 3 },
+    recommendation: revisions[1]?.recommendation ?? null, trialMetric: revisions[1]?.trialMetric ?? null, owner: draft.submitterActorId,
+    omissionEvidence: revisions[0]?.evidence ?? [],
+    independentReceipts: receipts.map((record) => ({ ...record })),
+    offerControls, revisions: revisions.map((row) => ({ revision: row.revision, author: row.authorActorId })),
+    reviewHistory: history.map((row) => ({ revision: row.revision, decision: row.decision, reviewer: row.reviewerActorId })),
+    attestations: [
+      { reviewer: null, verifiedPatternControlsAndTrial: null, status: 'awaiting independent human review' },
+      { reviewer: null, verifiedPatternControlsAndTrial: null, status: 'awaiting independent human review' },
+    ],
+  };
+  const evidencePacket = join(outDir, 'coach-human-attestation-packet.json');
+  writeFileSync(evidencePacket, JSON.stringify(packet, null, 2), { mode: 0o600 });
+  return check('coach.coaching.actual-maintenance-draft-review', {
+    author: AUTHOR_ACTOR, ownerVisible: true, accuracy: true, requested: 200, form: true,
+    wrongActor: 403, reported: true, revisedText: revise.recommendation, revisedMetric: revise.trialMetric,
+    stale: 409, authorDecision: 403, accepted: 200, exactAcceptance: true, exactRevision: true, changedRevision: 409,
+    revisions: [1, 2], decisions: [[1, 'request_edits', REVIEWER_ACTOR], [2, 'accept', REVIEWER_ACTOR]],
+    retainedSources: true, sideEffects: false, unsignedAttestations: 2,
+  }, {
+    author: draft.submitterActorId, ownerVisible: data(initial)?.proposedOwnerActorId === AUTHOR_ACTOR,
+    accuracy: /recheck.*accurate/.test(data(initial)?.text?.trialMetric ?? ''), requested: asked.status,
+    form: page.status === 200 && page.text.includes('Revise the recommendation'),
+    wrongActor: wrongActor.status, reported: posted.status === 200 && postedText.includes('Revision submitted for review.'),
+    revisedText: data(reviewer)?.text?.recommendation, revisedMetric: data(reviewer)?.text?.trialMetric,
+    stale: stale.status, authorDecision: self.status, accepted: accepted.status,
+    exactAcceptance: data(exactAccept)?.replayed ?? false, exactRevision: data(exactEdit)?.replayed ?? false,
+    changedRevision: changedEdit.status,
+    revisions: revisions.map((row) => row.revision), decisions: history.map((row) => [row.revision, row.decision, row.reviewerActorId]),
+    retainedSources: JSON.stringify(revisions[0]?.evidence) === JSON.stringify(revisions[1]?.evidence),
+    sideEffects: JSON.stringify(sourceBefore) !== JSON.stringify(sourceAfter),
+    unsignedAttestations: packet.attestations.filter((row) => row.reviewer === null).length,
+  }, 'A different reviewer requests edits and accepts the actual maintenance draft. The scoped author submits the revision through Remix, with exact and conflicting replays checked. The saved human packet carries no attestation.', [evidencePacket]);
+}
+
 async function feeSection({ apiUrl, client, reviewerToken, outDir, receipts, sentOnlyMessageId, missingQuoteMessageId }) {
   const checks = [];
   const path = `/analytics/overview?${formatInterval(COACH_REVIEW_INTERVAL)}`;
@@ -1526,14 +1626,14 @@ async function feeSection({ apiUrl, client, reviewerToken, outDir, receipts, sen
   const controls = driver?.controls ?? [];
   const shown = receipts.find((receipt) => receipt.name === 'fee-shown');
   checks.push(check('coach.fee.controls',
-    { sentOnlyExcluded: true, missingQuoteExcluded: true, shownHasNoFinding: true },
+    { failedExcluded: true, missingQuoteExcluded: true, shownHasNoFinding: true },
     {
-      sentOnlyExcluded: controls.some((control) => control.kind === 'excluded' && control.detail.includes(sentOnlyMessageId)),
+      failedExcluded: controls.some((control) => control.kind === 'excluded' && control.detail.includes(sentOnlyMessageId)),
       missingQuoteExcluded: controls.some((control) => control.kind === 'excluded' && control.detail.includes(missingQuoteMessageId)),
       shownHasNoFinding: controls.some((control) => control.kind === 'comparable_without_finding' &&
         control.detail.includes(shown?.offerMessageId ?? 'unavailable') && control.detail.includes('quoted fee')),
     },
-    'The directly scoped API shows why the sent-only, invalid quote and independently delivered fee-present offers do not become omission findings.'));
+    'The directly scoped API shows why the failed, invalid quote and independently delivered fee-present offers do not become omission findings.'));
 
   const receiptFile = writeReceiptFixture(outDir, receipts);
   checks.push(
@@ -1642,6 +1742,540 @@ async function restatementSection({ apiUrl, composition, client }) {
     [caseId, messageId]);
 }
 
+async function reviewSourceSection({ apiUrl, webUrl, client, evidence }) {
+  const checks = [];
+  const historyId = '55555555-5555-4555-8555-555555555504';
+  const raceId = '55555555-5555-4555-8555-555555555505';
+  const marker = 'Synthetic historical rationale for the one named permitted case.';
+  const withheldMarker = 'Synthetic historical rationale spanning three different cases.';
+  const post = (id, body, token = REVIEWER_TOKEN) => request(apiUrl, `/analytics/proposals/${id}/reviews`, {
+    token, method: 'POST', body,
+  });
+  const read = (id, token = REVIEWER_TOKEN) => request(apiUrl, `/analytics/proposals/${id}`, { token });
+  const asRequest = (response, fields) => ({
+    revision: response.json?.data?.revision, evidenceGeneration: response.json?.data?.evidenceGeneration,
+    evidenceRevision: response.json?.data?.evidenceRevision, ...fields,
+  });
+  const fixtureText = {
+    observedPattern: 'Synthetic source revision control.',
+    baseline: 'The revision is scoped to the cases named beside it.',
+    recommendation: 'Use only the granted evidence in the console.',
+    trialMetric: 'The historical rationale follows its own case scope.',
+    limitations: 'Local synthetic control.',
+  };
+  await createProposal(client, { proposalId: historyId, revision: 1, submitterActorId: SUBMITTER_ACTOR, evidence, text: fixtureText });
+  const edits = asRequest(await read(historyId), {
+    decision: 'request_edits', reason: withheldMarker, requestKey: 'coach-revision-sources-edit',
+  });
+  const edited = await post(historyId, edits);
+  await client.analyticsProposalRevision.create({
+    data: {
+      companyId: COMPANY_A, proposalId: historyId, revision: 2, ...fixtureText,
+      supportingCases: [PERMITTED_CASE], evidence: evidence.filter((entry) => entry.caseId === PERMITTED_CASE),
+      authorActorId: SUBMITTER_ACTOR, createdAt: COACH_REVIEW_CLOCK,
+    },
+  });
+  const acceptedBody = asRequest(await read(historyId), {
+    decision: 'accept', reason: marker, requestKey: 'coach-revision-sources-accept',
+  });
+  const accepted = await post(historyId, acceptedBody);
+  const replay = await post(historyId, edits);
+  const changed = await post(historyId, { ...edits, reason: 'A different request.' });
+  const [restricted, html, loader] = await Promise.all([
+    read(historyId, READER_TOKEN),
+    request(webUrl, `/operator/coach/proposals/${historyId}`, { cookie: sessionCookie(READER_TOKEN) }),
+    request(webUrl, `/operator/coach/proposals/${historyId}?_data=routes%2Foperator.coach.proposals.%24proposalId`,
+      { cookie: sessionCookie(READER_TOKEN) }),
+  ]);
+  const history = restricted.json?.data?.history;
+  const rows = await reviewRows(client, historyId);
+  const audits = await client.analyticsEvidenceReadAudit.findMany({
+    where: { companyId: COMPANY_A, actorId: READER_ACTOR, purpose: 'proposal_detail',
+      AND: [{ versions: { array_contains: [{ kind: 'proposal_review', id: rows[1]?.reviewId, version: '2' }] } }] },
+  });
+  checks.push(check('coach.reviews.named-historical-source-membership', {
+    committalStatuses: [200, 200, 200, 409], historicalReplay: true,
+    rationaleByRevision: ['', marker], html: [200, true, false], loader: [200, true, false],
+    cache: ['no-store', 'no-store', 'no-store'], manifests: [DRAFT_CASES, [PERMITTED_CASE]], audit: true,
+  }, {
+    committalStatuses: [edited.status, accepted.status, replay.status, changed.status],
+    historicalReplay: replay.json?.data?.replayed ?? false,
+    rationaleByRevision: [1, 2].map((revision) => history?.find((review) => review.revision === revision)?.reason ?? null),
+    html: [html.status, html.text.includes(marker), html.text.includes(withheldMarker)],
+    loader: [loader.status, loader.text.includes(marker), loader.text.includes(withheldMarker)],
+    cache: [restricted.cache, html.cache, loader.cache],
+    manifests: rows.map((row) => row.sourceSnapshot?.map((source) => source.caseId)),
+    audit: audits.length >= 1 && audits.every((audit) => audit.caseIds.length === 1 &&
+      audit.caseIds[0] === PERMITTED_CASE && audit.occurredAt.toISOString() === COACH_REVIEW_CLOCK &&
+      !JSON.stringify(audit).includes(marker) && !JSON.stringify(audit).includes(withheldMarker)),
+  }, 'An exact historical replay goes through after a successor decision. Only each review’s own manifest lets its rationale appear in API, loader, HTML and scoped audit.'));
+
+  const sourceCases = [PERMITTED_CASE, DRAFT_CASES[1]];
+  const sourceEvidence = evidence.filter((entry) => sourceCases.includes(entry.caseId));
+  await createProposal(client, { proposalId: raceId, revision: 1, submitterActorId: SUBMITTER_ACTOR, evidence: sourceEvidence, text: fixtureText });
+  const before = await read(raceId);
+  const oldBody = asRequest(before, { decision: 'accept', reason: marker, requestKey: 'coach-revision-nonmin' });
+  const beforeSources = await client.analyticsSubject.findMany({
+    where: { companyId: COMPANY_A, caseId: { in: sourceCases } },
+    orderBy: [{ sourceGeneration: 'desc' }, { caseId: 'asc' }],
+  });
+  const changedCase = beforeSources[0].caseId;
+  const { createConciergeStore } = apiRequire('@teekirol/db');
+  const store = createConciergeStore({ prisma: client, clock: () => new Date(COACH_REVIEW_CLOCK) });
+  const messageId = nextMessageId();
+  await store.transaction(COMPANY_A, ({ messages }) => messages.recordInbound({
+    contractVersion: '1.0', companyId: COMPANY_A, messageId,
+    delivery: { channel: 'web_chat', deliveryId: 'coach-review-source-nonminimum', receivedAt: '2026-03-12T01:00:00.000Z', authenticated: true, attempts: 1 },
+    from: { channel: 'web_chat', address: 'synthetic-review-source-change' }, contentType: 'text',
+    text: 'Thanks for taking a look.',
+  }));
+  await store.transaction(COMPANY_A, ({ messages }) => messages.attachToCase(COMPANY_A, changedCase, messageId));
+  const after = await read(raceId);
+  const stale = await post(raceId, oldBody);
+  const rowsAfterStale = await reviewRows(client, raceId);
+  const latest = asRequest(after, { decision: 'accept', reason: marker, requestKey: 'coach-revision-race' });
+  const outcomes = await Promise.all([
+    post(raceId, latest), post(raceId, latest), post(raceId, { ...latest, reason: 'A conflicting concurrent request.' }),
+  ]);
+  const raceRows = await reviewRows(client, raceId);
+  // Competing content may win first. Either way only identical content can replay.
+  const acceptedMarker = raceRows[0]?.reason;
+  const expectedSuccesses = acceptedMarker === marker ? 2 : 1;
+  checks.push(check('coach.reviews.nonminimum-revision-and-idempotency-race', {
+    legacyMinimumUnchanged: true, fullPinChanged: true, stale: 409, staleRows: 0,
+    success: expectedSuccesses, conflicts: 3 - expectedSuccesses, rows: 1,
+    receiptsReplayed: expectedSuccesses - 1, manifestMatches: true,
+  }, {
+    legacyMinimumUnchanged: before.json?.data?.evidenceGeneration === after.json?.data?.evidenceGeneration,
+    fullPinChanged: typeof oldBody.evidenceRevision === 'string' && typeof latest.evidenceRevision === 'string' &&
+      oldBody.evidenceRevision !== latest.evidenceRevision,
+    stale: stale.status, staleRows: rowsAfterStale.length,
+    success: outcomes.filter((response) => response.status === 200).length,
+    conflicts: outcomes.filter((response) => response.status === 409).length, rows: raceRows.length,
+    receiptsReplayed: outcomes.filter((response) => response.json?.data?.replayed === true).length,
+    manifestMatches: raceRows[0]?.sourceSnapshot?.length === sourceCases.length &&
+      raceRows[0].sourceSnapshot.every((source) => beforeSources.some((beforeSource) => beforeSource.caseId === source.caseId &&
+        beforeSource.subjectId === source.subjectId &&
+        (source.caseId === changedCase ? source.sourceGeneration > beforeSource.sourceGeneration : source.sourceGeneration === beforeSource.sourceGeneration))),
+  }, 'One source moves while the legacy minimum does not. A stale complete request commits no row, and contending equal or different requests receive one durable decision.'));
+  return checks;
+}
+
+const QA_DISPUTE_MARKER = 'Synthetic QA dispute about the cited offer time.';
+const TOPIC_OVERRIDE_MARKER = 'Synthetic topic review distinguishing scheduling from a price question.';
+
+async function governanceSection({ apiUrl, webUrl, composition, client, outDir }) {
+  const bringFixtureWorkDue = () => client.analyticsWorkItem.updateMany({
+    where: { companyId: COMPANY_A, state: 'pending' }, data: { nextEligibleAt: COACH_REVIEW_CLOCK },
+  });
+  await bringFixtureWorkDue();
+  await settle(composition);
+  const checks = [];
+  const caseId = PERMITTED_CASE;
+  const casePath = `/analytics/cases/${caseId}`;
+  const read = () => request(apiUrl, casePath, { token: REVIEWER_TOKEN });
+  const post = (route, body, token = REVIEWER_TOKEN) => request(apiUrl, `${casePath}/${route}`, { token, method: 'POST', body });
+  const view = (response) => response.json?.data;
+  const qaBinding = (response) => ({
+    assessmentId: view(response)?.assessment?.assessmentId,
+    revision: view(response)?.assessment?.reviewRevision,
+    evidenceGeneration: view(response)?.evidenceGeneration,
+  });
+  const starting = await read();
+  const dispute = {
+    ...qaBinding(starting), disposition: 'disputed',
+    reason: QA_DISPUTE_MARKER, requestKey: 'coach-qa-operator-dispute',
+  };
+  const noGrant = await post('assessment-reviews', dispute, OPERATOR_TOKEN);
+  const opened = await post('assessment-reviews', dispute, READER_TOKEN);
+  const current = await read();
+  const adjudicate = {
+    ...qaBinding(current), disposition: 'affirmed', reason: 'A separate synthetic reviewer checked the same retained proof.',
+    requestKey: 'coach-qa-independent-adjudication',
+  };
+  const self = await post('assessment-reviews', adjudicate, READER_TOKEN);
+  const [first, second] = await Promise.all([
+    post('assessment-reviews', adjudicate),
+    post('assessment-reviews', { ...adjudicate, requestKey: 'coach-qa-racing-adjudication' }),
+  ]);
+  const actualWinner = first.status === 200 ? adjudicate : { ...adjudicate, requestKey: 'coach-qa-racing-adjudication' };
+  const replay = await post('assessment-reviews', actualWinner);
+  const changed = await post('assessment-reviews', { ...actualWinner, reason: 'A materially different decision.' });
+  const qaRows = await client.analyticsAssessmentReview.findMany({
+    where: { companyId: COMPANY_A, assessmentId: dispute.assessmentId }, orderBy: { revision: 'asc' },
+  });
+  checks.push(check('coach.qa.persisted-dispute-and-independent-adjudication', {
+    open: 200, ungranted: 403, self: 403, contenders: [200, 409], replay: true, changed: 409,
+    history: [['disputed', READER_ACTOR, 1], ['affirmed', REVIEWER_ACTOR, 2]], causalLink: true,
+  }, {
+    open: opened.status, ungranted: noGrant.status, self: self.status,
+    contenders: [first.status, second.status].sort(), replay: view(replay)?.replayed ?? false, changed: changed.status,
+    history: qaRows.map((row) => [row.disposition, row.reviewerActorId, row.revision]),
+    causalLink: qaRows[1]?.supersedesReviewId === qaRows[0]?.reviewId && qaRows[0]?.evidence?.length > 0 &&
+      JSON.stringify(qaRows[0]?.evidence) === JSON.stringify(qaRows[1]?.evidence),
+  }, 'A stored assessment is disputed by the scoped operator. Only another authorized reviewer records the outcome, and an exact replay survives the advanced revision.'));
+
+  writeFileSync(join(outDir, 'qa-dispute-responses.json'), JSON.stringify({
+    binding: qaBinding(starting), after: qaBinding(current),
+    replies: [opened, self, first, second, replay, changed].map((entry) => [entry.status, entry.json]),
+  }, null, 2));
+  const original = await client.analyticsAssessment.findFirstOrThrow({ where: { companyId: COMPANY_A, assessmentId: dispute.assessmentId } });
+  const initial = await client.analyticsRubricVersion.findUniqueOrThrow({
+    where: { companyId_rubricId_version: { companyId: COMPANY_A, rubricId: original.rubricId, version: original.rubricVersion } },
+  });
+  // The first-contact interval keeps the original. An explicit regrade opts into the later rubric.
+  const version = '9.1.0';
+  const effectiveFrom = COACH_REVIEW_CLOCK;
+  const { parametersDigest } = apiRequire('@teekirol/shared-types');
+  const criteria = initial.criteria.map((criterion) =>
+    criterion.criterionId === 'outcome_accuracy' ? { ...criterion, weight: 3 } : {
+      ...criterion,
+      reasonCodes: [...new Set([...criterion.reasonCodes, 'expected_proof_missing'])],
+      anchors: criterion.anchors.map((anchor) => anchor.score === 0
+        ? { ...anchor, definition: 'the reply names no action the customer must take' } : anchor),
+    });
+  const definition = {
+    companyId: COMPANY_A, rubricId: 'booking_quality_alternate', version, status: 'draft',
+    ownerActorId: REVIEWER_ACTOR, languages: initial.languages, workflows: initial.workflows,
+    effectiveFrom, criteria, definitionDigest: parametersDigest({ version, effectiveFrom, criteria }),
+    createdAt: COACH_REVIEW_CLOCK,
+  };
+  await composition.analytics.port.saveDefinitionDraft({
+    companyId: COMPANY_A, actorId: REVIEWER_ACTOR, requestKey: 'coach-qa-save-alternate-rubric', kind: 'rubric', definition,
+  });
+  const publish = await request(apiUrl, '/analytics/rubrics/publications', {
+    token: REVIEWER_TOKEN, method: 'POST', body: {
+      version, effectiveFrom, digest: definition.definitionDigest,
+      requestKey: 'coach-qa-publish-alternate-rubric', reason: 'Publish the synthetic replacement rubric.',
+    },
+  });
+  await bringFixtureWorkDue();
+  await settle(composition);
+  const before = await read();
+  const forbiddenTarget = await post('assessment-reviews', {
+    ...qaBinding(before), disposition: 'regrade_requested', reason: 'Same rubric control.',
+    targetRubric: { id: original.rubricId, version: original.rubricVersion }, requestKey: 'coach-qa-same-target',
+  });
+  const regrade = {
+    ...qaBinding(before), disposition: 'regrade_requested', reason: 'Regrade this case under the reviewed synthetic rubric.',
+    targetRubric: { id: definition.rubricId, version }, requestKey: 'coach-qa-regrade-approved',
+  };
+  const denied = await post('assessment-reviews', regrade, READER_TOKEN);
+  const html = await request(webUrl, `/operator/coach/cases/${caseId}`, { cookie: sessionCookie(REVIEWER_TOKEN) });
+  const submit = await fetch(`${webUrl}/operator/coach/cases/${caseId}`, {
+    method: 'POST', headers: { cookie: sessionCookie(REVIEWER_TOKEN) },
+    body: new URLSearchParams({
+      intent: 'assessment-regrade', assessmentId: regrade.assessmentId, revision: String(regrade.revision),
+      evidenceGeneration: String(regrade.evidenceGeneration), requestKey: regrade.requestKey, reason: regrade.reason,
+      rubricId: definition.rubricId, rubricVersion: version,
+    }),
+  });
+  const formResult = await submit.text();
+  writeFileSync(join(outDir, 'qa-regrade-responses.json'), JSON.stringify({
+    binding: qaBinding(before), target: regrade.targetRubric,
+    publish: [publish.status, publish.json], sameTarget: [forbiddenTarget.status, forbiddenTarget.json],
+    form: { status: submit.status, result: formResult },
+  }, null, 2));
+  // Publication invalidates the evaluator's work queue. Set the fixture scheduling time for
+  // any existing due items written by PostgreSQL capture, as the other harness cases do.
+  await client.analyticsWorkItem.updateMany({
+    where: { companyId: COMPANY_A, state: 'pending' }, data: { nextEligibleAt: COACH_REVIEW_CLOCK },
+  });
+  await settle(composition);
+  const graded = await read();
+  const lineage = await client.analyticsAssessment.findMany({
+    where: { companyId: COMPANY_A, subjectId: original.subjectId }, orderBy: { revision: 'asc' },
+  });
+  const last = lineage.at(-1);
+  const originalAfter = lineage.find((row) => row.assessmentId === original.assessmentId);
+  const replayRegrade = await post('assessment-reviews', regrade);
+  const changeRegrade = await post('assessment-reviews', { ...regrade, targetRubric: { id: definition.rubricId, version: '9.1.1' } });
+  const regradeRow = await client.analyticsAssessmentReview.findFirst({
+    where: { companyId: COMPANY_A, requestKey: regrade.requestKey },
+  });
+  checks.push(check('coach.qa.governed-versioned-regrade', {
+    publish: 200, samePublished: 409, ungranted: 403, routeHasForm: true, queuedThroughRemix: true,
+    exactReplay: true, changed: 409, replacement: ['regrade', version, true],
+    originalStable: true, ruleDigestBound: true, requestLinked: true,
+  }, {
+    publish: publish.status, samePublished: forbiddenTarget.status, ungranted: denied.status,
+    routeHasForm: /Request a versioned regrade/.test(html.text), queuedThroughRemix: submit.status === 200 && /Versioned regrade queued/.test(formResult),
+    exactReplay: view(replayRegrade)?.replayed ?? false, changed: changeRegrade.status,
+    replacement: [last?.kind, view(graded)?.assessment?.rubric?.version, last?.supersedesAssessmentId === original.assessmentId],
+    originalStable: originalAfter?.state === 'superseded' && originalAfter.inputDigest === original.inputDigest &&
+      JSON.stringify(originalAfter.findings) === JSON.stringify(original.findings) && originalAfter.rubricVersion === original.rubricVersion,
+    ruleDigestBound: last?.rubricDigest === definition.definitionDigest,
+    requestLinked: Boolean(last?.regradeRequestId) && last?.regradeRequestId === regradeRow?.reviewId,
+  }, 'The alternate rubric is published through Nest, requested through Remix and evaluated by normal maintenance. Stored original and explicit replacement keep distinct rubric and request lineage.'));
+
+  const topicPath = `/analytics/cases/${currentFeeCases[3]}`;
+  const readTopic = () => request(apiUrl, topicPath, { token: REVIEWER_TOKEN });
+  const postTopic = (body) => request(apiUrl, `${topicPath}/topic-overrides`, { token: REVIEWER_TOKEN, method: 'POST', body });
+  const topicBefore = await readTopic();
+  const overviewPath = `/analytics/overview?${formatInterval(COACH_REVIEW_INTERVAL)}`;
+  const feeCount = async () => {
+    const result = await request(apiUrl, overviewPath, { token: REVIEWER_TOKEN });
+    return view(result)?.drivers?.find((driver) => driver.topicId === FEE_TOPIC)?.currentCount ?? null;
+  };
+  const initialFee = await feeCount();
+  const topic = {
+    revision: view(topicBefore)?.assignment?.revision,
+    evidenceGeneration: view(topicBefore)?.evidenceGeneration,
+    state: 'assigned', topicId: OTHER_TOPIC, requestKey: 'coach-topic-effective-override', reason: TOPIC_OVERRIDE_MARKER,
+  };
+  const badTopic = await postTopic({ ...topic, topicId: 'not_in_taxonomy', requestKey: 'coach-invalid-topic-override' });
+  const [one, two] = await Promise.all([postTopic(topic), postTopic(topic)]);
+  const keyReuse = await postTopic({ ...topic, reason: 'Different checked evidence.' });
+  const after = await readTopic();
+  const adjustedFee = await feeCount();
+  const override = await client.analyticsTopicOverride.findFirst({ where: { companyId: COMPANY_A, requestKey: topic.requestKey } });
+  // Lose exactly this override's evidence before maintenance. The surviving classified rows keep
+  // their original denominator and the old override remains inspectable as ineffective history.
+  const source = override?.evidence?.[0];
+  const lost = source && await client.analyticsEvidenceLink.updateMany({
+    where: {
+      companyId: COMPANY_A, subjectId: override.subjectId, source: source.source, sourceId: source.sourceId,
+      sourceVersion: source.sourceVersion, deletedAt: null,
+    },
+    data: { expiresAt: COACH_REVIEW_CLOCK },
+  });
+  const expired = await readTopic();
+  const opaqueReplay = await postTopic(topic);
+  checks.push(check('coach.topics.effective-override-and-scoped-expiry', {
+    invalid: 409, exact: [200, 200, 409], primary: [FEE_TOPIC, OTHER_TOPIC, FEE_TOPIC],
+    counts: [6, 5, 6], effective: [true, false], history: 1, lost: true, replayAfterLoss: true,
+  }, {
+    invalid: badTopic.status, exact: [one.status, two.status, keyReuse.status],
+    primary: [topicBefore, after, expired].map((response) => view(response)?.assignment?.primaryTopicId),
+    counts: [initialFee, adjustedFee, await feeCount()], effective: [after, expired].map((response) => view(response)?.overrides?.[0]?.effective ?? null),
+    history: await client.analyticsTopicOverride.count({ where: { companyId: COMPANY_A, requestKey: topic.requestKey } }),
+    lost: (lost?.count ?? 0) > 0, replayAfterLoss: view(opaqueReplay)?.replayed ?? false,
+  }, 'The persisted override changes the scoped case and independently known window counts, then drops out on expiry before another maintenance tick. Its receipt and history remain.'));
+  return checks;
+}
+
+const REPLY_PROBE_CASES = [
+  'a4000000-0000-4000-8000-000000000001',
+  'a4000000-0000-4000-8000-000000000002',
+  'a4000000-0000-4000-8000-000000000003',
+];
+
+async function replyContextSection({ apiUrl, client, composition }) {
+  const [dateCase, webCase, emailCase] = REPLY_PROBE_CASES;
+  const { createConciergeStore } = apiRequire('@teekirol/db');
+  const clock = () => new Date(COACH_REVIEW_CLOCK);
+  const store = createConciergeStore({ prisma: client, clock });
+  for (const [index, caseId] of REPLY_PROBE_CASES.entries()) {
+    await client.serviceCase.create({
+      data: { ...caseRow(COMPANY_A, caseId, COACH_REVIEW_CLOCK, 500 + index), status: 'open', primaryChannel: index === 2 ? 'email' : 'web_chat' },
+    });
+  }
+  const fixture = await createBoundOffer(client, {
+    caseId: dateCase, name: 'reply-date-probe', composedAt: COACH_REVIEW_CLOCK, deliveredAt: COACH_REVIEW_CLOCK,
+    text: 'Booking synthetic-receipt-reply-date-probe is now on 10 April at 09:00.',
+    observeSlot: { date: '2026-04-09', startTime: '09:00' },
+  });
+  const writeProbe = async ({ caseId, channel, text, expectedNextStep }) => {
+    const inboundId = nextMessageId();
+    await client.caseMessage.create({
+      data: {
+        messageId: inboundId, companyId: COMPANY_A, caseId, direction: 'inbound', channel,
+        address: 'synthetic-reply-context', contentKind: 'text', text: 'Details outside the configured rolling retention.',
+        createdAt: '2026-02-14T00:00:00.000Z', recordedAt: COACH_REVIEW_CLOCK,
+      },
+    });
+    const messageId = nextMessageId();
+    await store.transaction(COMPANY_A, ({ messages }) => messages.recordOutbound({
+      contractVersion: '1.0', companyId: COMPANY_A, caseId, messageId,
+      inReplyToMessageId: inboundId, to: { channel, address: 'synthetic-reply-context' },
+      content: { kind: 'text', text }, status: 'sent', createdAt: COACH_REVIEW_CLOCK,
+      resolutionClaim: { kind: 'next_step', summary: 'Review the recorded next step.' },
+    }, { authorKind: 'operator', authorActorId: SUBMITTER_ACTOR, expectedNextStep }));
+    return { inboundId, replyId: messageId };
+  };
+  const web = await writeProbe({
+    caseId: webCase, channel: 'web_chat', text: 'The depot will confirm by 16:00.',
+    expectedNextStep: { actor: 'operator', deadlinePhrase: 'by 16:00', observedAt: COACH_REVIEW_CLOCK },
+  });
+  const email = await writeProbe({
+    caseId: emailCase, channel: 'email', text: 'I replied to your email with the details.',
+  });
+  await client.analyticsWorkItem.updateMany({
+    where: { companyId: COMPANY_A, state: 'pending' }, data: { nextEligibleAt: COACH_REVIEW_CLOCK },
+  });
+  await settle(composition);
+  const detail = async (caseId, family) => {
+    const response = await request(apiUrl, `/analytics/cases/${caseId}`, { token: REVIEWER_TOKEN });
+    const assessment = response.json?.data?.assessment;
+    const finding = assessment?.findings?.find((row) => row.criterionId === family);
+    return [response.status, finding?.state, finding?.score ?? null, finding?.reason, assessment?.evaluator?.projectionVersion, finding?.evidence ?? []];
+  };
+  const [date, known, unknown] = await Promise.all([
+    detail(dateCase, 'outcome_accuracy'), detail(webCase, 'next_step_clarity'), detail(emailCase, 'next_step_clarity'),
+  ]);
+  const bases = await client.analyticsReplyBasis.findMany({
+    where: { companyId: COMPANY_A, replyMessageId: { in: [fixture.offerMessageId, web.replyId, email.replyId] } },
+  });
+  const slots = bases.find((row) => row.replyMessageId === fixture.offerMessageId)?.observedSlot;
+  const actor = bases.find((row) => row.replyMessageId === web.replyId)?.expectedNextStep?.actor;
+  return [check('coach.qa.persisted-causal-slot-and-channel-proof', {
+    date: [200, 'scored', 0, 'claim_reference_mismatch', '1.1.0'],
+    known: [200, 'scored', 0, 'next_step_missing', '1.1.0'],
+    unknown: [200, 'unknown', null, 'expected_proof_missing', '1.1.0'],
+    persistedSlot: { date: '2026-04-09', startTime: '09:00' }, actor: 'operator',
+    hasCausalPointers: true, linkedExpiredAbsent: true,
+  }, {
+    date: date.slice(0, 5), known: known.slice(0, 5), unknown: unknown.slice(0, 5), persistedSlot: slots, actor,
+    hasCausalPointers: date[5].some((entry) => entry.source === 'reply_basis') && date[5].some((entry) => entry.source === 'operation'),
+    linkedExpiredAbsent: !JSON.stringify([known[5], unknown[5]]).includes(web.inboundId) &&
+      !JSON.stringify([known[5], unknown[5]]).includes(email.inboundId),
+  }, 'The trusted outbound writer seals date and time and the expected actor. The persisted worker scores the wrong date and the known operator-only step, yet abstains neutrally when the linked email evidence is gone.')];
+}
+
+async function topicSnapshotSection({ apiUrl, client, composition, scopedUrl, schema }) {
+  const checks = [];
+  const readTrend = (interval = COACH_REVIEW_INTERVAL) =>
+    request(apiUrl, `/analytics/overview?${formatInterval(interval)}`, { token: REVIEWER_TOKEN });
+  const data = (entry) => entry.json?.data;
+  const fee = (entry) => data(entry)?.drivers?.find((driver) => driver.topicId === FEE_TOPIC);
+  const empty = await readTrend({ from: '2026-02-23T00:00:00.000Z', to: CURRENT_FROM });
+  checks.push(check('coach.topics.persisted-empty-prior', {
+    status: 200, prior: 0, current: 10, noRanking: 'prior_cohort_empty', isNew: false,
+  }, {
+    status: empty.status, prior: data(empty)?.trend.prior.denominator, current: data(empty)?.trend.current.denominator,
+    noRanking: data(empty)?.trend.rankingSuppressedBy, isNew: fee(empty)?.isNew,
+  }, 'A half-open window before the first persisted case has a zero denominator. An empty prior never labels a topic new.'));
+
+  const priorPath = `/analytics/cases/${priorFeeCase}`;
+  const priorSubject = await request(apiUrl, priorPath, { token: REVIEWER_TOKEN });
+  const before = await readTrend();
+  const override = await request(apiUrl, `${priorPath}/topic-overrides`, {
+    token: REVIEWER_TOKEN, method: 'POST',
+    body: {
+      revision: data(priorSubject)?.assignment?.revision, evidenceGeneration: data(priorSubject)?.evidenceGeneration,
+      state: 'assigned', topicId: OTHER_TOPIC, requestKey: 'coach-topics-prior-zero-snapshot',
+      reason: 'Synthetic snapshot with zero prior fee tickets.',
+    },
+  });
+  const zero = await readTrend();
+  checks.push(check('coach.topics.persisted-populated-zero-prior', {
+    status: 200, prior: 10, current: 10, oldCount: 1, zeroCount: 0, isNew: true, revisionChanged: true,
+  }, {
+    status: override.status, prior: data(zero)?.trend.prior.denominator, current: data(zero)?.trend.current.denominator,
+    oldCount: fee(before)?.priorCount, zeroCount: fee(zero)?.priorCount, isNew: fee(zero)?.isNew,
+    revisionChanged: data(before)?.trend.cohortRevision !== data(zero)?.trend.cohortRevision,
+  }, 'A persisted scoped Topic override leaves all ten prior tickets in the denominator and changes the prior fee count from one to zero.'));
+  await client.analyticsTopicOverride.updateMany({
+    where: { companyId: COMPANY_A, requestKey: 'coach-topics-prior-zero-snapshot' },
+    data: { revokedAt: COACH_REVIEW_CLOCK },
+  });
+
+  const [priorIndex, currentIndex] = await Promise.all([
+    client.analyticsSubject.findFirstOrThrow({ where: { companyId: COMPANY_A, caseId: priorOtherCases[0] } }),
+    client.analyticsSubject.findFirstOrThrow({ where: { companyId: COMPANY_A, caseId: currentOtherCases[0] } }),
+  ]);
+  const priorWork = await client.analyticsWorkItem.findFirstOrThrow({
+    where: { companyId: COMPANY_A, subjectId: priorIndex.subjectId, component: 'topic' },
+  });
+  const currentAssignment = await client.analyticsTopicAssignment.findFirstOrThrow({
+    where: { companyId: COMPANY_A, subjectId: currentIndex.subjectId }, orderBy: { revision: 'desc' },
+  });
+  await client.analyticsWorkItem.update({ where: { workItemId: priorWork.workItemId }, data: { state: 'pending' } });
+  await client.analyticsSubject.update({ where: { subjectId: currentIndex.subjectId }, data: { sourceGeneration: { increment: 1 } } });
+  const dirty = await readTrend();
+  checks.push(check('coach.topics.persisted-indexed-pending-and-stale', {
+    prior: [10, 1, null], current: [10, 1, null], complete: true, ready: false, ranking: false,
+  }, {
+    prior: [data(dirty)?.trend.prior.total, data(dirty)?.trend.prior.pending, data(dirty)?.trend.prior.denominator],
+    current: [data(dirty)?.trend.current.total, data(dirty)?.trend.current.stale, data(dirty)?.trend.current.denominator],
+    complete: data(dirty)?.readiness.inventoryComplete, ready: data(dirty)?.trend.ready, ranking: data(dirty)?.trend.rankingAllowed,
+  }, 'The inventory remains complete while a prior ticket has pending work and a current result belongs to an older generation. Both windows withhold shares.'));
+  await client.analyticsWorkItem.update({ where: { workItemId: priorWork.workItemId }, data: { state: priorWork.state } });
+  await client.analyticsWorkItem.updateMany({
+    where: { companyId: COMPANY_A, subjectId: currentIndex.subjectId, component: 'topic' },
+    data: { generation: currentIndex.sourceGeneration + 1, state: 'pending', nextEligibleAt: COACH_REVIEW_CLOCK },
+  });
+  await settle(composition);
+  const newest = await client.analyticsTopicAssignment.findFirstOrThrow({
+    where: { companyId: COMPANY_A, subjectId: currentIndex.subjectId }, orderBy: { revision: 'desc' },
+  });
+  checks.push(check('coach.topics.persisted-generation-reconciled', { advanced: true, current: true },
+    { advanced: newest.revision > currentAssignment.revision, current: newest.generation === currentIndex.sourceGeneration + 1 },
+    'Ordinary maintenance publishes a new generation instead of making the stale result current.'));
+
+  const cutoff = '2026-03-16T00:00:00.000Z';
+  const atBoundary = 'a3000001-0000-4000-8000-000000000001';
+  const excluded = 'a3000001-0000-4000-8000-000000000002';
+  const inaccessible = 'a3000001-0000-4000-8000-000000000003';
+  const otherClient = prismaClient(scopedUrl);
+  let pendingRead;
+  const independentCount = () => client.$queryRaw`
+    SELECT count(*) FILTER (WHERE "createdAt" >= ${new Date(PRIOR_FROM)} AND "createdAt" < ${new Date(CURRENT_FROM)})::int AS "prior",
+           count(*) FILTER (WHERE "createdAt" >= ${new Date(CURRENT_FROM)} AND "createdAt" < ${new Date(CURRENT_TO)})::int AS "current"
+    FROM "ServiceCase" WHERE "companyId" = ${COMPANY_A}::uuid
+  `;
+  const [snapshotBefore] = await independentCount();
+  try {
+    await otherClient.$transaction(async (tx) => {
+      // Readiness and QA are already pinned when the first Topic SELECT blocks behind this lock.
+      await tx.$executeRawUnsafe(`LOCK TABLE "${schema}"."AnalyticsTopicAssignment" IN ACCESS EXCLUSIVE MODE`);
+      const [blocker] = await tx.$queryRaw`SELECT pg_backend_pid() AS "pid"`;
+      pendingRead = readTrend();
+      let blocked = false;
+      for (let attempt = 0; attempt < 250 && !blocked; attempt += 1) {
+        const [state] = await client.$queryRaw`
+          SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'
+                           AND ${blocker.pid}::integer = ANY(pg_blocking_pids(pid))) AS "blocked"
+        `;
+        blocked = state.blocked;
+        if (!blocked) await sleep(20);
+      }
+      if (!blocked) throw new Error('The report did not reach the locked Topic query.');
+      await client.serviceCase.createMany({ data: [
+        caseRow(COMPANY_A, atBoundary, CURRENT_FROM, 211),
+        caseRow(COMPANY_A, excluded, cutoff, 212),
+        caseRow(COMPANY_B, inaccessible, CURRENT_FROM, 213),
+      ] });
+    }, { timeout: 12_000 });
+  } finally {
+    await otherClient.$disconnect();
+  }
+  const pinned = await pendingRead;
+  const next = await readTrend();
+  const [snapshotAfter] = await independentCount();
+  checks.push(check('coach.topics.concurrent-snapshot-and-utc-boundary', {
+    before: { prior: 10, current: 10 }, after: { prior: 10, current: 11 },
+    first: [200, 10, 10, 20], second: [200, 10, 11, 21], sameClock: true, revisionChanged: true,
+  }, {
+    before: snapshotBefore, after: snapshotAfter,
+    first: [pinned.status, data(pinned)?.trend.prior.total, data(pinned)?.trend.current.total, data(pinned)?.coverage.cases.total],
+    second: [next.status, data(next)?.trend.prior.total, data(next)?.trend.current.total, data(next)?.coverage.cases.total],
+    sameClock: data(pinned)?.trend.watermark === COACH_REVIEW_CLOCK && data(next)?.trend.watermark === COACH_REVIEW_CLOCK,
+    revisionChanged: data(pinned)?.trend.cohortRevision !== data(next)?.trend.cohortRevision,
+  }, 'A separately committed insert occurs between readiness and Topic statements. The blocked report still sees the earlier exact snapshot. The next report includes the left-boundary case and excludes the right boundary and foreign tenant.'));
+  await client.caseMessage.create({
+    data: {
+      messageId: nextMessageId(), companyId: COMPANY_A, caseId: atBoundary, direction: 'inbound', channel: 'web_chat',
+      address: 'synthetic-uncertain-topic', contentKind: 'text', text: 'A detail unrelated to the supported fixture topics.',
+      createdAt: CURRENT_FROM, recordedAt: COACH_REVIEW_CLOCK,
+    },
+  });
+  await client.analyticsWorkItem.updateMany({
+    where: { companyId: COMPANY_A, state: 'pending' }, data: { nextEligibleAt: COACH_REVIEW_CLOCK },
+  });
+  await settle(composition);
+  const uncertain = await readTrend();
+  checks.push(check('coach.topics.persisted-terminal-uncertainty', {
+    prior: 10, current: 11, unknown: 1, pending: 0, ready: true, ranking: true,
+  }, {
+    prior: data(uncertain)?.trend.prior.denominator, current: data(uncertain)?.trend.current.denominator,
+    unknown: data(uncertain)?.trend.current.unknown, pending: data(uncertain)?.trend.current.pending,
+    ready: data(uncertain)?.trend.ready, ranking: data(uncertain)?.trend.rankingAllowed,
+  }, 'The actual worker settles an unfamiliar case to unknown. It stays in the denominator with terminal uncertainty visible.'));
+  return checks;
+}
+
 async function deletionSection({ apiUrl, webUrl, composition, client }) {
   const { createConciergeStore, createAnalyticsEvaluationRunner } = apiRequire('@teekirol/db');
   const clock = () => new Date(COACH_REVIEW_CLOCK);
@@ -1657,9 +2291,41 @@ async function deletionSection({ apiUrl, webUrl, composition, client }) {
   const subject = await client.analyticsSubject.findFirstOrThrow({
     where: { companyId: COMPANY_A, caseId: PERMITTED_CASE },
   });
+  const at = clock();
+  const anchorHold = await client.analyticsResolutionHold.findFirstOrThrow({
+    where: { companyId: COMPANY_A, caseId: PERMITTED_CASE, deliveryAuthenticated: true },
+    orderBy: { openedAt: 'desc' },
+  });
+  const holdMarker = 'Synthetic editorial hold rationale retained only for the privacy rehearsal.';
+  const lifecycleMarker = 'Synthetic recorded dispute editorial marker.';
+  const holdMarkerId = randomUUID();
+  const eventId = randomUUID();
+  const markerPointer = {
+    source: 'case_message', sourceId: anchorHold.messageId, caseId: PERMITTED_CASE,
+  };
+  await client.analyticsHoldDisposition.create({ data: {
+    companyId: COMPANY_A, dispositionId: holdMarkerId, holdId: anchorHold.holdId,
+    caseId: PERMITTED_CASE, messageId: anchorHold.messageId, revision: 1, kind: 'remain_disputed',
+    reviewerActorId: REVIEWER_ACTOR, reason: holdMarker, evidence: [markerPointer],
+    requestKey: 'coach-retention-disposition-specimen', requestDigest: PARAMETERS_DIGEST,
+    evidenceGeneration: subject.sourceGeneration, decidedAt: at,
+  } });
+  await client.analyticsLifecycleEvent.create({ data: {
+    companyId: COMPANY_A, eventId, caseId: PERMITTED_CASE, subjectId: subject.subjectId, kind: 'correction_recorded',
+    authority: 'fixture_adjudication', actorId: REVIEWER_ACTOR, reasonCode: 'fixture_marker', reason: lifecycleMarker,
+    evidence: [markerPointer], effectiveAt: at, recordedAt: at, sourceGeneration: subject.sourceGeneration,
+  } });
+  const tenantBRead = randomUUID();
+  await client.analyticsEvidenceReadAudit.create({ data: {
+    companyId: COMPANY_B, auditId: tenantBRead, actorId: READER_ACTOR, purpose: 'case_detail',
+    occurredAt: at, caseIds: [TENANT_B_CASE], versions: [{ kind: 'fixture', id: TENANT_B_CASE, version: '1' }],
+  } });
+  const beforeAudits = await client.analyticsEvidenceReadAudit.findMany({
+    where: { companyId: COMPANY_A, caseIds: { has: PERMITTED_CASE } }, select: { auditId: true },
+  });
   await client.analyticsWorkItem.updateMany({
     where: { companyId: COMPANY_A, subjectId: subject.subjectId, component: 'qa' },
-    data: { state: 'pending', nextEligibleAt: clock() },
+    data: { state: 'pending', nextEligibleAt: at },
   });
   const claim = await runtime.transaction((evaluation) =>
     evaluation.claim({ component: 'qa', claimedBy: 'coach-before-deletion', leaseMs: 60_000 }));
@@ -1686,7 +2352,38 @@ async function deletionSection({ apiUrl, webUrl, composition, client }) {
   const content = [EDIT_SNIPPET, REVIEW_RATIONALE];
   const noText = (response) => content.every((text) => !response.text.includes(text));
   const afterView = afterDetail.json?.data;
+  const markerTables = await Promise.all([
+    client.analyticsAssessmentReview.findMany({ where: { companyId: COMPANY_A, subjectId: subject.subjectId } }),
+    client.analyticsTopicOverride.findMany({ where: { companyId: COMPANY_A, requestKey: 'coach-topic-effective-override' } }),
+    client.analyticsHoldDisposition.findMany({ where: { companyId: COMPANY_A, dispositionId: holdMarkerId } }),
+    client.analyticsLifecycleEvent.findMany({ where: { companyId: COMPANY_A, eventId } }),
+  ]);
+  const auditIds = beforeAudits.map((entry) => entry.auditId);
+  const auditRead = () => client.analyticsEvidenceReadAudit.findMany({
+    where: { companyId: COMPANY_A, auditId: { in: auditIds } },
+  });
+  const fencedAudit = await auditRead();
+  const auditDeadline = at.getTime() + retention.auditDays * 86_400_000;
+  await tenant(({ analytics }) => analytics.retention.sweepExpiredAudit({ at: new Date(auditDeadline - 1).toISOString(), limit: 1000 }));
+  const justBefore = await auditRead();
+  await tenant(({ analytics }) => analytics.retention.sweepExpiredAudit({ at: new Date(auditDeadline).toISOString(), limit: 1000 }));
+  const atDeadline = await auditRead();
+  const foreignRead = await client.analyticsEvidenceReadAudit.findUnique({ where: { auditId: tenantBRead } });
+  const retainedSnapshots = await client.analyticsSnapshot.count({
+    where: { companyId: COMPANY_A, subjectId: subject.subjectId, lastMessageId: { not: null } },
+  });
   return [
+    check('coach.retention.stored-editorial-audit-marker-boundaries', {
+      gone: [true, true, true, true], reviewAuditScoped: true, before: true, due: 0, foreignStillNamed: true, snapshots: 0,
+    }, {
+      gone: [QA_DISPUTE_MARKER, TOPIC_OVERRIDE_MARKER, holdMarker, lifecycleMarker].map((marker, index) =>
+        markerTables[index].length > 0 && markerTables[index].every((row) =>
+          !JSON.stringify(row).includes(marker) && Array.isArray(row.evidence) && row.evidence.length === 0)),
+      reviewAuditScoped: fencedAudit.length > 0 && fencedAudit.length === auditIds.length &&
+        fencedAudit.every((row) => row.caseIds.length === 0 && row.provisionalMessageId === null && row.versions.length === 0),
+      before: justBefore.length > 0 && justBefore.length === fencedAudit.length,
+      due: atDeadline.length, foreignStillNamed: foreignRead?.caseIds?.[0] === TENANT_B_CASE, snapshots: retainedSnapshots,
+    }, 'Marker queries read the stored QA, Topic, hold and lifecycle records after deletion, expiry and a full scan. Separate audit expiry preserves the exact boundary and leaves the other tenant intact.'),
     check('coach.retention.persisted-deletion',
       {
         beforeApi: true, beforeRemix: true, epoch: 1, sawClaim: true, stalePublication: true,
@@ -1874,10 +2571,36 @@ export async function persistedReviewSections(options = {}) {
       missingQuoteMessageId: feeSeed.missingQuoteMessageId,
     });
 
+    const maintenanceReview = await reviewedMaintenanceDraft({
+      apiUrl: api.apiUrl, webUrl: web.webUrl, client, schema, outDir, receipts: feeSeed.receipts,
+      offerControls: {
+        failed: { caseId: currentFeeCases[4], offerId: feeSeed.sentOnlyMessageId },
+        missingQuote: { caseId: currentOtherCases[2], offerId: feeSeed.missingQuoteMessageId },
+        noOffer: currentOtherCases.slice(3),
+      },
+    }).catch((error) => check('coach.coaching.actual-maintenance-draft-review', { completed: true },
+      { completed: false }, error instanceof Error ? error.message : String(error)));
+    feeChecks.push(maintenanceReview);
     const restatement = await restatementSection({ apiUrl: api.apiUrl, composition: api.composition, client })
       .catch((error) => check('coach.topics.persisted-restatement', { completed: true },
         { completed: false }, error instanceof Error ? error.message : String(error)));
     topicChecks.push(restatement);
+    const revisionChecks = await reviewSourceSection({
+      apiUrl: api.apiUrl, webUrl: web.webUrl, client, evidence,
+    }).catch((error) => [check('coach.reviews.source-revision-controls', { completed: true },
+      { completed: false }, error instanceof Error ? error.message : String(error))]);
+    const governanceChecks = await governanceSection({
+      apiUrl: api.apiUrl, webUrl: web.webUrl, composition: api.composition, client, outDir,
+    }).catch((error) => [check('coach.qa.governance-fixtures', { completed: true },
+      { completed: false }, error instanceof Error ? error.message : String(error))]);
+    const snapshotChecks = await topicSnapshotSection({
+      apiUrl: api.apiUrl, composition: api.composition, client, scopedUrl, schema,
+    }).catch((error) => [check('coach.topics.persisted-snapshot-fixtures', { completed: true },
+      { completed: false }, error instanceof Error ? error.message : String(error))]);
+    const replyChecks = await replyContextSection({
+      apiUrl: api.apiUrl, client, composition: api.composition,
+    }).catch((error) => [check('coach.qa.persisted-reply-context', { completed: true },
+      { completed: false }, error instanceof Error ? error.message : String(error))]);
     const deletionChecks = await deletionSection({
       apiUrl: api.apiUrl, webUrl: web.webUrl, composition: api.composition, client,
     }).catch((error) => [check('coach.retention.persisted-deletion', { completed: true },
@@ -1895,8 +2618,9 @@ export async function persistedReviewSections(options = {}) {
       },
     };
     return [
-      section('coach-topics', 'Persisted Topics analytics (10+10 weeks)', topicChecks, environment),
-      section('coach-reviews', 'Persisted coaching review', reviewChecks, environment),
+      section('coach-topics', 'Persisted Topics analytics (10+10 weeks)', [...topicChecks, ...snapshotChecks], environment),
+      section('coach-reviews', 'Persisted coaching review', [...reviewChecks, ...revisionChecks], environment),
+      section('coach-governance', 'Persisted QA and Topic governance', [...governanceChecks, ...replyChecks], environment),
       section('coach-scope', 'Scoped permission and the indivisible draft', scopeChecks, environment),
       section('coach-fee', 'Pinned fee proof and independent receipts', feeChecks, environment),
       section('coach-deletion', 'Persisted deletion and stale publication', deletionChecks, environment),

@@ -38,7 +38,7 @@ import type {
   VersionPinRecord,
 } from './http/read-models.js';
 import type { PgAnalyticsContext } from './pg-operator-context.js';
-import { PROJECTION_ID, PROJECTION_VERSION, SUBJECT_COLUMNS } from './pg-operator-context.js';
+import { historicalReviewCases, proposalEvidenceRevision, proposalSourceVersions, PROJECTION_ID, PROJECTION_VERSION, SUBJECT_COLUMNS } from './pg-operator-context.js';
 import type { PgOverviewReaders } from './pg-operator-overview.js';
 import type {
   AssessmentReviewRow,
@@ -57,6 +57,7 @@ import type {
   SubjectRow,
 } from './pg-operator-rows.js';
 import {
+  readPointers,
   toAssessment,
   toAssessmentReview,
   toAssignment,
@@ -89,7 +90,7 @@ export function createPgSubjectReaders(
   context: PgAnalyticsContext,
   overview: PgOverviewReaders,
 ): PgSubjectReaders {
-  const { clock, limits, withCompany } = context;
+  const { clock, limits, withCompanySnapshot } = context;
 
   // -------------------------------------------------------------------------
   // Case detail
@@ -103,7 +104,7 @@ export function createPgSubjectReaders(
     // A subject that names another company is not found here, never resolved by id alone.
     if (requested.companyId !== companyId) return null;
     const asOf = clock().toISOString();
-    return withCompany(companyId, async ({ tx }) => {
+    return withCompanySnapshot(companyId, async ({ tx }) => {
       const rows =
         requested.kind === 'case'
           ? await tx.$queryRaw<SubjectRow[]>`
@@ -142,7 +143,7 @@ export function createPgSubjectReaders(
         SELECT "assessmentId", "companyId", "subjectId", "generation", "revision",
                "kind"::text AS "kind", "state"::text AS "state", "supersedesAssessmentId",
                "definitions", "rubricId", "rubricVersion", "rubricDigest", "evaluatorBuild",
-               "rulesVersion", "promptVersion", "language", "inputDigest", "asOf", "evaluatedAt",
+               "rulesVersion", "promptVersion", "projectionVersion", "language", "inputDigest", "asOf", "evaluatedAt",
                "findings", "totalState"::text AS "totalState", "totalTenths", "unscoredReason",
                "reviewRevision", "createdAt", "publishedAt", "retractedAt"
         FROM "AnalyticsAssessment"
@@ -180,8 +181,22 @@ export function createPgSubjectReaders(
         ORDER BY "revision" DESC
         LIMIT 1
       `;
-      const assignment: TopicAssignment | null =
-        assignmentRows[0] === undefined ? null : toAssignment(assignmentRows[0], scope);
+      const base = assignmentRows[0];
+      const [effective] = base === undefined ? [] : await tx.$queryRaw<{
+        overrideId: string; state: AssignmentRow['state']; topicId: string | null;
+      }[]>`
+        SELECT "overrideId", "state"::text AS "state", "topicId"
+        FROM "Analytics_effective_topic_override"(
+          ${companyId}::uuid, ${subjectRow.subjectId}::uuid, ${base.assignmentId}::uuid, ${asOf}::timestamptz
+        )
+      `;
+      const assignment: TopicAssignment | null = base === undefined ? null : toAssignment(effective === undefined ? base : {
+        ...base, state: effective.state, primaryTopicId: effective.topicId,
+        unknownReason: effective.state === 'assigned' ? null : effective.state === 'ambiguous' ? 'phrase_ambiguity' :
+          effective.state === 'unknown' ? 'no_phrase_matched' : 'insufficient_material',
+        candidates: effective.topicId === null ? [] : [{ topicId: effective.topicId }],
+        secondaryTopicIds: [],
+      }, scope);
 
       const overrideRows = await tx.$queryRaw<OverrideRow[]>`
         SELECT "overrideId", "companyId", "subjectId", "assignmentId", "state"::text AS "state",
@@ -195,7 +210,7 @@ export function createPgSubjectReaders(
       const overrides = overrideRows.map((row) => toOverride(row, scope));
 
       const holds: ResolutionHold[] =
-        subjectRow.caseId === null ? [] : await readHolds(tx, companyId, subjectRow.caseId);
+        subjectRow.caseId === null || !scope.retainsDetail ? [] : await readHolds(tx, companyId, subjectRow.caseId);
       const dispositions =
         subjectRow.caseId === null
           ? []
@@ -222,6 +237,7 @@ export function createPgSubjectReaders(
           caseId: subjectRow.caseId,
           sourceGeneration: subjectRow.sourceGeneration,
           entitlement: storedEntitlement,
+          asOf,
         });
         if (!verification.ok) {
           unitWithheld = true;
@@ -266,6 +282,7 @@ export function createPgSubjectReaders(
         reviews: reviews.map((review) => review.record),
         assignment,
         overrides: overrides.map((entry) => entry.record),
+        ...(effective === undefined ? {} : { effectiveOverrideId: effective.overrideId }),
         holds,
         dispositions: dispositions.map((entry) => entry.record),
         entitlement,
@@ -428,7 +445,7 @@ export function createPgSubjectReaders(
     const { companyId, proposalId } = input;
     if (typeof proposalId !== 'string' || proposalId.length === 0) return null;
     const asOf = clock().toISOString();
-    return withCompany(companyId, async ({ tx }) => {
+    return withCompanySnapshot(companyId, async ({ tx }) => {
       const rows = await tx.$queryRaw<ProposalRow[]>`
         SELECT "proposalId", "companyId", "patternId", "patternVersion", "reasonCode",
                "windowFrom", "windowTo", "definitions", "state"::text AS "state",
@@ -450,13 +467,35 @@ export function createPgSubjectReaders(
       `;
       const revisionRow = revisions[0];
       if (revisionRow === undefined) return null;
-      const reviews = await tx.$queryRaw<ProposalReviewRow[]>`
-        SELECT "reviewId", "companyId", "proposalId", "revision", "decision"::text AS "decision",
-               "reviewerActorId", "submitterActorId", "reason", "requestKey", "decidedAt"
-        FROM "AnalyticsProposalReview"
-        WHERE "companyId" = ${companyId}::uuid AND "proposalId" = ${proposalId}::uuid
-        ORDER BY "decidedAt", "reviewId"
+      const reviews = await tx.$queryRaw<(ProposalReviewRow & {
+        sourceSnapshot: unknown; ownCases: string[] | null; ownEvidence: unknown;
+      })[]>`
+        SELECT v."reviewId", v."companyId", v."proposalId", v."revision", v."decision"::text AS "decision",
+               v."reviewerActorId", v."submitterActorId", v."reason", v."requestKey", v."decidedAt",
+               v."sourceSnapshot", r."supportingCases" AS "ownCases", r."evidence" AS "ownEvidence"
+        FROM "AnalyticsProposalReview" v
+        LEFT JOIN "AnalyticsProposalRevision" r
+          ON r."companyId" = v."companyId" AND r."proposalId" = v."proposalId" AND r."revision" = v."revision"
+        WHERE v."companyId" = ${companyId}::uuid AND v."proposalId" = ${proposalId}::uuid
+        ORDER BY v."decidedAt", v."reviewId"
       `;
+      const historySources = new Map<string, { caseIds: readonly string[]; retained: boolean }>();
+      for (const history of reviews) {
+        const caseIds = historicalReviewCases(history.sourceSnapshot);
+        const ownCases = history.ownCases ?? [];
+        if (caseIds.length === 0 || ownCases.length !== caseIds.length || ownCases.some((id) => !caseIds.includes(id))) {
+          continue;
+        }
+        const ownPointers = readPointers(history.ownEvidence);
+        const ownRetainer = await context.proposalRetainer(tx, companyId, caseIds, asOf);
+        const deletedCases = await tombstonedCases(tx, companyId, caseIds);
+        historySources.set(history.reviewId, {
+          caseIds,
+          retained: deletedCases.size === 0 && ownPointers.length > 0 && ownPointers.every((pointer) =>
+            pointer.sourceVersion !== 'restricted' && pointer.caseId !== undefined &&
+            caseIds.includes(pointer.caseId) && ownRetainer(pointer)),
+        });
+      }
       // A draft cites several conversations, so retention is judged per cited case: a pointer whose
       // case has no live link is not retained, and the draft's text is withheld rather than shown
       // against evidence that has expired.
@@ -481,11 +520,16 @@ export function createPgSubjectReaders(
       const driverTopicId =
         driverTopicOf(row.definitions) ??
         (await dominantTopicOf(tx, companyId, revisionRow.supportingCases));
+      const manifest = await proposalSourceVersions(tx, companyId, revisionRow.supportingCases);
       return {
         companyId,
         proposal: record,
         revision: revision.record,
         history: reviews.map(toProposalReview),
+        historySources,
+        ...(manifest === null ? {} : {
+          evidenceRevision: proposalEvidenceRevision(proposalId, revisionRow.revision, manifest, revisionRow.evidence),
+        }),
         driver: await driverFor(tx, companyId, record.window, driverTopicId, asOf),
         evidenceGeneration: await evidenceGenerationOf(tx, companyId, revisionRow.supportingCases),
         versions: proposalPins(record),

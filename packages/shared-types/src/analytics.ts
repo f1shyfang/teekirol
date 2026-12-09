@@ -557,6 +557,21 @@ export function handlingBucket(provenances: readonly TurnProvenance[]): Handling
  * revision at issuance: 0 means the operation had never been dispatched when the reply
  * was written.
  */
+const observedSlotSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  startTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
+}).strict();
+
+const expectedNextStepSchema = z.object({
+  actor: z.enum(['customer', 'operator', 'automatic', 'none']),
+  deadline: timestampSchema.optional(),
+  deadlinePhrase: z.string().min(1).max(80).optional(),
+  observedAt: timestampSchema,
+}).strict();
+
+export type ExpectedNextStep = z.infer<typeof expectedNextStepSchema>;
+export type ObservedSlot = z.infer<typeof observedSlotSchema>;
+
 export const replyBasisSchema = z
   .object({
     companyId: uuidSchema,
@@ -571,6 +586,8 @@ export const replyBasisSchema = z
     observedReference: z.string().min(1).max(200).optional(),
     observedRequiresReconciliation: z.boolean().optional(),
     observedParametersDigest: digestSchema.optional(),
+    observedSlot: observedSlotSchema.optional(),
+    expectedNextStep: expectedNextStepSchema.optional(),
     claimDigest: digestSchema,
     observedAt: timestampSchema,
     recordedAt: timestampSchema,
@@ -592,6 +609,9 @@ export const replyBasisSchema = z
         code: z.ZodIssueCode.custom,
         message: 'a success claim cites the reference the producer observed',
       });
+    }
+    if (value.expectedNextStep !== undefined && Date.parse(value.expectedNextStep.observedAt) > Date.parse(value.recordedAt)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: 'a next step must be known before the reply was recorded' });
     }
     if (Date.parse(value.recordedAt) < Date.parse(value.observedAt)) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: 'a basis cannot be recorded before it was observed' });
@@ -620,13 +640,14 @@ export const observedOperationSchema = z
     reference: z.string().min(1).max(200).optional(),
     requiresReconciliation: z.boolean(),
     observedAt: timestampSchema,
+    slot: observedSlotSchema.optional(),
   })
   .strict();
 
 export type ObservedOperation = z.infer<typeof observedOperationSchema>;
 
 /** Snapshot an operation at the instant its producer read it. */
-export function observeOperation(operation: Operation, observedAt: string): ObservedOperation {
+export function observeOperation(operation: Operation, observedAt: string, slot?: ObservedSlot): ObservedOperation {
   return observedOperationSchema.parse({
     operationId: operation.operationId,
     caseId: operation.caseId,
@@ -638,6 +659,7 @@ export function observeOperation(operation: Operation, observedAt: string): Obse
     ...(operation.externalReference === undefined ? {} : { reference: operation.externalReference }),
     requiresReconciliation: operation.requiresReconciliation,
     observedAt,
+    ...(slot === undefined ? {} : { slot }),
   });
 }
 
@@ -653,6 +675,7 @@ export const outboundProducerSchema = z
     authorKind: z.enum(['automation', 'operator', 'system']),
     authorActorId: uuidSchema.optional(),
     observedOperation: observedOperationSchema.optional(),
+    expectedNextStep: expectedNextStepSchema.optional(),
   })
   .strict()
   .superRefine((value, context) => {

@@ -207,7 +207,7 @@ function bookingSimulator(
       serviceId: config.booking.serviceId,
     })),
   });
-  const connector = createBookingConnector(provider);
+  const connector = createBookingConnector(provider, { clock: () => new Date(clock.now()) });
   log(
     `concierge booking: local fixture simulator (${connector.connectorId}, environment=${provider.environment}); state ${config.files.bookingFixture}. No external booking backend is selected.`,
   );
@@ -222,7 +222,9 @@ export async function createConciergeComposition(
   const clock = options.clock ?? systemClock;
   const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
 
-  const store = createConciergeStore({ prisma, claimLeaseMs: config.claimLeaseMs });
+  const store = createConciergeStore({
+    prisma, claimLeaseMs: config.claimLeaseMs, clock: () => new Date(clock.now()),
+  });
   await store.ensureCompany({ companyId: config.companyId, name: config.companyName });
 
   const policyRepository = createPolicyRepository(store);

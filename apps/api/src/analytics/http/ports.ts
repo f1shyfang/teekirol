@@ -38,6 +38,8 @@ export interface ReviewCommandBase {
 }
 
 export interface AssessmentReviewCommand extends ReviewCommandBase {
+  readonly assessmentId: string;
+  readonly targetRubric?: { readonly id: string; readonly version: string };
   readonly caseId: string;
   readonly disposition: QaReviewDisposition;
 }
@@ -58,12 +60,21 @@ export interface TopicOverrideCommand extends ReviewCommandBase {
 export interface HoldDispositionCommand extends ReviewCommandBase {
   readonly caseId: string;
   readonly holdId: string;
+  readonly canAdjudicateDispute?: boolean;
   readonly kind: HoldDispositionKind;
 }
 
 export interface ProposalReviewCommand extends ReviewCommandBase {
+  readonly evidenceRevision?: string;
   readonly proposalId: string;
   readonly decision: CoachingReviewDecision;
+}
+
+export interface ProposalRevisionCommand extends Omit<ReviewCommandBase, 'reason'> {
+  readonly proposalId: string;
+  readonly evidenceRevision: string;
+  readonly recommendation: string;
+  readonly trialMetric: string;
 }
 
 export interface PublicationCommand {
@@ -109,7 +120,19 @@ export interface OverviewPage {
  * `capabilities` is the explicit grant lookup. The slice keeps the grants in configuration,
  * so the map lives with the implementation, not in a request body or a session claim.
  */
+export interface EvidenceRead {
+  readonly companyId: string;
+  readonly actorId: string;
+  readonly purpose: 'case_detail' | 'provisional_detail' | 'proposal_detail' | 'topic_examples';
+  readonly caseIds: readonly string[];
+  readonly provisionalMessageId?: string;
+  readonly versions: readonly { readonly kind: string; readonly id: string; readonly version: string }[];
+}
+
 export interface AnalyticsOperatorPort {
+  /** Store authorized evidence access metadata under the tenant's audit policy. */
+  recordEvidenceRead?(read: EvidenceRead): Promise<void>;
+
   /** The grants this company records for one actor. An unmapped actor holds none. */
   capabilities(input: { readonly companyId: string; readonly actorId: string }): Promise<AnalyticsCapabilities>;
 
@@ -135,6 +158,7 @@ export interface AnalyticsOperatorPort {
   reviewAssessment(command: AssessmentReviewCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   overrideTopic(command: TopicOverrideCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   reviewProposal(command: ProposalReviewCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
+  reviseProposal?(command: ProposalRevisionCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   disposeHold(command: HoldDispositionCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
   publishDefinition(command: PublicationCommand): Promise<ReviewOutcome<ReviewReceiptRecord>>;
 }

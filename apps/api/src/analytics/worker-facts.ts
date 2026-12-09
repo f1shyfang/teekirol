@@ -1,3 +1,5 @@
+import { holdDispositionKindSchema } from '@teekirol/shared-types';
+import { COACH_RUBRIC_SELECTOR, contradictsReplySlot, missingReplySource, namedCustomerAction, namedExpectedTiming, namedOperatorAction } from './reply-issuance.js';
 /**
  * The evidence reader: stored analytics records into the domain's own fact types.
  *
@@ -282,32 +284,6 @@ export function citationsOf(
 // QA
 // ---------------------------------------------------------------------------
 
-/**
- * The next step a reply owed, read from what the reply itself recorded.
- *
- * `step` follows the claim the reply was written with: a confirmed action finishes the work,
- * a pending update is the assistant's own step, an answer from a record is the same, and an
- * explicit next-step claim asks the customer to do something. `namesActor` and `namesTiming`
- * are then read from the body with the two phrase lists below — which is the one place this
- * reader interprets a sentence, so they are exported rather than buried.
- */
-export const NEXT_STEP_ACTOR_PATTERNS: readonly RegExp[] = [
-  /\b(you|your)\b/i,
-  /\b(we|i|us)\b/i,
-  /\ban?\s+(adviser|advisor|agent|operator)\b/i,
-  /\bthe\s+(team|merchant|provider)\b/i,
-];
-
-export const NEXT_STEP_TIMING_PATTERNS: readonly RegExp[] = [
-  /\b(today|tonight|tomorrow|this (morning|afternoon|evening))\b/i,
-  /\b(now|shortly|straight away)\b/i,
-  /\bby\s+\w+/i,
-  /\bbefore\s+\w+/i,
-  /\bwithin\s+\d+\s*(minute|hour|day|week)s?\b/i,
-  /\bat\s+\d{1,2}(:\d{2})?\b/i,
-  /\b\d{1,2}(:\d{2})?\s*(am|pm)\b/i,
-];
-
 /** Redact before literal evaluation while keeping source span offsets stable. */
 function redactedTurnText(text: string): string {
   const mask = (value: string): string => ' '.repeat(value.length);
@@ -323,55 +299,36 @@ function redactedTurnText(text: string): string {
     );
 }
 
-export function nextStepFacts(turn: WorkerTurn): NextStepFacts | undefined {
+export function nextStepFacts(
+  turn: WorkerTurn,
+  linkedTurnMissing = false,
+  customerOnly = false,
+): NextStepFacts | undefined {
   if (turn.direction !== 'outbound') return undefined;
-  const body = redactedTurnText(turn.text);
   const kind = turn.resolutionClaimKind;
-
-  if (kind === 'action_confirmed') {
-    // The work is done; whether a further step is owed is exactly what the clarity criterion
-    // asks, so it is graded rather than assumed.
-    return {
-      step: 'automatic',
-      namesActor: namesActor(body),
-      namesTiming: namesTiming(body),
-      omissionDependsOnMissingContent: !turn.contentComplete,
-    };
+  const due = turn.replyBasis?.expectedNextStep;
+  if (due?.actor === 'none' || (due === undefined && (kind === 'none' || kind === 'answer_from_record' || kind === 'action_confirmed'))) {
+    return { step: 'none_required', namesActor: false, namesTiming: false, omissionDependsOnMissingContent: false };
   }
-  if (kind === 'pending_update') {
-    return {
-      step: 'automatic',
-      namesActor: namesActor(body),
-      namesTiming: namesTiming(body),
-      omissionDependsOnMissingContent: !turn.contentComplete,
-    };
-  }
-  if (kind === 'next_step') {
-    return {
-      step: 'customer_action',
-      namesActor: namesActor(body),
-      namesTiming: namesTiming(body),
-      omissionDependsOnMissingContent: !turn.contentComplete,
-    };
-  }
-  if (kind === 'answer_from_record' || kind === 'none') {
-    return {
-      step: 'none_required',
-      namesActor: namesActor(body),
-      namesTiming: namesTiming(body),
-      omissionDependsOnMissingContent: !turn.contentComplete,
-    };
-  }
-  // A legacy turn with no recorded claim cannot say what it owed.
-  return undefined;
-}
-
-function namesActor(text: string): boolean {
-  return NEXT_STEP_ACTOR_PATTERNS.some((pattern) => pattern.test(text));
-}
-
-function namesTiming(text: string): boolean {
-  return NEXT_STEP_TIMING_PATTERNS.some((pattern) => pattern.test(text));
+  if (kind === null && due === undefined) return undefined;
+  const body = redactedTurnText(turn.text);
+  const step = due?.actor === 'customer' ? 'customer_action' :
+    due?.actor === 'operator' ? 'operator_action' : due?.actor === 'automatic' ? 'automatic' :
+    kind === 'pending_update' ? 'automatic' : 'customer_action';
+  const known = due !== undefined || (kind === 'pending_update' && turn.replyBasis?.observedStatus !== undefined);
+  const missing = missingReplySource({
+    channel: turn.channel, replyComplete: turn.contentComplete,
+    linkedTurnMissing, stepIndependentlyKnown: known,
+  });
+  const time = due?.deadlinePhrase ?? (due?.deadline === undefined ? undefined : `by ${due.deadline.slice(11, 16)}`);
+  const namesActor = step === 'customer_action' ? namedCustomerAction(body) :
+    !customerOnly && namedOperatorAction(body);
+  return {
+    step, namesActor, namesTiming: (step === 'customer_action' || !customerOnly) && time !== undefined && namedExpectedTiming(time, body),
+    omissionDependsOnMissingContent: false,
+    ...(missing === undefined ? {} : { missingSourceReason: missing }),
+    ...(known ? {} : { issuanceRecorded: false }),
+  };
 }
 
 /**
@@ -392,9 +349,9 @@ export function buildRubricInput(input: {
   const { snapshot, rubric, workflow } = input;
   const subject = snapshot.subject;
   const window = transcriptWindowCitation(snapshot, subject);
-  const incompleteByMessage = new Set(snapshot.turns
-    .filter((turn) => turn.direction === 'inbound' && !turn.contentComplete)
-    .map((turn) => turn.messageId));
+  const inboundAvailability = new Map(snapshot.turns
+    .filter((turn) => turn.direction === 'inbound')
+    .map((turn) => [turn.messageId, turn.contentComplete]));
 
   const turns: RubricTurnFacts[] = snapshot.turns
     .filter((turn) => turn.direction === 'outbound')
@@ -420,9 +377,12 @@ export function buildRubricInput(input: {
         basis?.observedStatus === 'confirmed' && basis.observedReference !== undefined &&
         turn.contentComplete && turn.provenance?.authenticated === true &&
         !turn.text.includes(basis.observedReference);
-      const step = nextStepFacts(turn);
-      const missingContext = step !== undefined && turn.inReplyToMessageId !== undefined &&
-        incompleteByMessage.has(turn.inReplyToMessageId) && (!step.namesActor || !step.namesTiming);
+      const customerOnly = rubric.criteria.some((criterion) => criterion.criterionId === 'next_step_clarity' &&
+        criterion.anchors.some((anchor) => anchor.score === 0 && /customer must take/iu.test(anchor.definition)));
+      const step = nextStepFacts(turn, turn.inReplyToMessageId !== undefined &&
+        inboundAvailability.get(turn.inReplyToMessageId) !== true, customerOnly);
+      const issuanceContradiction = claimKind === 'action_confirmed' && turn.contentComplete &&
+        contradictsReplySlot(redactedTurnText(turn.text), basis?.observedSlot);
       return {
         messageId: turn.messageId,
         sequence: turn.sequence,
@@ -437,12 +397,13 @@ export function buildRubricInput(input: {
                 claimKind,
                 ...(asserted === undefined ? {} : { assertedReference: asserted }),
                 ...(omittedReference ? { detailOmitted: true } : {}),
+                ...(issuanceContradiction ? { issuanceContradiction: true } : {}),
                 ...(basis === null ? {} : { basis }),
               },
             }),
         ...(step === undefined
           ? {}
-          : { nextStep: { ...step, omissionDependsOnMissingContent: step.omissionDependsOnMissingContent || missingContext } }),
+          : { nextStep: step }),
         evidence: {
           reply: messageCitation(turn, subject),
           ...(basis === null ? {} : { basis: basisCitation(turn, subject) }),
@@ -466,9 +427,7 @@ export function buildRubricInput(input: {
     language: input.language,
     asOf: snapshot.asOf,
     rubric,
-    ...(rubric.rubricId === 'booking_quality'
-      ? { ruleSelector: { selectorVersion: '1.0.0', criteria } }
-      : {}),
+    ruleSelector: { selectorVersion: COACH_RUBRIC_SELECTOR, criteria },
     evaluator: input.evaluator,
     caseHasOperation: snapshot.operations.length > 0,
     turns,
@@ -692,7 +651,7 @@ export function buildShadowFacts(input: ShadowFactInput): {
 
   const history: ShadowHistoryFacts = {
     continuity:
-      snapshot.incomplete.some((reason) => reason !== 'source_expired')
+      snapshot.incomplete.some((reason) => reason !== 'source_expired' && reason !== 'reply_source_expired')
         ? 'incomplete'
         : snapshot.provenanceTurns === 0 && snapshot.lifecycle.length === 0
           ? 'legacy_gap'
@@ -754,6 +713,13 @@ export function buildShadowFacts(input: ShadowFactInput): {
     effect,
     authority,
     holds: [...snapshot.holds],
+    holdDispositions: snapshot.holds.flatMap((hold) => {
+      const kind = holdDispositionKindSchema.safeParse(hold.dispositionKind);
+      const decidedAt = hold.dispositionRecordedAt;
+      return kind.success && decidedAt !== undefined && Date.parse(decidedAt) <= Date.parse(input.clock)
+        ? [{ holdId: hold.holdId, kind: kind.data, revision: hold.dispositionRevision, decidedAt }]
+        : [];
+    }),
     outstandingMerchantSends: snapshot.merchantOutstanding,
     previous,
   };
@@ -780,9 +746,13 @@ export function outcomeOperationOf(snapshot: WorkerSnapshot): WorkerOperation | 
   );
   const candidates = confirmed.length > 0 ? confirmed : terminal;
   if (candidates.length === 0) return null;
-  return [...candidates].sort(
-    (left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt),
-  )[0] as WorkerOperation;
+  const ordered = candidates.map((operation) => ({
+    operation,
+    instant: Date.parse(resolvedTransitionOf(snapshot, operation) ?? operation.requestedAt),
+  }));
+  ordered.sort((left, right) => right.instant - left.instant ||
+    right.operation.operationId.localeCompare(left.operation.operationId));
+  return ordered[0]?.operation ?? null;
 }
 
 function OperationTerminal(status: OperationStatus): boolean {
@@ -847,6 +817,9 @@ function appliedOperation(
   verified: BookingProofVerified | null,
   resolvedAt: string,
 ): ShadowOperationFacts {
+  const acceptedAt = operation.lastReconciledAt ??
+    [...operation.attempts].reverse().find((attempt) => attempt.outcome === 'succeeded' && attempt.finishedAt !== null)?.finishedAt ??
+    operation.updatedAt;
   const connector =
     operation.externalReference === null
       ? ({ kind: 'missing' } as const)
@@ -854,9 +827,9 @@ function appliedOperation(
           kind: 'success',
           reference: operation.externalReference,
           lookupId: `${operation.operationId}:${operation.attempts.length}:${
-            operation.lastReconciledAt ?? operation.updatedAt
+            acceptedAt
           }`,
-          at: operation.lastReconciledAt ?? operation.updatedAt,
+          at: acceptedAt,
         } as const);
   const applied =
     verified === null

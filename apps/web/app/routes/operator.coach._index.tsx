@@ -42,7 +42,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   if (token === null) return json({ state: 'signed_out' as const, interval });
 
   const result = await loadOverview(token, interval);
-  if (result.ok) return json({ state: 'ready' as const, interval, view: result.data });
+  if (result.ok) return json({ state: 'ready' as const, interval, view: result.data }, { headers: { 'Cache-Control': 'no-store' } });
   if (result.status === 401) return json({ state: 'signed_out' as const, interval });
   if (result.status === 403) return json({ state: 'forbidden' as const, interval });
   return json({
@@ -53,6 +53,8 @@ export async function loader({ request }: LoaderFunctionArgs) {
     retryHref: `${url.pathname}?from=${interval.from}&to=${interval.to}`,
   });
 }
+
+export const headers = () => ({ 'Cache-Control': 'no-store' });
 
 function readInterval(url: URL): { readonly from: string; readonly to: string } | null {
   const from = url.searchParams.get('from');

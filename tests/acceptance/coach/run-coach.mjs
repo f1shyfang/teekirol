@@ -398,13 +398,14 @@ async function main() {
           outDir,
           clock: { now: () => new Date().toISOString() },
         });
-        const [reviewSections, coverageSection, shadowSection, retentionSection] = await Promise.all([
+        const [reviewSections, coverageSection, shadowSection, retentionSection, freshShadowSection] = await Promise.all([
           runPersistedReviews({ databaseUrl: url, outDir: join(outDir, 'review'), run }),
           runCoverageCohort({ url, run }),
           runPersistedShadow({ url, outDir, run }),
           runPersistedShadow({ url, outDir: join(outDir, 'retention'), run, mode: 'retention' }),
+          runPersistedShadow({ url, outDir: join(outDir, 'fresh'), run, mode: 'fresh' }),
         ]);
-        persistedResult.sections.push(...reviewSections, coverageSection, shadowSection, retentionSection);
+        persistedResult.sections.push(...reviewSections, coverageSection, shadowSection, retentionSection, freshShadowSection);
         persisted.ran = true;
       } catch (error) {
         // The section turns its own errors into checks; this is the last resort, so a failure
@@ -437,7 +438,7 @@ async function main() {
         'coach.scope.loader', 'coach.scope.rendered', 'coach.scope.provisional-ungranted',
       ]),
       group('coach.shadow.worker-entry-point', 'The persisted claimant checks historical authority and outstanding delivery proof across all case runs, publishes one unit and retracts it at intake.',
-        clockGroup('shadow', 24)),
+        [...clockGroup('shadow', 30), ...clockGroup('fresh', 24)]),
       group('coach.retention.sweep', 'Independent rolling proof and audit clocks, deletion, stale publication and fresh scan preserve the removal of evidence.',
         [...clockGroup('retention', 15), 'coach.retention.persisted-deletion']),
     ]));

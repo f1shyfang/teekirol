@@ -80,14 +80,21 @@ export function prismaClient(url) {
   return new PrismaClient({ datasources: { db: { url } } });
 }
 
-/** Applies the committed migrations to one schema, with the prisma binary the repo pins. */
-export async function migrate(url, label) {
-  const handle = start(label, PRISMA_BIN, ['migrate', 'deploy'], {
-    cwd: join(ROOT, 'packages/db'),
-    env: { DATABASE_URL: url },
+// Prisma takes the same advisory lock across schemas of one PostgreSQL database.
+// Keep the migrations ordered while allowing the independently migrated fixtures to run in parallel.
+let migrationQueue = Promise.resolve();
+
+export function migrate(url, label) {
+  const deployment = migrationQueue.then(async () => {
+    const handle = start(label, PRISMA_BIN, ['migrate', 'deploy'], {
+      cwd: join(ROOT, 'packages/db'),
+      env: { DATABASE_URL: url },
+    });
+    await handle.exited;
+    return { ok: handle.child.exitCode === 0, log: handle.log.join('').slice(-4_000) };
   });
-  await handle.exited;
-  return { ok: handle.child.exitCode === 0, log: handle.log.join('').slice(-4_000) };
+  migrationQueue = deployment.then(() => undefined, () => undefined);
+  return deployment;
 }
 
 async function tableNames(client, schema) {

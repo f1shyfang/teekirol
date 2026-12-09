@@ -113,6 +113,8 @@ export interface ReplyBasisRow {
   readonly observedReference: string | null;
   readonly observedRequiresReconciliation: boolean | null;
   readonly observedParametersDigest: string | null;
+  readonly observedSlot: unknown;
+  readonly expectedNextStep: unknown;
   readonly claimDigest: string;
   readonly observedAt: Date;
   readonly recordedAt: Date;
@@ -135,6 +137,8 @@ export function toReplyBasis(row: ReplyBasisRow): ReplyBasis {
       ? {}
       : { observedRequiresReconciliation: row.observedRequiresReconciliation }),
     ...(row.observedParametersDigest === null ? {} : { observedParametersDigest: row.observedParametersDigest }),
+    ...(row.observedSlot == null ? {} : { observedSlot: row.observedSlot }),
+    ...(row.expectedNextStep == null ? {} : { expectedNextStep: row.expectedNextStep }),
     claimDigest: row.claimDigest,
     observedAt: row.observedAt.toISOString(),
     recordedAt: row.recordedAt.toISOString(),
@@ -156,6 +160,7 @@ export interface ReplyBasisSource {
   readonly companyId: string;
   readonly reply: OutboundMessage;
   readonly observation: ObservedOperation | null;
+  readonly expectedNextStep?: ReplyBasis['expectedNextStep'];
   readonly sourceGeneration: number;
 }
 
@@ -208,6 +213,8 @@ export function replyBasisFromReply(input: ReplyBasisSource): ReplyBasis | null 
           observedParametersDigest: observation.parametersDigest,
         }),
     ...(observation?.reference === undefined ? {} : { observedReference: observation.reference }),
+    ...(observation?.slot === undefined ? {} : { observedSlot: observation.slot }),
+    ...(input.expectedNextStep === undefined ? {} : { expectedNextStep: input.expectedNextStep }),
     claimDigest: parametersDigest(claim),
     observedAt: observation?.observedAt ?? input.reply.createdAt,
     recordedAt: input.reply.createdAt,
