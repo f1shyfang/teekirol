@@ -5,6 +5,7 @@ import type { LoaderFunctionArgs, ActionFunctionArgs } from '@remix-run/node';
 import {
   WebChatApiError,
   customerChatViewSchema,
+  isChatSessionId,
   webChatEndpoints,
   type ChatSessionResponse,
   type ConfirmationResponse,
@@ -117,6 +118,18 @@ const actionArgs = (request: Request, api: WebChatApi): ActionFunctionArgs => ({
   context: { webChatApi: api },
 });
 
+async function readChatData(response: Response, sessionId = SESSION_ID): Promise<ChatRouteData> {
+  const body = await response.text();
+  assert.equal(body.includes(sessionId), false, 'the response body does not expose the cookie credential');
+  const data = JSON.parse(body) as ChatRouteData;
+  assert.equal(Object.hasOwn(data, 'sessionId'), false);
+  if (data.sessionFingerprint !== null) {
+    assert.ok(data.sessionFingerprint);
+    assert.equal(isChatSessionId(data.sessionFingerprint), false);
+  }
+  return data;
+}
+
 test('a fresh chat changes the cookie only after an explicit action succeeds', async () => {
   const url = 'http://localhost/concierge/chat';
   const oldCookie = `teekirol_chat=${SESSION_ID}`;
@@ -125,7 +138,8 @@ test('a fresh chat changes the cookie only after an explicit action succeeds', a
   const { api, calls } = fakeApi({ start: fresh, load: (id) => id === SESSION_ID ? conversation() : fresh });
 
   const loaded = await chatLoader(loaderArgs(get(url, oldCookie), api));
-  assert.equal((await loaded.json()).sessionId, SESSION_ID);
+  const oldData = await readChatData(loaded);
+  assert.ok(oldData.sessionFingerprint);
   assert.equal(calls.started, 0);
 
   const fields = { intent: 'start-new-chat', text: 'Old request', clientMessageId: 'old-id' };
@@ -133,7 +147,9 @@ test('a fresh chat changes the cookie only after an explicit action succeeds', a
   const failure = await chatAction(actionArgs(post(url, fields, oldCookie), failed.api));
   assert.equal(failure.status, 502);
   assert.equal(failure.headers.get('Set-Cookie'), null);
-  assert.equal((await failure.json()).sessionId, SESSION_ID);
+  const failureData = await readChatData(failure);
+  assert.equal(failureData.sessionFingerprint, oldData.sessionFingerprint);
+  assert.equal(resolveChatPage(oldData, failureData).notice?.tone, 'error');
 
   const started = await chatAction(actionArgs(post(url, fields, oldCookie), api));
   assert.equal(started.status, 303);
@@ -143,8 +159,10 @@ test('a fresh chat changes the cookie only after an explicit action succeeds', a
   assert.deepEqual(calls.sent, []);
   assert.deepEqual(calls.confirmed, []);
   const newPage = await chatLoader(loaderArgs(get(url, `teekirol_chat=${freshSessionId}`), api));
-  const data = await newPage.json();
-  assert.equal(data.sessionId, freshSessionId);
+  const data = await readChatData(newPage, freshSessionId);
+  assert.ok(data.sessionFingerprint);
+  assert.notEqual(data.sessionFingerprint, oldData.sessionFingerprint);
+  assert.deepEqual(resolveChatPage(data, failureData), data);
   assert.deepEqual(data.transcript, []);
 });
 
@@ -154,13 +172,13 @@ test('a first visit starts a session and sets an HttpOnly cookie', async () => {
 
   assert.equal(response.status, 200);
   const cookie = response.headers.get('Set-Cookie') ?? '';
-  assert.match(cookie, /teekirol_chat=/);
+  assert.ok(cookie.startsWith(`teekirol_chat=${SESSION_ID};`));
   assert.match(cookie, /HttpOnly/);
   assert.match(cookie, /SameSite=Lax/);
   assert.doesNotMatch(cookie, /Secure/, 'the local request is plain HTTP');
 
-  const data = (await response.json()) as ChatRouteData;
-  assert.equal(data.sessionId, SESSION_ID);
+  const data = await readChatData(response);
+  assert.ok(data.sessionFingerprint);
   assert.equal(calls.started, 1);
   assert.equal(calls.loaded.length, 0);
   assert.match(data.clientMessageId, /^[0-9a-f-]{36}$/);
@@ -187,9 +205,10 @@ test('a returning browser keeps its session and verification form without exposi
   const response = await chatLoader(
     loaderArgs(get('http://localhost/concierge/chat', `teekirol_chat=${SESSION_ID}`), api),
   );
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response);
 
   assert.deepEqual(calls.loaded, [SESSION_ID]);
+  assert.ok(data.sessionFingerprint);
   assert.equal(data.lockedCase?.caseId, CASE_ID);
   assert.deepEqual(data.transcript, []);
   assert.equal(response.headers.get('Cache-Control'), 'no-store');
@@ -201,17 +220,46 @@ test('a returning browser keeps its session and verification form without exposi
 });
 
 test('an expired session starts a fresh conversation instead of looping', async () => {
+  const freshSessionId = 'chatSession9182a0bbccddeeff0022';
   const { api, calls } = fakeApi({
+    start: conversation({ session: { ...conversation().session, sessionId: freshSessionId } }),
     load: () => new WebChatApiError(401, 'unknown_session', 'That conversation has expired.'),
   });
   const response = await chatLoader(
     loaderArgs(get('http://localhost/concierge/chat', `teekirol_chat=${SESSION_ID}`), api),
   );
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response, freshSessionId);
 
   assert.equal(calls.started, 1);
-  assert.equal(data.sessionId, SESSION_ID);
-  assert.match(response.headers.get('Set-Cookie') ?? '', /teekirol_chat=/);
+  assert.ok(data.sessionFingerprint);
+  assert.ok(response.headers.get('Set-Cookie')?.startsWith(`teekirol_chat=${freshSessionId};`));
+});
+
+test('a failed conversation load retains the same session fingerprint', async () => {
+  const url = 'https://localhost/concierge/chat';
+  const request = get(url, `teekirol_chat=${SESSION_ID}`);
+  const failing = fakeApi({ load: () => new Error('Unavailable') });
+  const failed = await chatLoader(loaderArgs(request, failing.api));
+
+  assert.equal(failed.status, 502);
+  assert.ok(failed.headers.get('Set-Cookie')?.startsWith(`teekirol_chat=${SESSION_ID};`));
+  assert.match(failed.headers.get('Set-Cookie') ?? '', /; Secure/);
+  const error = await readChatData(failed);
+  assert.ok(error.loadError);
+
+  const recovered = await chatLoader(loaderArgs(request, fakeApi().api));
+  assert.equal(error.sessionFingerprint, (await readChatData(recovered)).sessionFingerprint);
+});
+
+test('a failed conversation start has no session fingerprint', async () => {
+  const { api } = fakeApi({ start: new Error('Unavailable') });
+  const response = await chatLoader(loaderArgs(get('http://localhost/concierge/chat'), api));
+
+  assert.equal(response.status, 502);
+  assert.match(response.headers.get('Set-Cookie') ?? '', /Max-Age=0/);
+  const data = await readChatData(response);
+  assert.equal(data.sessionFingerprint, null);
+  assert.ok(data.loadError);
 });
 
 test('a message is submitted with the id the form rendered, so a retry is deduplicated', async () => {
@@ -243,7 +291,7 @@ test('an interrupted send retries the original message without reusing its id fo
   assert.equal(failed.status, 502);
   const recovered = fakeApi();
   const loaded = await chatLoader(loaderArgs(get(url, cookie), recovered.api));
-  const page = resolveChatPage(await loaded.json(), await failed.json());
+  const page = resolveChatPage(await readChatData(loaded), await readChatData(failed));
   assert.deepEqual(page.retryMessage, { text: original.text, clientMessageId: original.clientMessageId });
   assert.notEqual(page.clientMessageId, original.clientMessageId);
   const response = await chatAction(actionArgs(post(url, { intent: 'send', ...page.retryMessage }, cookie), recovered.api));
@@ -261,7 +309,7 @@ test('an empty message keeps what the customer typed and names the field', async
   );
 
   assert.equal(response.status, 400);
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response);
   assert.equal(data.errors.text, 'Enter a message');
   assert.equal(data.text, '   ');
   assert.equal(calls.sent.length, 0, 'nothing reaches the API');
@@ -287,7 +335,7 @@ test('requesting a fresh verification code uses the scoped form without sending 
 
   assert.equal(response.status, 200);
   assert.deepEqual(calls.verified, [{ caseId: CASE_ID, action: 'booking.update', requestNewCode: true }]);
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response);
   assert.equal(data.notice?.message, 'I sent a new code. Enter it to continue.');
   assert.equal(data.lockedCase?.canRequestNewCode, undefined);
   assert.deepEqual(data.transcript, []);
@@ -316,7 +364,7 @@ test('a failed verification shows the remaining attempts without repeating the c
   );
 
   assert.equal(response.status, 400);
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response);
   assert.equal(data.notice?.message, 'That code did not match. 2 attempts left.');
   assert.equal(data.notice?.tone, 'error');
 
@@ -340,7 +388,7 @@ test('confirming needs the acknowledgement before anything is submitted', async 
     actionArgs(post('http://localhost/concierge/chat', fields, `teekirol_chat=${SESSION_ID}`), api),
   );
   assert.equal(refused.status, 400);
-  const refusedData = (await refused.json()) as ChatRouteData;
+  const refusedData = await readChatData(refused);
   assert.match(refusedData.errors.acknowledge ?? '', /accept the effects/);
   assert.equal(calls.confirmed.length, 0);
 
@@ -383,7 +431,7 @@ test('changed parameters come back as a warning with the new details', async () 
   );
 
   assert.equal(response.status, 409);
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response);
   assert.equal(data.notice?.tone, 'warning');
   assert.match(data.notice?.message ?? '', /details changed/);
 });
@@ -402,6 +450,18 @@ test('an expired session during a submission clears the cookie instead of errori
   assert.match(response.headers.get('Set-Cookie') ?? '', /Max-Age=0/);
 });
 
+test('a non-retryable submission error can be shown for the original session', async () => {
+  const url = 'http://localhost/concierge/chat';
+  const cookie = `teekirol_chat=${SESSION_ID}`;
+  const { api } = fakeApi({ send: new WebChatApiError(400, 'rejected', 'The message was rejected.') });
+  const failed = await chatAction(actionArgs(post(url, { intent: 'send', text: 'hello' }, cookie), api));
+
+  assert.equal(failed.status, 502);
+  const loaded = await chatLoader(loaderArgs(get(url, cookie), api));
+  const data = resolveChatPage(await readChatData(loaded), await readChatData(failed));
+  assert.equal(data.loadError, 'The message was rejected. Try again.');
+});
+
 test('an API outage keeps the generated submission id available for retry', async () => {
   const { api, calls } = fakeApi({ send: new WebChatApiError(503, 'request_failed', 'The API returned 503.') });
   const response = await chatAction(
@@ -412,7 +472,7 @@ test('an API outage keeps the generated submission id available for retry', asyn
   );
 
   assert.equal(response.status, 502);
-  const data = (await response.json()) as ChatRouteData;
+  const data = await readChatData(response);
   assert.deepEqual(data.retryMessage, { text: 'hello', clientMessageId: calls.sent[0].clientMessageId });
 });
 
@@ -490,7 +550,7 @@ function refreshView(): CustomerChatView {
 
 function page(overrides: Partial<ChatRouteData> = {}): ChatRouteData {
   return {
-    sessionId: SESSION_ID,
+    sessionFingerprint: 'session-fingerprint',
     view: null,
     lockedCase: null,
     transcript: [],
@@ -560,7 +620,7 @@ test('a newly locked conversation does not show a notice from the previously ver
 test('a submission answered for another conversation is not attached to this page', () => {
   const loaded = page({ transcript: [message('customer', 'hello', '22222222-0000-4000-8000-000000000001')] });
   const stale = page({
-    sessionId: 'chatSession0000000000000000000',
+    sessionFingerprint: 'another-session-fingerprint',
     errors: { acknowledge: 'Confirm that you accept the effects to continue.' },
     notice: { tone: 'error', message: 'That request is not available in this conversation.' },
   });

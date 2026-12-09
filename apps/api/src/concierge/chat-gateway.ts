@@ -147,7 +147,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       };
     }
 
-    const snapshot = await this.repositories.readCaseSnapshot(this.config.companyId, caseId, input.now);
+    const snapshot = await this.repositories.readCaseSnapshot(this.config.companyId, caseId, input.now, 'latest');
     if (snapshot === null) return { kind: 'no_case' };
     return {
       kind: 'visible',
@@ -543,29 +543,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   // -------------------------------------------------------------------- held turn
 
   /**
-   * The customer's first message arrives before they are verified, so it is answered with a
-   * verification prompt and answered again once they verify. This runs the held request
-   * exactly once: it only acts when no reply has been recorded since the verification
-   * succeeded.
-   *
-   * The verification prompt is itself a reply to that message, so a reply that predates the
-   * verification does not count as having answered the request. A retry after the turn ran
-   * finds the turn's own reply and stops there, which is what makes this safe to repeat.
+   * Older chats have no delivery link to the verification challenge. Resume their latest
+   * inbound message only when the conversation has no reply since verification succeeded.
    */
   private async processHeldTurn(
     session: ChatSession,
     caseId: string,
     verifiedAt: string,
   ): Promise<void> {
-    const messages = await this.repositories.messages.listForCase(this.config.companyId, caseId, 200);
-    const inbound = messages.filter((message): message is InboundMessage => 'delivery' in message);
-    const last = inbound[inbound.length - 1];
-    if (last === undefined) return;
-    const answered = messages.some(
-      (message) =>
-        !('delivery' in message) && Date.parse(message.createdAt) >= Date.parse(verifiedAt),
+    const message = await this.repositories.messages.findLegacyHeldInbound(
+      this.config.companyId,
+      caseId,
+      session.address,
+      verifiedAt,
     );
-    if (answered) return;
+    if (message === null) return;
 
     // Resume at the current instant, not at the message's arrival: the message predates the
     // verification, so the challenge it presented was not valid yet at that timestamp.
@@ -576,7 +568,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       );
       return;
     }
-    await this.runTurn(session, resumed, last);
+    await this.runTurn(session, resumed, message);
   }
 
   // ------------------------------------------------------------------------ the turn

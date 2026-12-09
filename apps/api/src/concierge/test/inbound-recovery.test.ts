@@ -118,6 +118,99 @@ test('browser chat keeps legacy history isolated and refuses ambiguous sessions 
   assert.equal((await load(outsiderId)).status, 200);
 });
 
+test('long chats resume the latest legacy held request and return the newest 200 messages in order', { skip: !databaseUrl }, async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'concierge-long-chat-'));
+  const companyId = randomUUID();
+  let now = initialTime;
+  const running = await startPilot(testOptions(companyId, directory, () => now, 'http://127.0.0.1:1'));
+  t.after(async () => {
+    await running.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const sessionId = await startSession(running.url);
+  const original = await readSendResponse(await send(running.url, sessionId, randomUUID(), originalText));
+  const session = await running.composition.sessions.find(sessionId);
+  assert.ok(session?.caseId);
+  const { address, caseId } = session;
+  const prisma = running.composition.store.prisma;
+  const history = Array.from({ length: 200 }, (_, index) => ({
+    messageId: randomUUID(),
+    companyId,
+    caseId,
+    direction: 'outbound' as const,
+    channel: 'web_chat' as const,
+    address,
+    inReplyToMessageId: original.messageId,
+    contentKind: 'text',
+    text: `Earlier reply ${index + 1}`,
+    status: 'sent',
+    resolutionClaimKind: 'next_step' as const,
+    resolutionClaim: { kind: 'next_step', summary: 'Earlier reply' },
+    createdAt: new Date(Date.parse(initialTime) + index + 1),
+  }));
+  await prisma.caseMessage.createMany({ data: history });
+
+  now = laterTime;
+  const request = await readSendResponse(await send(running.url, sessionId, randomUUID(), 'Can I see that time again?'));
+  // Existing chats can predate delivery links between a message and its verification.
+  await prisma.inboundDelivery.updateMany({
+    where: { companyId, address },
+    data: { heldVerificationId: null },
+  });
+  now = '2026-03-01T00:00:02.000Z';
+  const laterMessageId = randomUUID();
+  const laterArrival = new Date('2026-03-01T00:00:03.000Z');
+  const smsMessageId = randomUUID();
+  await prisma.caseMessage.createMany({ data: [
+    {
+      messageId: laterMessageId,
+      companyId,
+      caseId,
+      direction: 'inbound',
+      channel: 'web_chat',
+      address,
+      deliveryId: randomUUID(),
+      deliveryAuthenticated: true,
+      deliveryAttempts: 1,
+      receivedAt: laterArrival,
+      createdAt: laterArrival,
+      contentKind: 'text',
+      text: 'A message received after verification.',
+    },
+    {
+      ...history[0],
+      messageId: smsMessageId,
+      channel: 'sms',
+      address: '+61412345678',
+      createdAt: new Date('2026-03-01T00:00:02.500Z'),
+    },
+  ] });
+  const verification = await post(running.url, 'verification', { caseId, action: 'booking.update', code: verificationCode }, sessionId);
+  assert.equal(verification.status, 200);
+  assert.equal(((await verification.json()) as VerificationResponse).outcome, 'verified');
+
+  const replies = await prisma.caseMessage.findMany({
+    where: { companyId, caseId, direction: 'outbound', inReplyToMessageId: request.messageId },
+    orderBy: { createdAt: 'asc' },
+  });
+  assert.equal(replies.length, 2, 'the latest held request receives its prompt and its answer');
+
+  const response = await fetch(`${running.url}/channels/web-chat/conversation`, { headers: { [CHAT_SESSION_HEADER]: sessionId } });
+  assert.equal(response.status, 200);
+  const { transcript } = (await response.json()) as ChatSessionResponse;
+  assert.deepEqual(transcript.map((message) => message.messageId), [
+    ...history.slice(5).map((message) => message.messageId),
+    // The held inbound and its prompt share the same millisecond.
+    ...[request.messageId, replies[0].messageId].sort(),
+    replies[1].messageId,
+    smsMessageId,
+    laterMessageId,
+  ]);
+  const earliest = await running.composition.repositories.messages.listForCase(companyId, caseId, 2);
+  assert.ok(earliest.some((message) => message.messageId === original.messageId));
+});
+
 for (const cut of ['receipt', 'case', 'reply'] as const) {
   test(`an inbound retry resumes after a failure at the ${cut} boundary`, { skip: !databaseUrl }, async () => {
     const directory = mkdtempSync(join(tmpdir(), 'concierge-inbound-'));

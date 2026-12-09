@@ -21,7 +21,7 @@ import type { ChatRouteData } from './route.server';
  *   same sentence would otherwise appear twice: once as the alert and once as the reply.
  */
 export function resolveChatPage(page: ChatRouteData, submitted: ChatRouteData | null): ChatRouteData {
-  if (submitted === null || submitted.sessionId !== page.sessionId) return page;
+  if (submitted === null || submitted.sessionFingerprint !== page.sessionFingerprint) return page;
   if (page.lockedCase !== null && submitted.view !== null) return page;
 
   const notice =

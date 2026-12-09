@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { json, redirect, type ActionFunctionArgs, type LoaderFunctionArgs } from '@remix-run/node';
 import {
@@ -35,7 +35,8 @@ export interface ChatFieldErrors {
 
 export interface ChatRouteData {
   readonly retryMessage?: { readonly clientMessageId: string; readonly text: string };
-  readonly sessionId: string | null;
+  /** Public identifier for matching loader and action data for the same browser session. */
+  readonly sessionFingerprint: string | null;
   readonly view: CustomerChatView | null;
   readonly lockedCase: ChatLockedCase | null;
   readonly transcript: readonly ChatMessageView[];
@@ -47,10 +48,18 @@ export interface ChatRouteData {
   readonly loadError: string | null;
 }
 
-function pageData(conversation: ChatSessionResponse, overrides: Partial<ChatRouteData> = {}): ChatRouteData {
+function sessionFingerprint(sessionId: string | null): string | null {
+  // The prefix keeps the fingerprint outside the API's bearer credential format.
+  return sessionId === null ? null : `sha256:${createHash('sha256').update(sessionId).digest('hex')}`;
+}
+
+function pageData(
+  conversation: ChatSessionResponse,
+  overrides: Partial<Omit<ChatRouteData, 'sessionFingerprint'>> = {},
+): ChatRouteData {
   const view = conversation.lockedCase === null ? conversation.view : null;
   return {
-    sessionId: conversation.session.sessionId,
+    sessionFingerprint: sessionFingerprint(conversation.session.sessionId),
     view,
     lockedCase: conversation.lockedCase,
     transcript: view === null ? [] : conversation.transcript,
@@ -65,7 +74,7 @@ function pageData(conversation: ChatSessionResponse, overrides: Partial<ChatRout
 
 function errorData(message: string | null, sessionId: string | null): ChatRouteData {
   return {
-    sessionId,
+    sessionFingerprint: sessionFingerprint(sessionId),
     view: null,
     lockedCase: null,
     transcript: [],

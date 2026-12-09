@@ -86,10 +86,16 @@ export interface ConciergeRepositories {
     findInboundConfirmationProposalId(message: InboundMessage): Promise<string | null>;
     findInboundVerificationId(message: InboundMessage): Promise<string | null>;
     findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
+    findLegacyHeldInbound(companyId: string, caseId: string, address: string, verifiedAt: string): Promise<InboundMessage | null>;
     recordOutbound(message: OutboundMessage, heldVerificationId?: string): Promise<OutboundMessage>;
     /** Claim the first message of a conversation once its case exists. */
     attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
-    listForCase(companyId: string, caseId: string, limit?: number): Promise<(InboundMessage | OutboundMessage)[]>;
+    listForCase(
+      companyId: string,
+      caseId: string,
+      limit?: number,
+      window?: 'earliest' | 'latest',
+    ): Promise<(InboundMessage | OutboundMessage)[]>;
   };
   readCase(companyId: string, caseId: string): Promise<ServiceCase | null>;
   recoverInboundCaseStatus(serviceCase: ServiceCase, status: CaseStatus, now: string): Promise<void>;
@@ -99,7 +105,12 @@ export interface ConciergeRepositories {
     channel: ChannelAddress['channel'],
     address: string,
   ): Promise<string | null>;
-  readCaseSnapshot(companyId: string, caseId: string, snapshotAt: string): Promise<CaseSnapshot | null>;
+  readCaseSnapshot(
+    companyId: string,
+    caseId: string,
+    snapshotAt: string,
+    messageWindow?: 'earliest' | 'latest',
+  ): Promise<CaseSnapshot | null>;
   listCases(
     companyId: string,
     filter: { status?: CaseStatus; workflow?: ServiceCase['workflow']; limit?: number },
@@ -421,6 +432,8 @@ export function createConciergeRepositories(
       open(message.companyId, (scope) => scope.messages.findVerificationLink(message)),
     findHeldInbound: (companyId, address, verificationId) =>
       open(companyId, (scope) => scope.messages.findHeldInbound(companyId, address, verificationId)),
+    findLegacyHeldInbound: (companyId, caseId, address, verifiedAt) =>
+      open(companyId, (scope) => scope.messages.findLegacyHeldInbound(companyId, caseId, address, verifiedAt)),
     recordOutbound: (message, heldVerificationId) =>
       open(message.companyId, async (scope) => {
         const reply = await scope.messages.recordOutbound(message);
@@ -429,8 +442,8 @@ export function createConciergeRepositories(
       }),
     attachToCase: (companyId, caseId, messageId) =>
       open(companyId, (scope) => scope.messages.attachToCase(companyId, caseId, messageId)),
-    listForCase: (companyId, caseId, limit = 200) =>
-      open(companyId, (scope) => scope.messages.listForCase(companyId, caseId, limit)),
+    listForCase: (companyId, caseId, limit, window) =>
+      open(companyId, (scope) => scope.messages.listForCase(companyId, caseId, limit, window)),
   };
 
   async function latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null> {
@@ -537,7 +550,12 @@ export function createConciergeRepositories(
     return open ?? null;
   }
 
-  async function readCaseSnapshot(companyId: string, caseId: string, snapshotAt: string): Promise<CaseSnapshot | null> {
+  async function readCaseSnapshot(
+    companyId: string,
+    caseId: string,
+    snapshotAt: string,
+    messageWindow: 'earliest' | 'latest' = 'earliest',
+  ): Promise<CaseSnapshot | null> {
     const serviceCase = await cases.findById(companyId, caseId);
     if (serviceCase === null) return null;
 
@@ -545,7 +563,7 @@ export function createConciergeRepositories(
       latestVerification(companyId, caseId),
       proposals.findForCase(companyId, caseId),
       operations.listForCase(companyId, caseId),
-      messages.listForCase(companyId, caseId, 200),
+      messages.listForCase(companyId, caseId, 200, messageWindow),
     ]);
 
     const proposal = currentProposalForCase(proposalRows);

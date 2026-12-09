@@ -142,12 +142,12 @@ export default function ConciergeChat() {
                     </p>
                   ) : null}
                 </div>
-                <button type="submit" className="chat-button-primary" disabled={busy || !data.sessionId}>
+                <button type="submit" className="chat-button-primary" disabled={busy || !data.sessionFingerprint}>
                   {busy ? 'Sending…' : 'Send message'}
                 </button>
               </Form>
             ) : null}
-            {data.sessionId && (finished || lockedCase) ? (
+            {data.sessionFingerprint && (finished || lockedCase) ? (
               <Form method="post" className="chat-composer" replace>
                 <input type="hidden" name="intent" value="start-new-chat" />
                 <p className="chat-hint" id="new-chat-hint">Starting a new chat replaces the conversation shown here.</p>

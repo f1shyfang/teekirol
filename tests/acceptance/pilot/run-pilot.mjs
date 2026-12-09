@@ -443,8 +443,10 @@ async function withdrawnOfferScenario(fixtureDir, restartApi) {
 
 async function confirmedChangeScenario(fixtureDir) {
   note('gate 5: the acknowledgement is required, then a confirmed booking change');
-  let session = (await openChat(null)).session;
+  const firstPage = await openChat(null);
+  let session = firstPage.session;
   check('the chat page issues a session cookie', typeof session === 'string' && session.length > 10);
+  check('the rendered chat page keeps the session credential out of its HTML and hydration data', !firstPage.body.includes(session));
 
   await submit(session, { intent: 'send', clientMessageId: randomUUID(), text: 'I need to move my booking to Friday afternoon.' });
   let page = await openChat(session);

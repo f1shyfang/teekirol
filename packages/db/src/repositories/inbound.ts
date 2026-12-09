@@ -31,6 +31,8 @@ export interface CaseMessageRepository {
   findVerificationLink(message: InboundMessage): Promise<string | null>;
   setVerificationLink(reply: OutboundMessage, verificationId: string | null): Promise<void>;
   findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
+  /** Recover the last request before verification for chats that lack a verification link. */
+  findLegacyHeldInbound(companyId: string, caseId: string, address: string, verifiedAt: string): Promise<InboundMessage | null>;
   /**
    * Attach a message that was recorded before its case existed.
    *
@@ -40,7 +42,13 @@ export interface CaseMessageRepository {
    * claim is a no-op.
    */
   attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
-  listForCase(companyId: string, caseId: string, limit?: number): Promise<(InboundMessage | OutboundMessage)[]>;
+  /** Return the selected window in chronological order. */
+  listForCase(
+    companyId: string,
+    caseId: string,
+    limit?: number,
+    window?: 'earliest' | 'latest',
+  ): Promise<(InboundMessage | OutboundMessage)[]>;
   findById(companyId: string, messageId: string): Promise<InboundMessage | OutboundMessage | null>;
 }
 
@@ -276,6 +284,28 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
       return row === null ? null : toInboundMessage(row);
     },
 
+    async findLegacyHeldInbound(companyId, caseId, address, verifiedAt) {
+      assertCompany(context, companyId);
+      const conversation = { channel: 'web_chat', address } as const;
+      const completedAt = toDate(verifiedAt);
+      const row = await context.tx.caseMessage.findFirst({
+        where: {
+          companyId,
+          caseId,
+          ...conversation,
+          direction: 'inbound',
+          receivedAt: { lte: completedAt },
+          serviceCase: {
+            messages: {
+              none: { ...conversation, direction: 'outbound', createdAt: { gte: completedAt } },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { messageId: 'desc' }],
+      });
+      return row === null ? null : toInboundMessage(row);
+    },
+
     async recordOutbound(input: OutboundMessage): Promise<OutboundMessage> {
       const message = parseContract(outboundMessageSchema, input, 'outbound message');
       assertCompany(context, message.companyId);
@@ -330,13 +360,15 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
       return result.count === 1;
     },
 
-    async listForCase(companyId: string, caseId: string, limit = 200): Promise<(InboundMessage | OutboundMessage)[]> {
+    async listForCase(companyId, caseId, limit = 200, window = 'earliest') {
       assertCompany(context, companyId);
+      const direction = window === 'latest' ? 'desc' : 'asc';
       const rows = await context.tx.caseMessage.findMany({
         where: { companyId, caseId },
-        orderBy: [{ createdAt: 'asc' }, { messageId: 'asc' }],
+        orderBy: [{ createdAt: direction }, { messageId: direction }],
         take: limit,
       });
+      if (window === 'latest') rows.reverse();
       return rows.map((row) => (row.direction === 'inbound' ? toInboundMessage(row) : toOutboundMessage(row)));
     },
 
