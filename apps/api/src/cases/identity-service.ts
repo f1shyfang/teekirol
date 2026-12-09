@@ -1,11 +1,11 @@
 import {
   ChallengePolicyError,
   challengeExpiry,
-  evaluateChallengeUse,
+  effectiveChallengePolicy,
   resolveChallengePolicy,
+  type ResolvedChallengePolicy,
 } from '@teekirol/guardrails';
 import {
-  CODE_CEILINGS,
   auditEventSchema,
   verificationSchema,
   WORKFLOW_RESOURCE_TYPE,
@@ -29,12 +29,16 @@ import {
 } from './authorization.js';
 import { guardSecretFree } from './hygiene.js';
 import type {
+  AttemptOutcome,
+  AttemptReservation,
   AuditRepository,
   CaseChannelLink,
   CaseRepository,
   CaseResumeState,
+  ChallengeLimitsReader,
   Clock,
   IdGenerator,
+  ReservationBlockReason,
   ResourceDirectoryPort,
   ResourceOwnership,
   VerificationProvider,
@@ -90,14 +94,6 @@ export interface CaseIdentityDependencies {
   readonly challengeLimits?: ChallengeLimitsReader;
 }
 
-/** The tenant challenge limits a settings revision publishes, when it publishes any. */
-export interface ChallengeLimitsReader {
-  read(companyId: string): Promise<{
-    readonly attempts?: number;
-    readonly lifetimeSeconds?: number;
-  } | null>;
-}
-
 export interface StartVerificationCommand {
   readonly companyId: string;
   readonly caseId: string;
@@ -126,6 +122,7 @@ export type StartDenialReason =
   | 'shared_contact'
   | 'provider_rejected'
   | 'provider_unavailable'
+  | 'settings_unavailable'
   | 'invalid_scope';
 
 export type StartVerificationOutcome =
@@ -146,6 +143,18 @@ export interface SubmitVerificationResultCommand {
   readonly presentedAddress: ChannelAddress;
   readonly correlationId: string;
 }
+
+/**
+ * A submission that reached a durable decision but has no verdict for the customer.
+ *
+ * `settings_unavailable` is a refusal to decide, not a fallback: when the tenant's published
+ * limits cannot be read, no slot is taken and no answer is evaluated.
+ */
+export type SubmitRetryReason =
+  | 'attempt_conflict'
+  | 'provider_unavailable'
+  | 'outcome_unknown'
+  | 'settings_unavailable';
 
 export type SubmitDenialReason =
   | 'verification_not_found'
@@ -180,7 +189,7 @@ export type SubmitVerificationOutcome =
     }
   | {
       readonly kind: 'retry';
-      readonly reason: 'attempt_conflict' | 'provider_unavailable' | 'outcome_unknown';
+      readonly reason: SubmitRetryReason;
       readonly detail: string;
       readonly recovery: string;
       readonly verification: VerificationView;
@@ -244,6 +253,7 @@ const START_RECOVERY: Readonly<Record<StartDenialReason, string>> = {
   shared_contact: ACCESS_RECOVERY.shared_contact,
   provider_rejected: 'I could not send a code just now. I can put you through to a person.',
   provider_unavailable: 'The verification service is not responding. I can try again or put you through to a person.',
+  settings_unavailable: 'I cannot confirm the verification rules right now. Nothing was sent; I can try again.',
   invalid_scope: 'I cannot verify you for that change. I can put you through to a person.',
 };
 
@@ -259,10 +269,11 @@ const SUBMIT_RECOVERY: Readonly<Record<SubmitDenialReason, string>> = {
   case_not_found: ACCESS_RECOVERY.company_mismatch,
 };
 
-const RETRY_RECOVERY: Readonly<Record<'attempt_conflict' | 'provider_unavailable' | 'outcome_unknown', string>> = {
+const RETRY_RECOVERY: Readonly<Record<SubmitRetryReason, string>> = {
   attempt_conflict: 'That answer arrived twice. I have counted it once; please try once more.',
   provider_unavailable: 'The verification service is not responding. I can try again.',
   outcome_unknown: 'I did not get an answer from the verification service. I can check again rather than send another code.',
+  settings_unavailable: 'I cannot confirm the verification rules right now. Nothing was checked; I can try again.',
 };
 
 const RESUME_RECOVERY: Readonly<Record<ResumeDenialReason, string>> = {
@@ -273,6 +284,28 @@ const RESUME_RECOVERY: Readonly<Record<ResumeDenialReason, string>> = {
 
 function sameAddress(left: ChannelAddress, right: ChannelAddress): boolean {
   return left.channel === right.channel && left.address === right.address;
+}
+
+/**
+ * Whether the challenge this slot belongs to can no longer be answered at `at`.
+ *
+ * The earlier of the record's expiry and the expiry recorded with the slot wins, and the
+ * expiry instant itself is already too late. The comparison is made against a freshly sampled
+ * instant, never one carried over from before an await.
+ */
+function challengeEnded(
+  verification: Verification,
+  reservation: AttemptReservation,
+  at: string,
+): boolean {
+  const recordExpiry = Date.parse(verification.expiresAt);
+  const reservedExpiry = Date.parse(reservation.effectiveExpiresAt);
+  const expiry = Math.min(
+    Number.isFinite(recordExpiry) ? recordExpiry : reservedExpiry,
+    Number.isFinite(reservedExpiry) ? reservedExpiry : recordExpiry,
+  );
+  const now = Date.parse(at);
+  return !(now < expiry);
 }
 
 function toView(record: VerificationRecord): VerificationView {
@@ -314,36 +347,30 @@ export class CaseIdentityService {
   }
 
   /**
-   * The effective challenge limits for one company right now.
+   * The effective challenge limits for one company right now, or a refusal to decide.
    *
-   * The smaller of the pilot configuration, the current tenant revision and the code ceiling
-   * wins for both the attempt count and the lifetime. The tenant value is read per operation,
-   * so a revision published between issue and use applies to the use. An absent or unreadable
-   * revision leaves the pilot configuration in force, which the ceiling still bounds.
+   * The smaller of the deployment bounds, the current tenant revision and the code ceiling wins
+   * for both the attempt count and the lifetime. This is the issue-time read; the answer path
+   * reads the same revision inside the transaction that spends the attempt, so a revision
+   * published between issue and use applies to the use.
+   *
+   * A reader that is present and fails is a fault, not an absence: the challenge may have been
+   * tightened and this call cannot know it, so the caller refuses instead of falling back to
+   * the default. Only an absent reader — a deployment that configured no tenant source at all —
+   * leaves the deployment's own bounds in force.
    */
-  private async challengePolicyFor(companyId: string): Promise<ReturnType<typeof resolveChallengePolicy>> {
+  private async challengePolicyFor(
+    companyId: string,
+  ): Promise<{ readonly kind: 'resolved'; readonly policy: ResolvedChallengePolicy } | { readonly kind: 'unavailable' }> {
     const reader = this.deps.challengeLimits;
-    if (reader === undefined) return this.challengePolicy;
-    let tenant: Awaited<ReturnType<ChallengeLimitsReader['read']>> = null;
+    if (reader === undefined) return { kind: 'resolved', policy: this.challengePolicy };
+    let tenant: Awaited<ReturnType<ChallengeLimitsReader['read']>>;
     try {
       tenant = await reader.read(companyId);
     } catch {
-      tenant = null;
+      return { kind: 'unavailable' };
     }
-    if (tenant === null || (tenant.attempts === undefined && tenant.lifetimeSeconds === undefined)) {
-      // No published revision, or one that tightens nothing: the pilot policy stands.
-      return this.challengePolicy;
-    }
-    return resolveChallengePolicy({
-      attempts: Math.min(
-        this.deps.config.attemptLimit,
-        tenant.attempts ?? CODE_CEILINGS.challengeAttempts,
-      ),
-      lifetimeSeconds: Math.min(
-        this.deps.config.ttlSeconds,
-        tenant.lifetimeSeconds ?? CODE_CEILINGS.challengeLifetimeSeconds,
-      ),
-    });
+    return { kind: 'resolved', policy: effectiveChallengePolicy(this.challengePolicy, tenant) };
   }
 
   /** Secret-free projection of a stored verification, for replies and traces. */
@@ -412,8 +439,13 @@ export class CaseIdentityService {
 
     const verificationId = this.deps.ids.next('verification');
     // The challenge is issued under the limits in force now: a tightened tenant lifetime
-    // shortens this challenge from the start, and a tightened attempt count caps it.
-    const challengePolicy = await this.challengePolicyFor(command.companyId);
+    // shortens this challenge from the start, and a tightened attempt count caps it. Limits
+    // that cannot be read refuse the issue before the provider is asked to deliver anything.
+    const resolvedPolicy = await this.challengePolicyFor(command.companyId);
+    if (resolvedPolicy.kind === 'unavailable') {
+      return this.startDenied('settings_unavailable', 'the current challenge limits are not readable');
+    }
+    const challengePolicy = resolvedPolicy.policy;
     const expiresAt = challengeExpiry(at, challengePolicy);
     const verification = verificationSchema.parse({
       contractVersion: serviceCase.contractVersion,
@@ -456,9 +488,11 @@ export class CaseIdentityService {
       },
     );
     if (started.status !== 'started') {
+      // The provider result is untrusted input. Only the typed status selects a fixed refusal;
+      // no code, message or handle from the adapter is carried into the outcome.
       return started.status === 'unavailable'
-        ? this.startDenied('provider_unavailable', started.error.code)
-        : this.startDenied('provider_rejected', started.error.code);
+        ? this.startDenied('provider_unavailable', 'the provider is not available')
+        : this.startDenied('provider_rejected', 'the provider refused the challenge');
     }
 
     const record = await this.deps.verifications.insert({
@@ -477,15 +511,23 @@ export class CaseIdentityService {
   /**
    * Accept the customer's answer for a verification that is still pending.
    *
+   * The slot is counted and numbered before the provider is asked anything. That ordering is
+   * the whole point: this method is the only path to a proof check, so a direct caller of the
+   * runtime gets the same durable budget as the web gateway, two answers arriving together
+   * cannot make more provider calls than the challenge allows, and a crash between the call
+   * and its result leaves the slot spent rather than free. The reservation is then consumed
+   * with the typed result — matched, mismatched, or `unknown` for an unavailable, timed-out or
+   * thrown provider call — and a result that returns after the challenge expired or reached a
+   * terminal state is linked to its reservation without reviving the verification.
+   *
    * On a match the subject becomes an authenticated actor scoped to exactly the verified
-   * resource, the case's confirmed step stays where it was, and the conversation's channel
-   * is linked through this verification — unless the channel is a shared contact, in which
-   * case the verification still succeeds but the link is withheld.
+   * resource, the case's confirmed step keeps its place unless the case is newly opened, and
+   * the conversation's channel is linked through this verification — unless the channel is a
+   * shared contact, in which case the verification still succeeds but the link is withheld.
    */
   async submitVerificationResult(
     command: SubmitVerificationResultCommand,
   ): Promise<SubmitVerificationOutcome> {
-    const at = this.deps.clock.now();
     const record = await this.deps.verifications.find(command.companyId, command.verificationId);
     if (record === null) {
       return this.submitDenied('verification_not_found', 'no verification for this company');
@@ -501,141 +543,152 @@ export class CaseIdentityService {
         toView(record),
       );
     }
-
-    switch (verification.status) {
-      case 'pending':
-        break;
-      case 'succeeded':
-        return this.submitDenied('verification_not_pending', 'the verification already succeeded', toView(record));
-      case 'locked':
-        return this.submitDenied('attempts_exhausted', 'the verification is locked', toView(record));
-      case 'expired':
-        return this.submitDenied('verification_expired', 'the verification expired', toView(record));
-      case 'failed':
-        return this.submitDenied('verification_not_pending', 'the verification failed', toView(record));
-      case 'abandoned':
-        return this.submitDenied('verification_not_pending', 'the verification was abandoned', toView(record));
+    // A decided challenge is reported as it stands: no slot is taken and the provider is not
+    // asked again. Every later branch below has already reserved a slot.
+    if (verification.status !== 'pending') {
+      return this.terminalDenial(verification.status, toView(record));
     }
 
-    // Challenge ceilings and expiry are decided from the persisted record, under the tenant
-    // limits in force now: the expiry instant itself is invalid, a legacy row with a longer
-    // lifetime is reduced to the current one, and an exhausted or non-pending challenge
-    // cannot consume another attempt.
-    const usePolicy = await this.challengePolicyFor(command.companyId);
-    const challenge = evaluateChallengeUse({
-      status: verification.status,
-      issuedAt: verification.startedAt,
-      expiresAt: verification.expiresAt,
-      attemptsUsed: verification.attempts.used,
-      attemptsLimit: verification.attempts.limit,
-      now: at,
-      policy: usePolicy,
+    // Signed and legacy challenge constraints, the current tenant limits and the spent slot are
+    // applied inside one transaction in the store. Nothing has been sent at this point. The
+    // instant is sampled here rather than reused from the read above, so the expiry comparison
+    // uses the clock the slot is actually taken under.
+    const reserved = await this.deps.verifications.reserveAttempt({
+      companyId: command.companyId,
+      verificationId: verification.verificationId,
+      attemptedAt: this.deps.clock.now(),
+      expectedAttemptsUsed: verification.attempts.used,
+      policy: {
+        attempts: this.deps.config.attemptLimit,
+        lifetimeSeconds: this.deps.config.ttlSeconds,
+      },
     });
-    if (challenge.kind === 'block') {
-      if (challenge.code === 'challenge_expired') {
-        const transition = await this.deps.verifications.transition({
-          companyId: command.companyId,
-          verificationId: verification.verificationId,
-          expectedStatus: 'pending',
-          status: 'expired',
-          at,
-          failureReason: 'expired',
-        });
-        const current = transition.kind === 'not_found' ? record : transition.record;
-        return this.submitDenied(
-          'verification_expired',
-          'the verification is expired at this moment',
-          toView(current),
-        );
-      }
-      if (challenge.code === 'challenge_attempts_exhausted') {
-        const transition = await this.deps.verifications.transition({
-          companyId: command.companyId,
-          verificationId: verification.verificationId,
-          expectedStatus: 'pending',
-          status: 'locked',
-          at,
-          failureReason: 'attempts_exhausted',
-        });
-        const current = transition.kind === 'not_found' ? record : transition.record;
-        return this.submitDenied('attempts_exhausted', 'the verification has no attempts left', toView(current));
-      }
-      return this.submitDenied('verification_not_pending', challenge.detail, toView(record));
+    if (reserved.kind === 'not_found') {
+      return this.submitDenied('verification_not_found', 'the verification disappeared');
     }
-
-    // The attempt count is spent by a conditional update keyed on the count this read saw, so
-    // two concurrent submissions cannot consume the same attempt. The count that locks the
-    // challenge is the effective one, which a tightened tenant revision may have lowered.
-    const effectiveLimit = challenge.attemptsRemaining + verification.attempts.used;
-
-    const checked = await this.deps.provider.checkChallenge(
-      {
-        companyId: command.companyId,
-        caseId: verification.caseId ?? '',
-        verificationId: verification.verificationId,
-        challengeHandle: record.challengeHandle,
-        response: command.response,
-        attemptedAt: at,
-      },
-      {
-        companyId: command.companyId,
-        caseId: verification.caseId ?? '',
-        verificationId: verification.verificationId,
-        correlationId: command.correlationId,
-      },
-    );
-
-    if (checked.status === 'unavailable' || checked.status === 'unknown') {
+    if (reserved.kind === 'settings_unavailable') {
       return guardSecretFree(
         {
           kind: 'retry' as const,
-          reason: checked.status === 'unavailable' ? ('provider_unavailable' as const) : ('outcome_unknown' as const),
-          detail:
-            checked.status === 'unavailable'
-              ? `provider error: ${checked.error.code}`
-              : `provider did not report an outcome: ${checked.reason}`,
-          recovery: RETRY_RECOVERY[checked.status === 'unavailable' ? 'provider_unavailable' : 'outcome_unknown'],
+          reason: 'settings_unavailable' as const,
+          detail: 'the current challenge limits are not readable',
+          recovery: RETRY_RECOVERY.settings_unavailable,
           verification: toView(record),
         },
-        'submitVerificationResult.retry',
+        'submitVerificationResult.settingsUnavailable',
+      );
+    }
+    if (reserved.kind === 'attempt_conflict') return this.attemptConflict(reserved.record);
+    if (reserved.kind === 'blocked') {
+      return this.blockedReservation(reserved.reason, reserved.record, this.deps.clock.now());
+    }
+    const reservation = reserved.reservation;
+
+    // Authority over exactly this resource is confirmed before the proof is used: a subject who
+    // no longer holds the record cannot be granted by matching, and the provider is not asked
+    // for a proof that could never be honoured.
+    const serviceCase = await this.deps.cases.findById(command.companyId, verification.caseId ?? '');
+    if (serviceCase === null || serviceCase.companyId !== command.companyId) {
+      await this.settleAsUnknown(command.companyId, reservation, this.deps.clock.now());
+      return this.submitDenied('case_not_found', 'the case is not available in this company', toView(reserved.record));
+    }
+    const ownershipDenial = await this.authorizeOwnership(command.companyId, verification);
+    if (ownershipDenial !== null) {
+      // Closing the challenge also records the reserved slot as unknown: this call has no
+      // verdict to apply, and a slot is never left waiting behind a failed verification.
+      const failed = await this.deps.verifications.transition({
+        companyId: command.companyId,
+        verificationId: verification.verificationId,
+        expectedStatus: 'pending',
+        status: 'failed',
+        at: this.deps.clock.now(),
+        failureReason: 'subject_mismatch',
+      });
+      const current = failed.kind === 'not_found' ? reserved.record : failed.record;
+      return this.submitDenied(
+        ownershipDenial === 'company_mismatch' ? 'company_mismatch' : 'authority_missing',
+        ownershipDenial === 'company_mismatch'
+          ? 'the record belongs to another company'
+          : 'the subject does not hold authority over exactly this record',
+        toView(current),
       );
     }
 
-    if (checked.status === 'mismatched') {
-      const nextUsed = verification.attempts.used + 1;
-      const locked = nextUsed >= effectiveLimit;
-      const attempt = await this.deps.verifications.recordAttempt({
+    // The reservation was taken before these asynchronous checks. Time moved while they ran, so
+    // the expiry is re-read from the clock this provider call is about to start under: a slot
+    // that can no longer be applied is not sent anywhere.
+    const checkedAt = this.deps.clock.now();
+    if (challengeEnded(verification, reservation, checkedAt)) {
+      await this.settleAsUnknown(command.companyId, reservation, checkedAt);
+      return this.blockedReservation('verification_expired', reserved.record, checkedAt);
+    }
+
+    const outcome = await this.checkProof(command, record, checkedAt);
+
+    // The verdict is applied against the instant it was known, not the instant the answer
+    // arrived: a provider call that returns at or after the expiry cannot verify.
+    const completedAt = this.deps.clock.now();
+    // A record reassigned while the provider was checking is not this subject's to change, so
+    // the late verdict is never applied and the slot settles conservatively.
+    const reassigned = await this.authorizeOwnership(command.companyId, verification);
+    if (reassigned !== null) {
+      const failed = await this.deps.verifications.transition({
         companyId: command.companyId,
         verificationId: verification.verificationId,
-        expectedAttemptsUsed: verification.attempts.used,
-        outcome: 'mismatched',
-        attemptedAt: at,
-        nextStatus: locked ? 'locked' : 'pending',
-        ...(locked ? { failureReason: 'attempts_exhausted' as const } : {}),
+        expectedStatus: 'pending',
+        status: 'failed',
+        at: completedAt,
+        failureReason: 'subject_mismatch',
       });
-      if (attempt.kind === 'not_found') {
-        return this.submitDenied('verification_not_found', 'the verification disappeared');
-      }
-      if (attempt.kind === 'attempt_conflict') {
-        return guardSecretFree(
-          {
-            kind: 'retry' as const,
-            reason: 'attempt_conflict' as const,
-            detail: 'another attempt consumed this attempt slot',
-            recovery: RETRY_RECOVERY.attempt_conflict,
-            verification: toView(attempt.record),
-          },
-          'submitVerificationResult.attemptConflict',
-        );
-      }
+      const current = failed.kind === 'not_found' ? reserved.record : failed.record;
+      return this.submitDenied(
+        reassigned === 'company_mismatch' ? 'company_mismatch' : 'authority_missing',
+        reassigned === 'company_mismatch'
+          ? 'the record belongs to another company'
+          : 'the subject no longer holds authority over exactly this record',
+        toView(current),
+      );
+    }
+
+    const completed = await this.deps.verifications.completeAttempt({
+      companyId: command.companyId,
+      verificationId: verification.verificationId,
+      reservation,
+      outcome: outcome.kind,
+      completedAt,
+    });
+    if (completed.kind === 'not_found') {
+      return this.submitDenied('verification_not_found', 'the verification disappeared');
+    }
+    if (completed.kind === 'stale_reservation') return this.attemptConflict(completed.record);
+    if (completed.kind === 'superseded') {
+      return this.supersededDenial(completed.reason, completed.record, completedAt);
+    }
+
+    if (outcome.kind === 'unknown') {
+      // The slot is spent and the verification is untouched: the platform has no verdict, so it
+      // neither grants nor rejects.
+      return guardSecretFree(
+        {
+          kind: 'retry' as const,
+          reason: outcome.reason,
+          detail: outcome.detail,
+          recovery: RETRY_RECOVERY[outcome.reason],
+          verification: toView(completed.record),
+        },
+        'submitVerificationResult.unknown',
+      );
+    }
+
+    if (outcome.kind === 'mismatched') {
       const remaining = Math.max(
         0,
-        effectiveLimit - attempt.record.verification.attempts.used,
+        reservation.effectiveLimit - completed.record.verification.attempts.used,
       );
       return guardSecretFree(
         {
           kind: 'incorrect_response' as const,
-          verification: toView(attempt.record),
+          verification: toView(completed.record),
           attemptsRemaining: remaining,
           recovery:
             remaining === 0
@@ -646,67 +699,21 @@ export class CaseIdentityService {
       );
     }
 
-    // The provider matched. Re-check authority over exactly this resource and the case link
-    // before anything is recorded as verified.
-    const serviceCase = await this.deps.cases.findById(command.companyId, verification.caseId ?? '');
-    if (serviceCase === null || serviceCase.companyId !== command.companyId) {
-      return this.submitDenied('case_not_found', 'the case is not available in this company', toView(record));
-    }
-    const ownershipDenial = await this.authorizeOwnership(command.companyId, verification);
-    if (ownershipDenial !== null) {
-      const failed = await this.deps.verifications.transition({
-        companyId: command.companyId,
-        verificationId: verification.verificationId,
-        expectedStatus: 'pending',
-        status: 'failed',
-        at,
-        failureReason: 'subject_mismatch',
-      });
-      const current = failed.kind === 'not_found' ? record : failed.record;
-      const reason: SubmitDenialReason =
-        ownershipDenial === 'company_mismatch' ? 'company_mismatch' : 'authority_missing';
+    const verified = completed.record.verification;
+    if (verified.status !== 'succeeded') {
       return this.submitDenied(
-        reason,
-        ownershipDenial === 'company_mismatch'
-          ? 'the record belongs to another company'
-          : 'the subject does not hold authority over exactly this record',
-        toView(current),
+        'verification_not_pending',
+        'the verification is not available for this result',
+        toView(completed.record),
       );
     }
-
-    const exercised = await this.deps.verifications.recordAttempt({
-      companyId: command.companyId,
-      verificationId: verification.verificationId,
-      expectedAttemptsUsed: verification.attempts.used,
-      outcome: 'matched',
-      attemptedAt: at,
-      nextStatus: 'succeeded',
-      completedAt: at,
-    });
-    if (exercised.kind === 'not_found') {
-      return this.submitDenied('verification_not_found', 'the verification disappeared');
-    }
-    if (exercised.kind === 'attempt_conflict') {
-      return guardSecretFree(
-        {
-          kind: 'retry' as const,
-          reason: 'attempt_conflict' as const,
-          detail: 'another attempt consumed this attempt slot',
-          recovery: RETRY_RECOVERY.attempt_conflict,
-          verification: toView(exercised.record),
-        },
-        'submitVerificationResult.attemptConflict',
-      );
-    }
-
-    const verified = exercised.record.verification;
-    const actor = mintVerifiedActor({ verification: verified, authenticatedAt: at });
+    const actor = mintVerifiedActor({ verification: verified, authenticatedAt: completedAt });
     const channelLink = await this.linkVerifiedChannel({
       companyId: command.companyId,
       serviceCase,
       verificationId: verified.verificationId,
       channelAddress: command.presentedAddress,
-      at,
+      at: completedAt,
     });
 
     await this.deps.audit.append(
@@ -715,7 +722,7 @@ export class CaseIdentityService {
         eventId: this.deps.ids.next('audit'),
         companyId: command.companyId,
         caseId: serviceCase.caseId,
-        occurredAt: at,
+        occurredAt: completedAt,
         kind: 'identity_verified',
         actorId: verified.subjectActorId,
         details: {
@@ -734,7 +741,7 @@ export class CaseIdentityService {
     );
 
     return guardSecretFree(
-      { kind: 'verified' as const, actor, verification: toView(exercised.record), channelLink },
+      { kind: 'verified' as const, actor, verification: toView(completed.record), channelLink },
       'submitVerificationResult.verified',
     );
   }
@@ -906,6 +913,169 @@ export class CaseIdentityService {
       if (transition.kind === 'transitioned') expired += 1;
     }
     return { checked: due.length, expired };
+  }
+
+  /**
+   * Ask the provider once for this reserved slot.
+   *
+   * Exactly one call is made per reservation. An unavailable adapter, a silent timeout and a
+   * thrown call are all the same answer — the platform has no verdict — and the reservation is
+   * completed as `unknown` so the slot stays spent and nothing is granted. Only typed provider
+   * codes are carried: a provider message or exception text could hold the answer.
+   */
+  private async checkProof(
+    command: SubmitVerificationResultCommand,
+    record: VerificationRecord,
+    attemptedAt: string,
+  ): Promise<
+    | { readonly kind: 'matched' }
+    | { readonly kind: 'mismatched' }
+    | {
+        readonly kind: 'unknown';
+        readonly reason: 'provider_unavailable' | 'outcome_unknown';
+        readonly detail: string;
+      }
+  > {
+    const { verification } = record;
+    try {
+      const checked = await this.deps.provider.checkChallenge(
+        {
+          companyId: command.companyId,
+          caseId: verification.caseId ?? '',
+          verificationId: verification.verificationId,
+          challengeHandle: record.challengeHandle,
+          response: command.response,
+          attemptedAt,
+        },
+        {
+          companyId: command.companyId,
+          caseId: verification.caseId ?? '',
+          verificationId: verification.verificationId,
+          correlationId: command.correlationId,
+        },
+      );
+      switch (checked.status) {
+        case 'matched':
+          return { kind: 'matched' };
+        case 'mismatched':
+          return { kind: 'mismatched' };
+        case 'unavailable':
+          return { kind: 'unknown', reason: 'provider_unavailable', detail: 'the provider is not available' };
+        case 'unknown':
+          return { kind: 'unknown', reason: 'outcome_unknown', detail: 'the provider did not report an outcome' };
+        default:
+          // The response is untrusted: a status this build does not know gets the same
+          // fixed text as a lost answer, never an echoed field.
+          return { kind: 'unknown', reason: 'outcome_unknown', detail: 'the provider reported an unknown answer' };
+      }
+    } catch {
+      return { kind: 'unknown', reason: 'outcome_unknown', detail: 'the provider call did not return an outcome' };
+    }
+  }
+
+  /** Consume a reservation that produced no verdict, so the slot is spent and unambiguous. */
+  private async settleAsUnknown(
+    companyId: string,
+    reservation: AttemptReservation,
+    at: string,
+  ): Promise<void> {
+    await this.deps.verifications.completeAttempt({
+      companyId,
+      verificationId: reservation.verificationId,
+      reservation,
+      outcome: 'unknown',
+      completedAt: at,
+    });
+  }
+
+  private attemptConflict(record: VerificationRecord): SubmitVerificationOutcome {
+    return guardSecretFree(
+      {
+        kind: 'retry' as const,
+        reason: 'attempt_conflict' as const,
+        detail: 'another attempt consumed this attempt slot',
+        recovery: RETRY_RECOVERY.attempt_conflict,
+        verification: toView(record),
+      },
+      'submitVerificationResult.attemptConflict',
+    );
+  }
+
+  private terminalDenial(
+    status: Verification['status'],
+    view: VerificationView,
+  ): SubmitVerificationOutcome {
+    switch (status) {
+      case 'locked':
+        return this.submitDenied('attempts_exhausted', 'the verification is locked', view);
+      case 'expired':
+        return this.submitDenied('verification_expired', 'the verification expired', view);
+      case 'succeeded':
+        return this.submitDenied('verification_not_pending', 'the verification already succeeded', view);
+      case 'failed':
+        return this.submitDenied('verification_not_pending', 'the verification failed', view);
+      case 'abandoned':
+        return this.submitDenied('verification_not_pending', 'the verification was abandoned', view);
+      case 'pending':
+        return this.submitDenied('verification_not_pending', 'the verification is not pending', view);
+    }
+  }
+
+  /**
+   * Report the refusal the reservation reached, and make the stored state truthful when the
+   * sweeper has not run yet: an expired or exhausted pending challenge is moved on before the
+   * customer is told, so a view afterwards shows what actually happened.
+   */
+  private async blockedReservation(
+    reason: ReservationBlockReason,
+    record: VerificationRecord,
+    at: string,
+  ): Promise<SubmitVerificationOutcome> {
+    const { verification } = record;
+    if (reason === 'verification_expired') {
+      const transition = await this.deps.verifications.transition({
+        companyId: verification.companyId,
+        verificationId: verification.verificationId,
+        expectedStatus: 'pending',
+        status: 'expired',
+        at,
+        failureReason: 'expired',
+      });
+      const current = transition.kind === 'not_found' ? record : transition.record;
+      return this.submitDenied('verification_expired', 'the verification is expired at this moment', toView(current));
+    }
+    if (reason === 'attempts_exhausted') {
+      // A lock retires the challenge for good. It is refused while a slot this challenge gave
+      // out is still waiting for its result: that answer may still succeed, and reaching the
+      // reserved count alone is not evidence that it failed.
+      const transition = await this.deps.verifications.transition({
+        companyId: verification.companyId,
+        verificationId: verification.verificationId,
+        expectedStatus: 'pending',
+        status: 'locked',
+        at,
+        failureReason: 'attempts_exhausted',
+        requireNoPendingReservations: true,
+      });
+      const current = transition.kind === 'not_found' ? record : transition.record;
+      return this.submitDenied('attempts_exhausted', 'the verification has no attempts left', toView(current));
+    }
+    if (reason === 'verification_not_pending') {
+      return this.terminalDenial(verification.status, toView(record));
+    }
+    return this.submitDenied('verification_not_pending', 'the stored challenge cannot be used', toView(record));
+  }
+
+  /** The result is linked to its slot, but the challenge it belonged to had already moved on. */
+  private supersededDenial(
+    reason: 'verification_expired' | 'verification_not_pending',
+    record: VerificationRecord,
+    at: string,
+  ): Promise<SubmitVerificationOutcome> | SubmitVerificationOutcome {
+    if (reason === 'verification_expired') {
+      return this.blockedReservation('verification_expired', record, at);
+    }
+    return this.terminalDenial(record.verification.status, toView(record));
   }
 
   private resolveSubject(

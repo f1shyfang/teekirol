@@ -309,4 +309,15 @@ export type SmsCallbackResult =
       readonly decisionId?: string;
     }
   | { readonly kind: 'guard_unavailable' }
+  | {
+      /**
+       * No durable outcome was committed: the provider must retry the same callback.
+       *
+       * The reason is a bounded code, never a sentence from the layer that failed. A retry
+       * resumes the same delivery: the intake is still pending, the downstream port is
+       * idempotent for the same delivery key, and the reply keeps its single dispatch attempt.
+       */
+      readonly kind: 'retry';
+      readonly reason: 'conversation_unavailable' | 'intake_unavailable' | 'refusal_unavailable';
+    }
   | SmsRejection;

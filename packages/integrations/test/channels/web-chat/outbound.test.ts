@@ -261,3 +261,70 @@ test('an answered reply and a pending reply validate against the contract', () =
     assert.equal(outboundMessageSchema.safeParse(reply({ claim: claim as never })).success, true);
   }
 });
+
+test('a retry that changes the reply parameters is refused even though the ledger holds it', async () => {
+  const fixture = createFixtureChannelGuard();
+  const transport = new RecordingChatTransport();
+  const ledger = new InMemoryOutboundReplyLedger();
+  const message = reply();
+
+  const first = await sendChatReply({
+    message,
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+  assert.equal(first.kind, 'sent');
+
+  // The same reply id, now carrying different text and a template the platform never decided.
+  const changed = await sendChatReply({
+    message: reply({
+      text: 'Your booking is moved to Monday 9 March at 15:00.',
+      kind: 'template',
+      templateId: 'chat.readback.v2',
+    }),
+    transport,
+    ledger,
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+
+  assert.equal(changed.kind, 'refused');
+  if (changed.kind !== 'refused') return;
+  assert.equal(changed.code, 'replay_conflict');
+  assert.equal(transport.sent.length, 1);
+  assert.equal(fixture.intents().length, 1);
+
+  // The first decision and the refusal that contradicts it are both on the ledger, linked.
+  const [preparation] = fixture.decisions().filter((decision) => decision.stage === 'preparation');
+  const refusal = fixture
+    .decisions()
+    .find((decision) => decision.outcome === 'block' && decision.stage === 'preparation');
+  assert.ok(preparation !== undefined);
+  assert.ok(refusal !== undefined);
+  assert.equal(refusal.previousDecisionId, preparation.decisionId);
+});
+
+test('the transport receives the template identity and body the claim stored', async () => {
+  const fixture = createFixtureChannelGuard();
+  const transport = new RecordingChatTransport();
+  const message = reply({ text: 'Booking BK-88213 is confirmed.', kind: 'template', templateId: 'chat.readback' });
+
+  const outcome = await sendChatReply({
+    message,
+    transport,
+    ledger: new InMemoryOutboundReplyLedger(),
+    sentAt: message.createdAt,
+    guard: fixture.guard,
+    scope: SCOPE,
+  });
+
+  assert.equal(outcome.kind, 'sent');
+  assert.equal(transport.sent.length, 1);
+  assert.equal(transport.sent[0].content.templateId, 'chat.readback');
+  assert.equal(transport.sent[0].content.text, 'Booking BK-88213 is confirmed.');
+  assert.deepEqual(fixture.intents()[0].fields.template, { templateId: 'chat.readback' });
+});

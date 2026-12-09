@@ -5,7 +5,7 @@ import {
   type OutboundMessage,
   type ResolutionClaim,
 } from '@teekirol/shared-types';
-import { guardRefusalDetail, type ChannelContentGuard, type ChannelGuardScope } from '@teekirol/guardrails';
+import { authorizeOutboundProjection, type ChannelContentGuard, type ChannelGuardScope } from '@teekirol/guardrails';
 
 import { defaultRandomUuid, type RandomUuid } from './ids.js';
 
@@ -133,6 +133,11 @@ export function buildConciergeReply(input: {
 export type SendChatOutcome =
   | { readonly kind: 'sent'; readonly messageId: string; readonly providerMessageId: string }
   | { readonly kind: 'duplicate_reply'; readonly messageId: string }
+  /**
+   * The platform already recorded this exact reply as sent, before this process held a receipt
+   * for it. Nothing was re-sent and nothing was refused.
+   */
+  | { readonly kind: 'already_sent'; readonly messageId: string }
   /** The platform refused this reply's content or destination: nothing left the process. */
   | { readonly kind: 'refused'; readonly messageId: string; readonly code: string; readonly detail: string }
   /** Another attempt already holds the exact claim: do not send the reply a second time. */
@@ -150,17 +155,32 @@ const UNAVAILABLE = 'the platform could not decide this send; retry it';
  *
  * The saved transcript is published separately; this helper is the transport boundary, and
  * for web chat it is also the point a caller outside the controller can reach. It therefore
- * carries its own authority: before any transport call the scoped guard decides the exact
- * text and the exact recipient and claims one dispatch attempt, so a reply cannot be posted
- * on the strength of a decision taken for another message, another destination or an earlier
- * revision. The transport receives the projection that claim admitted.
+ * carries its own authority: the scoped guard decides the exact text, the exact recipient and
+ * every other value the reply delivers — its next-step summary, record label, external
+ * reference and template id — in one preparation evaluation that binds the whole projection
+ * and claims one dispatch attempt before any transport call. So a reply cannot be posted on
+ * the strength of a decision taken for another message, another destination or an earlier
+ * revision, and a raw claim field cannot ride along behind a safe body. The projection is the
+ * one shared with the transactional transcript writer, so both boundaries check the same
+ * fields; a reference or template the guard would have to mask is refused rather than sent in
+ * an altered form.
  *
- * Fail-closed behaviour:
+ * The transport receives the projection the claim admitted, addressed to the stored recipient.
+ *
+ * Fail-closed behaviour, in order:
  * - no guard or no scope means the reply is refused and the transport is not called;
- * - a guard fault is `guard_unavailable`, which the HTTP layer answers as a retryable
- *   failure rather than acknowledging delivery;
- * - an equal ledger record is still `duplicate_reply`, and a live claim on the same exact
- *   reply is `already_dispatched`; neither calls the transport again.
+ * - a refused body or field is `refused`, answered before the sent ledger so a changed
+ *   parameter is a refusal even though this reply id is already recorded;
+ * - an unavailable ledger, or a decision that could not be taken, is `guard_unavailable`, a
+ *   retryable failure rather than an acknowledgement — it is answered before any duplicate
+ *   shortcut, because storage we cannot read tells us nothing about what was delivered;
+ * - a live claim on the same exact reply is `already_dispatched`, an equal ledger record is
+ *   `duplicate_reply`, and a reply the platform already recorded as sent is `already_sent`;
+ *   none of the three calls the transport again.
+ *
+ * A definitive provider answer is settled against the claim token that dispatched the reply,
+ * so a sent or failed attempt stops being an unknown outcome and leaves the operator's parked
+ * list. An `unknown` answer is never settled: it stays parked for reconciliation.
  */
 export async function sendChatReply(input: {
   readonly message: OutboundMessage;
@@ -181,48 +201,65 @@ export async function sendChatReply(input: {
     // A claim may only ever name the company, channel and destination of the message it covers.
     return { kind: 'refused', messageId: message.messageId, code: 'guard_scope_missing', detail: UNGUARDED };
   }
-  if (ledger && (await ledger.hasSent(message.companyId, message.messageId))) {
-    return { kind: 'duplicate_reply', messageId: message.messageId };
-  }
-
-  // The exact candidate and the exact destination, decided and claimed before any provider
-  // I/O. The admitted projection is what the transport is allowed to send.
-  const verdict = await guard.authorizeOutbound({
-    companyId: scope.companyId,
-    channel: scope.channel,
-    endpointRef: scope.endpointRef,
-    effectId: message.messageId,
-    recipient: { channel: message.to.channel, address: message.to.address },
-    text: message.content.text,
-    caseId: message.caseId,
-    at: sentAt,
-  });
-  if (verdict.kind === 'unavailable') {
-    return { kind: 'guard_unavailable', messageId: message.messageId, detail: UNAVAILABLE };
-  }
-  if (verdict.kind === 'in_flight') {
-    return { kind: 'already_dispatched', messageId: message.messageId };
-  }
-  if (verdict.kind === 'withhold') {
+  // The exact candidate, its claim fields, its template and its destination, decided and
+  // claimed as one projection before any provider I/O.
+  const projection = await authorizeOutboundProjection(guard, { message, scope, at: sentAt });
+  if (projection.kind === 'refused') {
     // The fixed, content-free sentence for the reason; the refused text is never echoed.
     return {
       kind: 'refused',
       messageId: message.messageId,
-      code: verdict.code,
-      detail: guardRefusalDetail(verdict.code),
+      code: projection.code,
+      detail: projection.detail,
     };
   }
+  if (projection.kind === 'unavailable') {
+    // A guard fault outranks any duplicate shortcut: an unreadable decision is not evidence
+    // that this reply was already delivered.
+    return { kind: 'guard_unavailable', messageId: message.messageId, detail: UNAVAILABLE };
+  }
+  if (projection.kind === 'in_flight') {
+    return { kind: 'already_dispatched', messageId: message.messageId };
+  }
+  if (projection.kind === 'known_sent') {
+    // The recorded claim is a definitive send of this exact reply. A known duplicate is
+    // reported as one, never as a refusal or an unavailable decision.
+    return ledger && (await ledger.hasSent(message.companyId, message.messageId))
+      ? { kind: 'duplicate_reply', messageId: message.messageId }
+      : { kind: 'already_sent', messageId: message.messageId };
+  }
+  if (ledger && (await ledger.hasSent(message.companyId, message.messageId))) {
+    return { kind: 'duplicate_reply', messageId: message.messageId };
+  }
 
-  const admitted: OutboundMessage = {
-    ...message,
-    content: { ...message.content, text: verdict.text },
-  };
-  const result = await transport.send(admitted);
+  // The claimed record decides the address, the body, the template and the claim fields the
+  // transport gets; the caller's own copy of any of them is not used.
+  const result = await transport.send(projection.message);
   switch (result.kind) {
     case 'sent':
       if (ledger) await ledger.recordSent(message.companyId, message.messageId, sentAt);
+      // A definitive provider answer is written against the claim that dispatched this reply,
+      // so it is no longer an attempt with an unknown outcome.
+      await guard.settleOutbound({
+        companyId: scope.companyId,
+        channel: scope.channel,
+        endpointRef: scope.endpointRef,
+        effectId: message.messageId,
+        claimToken: projection.claimToken,
+        outcome: 'sent',
+      });
       return { kind: 'sent', messageId: message.messageId, providerMessageId: result.providerMessageId };
     case 'failed':
+      // `failed` is the transport stating it did not deliver the reply; an ambiguous result is
+      // `unknown` below and stays parked for reconciliation.
+      await guard.settleOutbound({
+        companyId: scope.companyId,
+        channel: scope.channel,
+        endpointRef: scope.endpointRef,
+        effectId: message.messageId,
+        claimToken: projection.claimToken,
+        outcome: 'failed',
+      });
       return { kind: 'failed', messageId: message.messageId, detail: result.detail, retryable: result.retryable };
     case 'unknown':
       return { kind: 'unknown', messageId: message.messageId, detail: result.detail };

@@ -3,19 +3,23 @@ import { createHash } from 'node:crypto';
 import type {
   Channel,
   ChannelAddress,
+  GuardProjectedField,
   GuardReasonCode,
   GuardSanitizedFields,
+  GuardTemplateRef,
 } from '@teekirol/shared-types';
 
 import type { GuardFingerprintKey } from './binding.js';
+import { inboundDeliveryWitness } from './binding.js';
 import type { ContentEndpointLimits } from './content.js';
 import { deterministicGuardId } from './ids.js';
-import type { GuardClock } from './ports.js';
+import type { GuardClock, GuardIntentStatus, GuardIntakeStatus } from './ports.js';
 import {
   GuardConflictError,
   GuardKeyRequiredError,
   GuardUnavailableError,
   type GuardDecisionService,
+  type ParkedDispatch,
 } from './service.js';
 
 /**
@@ -81,6 +85,14 @@ export interface ChannelInboundGuardInput extends ChannelGuardScope {
    * the candidate was over the ceiling.
    */
   readonly subjectCodeUnits?: number;
+  /**
+   * Size of the complete body candidate before any content transform the channel applies.
+   *
+   * A withheld span is replaced by a fixed marker, so the text a channel decides can be shorter
+   * than what the customer actually said. The cap is compared against the original length, so
+   * replacing a proof cannot shorten the body the limit is measured on.
+   */
+  readonly measuredCodeUnits?: number;
   readonly attachments?: readonly string[];
   /** Uncompressed callback bytes, measured while reading and before parsing. */
   readonly envelopeBytes?: number;
@@ -89,6 +101,11 @@ export interface ChannelInboundGuardInput extends ChannelGuardScope {
   readonly configuredProofs?: readonly string[];
   readonly protectedTerms?: readonly string[];
   readonly endpointLimits?: ContentEndpointLimits;
+  /**
+   * The approved template identity and revision the rendered items belong to, when the
+   * inbound item is only interpretable through an approved template.
+   */
+  readonly template?: GuardTemplateRef;
   readonly caseId?: string;
   readonly at: string;
 }
@@ -100,6 +117,12 @@ export type ChannelInboundVerdict =
       readonly subject?: string;
       readonly decisionId: string;
       readonly checkpointId?: string;
+      /**
+       * True when the checkpoint exists but the downstream work it authorised is not yet
+       * recorded as finished, so an ordinary retry has to resume it. False means a previous
+       * attempt already completed the intake and the retry answers from that outcome.
+       */
+      readonly pending: boolean;
       readonly redacted: boolean;
       readonly replayed: boolean;
     }
@@ -125,6 +148,23 @@ export interface ChannelOutboundGuardInput extends ChannelGuardScope {
   readonly measureSegments?: (text: string) => number;
   readonly endpointLimits?: ContentEndpointLimits;
   readonly protectedTerms?: readonly string[];
+  /**
+   * The approved template identity and revision the rendered `text` belongs to.
+   *
+   * It is decided and stored with the projection, and handed back with the claim, so a
+   * transport sends the approved rendering this decision covers rather than a template the
+   * caller resolves again.
+   */
+  readonly template?: GuardTemplateRef;
+  /**
+   * Every other value the send delivers, decided with the body in the same preparation
+   * evaluation: a next-step summary, a record label, an external reference, a template id.
+   *
+   * They are part of the keyed candidate and of the stored projection, so a retry that keeps
+   * the body but changes one of them is a conflicting reuse, and a refused field stops the
+   * send before the one dispatch attempt is claimed.
+   */
+  readonly fields?: readonly GuardProjectedField[];
   readonly caseId?: string;
   readonly at: string;
 }
@@ -132,17 +172,43 @@ export interface ChannelOutboundGuardInput extends ChannelGuardScope {
 export type ChannelOutboundVerdict =
   | {
       readonly kind: 'authorized';
+      /** The admitted body, exactly as the claim stored it. */
       readonly text: string;
       readonly subject?: string;
+      /**
+       * The exact stored destination. A transport must address the message with this value:
+       * it is the recipient the decision and the claim were bound to, not the one this
+       * attempt named.
+       */
+      readonly recipient: ChannelAddress;
+      /**
+       * The exact stored sanitized projection, including its template identity and the decided
+       * value of every other field the send delivers (`fields.values`).
+       */
+      readonly fields: GuardSanitizedFields;
+      /** The stored template identity and revision, when the send uses one. */
+      readonly template?: GuardTemplateRef;
+      /** The preparation decision the claimed intent cites. */
       readonly decisionId: string;
+      /** The `effect_claim` decision that admitted this dispatch attempt. */
+      readonly claimDecisionId: string;
       readonly intentId: string;
       readonly claimToken: string;
       readonly redacted: boolean;
       readonly replayed: boolean;
     }
   | { readonly kind: 'withhold'; readonly code: GuardReasonCode; readonly decisionId?: string }
-  /** The intent exists but this attempt did not win the dispatch claim: do not send. */
-  | { readonly kind: 'in_flight'; readonly decisionId: string; readonly intentId: string }
+  /**
+   * The intent exists but this attempt did not win the dispatch claim: do not send. `status`
+   * says what the recorded attempt is — `claimed` is an attempt whose provider answer is
+   * unknown, and `sent` or `failed` is a definitive result already recorded against it.
+   */
+  | {
+      readonly kind: 'in_flight';
+      readonly decisionId: string;
+      readonly intentId: string;
+      readonly status: GuardIntentStatus;
+    }
   | { readonly kind: 'unavailable' };
 
 export interface ChannelTextReviewInput extends ChannelGuardScope {
@@ -170,9 +236,122 @@ export type ChannelRefusalVerdict =
   | { readonly kind: 'recorded'; readonly decisionId: string }
   | { readonly kind: 'unavailable' };
 
+/**
+ * Bind the original delivery one authenticated inbound callback presents, before any provider
+ * I/O that would read it.
+ *
+ * A channel that must call a vendor to learn what a delivery says — handing a recording to
+ * speech-to-text, for example — asks this first. The descriptor is the deployment's own record
+ * of the original, never a value from the provider body, and nothing content-bearing is passed.
+ */
+export interface ChannelInboundDeliveryInput extends ChannelGuardScope {
+  readonly eventId: string;
+  /** The authenticated provider call the event belongs to. */
+  readonly callId: string;
+  /**
+   * The registered original: the asset id that matched the deployment's allowlist, with the
+   * duration and format the deployment holds for it and the speech offset it is read from.
+   * Absent when the delivery carries no audio of its own.
+   */
+  readonly audio?: {
+    readonly assetId: string;
+    readonly durationMs: number;
+    readonly format: string;
+    readonly offsetMs: number;
+  };
+  readonly at: string;
+}
+
+export type ChannelInboundDeliveryVerdict =
+  /** The first sight of this original: the witness is recorded and provider I/O may proceed. */
+  | { readonly kind: 'fresh' }
+  /**
+   * The same original, with the sanitized checkpoint an earlier attempt committed for it. The
+   * `text` is what that attempt already had decided and is the only content to resume with.
+   */
+  | {
+      readonly kind: 'resume';
+      readonly status: GuardIntakeStatus;
+      readonly text: string;
+      readonly subject?: string;
+      readonly decisionId: string;
+      readonly checkpointId: string;
+    }
+  /** The same delivery identity presented a different original: never resume, never re-read. */
+  | { readonly kind: 'changed' }
+  /**
+   * A checkpoint exists for this delivery but no live witness proves the original it was taken
+   * for, so the stored projection cannot be attributed to this callback with confidence.
+   */
+  | { readonly kind: 'unproven' }
+  /** No durable witness: answer with a retryable failure and read nothing from the vendor. */
+  | { readonly kind: 'unavailable' };
+
+/** Complete the intake of one admitted delivery once its downstream work is durable. */
+export interface ChannelIntakeCompletionInput extends ChannelGuardScope {
+  /** The provider event or message identity the admission was taken for. */
+  readonly eventId: string;
+  /**
+   * A stable reference for the work that finished, for example the canonical message it
+   * produced. It is hashed into the stored completion token, never stored itself.
+   */
+  readonly completionRef: string;
+  readonly at: string;
+}
+
+export type ChannelIntakeCompletion =
+  | { readonly kind: 'completed' }
+  /** Another attempt already recorded this intake as finished; do not run the work again. */
+  | { readonly kind: 'already_completed' }
+  /** No checkpoint exists for this delivery: nothing was admitted here. */
+  | { readonly kind: 'not_found' }
+  /** The transition could not be committed: answer with a retryable service failure. */
+  | { readonly kind: 'unavailable' };
+
+/** Record the definitive provider answer for the dispatch attempt that holds the claim. */
+export interface ChannelOutboundSettlementInput extends ChannelGuardScope {
+  /** The same stable logical effect id the send was authorized under. */
+  readonly effectId: string;
+  /** The claim token that attempt was granted; the only authority to settle it. */
+  readonly claimToken: string;
+  /** What the provider definitively answered. An unknown outcome is not settled at all. */
+  readonly outcome: 'sent' | 'failed';
+}
+
+export type ChannelOutboundSettlement =
+  | { readonly kind: 'settled' }
+  /** The recorded claim belongs to another attempt, or the scope is already settled. */
+  | { readonly kind: 'fenced' }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'unavailable' };
+
+export type ChannelPermitVerdict =
+  | { readonly kind: 'permitted'; readonly settingsRevision: number }
+  | { readonly kind: 'unavailable' };
+
+export type ChannelParkedDispatchesVerdict =
+  | { readonly kind: 'listed'; readonly dispatches: readonly ParkedDispatch[] }
+  | { readonly kind: 'unavailable' };
+
 export interface ChannelContentGuard {
   /** Decide one authenticated inbound item and checkpoint it before any downstream work. */
   admitInbound(input: ChannelInboundGuardInput): Promise<ChannelInboundVerdict>;
+  /**
+   * Bind the original an authenticated inbound delivery presents before any provider I/O reads
+   * it, and answer with the sanitized checkpoint an earlier attempt already committed for it.
+   *
+   * The witness is restricted, keyed and versioned, and covers only the authenticated transport
+   * scope and the deployment's own descriptor of the original — never the transcript, a proof or
+   * anything else derived from what was said. It is the delivery-level record that makes a
+   * retry's resume attributable: the same original resumes the checked turn without reading it
+   * again, and a different original under the same event identity is refused instead.
+   *
+   * Like every keyed binding it is bounded: the record is comparable for the configured
+   * fingerprint window, which is a day by default and far longer than the signed window in which
+   * a provider's own retry is accepted. A delivery whose window has lapsed is not resumed from a
+   * checkpoint it can no longer be attributed to, so the caller answers with a typed refusal.
+   */
+  bindInboundDelivery(input: ChannelInboundDeliveryInput): Promise<ChannelInboundDeliveryVerdict>;
   /**
    * Decide a free-text field that is neither an inbox payload nor a transport send: a
    * handoff summary, an operator note or a reply drafted from stored state. The decision is
@@ -188,6 +367,40 @@ export interface ChannelContentGuard {
    * It carries a typed code and a scope, never the rejected content.
    */
   recordRefusal(input: ChannelRefusalInput): Promise<ChannelRefusalVerdict>;
+  /**
+   * Record that the work an admitted delivery authorised is durably finished.
+   *
+   * The transition is fenced per delivery: exactly one attempt records the completion and a
+   * racing attempt is told the outcome already exists. A channel calls this after its own
+   * local mutation, so a retry that finds a pending checkpoint resumes only what is missing
+   * instead of running a completed delivery again.
+   */
+  completeInbound(input: ChannelIntakeCompletionInput): Promise<ChannelIntakeCompletion>;
+  /**
+   * Record a definitive provider answer against the exact claim that dispatched the effect.
+   *
+   * A channel calls this after its transport reports `sent` or `failed`. The outcome is written
+   * only for the attempt that holds the claim token, so it can never relabel another attempt's
+   * dispatch, and the effect then stops being listed as parked. An unknown outcome is *not*
+   * settled: it stays a claim, which is what keeps it fenced from a resend and visible for
+   * review.
+   */
+  settleOutbound(input: ChannelOutboundSettlementInput): Promise<ChannelOutboundSettlement>;
+  /**
+   * A content-free check that the guard is reachable under the active policy for this scope.
+   *
+   * A channel that must perform provider I/O before it can decide content — giving a recording
+   * to speech-to-text, for example — asks this first. Nothing is decided or written; an
+   * unreachable guard is answered with a retryable service failure.
+   */
+  permit(input: ChannelGuardScope): Promise<ChannelPermitVerdict>;
+  /**
+   * Tenant-scoped lookup of dispatch attempts whose provider outcome is unknown.
+   *
+   * It returns safe references and timestamps only — never a recipient or projected content —
+   * and labels every row as needing review. It is a read for an operator, not a resend.
+   */
+  listParkedOutbound(input: ChannelGuardScope & { readonly limit?: number }): Promise<ChannelParkedDispatchesVerdict>;
 }
 
 const DEFAULT_FINGERPRINT_TTL_SECONDS = 24 * 60 * 60;
@@ -241,18 +454,24 @@ export function guardRefusalDetail(code: GuardReasonCode | string): string {
   return REFUSAL_DETAIL[code] ?? FALLBACK_DETAIL;
 }
 
-function admitted(verdict: {
-  readonly decision: { readonly outcome: string; readonly decisionId: string };
-  readonly fields: GuardSanitizedFields;
-  readonly checkpointId?: string;
-  readonly replayed: boolean;
-}): ChannelInboundVerdict {
+function admitted(
+  verdict: {
+    readonly decision: { readonly outcome: string; readonly decisionId: string };
+    readonly fields: GuardSanitizedFields;
+    readonly checkpointId?: string;
+    readonly replayed: boolean;
+  },
+  pending: boolean,
+): ChannelInboundVerdict {
   return {
     kind: 'admit',
     text: verdict.fields.text,
     ...(verdict.fields.subject === undefined ? {} : { subject: verdict.fields.subject }),
     decisionId: verdict.decision.decisionId,
     ...(verdict.checkpointId === undefined ? {} : { checkpointId: verdict.checkpointId }),
+    // A checkpoint that no attempt has completed is pending work for the next retry; one that
+    // is already completed is a durable outcome the retry must not repeat.
+    pending,
     redacted: verdict.decision.outcome === 'redact',
     replayed: verdict.replayed,
   };
@@ -314,12 +533,14 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           text: input.text,
           ...(input.subject === undefined ? {} : { subject: input.subject }),
           ...(input.subjectCodeUnits === undefined ? {} : { subjectCodeUnits: input.subjectCodeUnits }),
+          ...(input.measuredCodeUnits === undefined ? {} : { measuredCodeUnits: input.measuredCodeUnits }),
           ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
           ...(input.envelopeBytes === undefined ? {} : { envelopeBytes: input.envelopeBytes }),
           ...(input.structuredNames === undefined ? {} : { structuredNames: input.structuredNames }),
           ...(input.configuredProofs === undefined ? {} : { configuredProofs: input.configuredProofs }),
           ...(input.protectedTerms === undefined ? {} : { protectedTerms: input.protectedTerms }),
           ...(input.endpointLimits === undefined ? {} : { endpointLimits: input.endpointLimits }),
+          ...(input.template === undefined ? {} : { template: input.template }),
           ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
           effects: {
             ...(options.key === undefined
@@ -331,7 +552,11 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
                     expiresAt: expiry(input.at),
                   },
                 }),
-            inbox: { channel: input.channel, deliveryRef: opaque('evt_', parts) },
+            inbox: {
+              channel: input.channel,
+              deliveryRef: opaque('evt_', parts),
+              endpointRef: input.endpointRef,
+            },
           },
         });
         if (evaluation.decision.outcome === 'block' || evaluation.fields === undefined) {
@@ -341,7 +566,81 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
             decisionId: evaluation.decision.decisionId,
           };
         }
-        return admitted({ ...evaluation, fields: evaluation.fields });
+        return admitted(
+          { ...evaluation, fields: evaluation.fields },
+          evaluation.checkpointId !== undefined && evaluation.intakeStatus !== 'completed',
+        );
+      } catch (error) {
+        return failure(error);
+      }
+    },
+
+    async bindInboundDelivery(input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'unavailable' };
+      }
+      const key = options.key;
+      if (key === undefined) {
+        // Without a key there is no restricted binding to compare, so the original cannot be
+        // proven either way: the caller keeps the delivery unread and answers with a retry.
+        return { kind: 'unavailable' };
+      }
+      // The witness row is identified by the delivery's own stable scope, so the same delivery
+      // resubmitted with a different original lands on the same row and is reported as such.
+      const parts = [...scopeOf(input), input.eventId];
+      const at = input.at;
+      try {
+        const binding = await options.service.bindInboundDelivery({
+          companyId: input.companyId,
+          channel: input.channel,
+          deliveryRef: opaque('evt_', parts),
+          logicalRequestId: deterministicGuardId('channel-inbound', parts),
+          witness: {
+            scope: opaque('ch-delivery:', parts),
+            candidate: inboundDeliveryWitness(
+              {
+                companyId: input.companyId,
+                channel: input.channel,
+                endpointRef: input.endpointRef,
+                callId: input.callId,
+                eventId: input.eventId,
+                ...(input.audio === undefined ? {} : { audio: input.audio }),
+              },
+              key,
+            ),
+            keyVersion: key.keyVersion,
+            expiresAt: expiry(at),
+            now: clock.now(),
+          },
+        });
+        if (binding.witness === 'conflict') {
+          // Another original was already recorded for this delivery identity. The stored
+          // checkpoint, if any, belongs to that original and is never resumed onto this one.
+          return { kind: 'changed' };
+        }
+        const checkpoint = binding.checkpoint;
+        if (checkpoint === null) {
+          // No admitted result was recorded for this delivery, so there is nothing to resume. A
+          // witness this attempt wrote is the first sight of the original; a witness it did not
+          // write means an earlier attempt was authorised and produced no turn — a transcription
+          // that failed, for example — and the original is read again rather than lost.
+          return { kind: 'fresh' };
+        }
+        if (binding.witness !== 'equal') {
+          // A checkpoint exists here, but no live same-version witness proves the original it
+          // was taken for: the record is absent, its bounded window has lapsed, or the key was
+          // rotated since. The stored projection is not resumed onto a delivery whose original
+          // it can no longer be attributed to, and nothing is written to make it attributable.
+          return { kind: 'unproven' };
+        }
+        return {
+          kind: 'resume',
+          status: checkpoint.status,
+          text: checkpoint.fields.text,
+          ...(checkpoint.fields.subject === undefined ? {} : { subject: checkpoint.fields.subject }),
+          decisionId: checkpoint.decisionId,
+          checkpointId: checkpoint.checkpointId,
+        };
       } catch (error) {
         return failure(error);
       }
@@ -373,7 +672,7 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
             decisionId: evaluation.decision.decisionId,
           };
         }
-        return admitted({ ...evaluation, fields: evaluation.fields });
+        return admitted({ ...evaluation, fields: evaluation.fields }, false);
       } catch (error) {
         return failure(error);
       }
@@ -399,6 +698,11 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           ...(input.measureSegments === undefined ? {} : { measureSegments: input.measureSegments }),
           ...(input.endpointLimits === undefined ? {} : { endpointLimits: input.endpointLimits }),
           ...(input.protectedTerms === undefined ? {} : { protectedTerms: input.protectedTerms }),
+          ...(input.template === undefined ? {} : { template: input.template }),
+          // The body and every other value the send delivers are one candidate here: the
+          // field tuple is judged in this evaluation, enters the keyed binding and is stored
+          // with the admitted projection before the dispatch attempt is claimed.
+          ...(input.fields === undefined ? {} : { projectionFields: input.fields }),
           ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
           effects: {
             ...(options.key === undefined
@@ -410,7 +714,11 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
                     expiresAt: expiry(input.at),
                   },
                 }),
-            outbox: { channel: input.recipient.channel, recipient: input.recipient },
+            outbox: {
+              channel: input.recipient.channel,
+              recipient: input.recipient,
+              endpointRef: input.endpointRef,
+            },
           },
         });
         if (evaluation.decision.outcome === 'block' || evaluation.fields === undefined) {
@@ -447,12 +755,21 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           ...(options.key === undefined ? {} : { key: options.key }),
         });
         if (lease.kind === 'winner') {
+          // The claim, not this attempt, names what may be sent: the stored recipient, the
+          // stored sanitized projection and its template identity. Anything this attempt
+          // resolved for itself has already been compared against that record, so a
+          // difference is a refusal earlier in this method rather than a silent override.
+          const claimed = lease.intent;
           return {
             kind: 'authorized',
-            text: evaluation.fields.text,
-            ...(evaluation.fields.subject === undefined ? {} : { subject: evaluation.fields.subject }),
-            decisionId: evaluation.decision.decisionId,
-            intentId: lease.intent.intentId,
+            text: claimed.fields.text,
+            ...(claimed.fields.subject === undefined ? {} : { subject: claimed.fields.subject }),
+            recipient: claimed.recipient,
+            fields: claimed.fields,
+            ...(claimed.fields.template === undefined ? {} : { template: claimed.fields.template }),
+            decisionId: claimed.decisionId,
+            claimDecisionId: lease.decisionId,
+            intentId: claimed.intentId,
             claimToken,
             redacted: evaluation.decision.outcome === 'redact',
             replayed: evaluation.replayed,
@@ -463,6 +780,9 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
             kind: 'in_flight',
             decisionId: evaluation.decision.decisionId,
             intentId: lease.intent.intentId,
+            // A `sent` or `failed` intent is a definitive result already recorded against
+            // this exact effect; only `claimed` means the provider answer is still unknown.
+            status: lease.intent.status,
           };
         }
         if (lease.kind === 'fenced') {
@@ -498,6 +818,81 @@ export function createChannelContentGuard(options: ChannelContentGuardOptions): 
           occurredAt: input.at,
         });
         return { kind: 'recorded', decisionId: evaluation.decision.decisionId };
+      } catch {
+        return { kind: 'unavailable' };
+      }
+    },
+
+    async completeInbound(input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'not_found' };
+      }
+      const parts = [...scopeOf(input), input.eventId];
+      try {
+        const result = await options.service.completeIntake({
+          companyId: input.companyId,
+          channel: input.channel,
+          // The same delivery reference the admission wrote, so a completion can never mark a
+          // checkpoint the admission did not create.
+          deliveryRef: opaque('evt_', parts),
+          completionRef: input.completionRef,
+          completedAt: input.at,
+        });
+        return { kind: result.kind };
+      } catch {
+        // No durable outcome was recorded for this completion, so the caller retries rather
+        // than treating the intake as finished.
+        return { kind: 'unavailable' };
+      }
+    },
+
+    async settleOutbound(input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'not_found' };
+      }
+      // The same stable effect identity the send was authorized under: the intent this settles
+      // is the one that attempt claimed, never one resolved again from fresh content.
+      const logicalRequestId = deterministicGuardId('channel-effect', [...scopeOf(input), input.effectId]);
+      try {
+        const result = await options.service.settleIntent({
+          companyId: input.companyId,
+          logicalRequestId,
+          claimToken: input.claimToken,
+          status: input.outcome,
+        });
+        return { kind: result.kind };
+      } catch {
+        // No durable outcome was written, so the caller keeps the effect fenced and unknown
+        // rather than treating it as settled.
+        return { kind: 'unavailable' };
+      }
+    },
+
+    async permit(input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'unavailable' };
+      }
+      try {
+        const settingsRevision = await options.service.readActiveRevision(input.companyId);
+        return { kind: 'permitted', settingsRevision };
+      } catch {
+        return { kind: 'unavailable' };
+      }
+    },
+
+    async listParkedOutbound(input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'unavailable' };
+      }
+      try {
+        const dispatches: readonly ParkedDispatch[] = await options.service.readParkedDispatches(
+          input.companyId,
+          {
+            channel: input.channel,
+            ...(input.limit === undefined ? {} : { limit: input.limit }),
+          },
+        );
+        return { kind: 'listed', dispatches };
       } catch {
         return { kind: 'unavailable' };
       }

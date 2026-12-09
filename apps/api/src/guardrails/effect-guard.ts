@@ -88,6 +88,9 @@ const BLOCK_DETAILS: Readonly<Record<GuardReasonCode, string>> = {
   challenge_attempts_exhausted: 'the challenge has no attempts left',
   challenge_not_pending: 'the challenge is not pending',
   challenge_ceiling_invalid: 'the challenge record is invalid',
+  challenge_reserved: 'a challenge slot is reserved',
+  challenge_mismatched: 'the challenge answer did not match',
+  challenge_unknown: 'the challenge answer was not decided',
   consent_missing: 'consent is missing',
   messaging_window_closed: 'the messaging window is closed',
   verification_required: 'verification is required',
@@ -96,6 +99,17 @@ const BLOCK_DETAILS: Readonly<Record<GuardReasonCode, string>> = {
   template_unapproved: 'the template is not approved',
   legacy_unchecked: 'the legacy value has not been checked',
   fallback_refused: 'the fallback was refused',
+  dispatch_policy_denied: 'the business policy did not allow the change',
+  dispatch_approval_missing: 'the change is waiting for an approval that is not in force',
+  dispatch_scope_mismatch: 'the record does not belong to this company, case and proposal',
+  dispatch_ownership_handoff: 'an operator owns the case, so automated writes are paused',
+  dispatch_verification_expired: 'the scoped verification does not authorise this write',
+  dispatch_confirmation_stale: 'the confirmation does not match the current parameters',
+  dispatch_terminal_operation: 'the operation is already terminal',
+  dispatch_reconciliation_required: 'the previous outcome is unknown and must be reconciled first',
+  dispatch_policy_superseded: 'the recorded decision used a policy that is no longer in force',
+  dispatch_policy_unavailable: 'no policy is in force for this action',
+  dispatch_connector_weakened: 'the connector now offers weaker guarantees than the operation recorded',
 };
 
 /**
@@ -244,15 +258,18 @@ export function createBookingEffectGuard(options: BookingEffectGuardOptions): Ef
         occurredAt: now,
       });
 
-      const appended = await scope.appendGuardDecision(decision);
-      if (appended === 'conflict') {
-        return {
-          kind: 'block',
-          code: 'replay_conflict',
-          detail: BLOCK_DETAILS.replay_conflict,
-        };
-      }
       if (reason !== null) {
+        // A refusal is a decision the platform has already taken, so its evidence is recorded
+        // before the claim is attempted and commit with the transaction that stops the
+        // dispatch. A ledger that cannot take the row throws, so nothing is claimed.
+        const appended = await scope.appendGuardDecision(decision);
+        if (appended === 'conflict') {
+          return {
+            kind: 'block',
+            code: 'replay_conflict',
+            detail: BLOCK_DETAILS.replay_conflict,
+          };
+        }
         if (reEvaluation !== null) {
           return {
             kind: 're_evaluate',
@@ -277,10 +294,16 @@ export function createBookingEffectGuard(options: BookingEffectGuardOptions): Ef
           decisionId: decision.decisionId,
         };
       }
+      // The allow is the evidence of a *claim*, not of an evaluation. Recording it here would
+      // leave an admitted effect behind when the conditional claim is then refused — because
+      // another writer already owns the attempt, or because a fact the guard could not see
+      // moved. The execution service appends this staged decision only after the claim was won,
+      // in the same transaction, so a ledger fault rolls the winning claim back with it.
       return {
         kind: 'allow',
         decisionId: decision.decisionId,
         conditions: quoteBindingConditions(freshness.quote),
+        pendingDecision: decision,
       };
     },
   };

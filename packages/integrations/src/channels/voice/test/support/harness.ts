@@ -11,6 +11,7 @@ import {
   FixtureVoiceCodec,
   createFixtureVoiceChannel,
   fixtureProvisionedNumber,
+  type FixtureRecording,
   type FixtureVoiceChannel,
 } from '../../fixtures.js';
 import { signCallbackBody } from '../../signature.js';
@@ -85,12 +86,19 @@ export function fixtureChannel(
     readonly numbers?: readonly ProvisionedVoiceNumber[];
     readonly clock?: () => string;
     readonly ids?: () => string;
+    /** Recordings this fixture deployment may transcribe. Nothing else is authorised. */
+    readonly recordings?: readonly FixtureRecording[];
+    readonly maxAudioDurationMs?: number;
   } = {},
 ): FixtureVoiceChannel {
   return createFixtureVoiceChannel({
     clock: options.clock ?? (() => FIXTURE_NOW),
     ...(options.numbers === undefined ? {} : { numbers: options.numbers }),
     ...(options.ids === undefined ? {} : { ids: options.ids }),
+    ...(options.recordings === undefined ? {} : { recordings: options.recordings }),
+    ...(options.maxAudioDurationMs === undefined
+      ? {}
+      : { maxAudioDurationMs: options.maxAudioDurationMs }),
   });
 }
 

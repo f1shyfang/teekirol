@@ -279,9 +279,10 @@ test('the exact thread-derived subject and body are what the transport receives'
   const outboundDecision = bundle.guard.decisions().find((decision) => decision.direction === 'outbound');
   assert.equal(outboundDecision?.outcome, 'redact');
   assert.equal(outboundDecision?.stage, 'preparation');
-  // One dispatch attempt was claimed with the intent, before the port was called.
+  // One dispatch attempt was claimed with the intent before the port was called, and the
+  // provider's definitive answer is settled against that claim, so it is no longer parked.
   assert.equal(bundle.guard.intents().length, 1);
-  assert.equal(bundle.guard.intents()[0]?.status, 'claimed');
+  assert.equal(bundle.guard.intents()[0]?.status, 'sent');
   assert.equal(decisionDump(bundle.guard).includes(PHONE_SENTINEL), false);
 });
 
@@ -300,4 +301,75 @@ test('an outbound reply whose subject carries a secret is withheld before the po
   assert.equal(bundle.deliveries.dispatches.length, 0);
   assert.equal(bundle.guard.intents().length, 0);
   assert.equal(decisionDump(bundle.guard).includes(REFUSAL_SENTINEL), false);
+});
+
+test('the port receives the destination and body the claim stored', async () => {
+  const bundle = createFixtureAdapter();
+  const message = outboundReply({
+    content: { kind: 'text', text: `Move confirmed. Reply to ${EMAIL_SENTINEL} if needed.` },
+  });
+
+  const result = sent(await bundle.adapter.send({ message, caseOriginChannel: 'email', from: FIXTURE_MAILBOX }));
+
+  assert.equal(result.kind, 'sent');
+  const [dispatch] = bundle.deliveries.dispatches;
+  assert.ok(dispatch);
+  // The claimed recipient is the normalised destination this decision was bound to.
+  assert.equal(dispatch.to, message.to.address);
+  assert.equal(dispatch.text, 'Move confirmed. Reply to [email] if needed.');
+  const [intent] = bundle.guard.intents();
+  assert.ok(intent);
+  assert.deepEqual(intent.recipient, { channel: 'email', address: message.to.address });
+  assert.equal(intent.fields.text, dispatch.text);
+});
+
+test('a retry that redirects an already-sent message id is a linked refusal', async () => {
+  const bundle = createFixtureAdapter();
+  const message = outboundReply();
+  const command = { message, caseOriginChannel: 'email' as const, from: FIXTURE_MAILBOX };
+
+  sent(await bundle.adapter.send(command));
+  const firstOutbound = bundle.guard
+    .decisions()
+    .find((decision) => decision.direction === 'outbound' && decision.stage === 'preparation');
+  assert.ok(firstOutbound);
+
+  // The same message id, now addressed somewhere else. The sent ledger already holds the id,
+  // so this is exactly the retry that must not be answered with the recorded send.
+  const redirected = await bundle.adapter.send({
+    message: outboundReply({ messageId: message.messageId, to: { channel: 'email', address: 'elsewhere@example.test' } }),
+    caseOriginChannel: 'email',
+    from: FIXTURE_MAILBOX,
+  });
+
+  assert.equal(redirected.kind, 'withheld');
+  if (redirected.kind !== 'withheld') return;
+  assert.equal(redirected.code, 'replay_conflict');
+  assert.equal(bundle.deliveries.dispatches.length, 1);
+  assert.equal(bundle.channel.threads.listForCase(message.companyId, message.caseId).length, 1);
+
+  // The refusal is durable, linked to the decision it contradicts, and carries no address.
+  const refusal = bundle.guard
+    .decisions()
+    .find((decision) => decision.outcome === 'block' && decision.stage === 'preparation');
+  assert.ok(refusal);
+  assert.equal(refusal.previousDecisionId, firstOutbound.decisionId);
+  assert.equal(refusal.winningRule, 'replay_conflict');
+  assert.equal(JSON.stringify(refusal).includes('elsewhere@example.test'), false);
+});
+
+test('an unchanged retry of a sent message still returns the recorded send', async () => {
+  const bundle = createFixtureAdapter();
+  const message = outboundReply();
+  const command = { message, caseOriginChannel: 'email' as const, from: FIXTURE_MAILBOX };
+
+  const first = sent(await bundle.adapter.send(command));
+  const retry = await bundle.adapter.send(command);
+
+  assert.equal(retry.kind, 'duplicate');
+  if (retry.kind !== 'duplicate') return;
+  assert.equal(retry.providerMessageId, first.providerMessageId);
+  assert.equal(bundle.deliveries.dispatches.length, 1);
+  assert.equal(bundle.guard.intents().length, 1);
+  assert.equal(bundle.guard.decisions().filter((decision) => decision.outcome === 'block').length, 0);
 });

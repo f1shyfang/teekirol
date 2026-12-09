@@ -1,4 +1,8 @@
-import { guardRefusalDetail } from '@teekirol/guardrails';
+import {
+  guardRefusalDetail,
+  outboundProjectionFields,
+  projectClaimedMessage,
+} from '@teekirol/guardrails';
 import {
   deliveryKey,
   findVerificationSecrets,
@@ -9,13 +13,19 @@ import {
   type OutboundMessage,
 } from '@teekirol/shared-types';
 
+import {
+  CALLBACK_BODY_MAX_BYTES,
+  checkCallbackBody,
+  resolveCallbackBodyCap,
+  type CallbackBodyFailure,
+} from '../../http/callback-body.js';
 import { deriveDeliveryIdentity, normaliseEmailAddress } from './identifiers.js';
 import { isValidProviderId, normaliseInbound, validateEnvelope } from './inbound.js';
 import { buildOutboundDispatch, evaluateOutboundGuard } from './outbound.js';
-import { utf8ByteLength } from './web-crypto.js';
 import type {
   EmailCallbackRequest,
   EmailChannelAdapterDependencies,
+  EmailInboundRejectionCode,
   EmailInboundHandler,
   EmailInboundResult,
   EmailOutboundCommand,
@@ -52,7 +62,7 @@ import type {
  * A body is never echoed back in a refusal, a log line or a detail string.
  */
 
-const DEFAULT_MAX_BODY_BYTES = 262_144;
+const DEFAULT_MAX_BODY_BYTES = CALLBACK_BODY_MAX_BYTES;
 const DEFAULT_SUBJECT = 'Your teekirol request';
 
 export class EmailChannelAdapter implements EmailInboundHandler {
@@ -65,24 +75,25 @@ export class EmailChannelAdapter implements EmailInboundHandler {
   constructor(dependencies: EmailChannelAdapterDependencies) {
     this.deps = dependencies;
     this.now = dependencies.now ?? (() => new Date().toISOString());
-    this.maxBodyBytes = dependencies.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    // An endpoint may accept less than the platform envelope, never more.
+    this.maxBodyBytes = resolveCallbackBodyCap(dependencies.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES);
     this.defaultSubject = dependencies.defaultSubject ?? DEFAULT_SUBJECT;
     this.maxReferences = dependencies.maxReferences ?? 10;
   }
 
   async receive(request: EmailCallbackRequest): Promise<EmailInboundResult> {
-    // Bound the envelope while reading, before authentication and before any parse. The
-    // recorded numbers are sizes, never the bytes themselves.
-    const bodyBytes = utf8ByteLength(request.rawBody);
-    if (bodyBytes > this.maxBodyBytes) {
-      return invalid(
-        'oversized_body',
-        `the callback body is ${bodyBytes} bytes, above the ${this.maxBodyBytes} this endpoint accepts`,
-      );
+    // Bound the envelope before authentication and before any parse: the size is decided on
+    // the original bytes and the transport encoding before the body is read as a document.
+    // The recorded numbers are sizes, never the bytes themselves.
+    const body = checkCallbackBody({
+      text: request.rawBody,
+      headers: request.headers,
+      maxBytes: this.maxBodyBytes,
+    });
+    if (body.kind === 'rejected') {
+      return invalid(...callbackBodyRejection(body.failure, body.byteLength, this.maxBodyBytes));
     }
-    if (!isSupportedEncoding(request.headers)) {
-      return invalid('unsupported_encoding', 'the callback uses an encoding or charset this endpoint does not accept');
-    }
+    const bodyBytes = body.byteLength;
 
     const authentication = await this.deps.authenticator.authenticate(request, this.now());
     if (authentication.kind === 'rejected') {
@@ -220,22 +231,35 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       ...(command.consent !== undefined ? { consent: command.consent } : {}),
       to: destination ?? '',
     });
-    if (!guard.allowed) {
+      if (!guard.allowed) {
+      // A consent refusal of an authenticated, otherwise legitimate send is a business policy
+      // outcome, so it leaves a typed, scoped block before this terminal return: the customer's
+      // case can show that the platform refused the send and why, without the address or the
+      // body. The remaining codes here are integrity faults about the message or the mailbox
+      // (wrong channel, another company, a changed destination) rather than a policy decision,
+      // so they are answered without manufacturing a decision.
+      if (guard.code === 'consent_required') {
+        const platform = this.deps.guard;
+        if (platform === undefined) return { kind: 'guard_unavailable' };
+        const recorded = await platform.recordRefusal({
+          companyId: message.companyId,
+          channel: 'email',
+          endpointRef: command.from.mailboxId,
+          subjectRef: message.messageId,
+          reason: 'consent_missing',
+          direction: 'outbound',
+          caseId: message.caseId,
+          at: this.now(),
+        });
+        // A refusal that cannot be recorded is not a refusal the platform can stand behind, so
+        // the send answers with a retryable fault instead of a terminal acknowledgement.
+        if (recorded.kind === 'unavailable') return { kind: 'guard_unavailable' };
+      }
       return blocked(guard.code, guard.detail);
     }
     if (destination === null) {
       // The value is deliberately not echoed: it is an address, and refusals carry no address.
       return blocked('invalid_message', 'the destination is not an email address');
-    }
-
-    const alreadySent = await this.deps.threads.findSentMessage(message.companyId, message.caseId, message.messageId);
-    if (alreadySent !== null) {
-      return {
-        kind: 'duplicate',
-        messageId: message.messageId,
-        providerMessageId: alreadySent.providerMessageId,
-        recordedAt: alreadySent.recordedAt,
-      };
     }
 
     const plan = await buildOutboundDispatch({
@@ -251,9 +275,12 @@ export class EmailChannelAdapter implements EmailInboundHandler {
     // The final subject — including the reply prefix derived from our own sent message — and
     // the final body are decided before the send record and before the provider call. A
     // mask that grows the subject is measured too, because the guard rechecks what it
-    // admits.
+    // admits. Every other value the reply delivers is part of the same candidate.
+    const projectionFields = outboundProjectionFields(message);
     const platform = this.deps.guard;
     if (platform === undefined) return { kind: 'withheld', code: 'guard_scope_missing' };
+    // The body, the final subject and every other value the reply delivers are one candidate,
+    // decided in a single preparation evaluation and claimed once.
     const verdict = await platform.authorizeOutbound({
       companyId: message.companyId,
       channel: 'email',
@@ -266,13 +293,13 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       // it a subject cut to fit a header would be admitted as the shorter string and its real
       // size would never be decided.
       subjectCodeUnits: plan.subjectCodeUnits,
+      ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
       caseId: message.caseId,
       at: this.now(),
     });
-    if (verdict.kind === 'unavailable') return { kind: 'guard_unavailable' };
-    if (verdict.kind === 'in_flight') {
-      return { kind: 'already_dispatched', decisionId: verdict.decisionId, intentId: verdict.intentId };
-    }
+    // A refusal comes before the sent ledger, so a retry that carries *different* legitimate
+    // parameters is a linked refusal even when this case already sent the message id. The
+    // ledger then only answers a retry the guard proved equal.
     if (verdict.kind === 'withhold') {
       return {
         kind: 'withheld',
@@ -280,12 +307,63 @@ export class EmailChannelAdapter implements EmailInboundHandler {
         ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
       };
     }
+    if (verdict.kind === 'unavailable') return { kind: 'guard_unavailable' };
+    if (verdict.kind === 'in_flight') {
+      // A `sent` intent is a known, unchanged duplicate; anything else is an attempt whose
+      // provider answer is unknown, which must never be resent automatically.
+      if (verdict.status === 'sent') {
+        const recorded = await this.deps.threads.findSentMessage(message.companyId, message.caseId, message.messageId);
+        if (recorded !== null) {
+          return {
+            kind: 'duplicate',
+            messageId: message.messageId,
+            providerMessageId: recorded.providerMessageId,
+            recordedAt: recorded.recordedAt,
+          };
+        }
+      }
+      return { kind: 'already_dispatched', decisionId: verdict.decisionId, intentId: verdict.intentId };
+    }
+    const alreadySent = await this.deps.threads.findSentMessage(message.companyId, message.caseId, message.messageId);
+    if (alreadySent !== null) {
+      return {
+        kind: 'duplicate',
+        messageId: message.messageId,
+        providerMessageId: alreadySent.providerMessageId,
+        recordedAt: alreadySent.recordedAt,
+      };
+    }
 
-    const admittedSubject = verdict.subject ?? plan.subject;
+    // The claimed record, not this attempt's own rendering, is what leaves the adapter: the
+    // stored destination, the decided subject and body, the stored template identity and the
+    // decided field values. A claim that carries no subject cannot send this channel's reply,
+    // so it is withheld rather than filled in from the caller's rendering.
+    if (verdict.subject === undefined) {
+      return {
+        kind: 'withheld',
+        code: 'authority_missing',
+        ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
+      };
+    }
+    const admitted = projectClaimedMessage(message, {
+      recipient: verdict.recipient,
+      text: verdict.fields.text,
+      ...(verdict.template === undefined ? {} : { template: verdict.template }),
+      ...(verdict.fields.values === undefined ? {} : { values: verdict.fields.values }),
+    });
+    if (admitted.kind === 'refused') {
+      return {
+        kind: 'withheld',
+        code: admitted.code,
+        ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
+      };
+    }
+    const admittedSubject = verdict.subject;
     const dispatch = {
       ...plan.dispatch,
+      to: verdict.recipient.address,
       subject: admittedSubject,
-      text: verdict.text,
+      text: admitted.message.content.text,
     };
     const sent = await this.deps.delivery.send(dispatch);
     if (sent.kind === 'sent') {
@@ -294,8 +372,19 @@ export class EmailChannelAdapter implements EmailInboundHandler {
         caseId: message.caseId,
         messageId: message.messageId,
         providerMessageId: sent.providerMessageId,
+        // The subject the decision admitted, never the caller's rendering of it.
         subject: admittedSubject,
         recordedAt: sent.sentAt,
+      });
+      // A definitive provider answer is settled against the claim that dispatched this reply,
+      // so the attempt stops being an unknown outcome for operator review.
+      await platform.settleOutbound({
+        companyId: message.companyId,
+        channel: 'email',
+        endpointRef: command.from.mailboxId,
+        effectId: message.messageId,
+        claimToken: verdict.claimToken,
+        outcome: 'sent',
       });
       return {
         kind: 'sent',
@@ -306,6 +395,14 @@ export class EmailChannelAdapter implements EmailInboundHandler {
       };
     }
     if (sent.kind === 'rejected') {
+      await platform.settleOutbound({
+        companyId: message.companyId,
+        channel: 'email',
+        endpointRef: command.from.mailboxId,
+        effectId: message.messageId,
+        claimToken: verdict.claimToken,
+        outcome: 'failed',
+      });
       return {
         kind: 'rejected',
         code: sent.code,
@@ -314,6 +411,7 @@ export class EmailChannelAdapter implements EmailInboundHandler {
         threading: plan.threading,
       };
     }
+    // An ambiguous provider answer is not settled: it stays a parked claim.
     return {
       kind: 'unknown',
       reason: sent.reason,
@@ -336,39 +434,25 @@ export function emailGuardRefusalDetail(code: GuardReasonCode): string {
   return guardRefusalDetail(code);
 }
 
-const ACCEPTED_CONTENT_TYPES = ['application/json', 'text/plain'];
-const SUPPORTED_CHARSETS = ['utf-8', 'utf8', 'us-ascii'];
-
-/**
- * Reject a callback whose transport encoding this endpoint does not implement before any
- * parse. Compression would let an authenticated body expand past the size ceiling, and an
- * unknown charset would let two runtimes decode the same bytes differently.
- */
-function isSupportedEncoding(
-  headers: Readonly<Record<string, string | readonly string[] | undefined>>,
-): boolean {
-  const read = (name: string): string => {
-    for (const [key, value] of Object.entries(headers)) {
-      if (key.toLowerCase() !== name) continue;
-      if (typeof value === 'string') return value;
-      return Array.isArray(value) ? value.join(',') : '';
-    }
-    return '';
-  };
-  const encoding = read('content-encoding').trim().toLowerCase();
-  if (encoding.length > 0 && encoding !== 'identity') return false;
-
-  const contentType = read('content-type').trim().toLowerCase();
-  if (contentType.length > 0) {
-    const [mediaType, ...parameters] = contentType.split(';').map((part) => part.trim());
-    if (mediaType !== undefined && !ACCEPTED_CONTENT_TYPES.includes(mediaType)) return false;
-    for (const parameter of parameters) {
-      if (!parameter.startsWith('charset=')) continue;
-      const charset = parameter.slice('charset='.length).replace(/^"|"$/g, '');
-      if (!SUPPORTED_CHARSETS.includes(charset)) return false;
-    }
+/** The typed adapter refusal for a body the bounded reader would not hand over. */
+function callbackBodyRejection(
+  failure: CallbackBodyFailure,
+  byteLength: number | undefined,
+  maxBytes: number,
+): [EmailInboundRejectionCode, string] {
+  switch (failure) {
+    case 'body_too_large':
+      return [
+        'oversized_body',
+        `the callback body is ${byteLength ?? 0} bytes, above the ${maxBytes} this endpoint accepts`,
+      ];
+    case 'unsupported_encoding':
+      return ['unsupported_encoding', 'the callback uses an encoding or charset this endpoint does not accept'];
+    case 'malformed_text':
+      return ['malformed_body', 'the callback body is not well-formed UTF-8'];
+    case 'missing_body':
+      return ['malformed_body', 'the callback body is empty'];
   }
-  return true;
 }
 
 function blocked(

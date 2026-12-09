@@ -1,0 +1,771 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { findVerificationSecrets } from '@teekirol/shared-types';
+
+import {
+  BOOKING,
+  CASE_ID,
+  CHAT_SESSION,
+  COMPANY,
+  EXPIRES,
+  FIXTURE_RESPONSE,
+  OTHER_SUBJECT,
+  REGISTERED_VOICE,
+  START,
+  SUBJECT,
+} from './support/documents.js';
+import { createHarness, type Harness } from './support/harness.js';
+
+/**
+ * The durable, numbered attempt reservation.
+ *
+ * A proof check is no longer "ask the provider, then write down what happened". The slot is
+ * counted and numbered in one atomic step *before* the provider is asked anything, and the
+ * result is then applied to that exact reservation. These tests drive the identity runtime
+ * directly — the path every caller uses, not only the web gateway — and assert the ordering,
+ * the budget, the fail-closed settings read, and what happens to a result that arrives late, not
+ * at all, or twice.
+ */
+
+interface Started {
+  readonly harness: Harness;
+  readonly verificationId: string;
+}
+
+async function start(harness: Harness): Promise<Started> {
+  const started = await harness.startBookingVerification(CHAT_SESSION);
+  assert.equal(started.kind, 'started');
+  if (started.kind !== 'started') assert.fail('the verification did not start');
+  harness.provider.expect(started.verification.verificationId, FIXTURE_RESPONSE);
+  return { harness, verificationId: started.verification.verificationId };
+}
+
+function submit(harness: Harness, verificationId: string, response: string, correlationId: string) {
+  return harness.service.submitVerificationResult({
+    companyId: COMPANY,
+    verificationId,
+    response,
+    presentedAddress: CHAT_SESSION,
+    correlationId,
+  });
+}
+
+test('a slot is numbered before the provider is asked, and the reservation carries no answer', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  // Observed from inside the provider call: the slot is already spent and numbered, and exactly
+  // one reservation is waiting for this call's result.
+  const observed: Array<{ used: number; pending: number[] }> = [];
+  harness.provider.beforeCheck = async () => {
+    const record = await harness.verifications.find(COMPANY, verificationId);
+    observed.push({
+      used: record?.verification.attempts.used ?? -1,
+      pending: harness.verifications
+        .reservationsFor(COMPANY, verificationId)
+        .filter((reservation) => reservation.outcome === 'pending')
+        .map((reservation) => reservation.attemptNumber),
+    });
+  };
+
+  const wrong = await submit(harness, verificationId, 'not-the-code-9f2a', 'correlation-wrong');
+  assert.equal(wrong.kind, 'incorrect_response');
+  const right = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-right');
+  assert.equal(right.kind, 'verified');
+
+  // Each provider call saw the slot already counted, and only its own reservation pending.
+  assert.deepEqual(observed, [
+    { used: 1, pending: [1] },
+    { used: 2, pending: [2] },
+  ]);
+
+  const reservations = harness.verifications.reservationsFor(COMPANY, verificationId);
+  assert.deepEqual(
+    reservations.map((reservation) => [reservation.attemptNumber, reservation.outcome, reservation.effectiveLimit]),
+    [
+      [1, 'mismatched', 3],
+      [2, 'matched', 3],
+    ],
+  );
+
+  // The reservation is proof-free: no response, no challenge handle, no digest of either in the
+  // numbers, the identifiers or the stored document.
+  const serialised = JSON.stringify(reservations);
+  assert.ok(!serialised.includes(FIXTURE_RESPONSE));
+  assert.ok(!serialised.includes('not-the-code-9f2a'));
+  assert.ok(!serialised.includes('fake-handle'));
+  assert.ok(!serialised.includes('response'));
+  assert.deepEqual(findVerificationSecrets(reservations), []);
+  for (const reservation of reservations) {
+    assert.ok(!reservation.reservationId.includes(FIXTURE_RESPONSE));
+  }
+});
+
+test('a tightened tenant attempt cap stops the third answer before the provider is asked', async () => {
+  const harness = createHarness({ challengeLimits: { read: async () => ({ attempts: 2 }) } });
+  const { verificationId } = await start(harness);
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.limit, 2, 'the issued challenge carries the tightened cap');
+
+  const first = await submit(harness, verificationId, '000000', 'correlation-one');
+  assert.equal(first.kind, 'incorrect_response');
+  if (first.kind !== 'incorrect_response') return;
+  assert.equal(first.attemptsRemaining, 1);
+
+  const second = await submit(harness, verificationId, '000000', 'correlation-two');
+  assert.equal(second.kind, 'incorrect_response');
+  if (second.kind !== 'incorrect_response') return;
+  assert.equal(second.attemptsRemaining, 0);
+  assert.equal(second.verification.status, 'locked');
+
+  const third = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-three');
+  assert.equal(third.kind, 'denied');
+  if (third.kind !== 'denied') return;
+  assert.equal(third.reason, 'attempts_exhausted');
+  assert.equal(harness.provider.checksFor(verificationId), 2, 'the refused answer never reached the provider');
+  assert.deepEqual(
+    harness.verifications.reservationsFor(COMPANY, verificationId).map((reservation) => reservation.attemptNumber),
+    [1, 2],
+  );
+});
+
+test('a challenge tightened after issue ends at the shorter life, before any provider I/O', async () => {
+  let lifetime: number | null = null;
+  const harness = createHarness({
+    challengeLimits: {
+      read: async () => (lifetime === null ? null : { lifetimeSeconds: lifetime }),
+    },
+  });
+  const { verificationId } = await start(harness);
+
+  // Issued under the deployment lifetime; the tenant then shortens it to one minute.
+  lifetime = 60;
+  harness.clock.advanceTo('2026-03-04T02:16:00.000Z');
+
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-expired');
+  assert.equal(outcome.kind, 'denied');
+  if (outcome.kind !== 'denied') return;
+  assert.equal(outcome.reason, 'verification_expired');
+  assert.equal(outcome.verification?.status, 'expired');
+  assert.equal(harness.provider.checksFor(verificationId), 0, 'an expired challenge spends no provider call');
+  assert.deepEqual(harness.verifications.reservationsFor(COMPANY, verificationId), []);
+});
+
+test('an expired challenge is decided once, and every later call reports that same decided expiry', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  // The first submission reaches the expiry, is refused without a slot and moves the challenge on
+  // to its terminal expiry, leaving one proof-free refusal decision behind. An expired challenge
+  // consumes no attempt, so the customer may submit against it as often as they retry: every later
+  // call is an equal terminal review of that same decided expiry — not a new slot and not a new
+  // disposition — even when the submitted command time has moved since.
+  const instants = Array.from({ length: 9 }, (_, index) =>
+    new Date(Date.parse(EXPIRES) + index * 1000).toISOString(),
+  );
+  for (const at of instants) {
+    harness.clock.advanceTo(at);
+    const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, `correlation-expired-${at}`);
+    assert.equal(outcome.kind, 'denied');
+    if (outcome.kind !== 'denied') return;
+    assert.equal(outcome.reason, 'verification_expired', 'every call reports the already decided expiry');
+    assert.equal(outcome.verification?.status, 'expired');
+  }
+
+  // No submission reserved a slot, spent an attempt or put the answer to the provider.
+  assert.equal(harness.provider.checksFor(verificationId), 0, 'a refused submission never reaches the provider');
+  assert.deepEqual(harness.verifications.reservationsFor(COMPANY, verificationId), []);
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 0, 'a refused submission spends no attempt');
+  assert.equal(stored?.verification.status, 'expired');
+
+  // One typed refusal, written by the call that reached the expiry; the terminal rereads append
+  // nothing beside it and no slot is numbered for them.
+  const decisions = harness.verifications.decisionsFor(COMPANY, verificationId);
+  assert.deepEqual(
+    decisions.map((decision) => [decision.stage, decision.evaluationSequence, decision.outcome, decision.winningRule]),
+    [['verification_refuse', 1, 'block', 'challenge_expired']],
+  );
+  assert.deepEqual(decisions[0]?.ruleUnit, { unit: 'attempts', checked: 0, ceiling: 3 });
+  assert.equal(decisions[0]?.occurredAt, EXPIRES, 'the decision keeps the instant the expiry was decided at');
+  assert.equal(decisions[0]?.previousDecisionId, undefined);
+  assert.equal(decisions[0]?.logicalRequestId, verificationId, 'the scope is the opaque verification id');
+  assert.equal(decisions[0]?.caseId, CASE_ID);
+  assert.deepEqual(decisions[0]?.matchCounts, []);
+
+  // The evidence never carries the answer or the handle.
+  const serialised = JSON.stringify(decisions);
+  assert.ok(!serialised.includes(FIXTURE_RESPONSE));
+  assert.ok(!serialised.includes('fake-handle'));
+  assert.ok(!serialised.includes('response'));
+  assert.deepEqual(findVerificationSecrets(decisions), []);
+
+  // The same submission again at a later instant is that same decided expiry, so nothing is
+  // appended and nothing is reserved.
+  harness.clock.advanceTo(instants[instants.length - 1]!);
+  const replayed = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-expired-replay');
+  assert.equal(replayed.kind === 'denied' ? replayed.reason : null, 'verification_expired');
+  assert.equal(harness.verifications.decisionsFor(COMPANY, verificationId).length, 1);
+  assert.deepEqual(harness.verifications.reservationsFor(COMPANY, verificationId), []);
+});
+
+test('a tenant settings read that fails refuses the attempt instead of using the default', async () => {
+  let failing = false;
+  const harness = createHarness({
+    challengeLimits: {
+      read: async () => {
+        if (failing) throw new Error('the revision is not readable');
+        return null;
+      },
+    },
+  });
+  const { verificationId } = await start(harness);
+
+  failing = true;
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-unreadable');
+  assert.equal(outcome.kind, 'retry');
+  if (outcome.kind !== 'retry') return;
+  assert.equal(outcome.reason, 'settings_unavailable');
+
+  assert.equal(harness.provider.checksFor(verificationId), 0, 'no answer was evaluated');
+  assert.deepEqual(harness.verifications.reservationsFor(COMPANY, verificationId), [], 'no slot was taken');
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 0);
+  assert.equal(stored?.verification.status, 'pending');
+});
+
+test('the last reserved slot can still succeed, because the finish never counts it twice', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-last');
+  assert.equal(outcome.kind, 'verified');
+  if (outcome.kind !== 'verified') return;
+  assert.equal(outcome.verification.attemptsUsed, 1);
+  assert.equal(outcome.verification.attemptsRemaining, 0);
+  assert.equal(outcome.actor.actorId, SUBJECT);
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'succeeded');
+  assert.equal(stored?.verification.attempts.used, 1, 'the slot was counted once, at reservation time');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.effectiveLimit, reservation.outcome]),
+    [[1, 1, 'matched']],
+  );
+});
+
+test('a wrong answer on the last reserved slot locks it, and no further provider call is made', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+
+  const wrong = await submit(harness, verificationId, '000000', 'correlation-last-wrong');
+  assert.equal(wrong.kind, 'incorrect_response');
+  if (wrong.kind !== 'incorrect_response') return;
+  assert.equal(wrong.attemptsRemaining, 0);
+  assert.equal(wrong.verification.status, 'locked');
+
+  const after = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-after-lock');
+  assert.equal(after.kind, 'denied');
+  if (after.kind !== 'denied') return;
+  assert.equal(after.reason, 'attempts_exhausted');
+  assert.equal(harness.provider.checksFor(verificationId), 1);
+});
+
+test('the expiry instant itself refuses the answer and reserves nothing', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  harness.clock.advanceTo(EXPIRES);
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-edge');
+  assert.equal(outcome.kind, 'denied');
+  if (outcome.kind !== 'denied') return;
+  assert.equal(outcome.reason, 'verification_expired');
+  assert.equal(outcome.verification?.status, 'expired');
+  assert.equal(harness.provider.checksFor(verificationId), 0);
+  assert.deepEqual(harness.verifications.reservationsFor(COMPANY, verificationId), []);
+});
+
+test('a thrown provider call records an unknown result, keeps the slot spent and leaks no text', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  harness.provider.throwOnNextCheck = new Error(`adapter exploded while checking ${FIXTURE_RESPONSE}`);
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-throw');
+  assert.equal(outcome.kind, 'retry');
+  if (outcome.kind !== 'retry') return;
+  assert.equal(outcome.reason, 'outcome_unknown');
+
+  const serialised = JSON.stringify(outcome);
+  assert.ok(!serialised.includes('adapter exploded'), 'provider exception text is never carried');
+  assert.ok(!serialised.includes(FIXTURE_RESPONSE));
+
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'the answer was asked about once');
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'pending');
+  assert.equal(stored?.verification.attempts.used, 1, 'the reserved slot stays spent');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'unknown']],
+  );
+
+  // The customer can still answer again, and the second slot decides it.
+  const recovered = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-recovered');
+  assert.equal(recovered.kind, 'verified');
+});
+
+test('provider exception text and hostile metadata never reach the outcome or the evidence', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  harness.provider.throwOnNextCheck = new Error(`adapter exploded while checking ${FIXTURE_RESPONSE}`);
+  const thrown = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-throw-text');
+  assert.equal(thrown.kind, 'retry');
+  if (thrown.kind !== 'retry') return;
+  assert.equal(thrown.reason, 'outcome_unknown');
+  assert.equal(thrown.detail, 'the provider call did not return an outcome');
+
+  // A response this build never produces is an unknown outcome, and nothing it carries is
+  // copied into the reply, the reservation or the decision.
+  harness.provider.corruptNext = {
+    status: 'unavailable',
+    observedAt: START,
+    error: { code: `pwned-${FIXTURE_RESPONSE}`, detail: FIXTURE_RESPONSE, retryable: true },
+  };
+  const corrupted = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-corrupt');
+  assert.equal(corrupted.kind, 'retry');
+  if (corrupted.kind !== 'retry') return;
+  assert.equal(corrupted.reason, 'provider_unavailable');
+  assert.equal(corrupted.detail, 'the provider is not available');
+
+  harness.provider.corruptNext = { status: 'accepted', observedAt: START };
+  const unknownShape = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-shape');
+  assert.equal(unknownShape.kind, 'retry');
+  if (unknownShape.kind !== 'retry') return;
+  assert.equal(unknownShape.detail, 'the provider reported an unknown answer');
+
+  const serialised = JSON.stringify([
+    thrown,
+    corrupted,
+    unknownShape,
+    harness.verifications.decisionsFor(COMPANY, verificationId),
+  ]);
+  assert.ok(!serialised.includes('adapter exploded'));
+  assert.ok(!serialised.includes('pwned-'));
+  assert.ok(!serialised.includes(FIXTURE_RESPONSE));
+
+  // Each unanswered call still spent its slot, and each slot settled as unknown.
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'unknown'],
+      [2, 'unknown'],
+      [3, 'unknown'],
+    ],
+  );
+});
+
+test('two independent callers cannot both succeed, and the late result never overwrites the grant', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let heldOnce = false;
+  harness.provider.beforeCheck = async () => {
+    if (heldOnce) return;
+    heldOnce = true;
+    await held;
+  };
+
+  // The first caller reserves slot 1 and is held inside its provider call.
+  const first = submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-first');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // A second caller arrives with its own read of the record, so it takes its own slot rather
+  // than losing the compare-and-swap of the first.
+  const second = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-second');
+  assert.equal(second.kind, 'verified');
+
+  release?.();
+  const late = await first;
+  assert.equal(late.kind, 'denied', 'a second terminal success is impossible');
+  if (late.kind !== 'denied') return;
+  assert.equal(late.reason, 'verification_not_pending');
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'succeeded');
+  assert.equal(stored?.verification.attempts.used, 2);
+  assert.equal(harness.audit.events.length, 1, 'the verification is granted once');
+  assert.equal(harness.cases.get(COMPANY, (stored?.verification.caseId ?? ''))?.linkedChannels.length, 1);
+
+  // The winner's verdict is applied to its own slot. The late match arrives after the challenge
+  // already succeeded, so its slot settles conservatively: a result that can no longer be
+  // applied is never left reading as a match.
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'unknown'],
+      [2, 'matched'],
+    ],
+  );
+});
+
+test('every slot leaves a linked, proof-free reserve and settlement decision', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  await submit(harness, verificationId, 'not-the-code-9f2a', 'correlation-decision-wrong');
+  await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-decision-right');
+
+  const decisions = harness.verifications.decisionsFor(COMPANY, verificationId);
+  assert.deepEqual(
+    decisions.map((decision) => [decision.stage, decision.evaluationSequence, decision.outcome, decision.winningRule]),
+    [
+      ['verification_reserve', 1, 'allow', 'challenge_reserved'],
+      ['verification_settle', 1, 'block', 'challenge_mismatched'],
+      ['verification_reserve', 2, 'allow', 'challenge_reserved'],
+      ['verification_settle', 2, 'allow', 'allowed'],
+    ],
+  );
+
+  // The result of a slot names the decision that took that slot, so the pair is linked by the
+  // opaque verification scope, the slot number and the prior decision.
+  assert.equal(decisions[0]?.previousDecisionId, undefined);
+  assert.equal(decisions[1]?.previousDecisionId, decisions[0]?.decisionId);
+  assert.equal(decisions[2]?.previousDecisionId, undefined);
+  assert.equal(decisions[3]?.previousDecisionId, decisions[2]?.decisionId);
+
+  for (const decision of decisions) {
+    assert.equal(decision.logicalRequestId, verificationId, 'the scope is the opaque verification id');
+    assert.equal(decision.caseId, CASE_ID, 'the evidence is scoped to the case it belongs to');
+    assert.deepEqual(decision.matchCounts, [], 'no per-class counts are recorded');
+    assert.equal(decision.ruleUnit?.unit, 'attempts');
+    assert.equal(decision.ruleUnit?.checked, decision.evaluationSequence);
+  }
+  assert.deepEqual(decisions[0]?.ruleUnit, { unit: 'attempts', checked: 1, ceiling: 3 });
+
+  // The evidence never carries the answer, the handle or provider text.
+  const serialised = JSON.stringify(decisions);
+  assert.ok(!serialised.includes(FIXTURE_RESPONSE));
+  assert.ok(!serialised.includes('not-the-code-9f2a'));
+  assert.ok(!serialised.includes('fake-handle'));
+  assert.ok(!serialised.includes('response'));
+  assert.deepEqual(findVerificationSecrets(decisions), []);
+  assert.ok(!decisions[0]?.decisionId.includes(FIXTURE_RESPONSE));
+});
+
+test('a record reassigned while the provider was checking cannot be verified', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  harness.provider.beforeCheck = async () => {
+    await held;
+  };
+
+  const inFlight = submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-reassigned');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // The record changes hands while the provider is answering this subject's answer.
+  harness.resources.setResource({
+    companyId: COMPANY,
+    resourceType: 'booking',
+    resourceId: BOOKING,
+    ownerActorIds: [OTHER_SUBJECT],
+    registeredContacts: [REGISTERED_VOICE],
+  });
+  release?.();
+
+  const outcome = await inFlight;
+  assert.equal(outcome.kind, 'denied');
+  if (outcome.kind !== 'denied') return;
+  assert.equal(outcome.reason, 'authority_missing');
+  assert.equal(harness.audit.events.length, 0, 'no actor is minted');
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'failed');
+  assert.equal(stored?.verification.attempts.used, 1, 'the slot stays spent');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'unknown']],
+  );
+  const settlement = harness.verifications
+    .decisionsFor(COMPANY, verificationId)
+    .find((decision) => decision.stage === 'verification_settle');
+  assert.equal(settlement?.outcome, 'block');
+  assert.equal(settlement?.winningRule, 'challenge_unknown');
+});
+
+test('an extra answer after the last slot is reserved cannot lock the in-flight one', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  harness.provider.beforeCheck = async () => {
+    await held;
+  };
+
+  // The last permitted slot is reserved and the provider is being asked, still unanswered.
+  const last = submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-last-held');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(harness.provider.checksFor(verificationId), 1);
+
+  // A second answer arrives while that slot is in flight. It is refused without a provider call
+  // and without retiring the challenge: only the slot already given out can decide it.
+  const extra = await submit(harness, verificationId, '000000', 'correlation-extra');
+  assert.equal(extra.kind, 'denied');
+  if (extra.kind !== 'denied') return;
+  assert.equal(extra.reason, 'attempts_exhausted');
+  const during = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(during?.verification.status, 'pending', 'the in-flight last slot is still eligible');
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'the refused answer never reached the provider');
+
+  release?.();
+  const outcome = await last;
+  assert.equal(outcome.kind, 'verified');
+  if (outcome.kind !== 'verified') return;
+  assert.equal(outcome.verification.status, 'succeeded');
+  assert.equal(outcome.verification.attemptsUsed, 1);
+
+  // The refused answer still leaves typed refusal evidence, numbered beside the slot it did not
+  // take and never replacing the reserved slot's own decisions.
+  assert.deepEqual(
+    harness.verifications
+      .decisionsFor(COMPANY, verificationId)
+      .map((decision) => [decision.stage, decision.evaluationSequence, decision.outcome, decision.winningRule]),
+    [
+      ['verification_reserve', 1, 'allow', 'challenge_reserved'],
+      ['verification_refuse', 2, 'block', 'challenge_attempts_exhausted'],
+      ['verification_settle', 1, 'allow', 'allowed'],
+    ],
+  );
+  assert.equal(harness.provider.checksFor(verificationId), 1);
+});
+
+test('a match that returns at the expiry cannot verify, and its slot settles conservatively', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  harness.provider.beforeCheck = async () => {
+    await held;
+  };
+
+  const inFlight = submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-slow');
+  await new Promise((resolve) => setImmediate(resolve));
+  // The provider answers only at the expiry instant itself, which is already too late.
+  harness.clock.advanceTo(EXPIRES);
+  release?.();
+
+  const outcome = await inFlight;
+  assert.equal(outcome.kind, 'denied');
+  if (outcome.kind !== 'denied') return;
+  assert.equal(outcome.reason, 'verification_expired');
+  assert.equal(outcome.verification?.status, 'expired');
+  assert.equal(harness.audit.events.length, 0, 'nothing is granted');
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'the answer was asked about once');
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'expired');
+  assert.equal(stored?.verification.attempts.used, 1, 'the slot stays spent');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'unknown']],
+  );
+  const settlement = harness.verifications
+    .decisionsFor(COMPANY, verificationId)
+    .find((decision) => decision.stage === 'verification_settle');
+  assert.equal(settlement?.outcome, 'block');
+  assert.equal(settlement?.winningRule, 'challenge_expired');
+});
+
+test('a slot abandoned by a restart stays spent and is recorded once when it goes idle', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  // A process reserved the only reported slot and died before the provider answered.
+  const crashed = await harness.verifications.reserveAttempt({
+    companyId: COMPANY,
+    verificationId,
+    attemptedAt: START,
+    expectedAttemptsUsed: 0,
+    policy: { attempts: 3, lifetimeSeconds: 900 },
+  });
+  assert.equal(crashed.kind, 'reserved');
+
+  // The next answer arrives after the idle bound: the abandoned slot is recorded conservatively
+  // rather than left ambiguous, and it is not handed out again.
+  harness.clock.advanceTo('2026-03-04T02:16:30.000Z');
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-after-idle');
+  assert.equal(outcome.kind, 'verified');
+
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'unknown'],
+      [2, 'matched'],
+    ],
+  );
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 2, 'the abandoned slot was never handed out again');
+
+  // One settlement decision per slot: the abandoned slot's evidence is appended exactly once.
+  const decisions = harness.verifications.decisionsFor(COMPANY, verificationId);
+  assert.deepEqual(
+    decisions.map((decision) => [decision.stage, decision.evaluationSequence, decision.winningRule]),
+    [
+      ['verification_reserve', 1, 'challenge_reserved'],
+      ['verification_settle', 1, 'challenge_unknown'],
+      ['verification_reserve', 2, 'challenge_reserved'],
+      ['verification_settle', 2, 'allowed'],
+    ],
+  );
+  assert.equal(decisions[1]?.previousDecisionId, decisions[0]?.decisionId);
+  assert.equal(new Set(decisions.map((decision) => decision.decisionId)).size, decisions.length);
+});
+
+test('a reservation that is already complete refuses a second finish', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  const reserved = await harness.verifications.reserveAttempt({
+    companyId: COMPANY,
+    verificationId,
+    attemptedAt: START,
+    expectedAttemptsUsed: 0,
+    policy: { attempts: 3, lifetimeSeconds: 900 },
+  });
+  assert.equal(reserved.kind, 'reserved');
+  if (reserved.kind !== 'reserved') return;
+
+  const first = await harness.verifications.completeAttempt({
+    companyId: COMPANY,
+    verificationId,
+    reservation: reserved.reservation,
+    outcome: 'mismatched',
+    completedAt: START,
+  });
+  assert.equal(first.kind, 'settled');
+
+  const second = await harness.verifications.completeAttempt({
+    companyId: COMPANY,
+    verificationId,
+    reservation: reserved.reservation,
+    outcome: 'matched',
+    completedAt: START,
+  });
+  assert.equal(second.kind, 'stale_reservation');
+
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'pending');
+  assert.equal(stored?.verification.attempts.used, 1);
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => reservation.outcome),
+    ['mismatched'],
+  );
+});
+
+test('a slot left pending by a crash is never handed out again when the customer answers after a restart', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  // A process reserved a slot and died before the provider answered: nothing is recorded but the
+  // spent count, and the reservation is left waiting for a result nobody will report.
+  const crashed = await harness.verifications.reserveAttempt({
+    companyId: COMPANY,
+    verificationId,
+    attemptedAt: START,
+    expectedAttemptsUsed: 0,
+    policy: { attempts: 3, lifetimeSeconds: 900 },
+  });
+  assert.equal(crashed.kind, 'reserved');
+  assert.equal(harness.provider.checksFor(verificationId), 0);
+
+  // After the restart the customer answers again through the public runtime. The abandoned slot
+  // is not reused: the new answer takes the next number, so two answers can never share a slot.
+  const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-restart');
+  assert.equal(outcome.kind, 'verified');
+
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'pending'],
+      [2, 'matched'],
+    ],
+  );
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 2, 'the abandoned slot was never handed out again');
+  assert.equal(harness.provider.checksFor(verificationId), 1);
+
+  // A later answer against the abandoned slot is linked to it but never applied: the challenge
+  // already has its outcome, so a late result cannot advance it or revive it.
+  const late = await harness.verifications.completeAttempt({
+    companyId: COMPANY,
+    verificationId,
+    reservation: crashed.reservation,
+    outcome: 'matched',
+    completedAt: START,
+  });
+  assert.equal(late.kind, 'superseded');
+  const afterLate = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(afterLate?.verification.status, 'succeeded');
+  assert.equal(afterLate?.verification.attempts.used, 2);
+});
+
+test('the expiry sweep records a slot a crash left waiting as unknown, and it stays spent', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  const crashed = await harness.verifications.reserveAttempt({
+    companyId: COMPANY,
+    verificationId,
+    attemptedAt: START,
+    expectedAttemptsUsed: 0,
+    policy: { attempts: 3, lifetimeSeconds: 900 },
+  });
+  assert.equal(crashed.kind, 'reserved');
+
+  harness.clock.advanceTo(EXPIRES);
+  assert.deepEqual(await harness.service.expireDueVerifications(COMPANY, EXPIRES), { checked: 1, expired: 1 });
+
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'unknown']],
+  );
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'expired');
+  assert.equal(stored?.verification.attempts.used, 1, 'the slot the crash spent stays spent');
+});

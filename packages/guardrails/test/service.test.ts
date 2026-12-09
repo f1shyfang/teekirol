@@ -15,6 +15,7 @@ import {
   createInMemoryGuardStore,
   completePiiRules,
   decisionsFor,
+  type ContentRecordRequest,
 } from '../src/index.js';
 
 const COMPANY = '4f3d2c1b-0a99-4b88-8776-655443322110';
@@ -134,6 +135,79 @@ test('an equal replay returns the recorded disposition and does not duplicate it
   assert.equal(store.checkpoints().length, 1);
 });
 
+test('an equal replay that now exceeds an immutable bound is refused on its own evidence', async () => {
+  const { store, decisions } = service();
+  const base = {
+    companyId: COMPANY,
+    logicalRequestId: LOGICAL,
+    stage: 'intake' as const,
+    direction: 'inbound' as const,
+    channel: 'email' as const,
+    actor: ACTOR,
+    text: 'Move me to Friday',
+    effects: {
+      fingerprint: { scope: 'inbound.intake', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+    },
+  };
+
+  const first = await decisions.evaluateContent({ ...base, measuredCodeUnits: 16 });
+  assert.equal(first.decision.outcome, 'allow');
+
+  // The same content, a different attempt: the provider re-encoded the envelope and the
+  // complete submitted body is now over the ceiling. The replay tuple omits measurements so a
+  // re-encoded retry still compares equal, which is exactly why the bound is re-applied here.
+  const overLimit = await decisions.evaluateContent({ ...base, measuredCodeUnits: 8_001 });
+  assert.equal(overLimit.replayed, false);
+  assert.equal(overLimit.decision.outcome, 'block');
+  assert.equal(overLimit.decision.winningRule, 'body_too_large');
+  assert.equal(overLimit.decision.previousDecisionId, first.decision.decisionId);
+  assert.equal(overLimit.decision.evaluationSequence, 2);
+  // The original disposition stands untouched beside its linked refusal.
+  const stored = [...decisionsFor(store, COMPANY)].sort(
+    (left, right) => left.evaluationSequence - right.evaluationSequence,
+  );
+  assert.equal(stored.length, 2);
+  assert.equal(stored[0]?.outcome, 'allow');
+
+  // The same over-limit attempt retried is answered with the refusal it already has.
+  const repeated = await decisions.evaluateContent({ ...base, measuredCodeUnits: 8_001 });
+  assert.equal(repeated.replayed, true);
+  assert.equal(repeated.decision.decisionId, overLimit.decision.decisionId);
+  assert.equal(decisionsFor(store, COMPANY).length, 2);
+
+  // A retry that stays inside the bound still replays the recorded allow.
+  const legitimate = await decisions.evaluateContent({ ...base, measuredCodeUnits: 8_000 });
+  assert.equal(legitimate.replayed, true);
+  assert.equal(legitimate.decision.decisionId, first.decision.decisionId);
+});
+
+test('a re-encoded retry inside every cap still replays the recorded disposition', async () => {
+  const { store, decisions } = service();
+  const base = {
+    companyId: COMPANY,
+    logicalRequestId: LOGICAL,
+    stage: 'preparation' as const,
+    direction: 'outbound' as const,
+    channel: 'email' as const,
+    actor: { kind: 'automation' as const },
+    text: 'Friday 6 March at 09:00 is available.',
+    subject: 'Your booking',
+    effects: {
+      fingerprint: { scope: 'outbound.email', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+    },
+  };
+
+  const first = await decisions.evaluateContent({ ...base, subjectCodeUnits: 12 });
+  assert.equal(first.decision.outcome, 'allow');
+
+  // A provider retry re-encodes the same subject and adds a fresh signature: the measurement
+  // moves but stays inside the cap, so the delivery is not turned into a conflict with itself.
+  const retried = await decisions.evaluateContent({ ...base, subjectCodeUnits: 40 });
+  assert.equal(retried.replayed, true);
+  assert.equal(retried.decision.decisionId, first.decision.decisionId);
+  assert.equal(decisionsFor(store, COMPANY).length, 1);
+});
+
 test('conflicting reuse of one logical request appends a block and leaves the original', async () => {
   const { store, decisions } = service();
   const base = {
@@ -180,6 +254,136 @@ test('a different decision at the same sequence cannot replace the stored one', 
   const stored = decisionsFor(store, COMPANY);
   assert.equal(stored.length, 2);
   assert.equal(stored[0].outcome, 'allow');
+});
+
+/**
+ * The replay tuple is the whole delivered request, so a stored intent can only be resumed by
+ * the request that wrote it. Each variant below is a legitimate change to one part of the
+ * request that the first decision never read.
+ */
+test('a retry that changes one delivered part of the request is a linked refusal', async () => {
+  const variants: readonly ((base: ContentRecordRequest) => ContentRecordRequest)[] = [
+    (base) => ({
+      ...base,
+      effects: {
+        ...base.effects,
+        fingerprint: base.effects?.fingerprint,
+        outbox: {
+          channel: 'web_chat',
+          recipient: { channel: 'web_chat', address: 'session-0002' },
+        },
+      },
+    }),
+    (base) => ({ ...base, caseId: CASE }),
+    (base) => ({ ...base, template: { templateId: 'approved.booking.update', version: '3' } }),
+    (base) => ({ ...base, attachments: ['attachment:receipt-0001'] }),
+    (base) => ({ ...base, protectedTerms: ['AUD 50.00'] }),
+    (base) => ({
+      ...base,
+      effects: {
+        ...base.effects,
+        fingerprint: base.effects?.fingerprint,
+        outbox: { channel: 'sms', recipient: { channel: 'sms', address: 'session-0002' } },
+      },
+    }),
+  ];
+
+  for (const [index, change] of variants.entries()) {
+    const { store, decisions } = service();
+    const first = await decisions.evaluateContent(outbound);
+    assert.equal(first.decision.outcome, 'allow', `variant ${index}`);
+
+    const changed = await decisions.evaluateContent(change(outbound));
+
+    assert.equal(changed.decision.outcome, 'block', `variant ${index}`);
+    assert.equal(changed.decision.winningRule, 'replay_conflict', `variant ${index}`);
+    assert.equal(changed.decision.previousDecisionId, first.decision.decisionId, `variant ${index}`);
+    assert.equal(changed.fields, undefined, `variant ${index}`);
+
+    // The recorded intent keeps the recipient and the projection the original decision read.
+    const [intent] = store.intents();
+    assert.ok(intent !== undefined, `variant ${index}`);
+    assert.deepEqual(intent.recipient, outbound.effects.outbox.recipient, `variant ${index}`);
+    assert.equal(intent.status, 'pending', `variant ${index}`);
+  }
+});
+
+test('an intent is never replayed when its fingerprint can no longer prove this request', async () => {
+  const store = createInMemoryGuardStore();
+  store.seedRevision(revision);
+  let now = NOW;
+  const decisions = new GuardDecisionService({
+    store: store.unitOfWork,
+    clock: { now: () => now },
+    ids: { next: () => randomUUID() },
+  });
+  const first = await decisions.evaluateContent(outbound);
+  assert.equal(first.decision.outcome, 'allow');
+
+  // The comparison window closed, so the same scope no longer holds a live candidate. The
+  // stored intent cannot be shown to belong to this request, and resuming it would authorize
+  // a send nobody decided: the only disposition is a linked refusal.
+  now = '2026-03-06T00:00:00.000Z';
+  const expired = await decisions.evaluateContent(outbound);
+
+  assert.equal(expired.decision.outcome, 'block');
+  assert.equal(expired.decision.winningRule, 'replay_conflict');
+  assert.equal(expired.decision.previousDecisionId, first.decision.decisionId);
+  assert.equal(store.intents().length, 1);
+  assert.equal(store.intents()[0].decisionId, first.decision.decisionId);
+});
+
+test('the approved template identity is admitted with the projection and stored with the intent', async () => {
+  const { store, decisions } = service();
+  const result = await decisions.evaluateContent({
+    ...outbound,
+    template: { templateId: 'approved.booking.update', version: '3' },
+  });
+
+  assert.equal(result.decision.outcome, 'allow');
+  assert.deepEqual(result.fields?.template, { templateId: 'approved.booking.update', version: '3' });
+  assert.deepEqual(store.intents()[0].fields.template, {
+    templateId: 'approved.booking.update',
+    version: '3',
+  });
+  // Nothing in the decision, its identifiers or the fingerprint scope carries the template.
+  assert.equal(JSON.stringify(store.decisions()).includes('approved.booking.update'), false);
+  assert.equal(
+    store.decisions().some((row) => row.logicalRequestId.includes('approved.booking.update')),
+    false,
+  );
+
+  // An equal replay returns the stored projection, template included.
+  const replay = await decisions.evaluateContent({
+    ...outbound,
+    template: { templateId: 'approved.booking.update', version: '3' },
+  });
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.fields?.template, { templateId: 'approved.booking.update', version: '3' });
+});
+
+test('a missing subject and an empty subject are different candidates for one scope', async () => {
+  const { decisions } = service();
+  const base = {
+    companyId: COMPANY,
+    logicalRequestId: LOGICAL,
+    stage: 'preparation' as const,
+    direction: 'outbound' as const,
+    channel: 'email' as const,
+    actor: { kind: 'service' as const },
+    text: 'Your change is confirmed.',
+    effects: {
+      fingerprint: { scope: 'outbound.email', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+    },
+  };
+
+  const first = await decisions.evaluateContent(base);
+  const emptySubject = await decisions.evaluateContent({ ...base, subject: '' });
+
+  assert.equal(first.decision.outcome, 'allow');
+  assert.equal(emptySubject.decision.outcome, 'block');
+  assert.equal(emptySubject.decision.winningRule, 'replay_conflict');
+  assert.equal(emptySubject.decision.previousDecisionId, first.decision.decisionId);
 });
 
 test('admission with a durable effect requires a key rather than an unkeyed hash', async () => {
@@ -589,4 +793,264 @@ test('decision reads are company-scoped and stably paginated', async () => {
 
   const other = await decisions.readDecisions(OTHER_COMPANY, { limit: 10 });
   assert.equal(other.decisions.length, 1);
+});
+
+test('an exact retry of one case attachment returns the recorded event unchanged', async () => {
+  const { store, decisions } = service();
+  const messageId = 'aaaaaaaa-0000-4000-8000-000000000002';
+  const intake = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId: LOGICAL,
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+    messageId,
+    effects: {
+      fingerprint: { scope: 'inbound.intake', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+      inbox: { channel: 'web_chat', deliveryRef: 'delivery-1', messageId },
+    },
+  });
+  const first = await decisions.recordAttachment({
+    companyId: COMPANY,
+    caseId: CASE,
+    messageId,
+    intakeDecisionId: intake.decision.decisionId,
+    at: NOW,
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.decision.previousDecisionId, intake.decision.decisionId);
+  assert.equal(first.decision.outcome, intake.decision.outcome);
+
+  // A later retry of the same linkage carries another instant. The recorded row is returned
+  // exactly as it was written, so the retry cannot conflict with itself or restate history.
+  const retry = await decisions.recordAttachment({
+    companyId: COMPANY,
+    caseId: CASE,
+    messageId,
+    intakeDecisionId: intake.decision.decisionId,
+    at: '2026-03-04T02:45:00.000Z',
+  });
+  assert.equal(retry.created, false);
+  assert.equal(retry.decision.decisionId, first.decision.decisionId);
+  assert.equal(retry.decision.occurredAt, NOW, 'the recorded instant is not regenerated');
+  assert.equal(retry.decision.settingsRevision, first.decision.settingsRevision);
+  assert.equal(decisionsFor(store, COMPANY).length, 2, 'the intake decision and one attachment');
+
+  // The same message and case can only be linked to the admission that recorded it.
+  const otherIntake = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId: 'aaaaaaaa-1111-4111-8111-000000000009',
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+  });
+  await assert.rejects(
+    decisions.recordAttachment({
+      companyId: COMPANY,
+      caseId: CASE,
+      messageId,
+      intakeDecisionId: otherIntake.decision.decisionId,
+      at: NOW,
+    }),
+    /lost a race/,
+  );
+  assert.equal(decisionsFor(store, COMPANY).length, 3, 'the refused linkage appends nothing');
+});
+
+test('the attachment is bound to the message the cited admission covers', async () => {
+  const { store, decisions } = service();
+  const legacyMessageId = 'aaaaaaaa-0000-4000-8000-000000000011';
+  // An admission written before the decision recorded its message id: the durable checkpoint
+  // beside the delivery still names the message, which is the evidence a retry can rely on.
+  const legacy = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId: 'aaaaaaaa-1111-4111-8111-00000000000a',
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+    effects: {
+      fingerprint: { scope: 'inbound.intake.legacy', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+      inbox: { channel: 'web_chat', deliveryRef: 'delivery-legacy', messageId: legacyMessageId },
+    },
+  });
+  assert.equal(legacy.decision.messageId, undefined, 'the decision itself predates the field');
+  const legacyLink = await decisions.recordAttachment({
+    companyId: COMPANY,
+    caseId: CASE,
+    messageId: legacyMessageId,
+    intakeDecisionId: legacy.decision.decisionId,
+    at: NOW,
+  });
+  assert.equal(legacyLink.created, true);
+  // Another message in the same conversation is not what that admission covers.
+  await assert.rejects(
+    decisions.recordAttachment({
+      companyId: COMPANY,
+      caseId: CASE,
+      messageId: 'aaaaaaaa-0000-4000-8000-000000000012',
+      intakeDecisionId: legacy.decision.decisionId,
+      at: NOW,
+    }),
+    /unavailable/,
+  );
+
+  // An admission that names no message anywhere cannot substantiate a linkage, so it never
+  // attaches one on the caller's word.
+  const unscoped = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId: 'aaaaaaaa-1111-4111-8111-00000000000b',
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+  });
+  await assert.rejects(
+    decisions.recordAttachment({
+      companyId: COMPANY,
+      caseId: CASE,
+      messageId: 'aaaaaaaa-0000-4000-8000-000000000013',
+      intakeDecisionId: unscoped.decision.decisionId,
+      at: NOW,
+    }),
+    /unavailable/,
+  );
+  assert.equal(
+    decisionsFor(store, COMPANY).filter((row) => row.previousDecisionId !== undefined).length,
+    1,
+    'only the substantiated linkage was recorded',
+  );
+});
+
+test('a prior admission with no message id attaches only through its exact scoped delivery', async () => {
+  const { store, decisions } = service();
+  const priorMessageId = 'aaaaaaaa-0000-4000-8000-000000000021';
+  const sessionId = 'session-fixture-01';
+  const clientMessageId = 'aaaaaaaa-0000-4000-8000-000000000022';
+  const deliveryRef = `${sessionId}:${clientMessageId}`;
+  const logicalRequestId = 'aaaaaaaa-1111-4111-8111-00000000000c';
+  // An admission written before either row recorded a message id: the delivery and the logical
+  // request are all it names, which is exactly what an authenticated retry can prove.
+  const prior = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId,
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+    effects: {
+      fingerprint: { scope: 'inbound.intake.prior', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+      inbox: { channel: 'web_chat', deliveryRef },
+    },
+  });
+  const legacyDelivery = {
+    channel: 'web_chat' as const,
+    deliveryRef,
+    logicalRequestId,
+    messageId: priorMessageId,
+  };
+
+  // The same delivery, named from the session and client delivery the caller authenticated.
+  const linked = await decisions.recordAttachment({
+    companyId: COMPANY,
+    caseId: CASE,
+    messageId: priorMessageId,
+    intakeDecisionId: prior.decision.decisionId,
+    at: NOW,
+    legacyDelivery,
+  });
+  assert.equal(linked.created, true);
+  assert.equal(linked.decision.previousDecisionId, prior.decision.decisionId);
+
+  // A different delivery of the same conversation is not this admission, even though the caller
+  // asserts the same message: the scoped reference it names resolves to another record.
+  const other = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId: 'aaaaaaaa-1111-4111-8111-00000000000d',
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+    effects: {
+      fingerprint: { scope: 'inbound.intake.prior2', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+      inbox: { channel: 'web_chat', deliveryRef: `${sessionId}:another-client-message` },
+    },
+  });
+  await assert.rejects(
+    decisions.recordAttachment({
+      companyId: COMPANY,
+      caseId: CASE,
+      messageId: 'aaaaaaaa-0000-4000-8000-000000000023',
+      intakeDecisionId: other.decision.decisionId,
+      at: NOW,
+    }),
+    /unavailable/,
+    'a prior admission with no provenance is never attached on the caller word',
+  );
+  await assert.rejects(
+    decisions.recordAttachment({
+      companyId: COMPANY,
+      caseId: CASE,
+      messageId: 'aaaaaaaa-0000-4000-8000-000000000023',
+      intakeDecisionId: other.decision.decisionId,
+      at: NOW,
+      legacyDelivery: { ...legacyDelivery, messageId: 'aaaaaaaa-0000-4000-8000-000000000023' },
+    }),
+    /unavailable/,
+    'the delivery resolves to another checkpoint, so the cited admission is not the one',
+  );
+  assert.equal(
+    decisionsFor(store, COMPANY).filter((row) => row.previousDecisionId !== undefined).length,
+    1,
+    'only the substantiated linkage was recorded',
+  );
+});
+
+test('an attachment whose cited rows name different messages is refused', async () => {
+  const { store, decisions } = service();
+  const citedMessageId = 'aaaaaaaa-0000-4000-8000-000000000031';
+  const admitted = await decisions.evaluateContent({
+    companyId: COMPANY,
+    logicalRequestId: 'aaaaaaaa-1111-4111-8111-00000000000e',
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: ACTOR,
+    text: 'Move me to Friday',
+    messageId: citedMessageId,
+    effects: {
+      fingerprint: { scope: 'inbound.intake.conflict', key: KEY, expiresAt: '2026-03-05T00:00:00.000Z' },
+      inbox: {
+        channel: 'web_chat',
+        deliveryRef: 'session-fixture-02:client-message-02',
+        messageId: 'aaaaaaaa-0000-4000-8000-000000000032',
+      },
+    },
+  });
+
+  // The decision and the checkpoint beside it disagree, so this admission substantiates neither
+  // message and nothing is linked on the strength of one of them.
+  await assert.rejects(
+    decisions.recordAttachment({
+      companyId: COMPANY,
+      caseId: CASE,
+      messageId: citedMessageId,
+      intakeDecisionId: admitted.decision.decisionId,
+      at: NOW,
+    }),
+    /unavailable/,
+  );
+  assert.equal(
+    decisionsFor(store, COMPANY).filter((row) => row.previousDecisionId !== undefined).length,
+    0,
+    'no linkage was recorded',
+  );
 });

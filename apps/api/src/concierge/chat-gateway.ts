@@ -3,11 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { isConciergePersistenceError } from '@teekirol/db';
 import {
   buildConciergeReply,
+  ChatIntakeNotAdmittedError,
+  ChatIntakeUnavailableError,
   deterministicUuid,
   maskResourceId,
   resolutionClaimForOperation,
+  webChatMessageId,
   type BookingChangeQuote,
   type BookingConnector,
+  type ChatIntakeAcceptInput,
   type ChatIntakeResult,
   type ChatSession,
   type ChatOption,
@@ -29,11 +33,18 @@ import type {
   Verification,
 } from '@teekirol/shared-types';
 import { createActionProposal, isVerifiedParticipant, parametersDigest } from '@teekirol/shared-types';
-import { createApprovalRequest, ExecutionConflictError, ExecutionStateError, type PolicyRegistry } from '@teekirol/workflow-engine';
+import {
+  createApprovalRequest,
+  ExecutionConflictError,
+  ExecutionStateError,
+  ExecutionUnavailableError,
+  type PolicyRegistry,
+} from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
 import type { CaseIdentityService } from '../cases/identity-service.js';
 import type { VerificationRecord } from '../cases/ports.js';
+import type { CheckedInboundResolver } from '../guardrails/content-gate.js';
 import type { HandoffIntakeService, RequestHandoffInput } from '../handoffs/handoff-intake.service.js';
 import type {
   ChatCaseGateway,
@@ -131,6 +142,12 @@ export interface ConciergeChatGatewayOptions {
   readonly handoffs: HandoffIntakeService;
   readonly clock: { now(): string };
   readonly log?: (line: string) => void;
+  /**
+   * The server-only read of the content admitted for one conversation and delivery. The pilot
+   * always supplies it: intake writes a message only from the checkpoint this resolver returns,
+   * so no caller-supplied text is ever accepted.
+   */
+  readonly guard: CheckedInboundResolver;
   /** The platform booking gate. The pilot always supplies it. */
   readonly proposalGuard?: ProposalQuoteGuard;
   /**
@@ -215,21 +232,48 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   // ------------------------------------------------------------------------ inbound
 
-  async accept(input: InboundMessage): Promise<ChatIntakeResult> {
-    return this.repositories.messages.withChatSession(input.companyId, input.from.address, async () => {
-      const session = await this.options.sessions.findByAddress(input.from.address);
-      if (session === null || session.companyId !== input.companyId || session.companyId !== this.config.companyId) {
-        throw new Error('The inbound message has no matching chat session');
+  /**
+   * Accept one submission under the content the platform already admitted for it.
+   *
+   * The submission names the conversation it was resolved to, and that name is only a lookup
+   * key: the session record is re-read from the store, and the message, the tenant and the
+   * conversation address must all agree with it. The text is taken from the checkpoint the
+   * intake decision wrote for exactly this conversation and delivery — never from the caller's
+   * copy — so a direct caller, a hand-built message or content admitted for another delivery
+   * cannot become an accepted message. This is the only evaluation point: the guard has
+   * already decided, and nothing is decided a second time here.
+   */
+  async accept(input: ChatIntakeAcceptInput): Promise<ChatIntakeResult> {
+    const { message } = input;
+    return this.repositories.messages.withChatSession(message.companyId, message.from.address, async () => {
+      const session = await this.options.sessions.find(input.sessionId);
+      if (
+        session === null ||
+        session.sessionId !== input.sessionId ||
+        session.companyId !== message.companyId ||
+        session.companyId !== this.config.companyId ||
+        session.address !== message.from.address
+      ) {
+        throw new ChatIntakeNotAdmittedError();
       }
 
-      const delivery = await this.repositories.messages.recordInbound(input);
-      const message = await this.repositories.messages.findInbound(input.companyId, delivery.messageId);
-      if (message === null) throw new Error('The inbound message could not be read back');
-      if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(message)) {
-        const held = await this.repositories.messages.findInboundVerificationId(message);
+      const admitted = await this.resolveCheckedInbound(session, message);
+      // Intake hands the writer a conversation, a delivery and an instant. The tenant, the
+      // contract message id, the sender, the case and the text are resolved from the session
+      // record and the recorded checkpoint inside the repository, so nothing the caller
+      // assembled is carried into the stored message.
+      const delivery = await this.repositories.messages.recordInbound({
+        sessionId: session.sessionId,
+        clientMessageId: message.delivery.deliveryId,
+        receivedAt: this.options.clock.now(),
+      });
+      const stored = await this.repositories.messages.findInbound(session.companyId, delivery.messageId);
+      if (stored === null) throw new Error('The inbound message could not be read back');
+      if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(stored)) {
+        const held = await this.repositories.messages.findInboundVerificationId(stored);
         if (held === null) return delivery;
-        if (message.caseId !== undefined) {
-          const latest = await this.repositories.latestVerification(message.companyId, message.caseId);
+        if (stored.caseId !== undefined) {
+          const latest = await this.repositories.latestVerification(stored.companyId, stored.caseId);
           if (latest?.verification.verificationId === held && latest.verification.status === 'pending' &&
             Date.parse(latest.verification.expiresAt) >= Date.parse(this.options.clock.now())) {
             return delivery;
@@ -237,16 +281,69 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         }
       }
 
-      const caseId = message.caseId ?? await this.caseIdFor(session);
+      const caseId = stored.caseId ?? await this.caseIdFor(session);
       const serviceCase = caseId === null
-        ? await this.openCase(message, session)
-        : await this.repositories.readCase(input.companyId, caseId);
+        ? await this.openCase(stored, session)
+        : await this.repositories.readCase(session.companyId, caseId);
       if (serviceCase === null) throw new Error('The inbound message has no matching case');
 
-      await this.repositories.messages.attachToCase(input.companyId, serviceCase.caseId, message.messageId);
-      const reply = await this.processInbound(session, serviceCase, message);
-      return { messageId: message.messageId, reply };
+      // The message joins its case and the attachment decision that records the join commits in
+      // one transaction, linked to the intake decision that admitted the content. A fault
+      // leaves the message unattached, and a retry appends nothing a second time.
+      const attached = await this.repositories.messages.attachToCase({
+        companyId: session.companyId,
+        caseId: serviceCase.caseId,
+        messageId: stored.messageId,
+        intakeDecisionId: admitted.decisionId,
+        at: this.options.clock.now(),
+        // The delivery is named by the session this gateway resolved and the client delivery it
+        // accepted, not by anything the submission asserted: that is what lets an admission
+        // written before message ids were recorded be attached by its exact scoped delivery.
+        delivery: {
+          sessionId: session.sessionId,
+          address: session.address,
+          clientMessageId: message.delivery.deliveryId,
+        },
+      });
+      if (attached.kind === 'refused') throw new ChatIntakeNotAdmittedError();
+      if (attached.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+
+      const reply = await this.processInbound(session, serviceCase, stored);
+      return { messageId: stored.messageId, reply };
     });
+  }
+
+  /**
+   * The admitted content for this conversation and delivery.
+   *
+   * A missing checkpoint is a delivery nothing decided, and an unreadable ledger is a
+   * retryable fault; neither is an acceptance. The message the submission is about is derived
+   * from the trusted conversation and delivery, and a recorded message id must agree with it,
+   * so content admitted for another delivery cannot be spent here. A historical checkpoint
+   * written before message ids were recorded carries none; it is compared through the same
+   * derived id, so it is either this exact message or it is withheld.
+   */
+  private async resolveCheckedInbound(
+    session: ChatSession,
+    message: InboundMessage,
+  ): Promise<{ readonly text: string; readonly decisionId: string }> {
+    const deliveredMessageId = webChatMessageId({
+      companyId: session.companyId,
+      address: session.address,
+      clientMessageId: message.delivery.deliveryId,
+    });
+    if (message.messageId !== deliveredMessageId) throw new ChatIntakeNotAdmittedError();
+    const admitted = await this.options.guard.resumeInbound({
+      companyId: session.companyId,
+      sessionId: session.sessionId,
+      clientMessageId: message.delivery.deliveryId,
+    });
+    if (admitted.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+    if (admitted.kind === 'not_committed') throw new ChatIntakeNotAdmittedError();
+    if (admitted.messageId !== undefined && admitted.messageId !== deliveredMessageId) {
+      throw new ChatIntakeNotAdmittedError();
+    }
+    return { text: admitted.text, decisionId: admitted.decisionId };
   }
 
   private async processInbound(
@@ -1086,12 +1183,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       return this.blocked('operation_refused', 'The change could not be recorded. Reload and confirm again.');
     }
 
-    const outcome = await this.options.execution.execution.dispatch({
-      companyId: this.config.companyId,
-      operationId: operation.operationId,
-      actorId: resumed.actor.actorId,
-      correlationId: `chat-confirm-${operation.operationId}`,
-    });
+    let outcome;
+    try {
+      outcome = await this.options.execution.execution.dispatch({
+        companyId: this.config.companyId,
+        operationId: operation.operationId,
+        actorId: resumed.actor.actorId,
+        correlationId: `chat-confirm-${operation.operationId}`,
+      });
+    } catch (error) {
+      // A dispatch whose refusal could not be recorded is not a refusal: nothing was claimed
+      // and no provider was called, so the same confirmation may be retried. The service
+      // failure is reported as retryable rather than acknowledged as a terminal answer.
+      if (error instanceof ExecutionUnavailableError) throw new ChatIntakeUnavailableError();
+      throw error;
+    }
 
     return this.outcomeForOperation(session, resumed, outcome, operation, proposal, now);
   }

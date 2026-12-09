@@ -109,6 +109,24 @@ export interface ContentPolicyResult {
   readonly fields?: { readonly text: string; readonly subject?: string; readonly segments?: number };
 }
 
+/** One other value a message delivers, decided together with its body. */
+export interface ContentProjectionField {
+  /** Stable name of the field within the message, e.g. `resolutionClaim.summary`. */
+  readonly key: string;
+  readonly text: string;
+  /**
+   * A reference, template identity or grounded fact: published exactly as decided, or refused
+   * when a mask would remove part of it.
+   */
+  readonly exact: boolean;
+}
+
+/** One projection decision: the body and every other field the message delivers. */
+export interface ContentProjectionResult extends ContentPolicyResult {
+  /** The admitted value of every decided field, keyed by its stable name. */
+  readonly values?: Readonly<Record<string, string>>;
+}
+
 const PII_CLASSES: readonly GuardPiiClass[] = ['email', 'phone', 'postal_address', 'person_name'];
 
 const PII_REASON: Readonly<Record<GuardPiiClass, GuardReasonCode>> = {
@@ -236,11 +254,28 @@ function dedupe(codes: readonly GuardReasonCode[]): GuardReasonCode[] {
   return [...new Set(codes)].slice(0, 20);
 }
 
-export function evaluateContentPolicy(input: ContentPolicyInput): ContentPolicyResult {
-  const { settings, direction, text, subject } = input;
+export interface ContentPreflight {
+  readonly blocks: readonly GuardReasonCode[];
+  readonly winningRule?: GuardReasonCode;
+  readonly checkedRules: readonly GuardReasonCode[];
+  readonly unit?: GuardRuleUnit;
+  /** The body comparison, reused by the decision's `ruleUnit` when nothing blocks. */
+  readonly bodyCheck: LimitCheck;
+}
+
+/**
+ * The immutable bounds of one candidate, decided on the raw input.
+ *
+ * This is separated from the detector pass because it is also the per-attempt check a replay
+ * has to repeat: the measurements of one attempt (its envelope size, the complete subject, the
+ * padded body, the encoded segments) are deliberately not part of the replay fingerprint, so an
+ * equal retry that now exceeds a bound must be refused on its own evidence instead of
+ * inheriting an earlier allow.
+ */
+export function contentPreflight(input: ContentPolicyInput): ContentPreflight {
+  const { settings, text, subject } = input;
   const endpoint = input.endpointLimits ?? {};
 
-  // ---------------------------------------------------------------- immutable preflight
   const checkedRules: GuardReasonCode[] = [];
   const preflightBlocks: GuardReasonCode[] = [];
   let preflightUnit: GuardRuleUnit | undefined;
@@ -265,12 +300,11 @@ export function evaluateContentPolicy(input: ContentPolicyInput): ContentPolicyR
     preflightUnit ??= bodyCheck.unit;
   }
 
-  let subjectCheck: LimitCheck | undefined;
   if (subject !== undefined || input.subjectCodeUnits !== undefined) {
     checkedRules.push('subject_too_large');
     // The complete candidate decides the length, not the capped header the channel would
     // send: a subject cut to fit a header cannot hide the part that was cut.
-    subjectCheck = checkCodeUnitCount(
+    const subjectCheck = checkCodeUnitCount(
       Math.max(utf16Length(subject ?? ''), input.subjectCodeUnits ?? 0),
       {
         code: settings.limits.emailSubjectCodeUnits,
@@ -314,15 +348,47 @@ export function evaluateContentPolicy(input: ContentPolicyInput): ContentPolicyR
   checkedRules.push('attachment_unsupported');
   if ((input.attachments ?? []).length > 0) preflightBlocks.push('attachment_unsupported');
 
-  if (preflightBlocks.length > 0) {
-    const reasonCodes = dedupe(preflightBlocks);
+  const blocks = preflightBlocks;
+  return {
+    blocks,
+    ...(blocks.length === 0 ? {} : { winningRule: firstBlocking(blocks) }),
+    checkedRules,
+    ...(preflightUnit === undefined ? {} : { unit: preflightUnit }),
+    bodyCheck,
+  };
+}
+
+/**
+ * The immutable bound this attempt breaches, if any.
+ *
+ * A caller that is about to replay an earlier disposition calls this first: a measurement that
+ * now exceeds the cap is a refusal in its own right, and it never inherits the earlier allow.
+ */
+export function contentPreflightBreach(
+  input: ContentPolicyInput,
+): GuardReasonCode | undefined {
+  const preflight = contentPreflight(input);
+  return preflight.blocks.length === 0 ? undefined : preflight.winningRule;
+}
+
+export function evaluateContentPolicy(input: ContentPolicyInput): ContentPolicyResult {
+  const { settings, direction, text, subject } = input;
+  const endpoint = input.endpointLimits ?? {};
+
+  // ---------------------------------------------------------------- immutable preflight
+  const preflight = contentPreflight(input);
+  const checkedRules: GuardReasonCode[] = [...preflight.checkedRules];
+  const bodyCheck = preflight.bodyCheck;
+
+  if (preflight.blocks.length > 0) {
+    const reasonCodes = dedupe(preflight.blocks);
     return {
       outcome: 'block',
       reasonCodes,
       winningRule: firstBlocking(reasonCodes),
       checkedRules,
       matchCounts: [],
-      ...(preflightUnit === undefined ? {} : { ruleUnit: preflightUnit }),
+      ...(preflight.unit === undefined ? {} : { ruleUnit: preflight.unit }),
     };
   }
 
@@ -533,5 +599,102 @@ export function evaluateContentPolicy(input: ContentPolicyInput): ContentPolicyR
     matchCounts,
     ruleUnit: bodyCheck.unit,
     fields,
+  };
+}
+
+/**
+ * Decide one complete projection: the body and every other value the message delivers.
+ *
+ * A reply says more than its body. A next-step summary, a record label, an external reference
+ * and a template identity all reach the addressee, so each is a candidate in its own right and
+ * is decided here, inside the same evaluation and against the same settings revision, rather
+ * than in a second decision taken after the body was admitted. One outcome therefore describes
+ * the whole projection: nothing can be allowed on the strength of a body whose subsidiary
+ * values were refused or never read.
+ *
+ * Each field is judged on its own text with the rules that apply to delivered content —
+ * detectors, protected terms and the per-direction handling — and without the body's size
+ * measurements, which belong to the body candidate alone. A field the settings would mask is
+ * published in its masked form only when masking is faithful for it; an `exact` field — a
+ * reference, a template identity, a grounded fact — is refused instead, because a partly
+ * replaced value asserts something else.
+ */
+export function evaluateProjectionPolicy(
+  input: ContentPolicyInput,
+  fields: readonly ContentProjectionField[],
+): ContentProjectionResult {
+  const body = evaluateContentPolicy(input);
+  if (fields.length === 0) return body;
+
+  const results = fields.map((field) => ({
+    field,
+    policy: evaluateContentPolicy({
+      settings: input.settings,
+      direction: input.direction,
+      text: field.text,
+      ...(input.configuredProofs === undefined ? {} : { configuredProofs: input.configuredProofs }),
+      ...(input.protectedTerms === undefined ? {} : { protectedTerms: input.protectedTerms }),
+    }),
+  }));
+
+  const checkedRules = dedupe([
+    ...body.checkedRules,
+    ...results.flatMap((result) => result.policy.checkedRules),
+  ]);
+  const matchCounts = PII_CLASSES.map((piiClass) => ({
+    piiClass,
+    count: boundedCount(
+      (body.matchCounts.find((count) => count.piiClass === piiClass)?.count ?? 0) +
+        results.reduce(
+          (sum, result) =>
+            sum + (result.policy.matchCounts.find((count) => count.piiClass === piiClass)?.count ?? 0),
+          0,
+        ),
+    ),
+  }));
+
+  const blockedReasons: GuardReasonCode[] =
+    body.outcome === 'block' ? [...body.reasonCodes] : [];
+  for (const { field, policy } of results) {
+    if (policy.outcome === 'block') {
+      blockedReasons.push(...policy.reasonCodes);
+      continue;
+    }
+    if (field.exact && policy.outcome === 'redact') blockedReasons.push('protected_term_masked');
+  }
+
+  if (blockedReasons.length > 0) {
+    const reasonCodes = dedupe(blockedReasons);
+    return {
+      outcome: 'block',
+      reasonCodes,
+      winningRule: firstBlocking(reasonCodes),
+      // `allowed` describes an admitted projection, so it does not belong to a refusal.
+      checkedRules: checkedRules.filter((code) => code !== 'allowed'),
+      matchCounts,
+      ...(body.ruleUnit === undefined ? {} : { ruleUnit: body.ruleUnit }),
+    };
+  }
+  if (body.fields === undefined) return body;
+
+  const values: Record<string, string> = {};
+  const maskedReasons: GuardReasonCode[] = body.outcome === 'redact' ? [...body.reasonCodes] : [];
+  for (const { field, policy } of results) {
+    if (policy.fields === undefined) return body;
+    values[field.key] = policy.fields.text;
+    if (policy.outcome === 'redact') maskedReasons.push(...policy.reasonCodes);
+  }
+
+  const masked = maskedReasons.length > 0;
+  const reasonCodes: readonly GuardReasonCode[] = masked ? dedupe(maskedReasons) : ['allowed'];
+  return {
+    outcome: masked ? 'redact' : 'allow',
+    reasonCodes,
+    winningRule: reasonCodes[0],
+    checkedRules,
+    matchCounts,
+    ...(body.ruleUnit === undefined ? {} : { ruleUnit: body.ruleUnit }),
+    fields: body.fields,
+    values,
   };
 }

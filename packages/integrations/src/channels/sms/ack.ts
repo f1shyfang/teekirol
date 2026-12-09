@@ -58,7 +58,10 @@ export function toSmsCallbackAck(result: SmsCallbackResult): SmsCallbackAck {
       // will never be processed. The answer names nothing from the refused message.
       return { status: 200, body: { delivery: 'accepted' } };
     case 'guard_unavailable':
-      // No durable commit, so the provider must retry the same callback.
+    case 'retry':
+      // No durable outcome, so the provider must retry the same callback. The body names the
+      // status only: the bounded reason stays in the result, where a caller can record it
+      // without a provider sentence or a refused body reaching the wire.
       return { status: 503, body: { delivery: 'rejected', reason: 'service_unavailable' } };
     case 'receipt_recorded':
       return { status: 200, body: { delivery: 'accepted' } };

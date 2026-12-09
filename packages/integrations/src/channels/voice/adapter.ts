@@ -1,5 +1,10 @@
 import type { ChannelContentGuard } from '@teekirol/guardrails';
-import { guardRefusalDetail } from '@teekirol/guardrails';
+import {
+  deterministicGuardId,
+  guardRefusalDetail,
+  outboundProjectionFields,
+  projectClaimedMessage,
+} from '@teekirol/guardrails';
 import type {
   GuardReasonCode,
   InboundDeliveryRepository,
@@ -7,15 +12,30 @@ import type {
   OutboundMessage,
 } from '@teekirol/shared-types';
 
+import {
+  CALLBACK_BODY_MAX_BYTES,
+  checkCallbackBody,
+  resolveCallbackBodyCap,
+  type CallbackBodyFailure,
+} from '../../http/callback-body.js';
 import { authorizeSmsConfirmation, validateConsentCapture } from './consent.js';
 import { resolveAndAuthorizeCallback } from './authorization.js';
 import { normalizeVoiceTranscript } from './normalize.js';
 import { assertVoiceReplyScope, speakOutboundMessage, type VoiceReplyReceipt } from './reply.js';
-import { joinSpokenText, redactTranscriptSegments, REDACTED_SPEECH } from './transcript.js';
+import {
+  joinSpokenCandidate,
+  onlyWithheldSpans,
+  onlyWithheldText,
+  redactTranscriptSegments,
+  spokenCandidateCodeUnits,
+  withheldSpanCount,
+} from './transcript.js';
 import type {
   CallbackSignatureVerifier,
   ProvisionedVoiceNumberDirectory,
+  SpeechAudioAuthorizer,
   SmsConfirmationAuthorization,
+  SpeechAudioFormat,
   SpeechOutputPort,
   SpeechToTextPort,
   VoiceCallSession,
@@ -74,6 +94,20 @@ export interface VoiceChannelLogger {
   error(event: string, detail: Record<string, unknown>): void;
 }
 
+/**
+ * Fixed copy for a recording this deployment will not transcribe.
+ *
+ * The authorizer's own sentence is deliberately absent: it can name an asset, a number or a call,
+ * and it is neither returned to the provider nor written to a log.
+ */
+const UNAUTHORIZED_AUDIO_DETAIL: Readonly<
+  Record<'audio_not_authorized' | 'unsupported_audio' | 'audio_too_large', string>
+> = {
+  audio_not_authorized: 'the recording is not authorised for this call',
+  unsupported_audio: 'the recording format is not supported',
+  audio_too_large: 'the recording is longer than this channel transcribes',
+};
+
 export const silentVoiceChannelLogger: VoiceChannelLogger = {
   info: () => undefined,
   warn: () => undefined,
@@ -89,6 +123,11 @@ export interface VoiceChannelDependencies {
   readonly deliveries: InboundDeliveryRepository;
   readonly sessions: VoiceCallSessionRepository;
   readonly speechToText: SpeechToTextPort;
+  /**
+   * Authorises the exact recording before speech-to-text. A deployment that omits it
+   * transcribes nothing: every audio event is refused rather than handed to a vendor.
+   */
+  readonly speechAudio?: SpeechAudioAuthorizer;
   readonly speechOutput: SpeechOutputPort;
   readonly gateway: VoiceGatewayPort;
   /** RFC 3339 timestamps. Injected so a replay is deterministic. */
@@ -97,11 +136,19 @@ export interface VoiceChannelDependencies {
   readonly ids: () => string;
   readonly maxClockSkewSeconds?: number;
   /**
-   * The platform content guard. An adapter without one withholds every transcript and
-   * every spoken reply rather than handling unchecked speech.
+   * The platform content guard. An adapter without one accepts nothing: a missing or
+   * unavailable guard is a retryable service fault, answered before a delivery is claimed and
+   * before any recording or transcript is handled.
    */
   readonly guard?: ChannelContentGuard;
-  /** Largest recording this channel will transcribe. Default 120000 ms. */
+  /** Uncompressed callback bytes accepted for this endpoint. Default 262144. */
+  readonly maxCallbackBytes?: number;
+  /**
+   * Largest trusted recording duration this channel will transcribe. Default 120000 ms.
+   *
+   * The duration this is compared against comes from the authorizer's own record, never from
+   * the duration a provider body carries.
+   */
   readonly maxAudioDurationMs?: number;
   readonly language?: VoiceLanguageVariant;
   /** Optional speech vendor voice selection. */
@@ -133,6 +180,11 @@ export type VoiceCallbackOutcome =
       readonly session: VoiceCallSession;
       readonly reason: 'stale_after_disconnect' | 'out_of_order';
     }
+  /**
+   * The body was not acceptable as a callback at all: too large, an encoding this endpoint does
+   * not implement, or bytes that are not UTF-8. Nothing was parsed, authenticated or written.
+   */
+  | { readonly kind: 'callback_body_rejected'; readonly reason: CallbackBodyFailure }
   | {
       readonly kind: 'transcription_failed';
       readonly eventId: string;
@@ -161,20 +213,40 @@ export type VoiceCallbackOutcome =
         | 'transcript_empty'
         | 'consent_invalid'
         | 'normalized_message_invalid'
-        | 'audio_too_large';
+        | 'audio_not_authorized'
+        | 'unsupported_audio'
+        | 'audio_too_large'
+        /** The recording is not the original this delivery identity was authorised for. */
+        | 'audio_replay_conflict';
       readonly detail: string;
     }
   | { readonly kind: 'rejected'; readonly reason: VoiceCallbackRejectionReason; readonly detail: string };
+
+/**
+ * The recording this deployment authorised, in the terms it authorised it.
+ *
+ * Built only from the authorizer's own record — the asset id that matched the allowlist, and the
+ * duration and format the deployment holds for it — so this is the only audio descriptor
+ * speech-to-text is ever given. A claimed duration from the provider body is not part of it.
+ */
+interface AuthorizedSpeechAudio {
+  readonly assetId: string;
+  readonly durationMs: number;
+  readonly format: SpeechAudioFormat;
+}
 
 export class VoiceChannelAdapter {
   private readonly logger: VoiceChannelLogger;
   private readonly language: VoiceLanguageVariant;
   private readonly maxAudioDurationMs: number;
+  private readonly maxCallbackBytes: number;
 
   constructor(private readonly deps: VoiceChannelDependencies) {
     this.logger = deps.logger ?? silentVoiceChannelLogger;
     this.language = deps.language ?? AUSTRALIAN_LANGUAGE_VARIANT;
     this.maxAudioDurationMs = deps.maxAudioDurationMs ?? 120_000;
+    // An endpoint may accept less than the platform envelope, never more.
+    this.maxCallbackBytes = resolveCallbackBodyCap(deps.maxCallbackBytes ?? CALLBACK_BODY_MAX_BYTES);
   }
 
   /**
@@ -188,9 +260,22 @@ export class VoiceChannelAdapter {
    * A rejected callback writes nothing: no delivery record, no session, no audit.
    */
   async acceptCallback(request: VoiceCallbackRequest): Promise<VoiceCallbackOutcome> {
+    // Bound the original body before the signature is checked and before the provider body is
+    // parsed. The cap is inclusive and is decided on the size as received; an encoding this
+    // process does not implement is refused rather than decoded differently per runtime.
+    const body = checkCallbackBody({
+      text: request.rawBody,
+      headers: request.headers,
+      maxBytes: this.maxCallbackBytes,
+    });
+    if (body.kind === 'rejected') {
+      this.logger.warn('voice.callback_body_rejected', { reason: body.failure });
+      return { kind: 'callback_body_rejected', reason: body.failure };
+    }
+
     let event: VoiceProviderEvent;
     try {
-      event = this.deps.codec.parse(request.rawBody);
+      event = this.deps.codec.parse(body.text);
     } catch (error) {
       const payloadReason = error instanceof VoicePayloadError ? error.reason : 'unparsable_payload';
       // A provider body is untrusted content: the log records the typed reason only.
@@ -227,7 +312,15 @@ export class VoiceChannelAdapter {
       };
     }
 
-    const messageId = this.deps.ids();
+    // Derived from the authenticated scope and the provider event, never generated per attempt:
+    // a resumed callback presents the same canonical message identity it would have produced
+    // the first time, so the delivery claim, the intake completion and the message the case
+    // pipeline sees all name one turn rather than two.
+    const messageId = deterministicGuardId('voice-inbound-message', [
+      authorization.companyId,
+      authorization.numberId,
+      event.eventId,
+    ]);
 
     const scope = {
       companyId: authorization.companyId,
@@ -267,21 +360,174 @@ export class VoiceChannelAdapter {
     // a duplicate: claiming first would burn the only replay of a recording the platform has
     // not yet checked, and an unavailable decision would lose the turn for good.
 
-    // Bound and authorise the recording before any speech-to-text call. Raw audio is
-    // transient and is never logged, stored or passed to an unauthorised vendor.
+    // The guard is part of the composition, not something one event can supply. It must be
+    // reachable *before* the delivery is claimed and before any recording is handed to
+    // speech-to-text: a missing or unavailable guard has decided nothing and can acknowledge
+    // nothing, so it is a retryable service fault. Claiming first would turn the provider's
+    // only retry into a duplicate of a turn that was never decided.
+    const guard = this.deps.guard;
+    if (guard === undefined) {
+      return {
+        kind: 'guard_unavailable',
+        eventId: event.eventId,
+        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+      };
+    }
+
+    // A content-free, scoped read under the active policy, before the authorizer is asked for
+    // anything and before speech-to-text is called. It decides no content and writes no row: it
+    // proves the durable guard is reachable for this company, so an outage is answered with a
+    // retry instead of a trusted recording being handed to a vendor the platform cannot decide.
+    const permit = await guard.permit({
+      companyId: authorization.companyId,
+      channel: 'voice',
+      endpointRef: authorization.numberId,
+    });
+    if (permit.kind === 'unavailable') {
+      return {
+        kind: 'guard_unavailable',
+        eventId: event.eventId,
+        session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+      };
+    }
+
+    // Bound and authorise the recording before any speech-to-text call. The authorizer is
+    // asked about the exact call, number and asset, and answers with the bounds this
+    // deployment trusts for it; the duration on the provider body is a claim, not a bound, so
+    // an absent or replaceable value cannot widen what is transcribed. Raw audio is transient
+    // and is never logged, stored or passed to an unauthorised vendor.
+    let authorizedAudio: AuthorizedSpeechAudio | undefined;
     if (event.kind === 'speech_audio') {
-      const duration = event.audio.durationMs;
-      if (duration !== undefined && duration > this.maxAudioDurationMs) {
+      const authorizationOfAudio = await this.authorizeAudio(event, authorization);
+      if (authorizationOfAudio.kind === 'rejected') {
+        // A recording the deployment will not transcribe is a durable, typed refusal: an
+        // unsupported format is recorded apart from an asset this call is not authorised to
+        // use, so the two are distinguishable without any audio detail. If the refusal cannot
+        // be recorded there is no durable outcome, so the provider is asked to retry rather
+        // than the turn being dropped.
+        const recorded = await guard.recordRefusal({
+          companyId: authorization.companyId,
+          channel: 'voice',
+          endpointRef: authorization.numberId,
+          subjectRef: `${event.eventId}:audio`,
+          reason:
+            authorizationOfAudio.reason === 'audio_not_authorized'
+              ? 'authority_missing'
+              : 'attachment_unsupported',
+          direction: 'inbound',
+          at: request.receivedAt,
+        });
+        if (recorded.kind === 'unavailable') {
+          return {
+            kind: 'guard_unavailable',
+            eventId: event.eventId,
+            session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+          };
+        }
         return {
           kind: 'invalid_event',
           eventId: event.eventId,
-          reason: 'audio_too_large',
-          detail: 'the recording is longer than this channel transcribes',
+          reason: authorizationOfAudio.reason,
+          // Fixed copy: the authorizer's own sentence never reaches a result or a log.
+          detail: UNAUTHORIZED_AUDIO_DETAIL[authorizationOfAudio.reason],
         };
+      }
+      // Only this descriptor is transcribed: the asset the authorizer knows, with the duration
+      // and format it records. The provider's own `audio` object is never handed on, so a body
+      // that omits or inflates a duration cannot change what speech-to-text is given.
+      authorizedAudio = authorizationOfAudio.audio;
+
+      // The original this callback presents is bound to the delivery before speech-to-text is
+      // called at all. The witness is restricted, keyed and versioned, and covers the
+      // authenticated transport scope, the call and event, and the descriptor above with the
+      // offset the recording is read from — never a transcript or a withheld span — so a retry
+      // either proves it is the same recording or is refused. When an earlier attempt already
+      // admitted this delivery, its sanitized checkpoint is what this callback resumes: the
+      // vendor is not asked to transcribe the same recording twice.
+      const bound = await guard.bindInboundDelivery({
+        companyId: authorization.companyId,
+        channel: 'voice',
+        endpointRef: authorization.numberId,
+        callId: event.call.callId,
+        eventId: event.eventId,
+        audio: {
+          assetId: authorizedAudio.assetId,
+          durationMs: authorizedAudio.durationMs,
+          format: authorizedAudio.format,
+          offsetMs: event.offsetMs,
+        },
+        at: request.receivedAt,
+      });
+      if (bound.kind === 'unavailable') {
+        return {
+          kind: 'guard_unavailable',
+          eventId: event.eventId,
+          session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+        };
+      }
+      if (bound.kind === 'changed' || bound.kind === 'unproven') {
+        // A different original was recorded for this delivery identity, or the bounded window
+        // that proves the original has lapsed. Either way the stored transcript is not resumed
+        // and the recording is not read: the refusal is durable and content-free, and an
+        // unrecordable one leaves the delivery unclaimed so the provider retries.
+        const recorded = await guard.recordRefusal({
+          companyId: authorization.companyId,
+          channel: 'voice',
+          endpointRef: authorization.numberId,
+          subjectRef: `${event.eventId}:delivery`,
+          reason: 'replay_conflict',
+          direction: 'inbound',
+          at: request.receivedAt,
+        });
+        if (recorded.kind === 'unavailable') {
+          return {
+            kind: 'guard_unavailable',
+            eventId: event.eventId,
+            session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+          };
+        }
+        // The refusal is a durable, terminal disposition, so the delivery is claimed: a retry of
+        // this event is answered from the same record instead of deciding the recording again.
+        // A claim the admitting attempt already made still answers as the refusal below — the
+        // callback presented a recording this delivery was not authorised for, which is the
+        // fact the provider has to see.
+        await this.claimDelivery(authorization, event, request, messageId);
+        return {
+          kind: 'invalid_event',
+          eventId: event.eventId,
+          reason: 'audio_replay_conflict',
+          detail: 'the recording does not match the one this delivery was authorised for',
+        };
+      }
+      if (bound.kind === 'resume') {
+        // The delivery is claimed here as well, so a claim the first attempt never reached is
+        // made and every later delivery of this event is a duplicate of it.
+        const duplicate = await this.claimDelivery(authorization, event, request, messageId);
+        if (bound.status === 'completed') {
+          return (
+            duplicate ?? {
+              kind: 'duplicate',
+              eventId: event.eventId,
+              firstReceivedAt:
+                (await this.deps.sessions.findById(authorization.companyId, event.call.callId))
+                  ?.updatedAt ?? request.receivedAt,
+            }
+          );
+        }
+        return this.resumeAdmittedTurn({
+          event,
+          authorization,
+          scope,
+          request,
+          messageId,
+          admitted: bound.text,
+          withheldSpans: withheldSpanCount(bound.text),
+          onlyWithheldSpans: onlyWithheldText(bound.text),
+        });
       }
     }
 
-    const transcripts = await this.resolveTranscript(event, authorization);
+    const transcripts = await this.resolveTranscript(event, authorization, authorizedAudio);
     if (transcripts.kind === 'failed') {
       // Nothing was heard, so nothing content-bearing is accepted: the delivery stays
       // unclaimed and the recording can be transcribed again later. The reason is fixed copy,
@@ -301,7 +547,7 @@ export class VoiceChannelAdapter {
     // this turn is then refused or ends as verification-only. The record carries a reason,
     // never the withheld words.
     if (redacted.withheldSpans > 0) {
-      await this.deps.guard?.recordRefusal({
+      const recorded = await guard.recordRefusal({
         companyId: authorization.companyId,
         channel: 'voice',
         endpointRef: authorization.numberId,
@@ -310,31 +556,30 @@ export class VoiceChannelAdapter {
         direction: 'inbound',
         at: request.receivedAt,
       });
+      if (recorded.kind === 'unavailable') {
+        // The withholding happened but could not be recorded, so the callback is not
+        // acknowledged and the same event is decided again.
+        return {
+          kind: 'guard_unavailable',
+          eventId: event.eventId,
+          session: await this.deps.sessions.findById(authorization.companyId, event.call.callId),
+        };
+      }
     }
 
-    // The *complete* joined turn is decided before the contract limit truncates it. Nothing
-    // reaches the persisted transcript until the decision admits it.
-    const joined = joinSpokenText(redacted.segments);
-    const guard = this.deps.guard;
-    if (guard === undefined) {
-      // A deployment without a guard is a permanent fault, not a transient one: the delivery
-      // is claimed so the provider stops retrying, and the turn is withheld.
-      const duplicate = await this.claimDelivery(authorization, event, request, messageId);
-      if (duplicate !== null) return duplicate;
-      return this.withheld(event, authorization, request, 'guard_scope_missing');
-    }
-    if (joined.length === 0) {
-      const duplicate = await this.claimDelivery(authorization, event, request, messageId);
-      if (duplicate !== null) return duplicate;
-      const transition = await this.deps.sessions.applyEvent({ ...scope, kind: 'speech_transcript' });
-      const ignored = this.rejectedTransition(event.eventId, transition);
-      if (ignored !== null) return ignored;
-      return {
-        kind: 'invalid_event',
-        eventId: event.eventId,
-        reason: 'transcript_empty',
-        detail: 'the event carried no speech',
-      };
+    // The *complete* joined candidate is decided before the contract limit truncates it.
+    // Every span that can be persisted or exposed takes part: finals, the interims they
+    // replace, and their original whitespace. Nothing reaches the persisted transcript until
+    // the decision admits it, and then only the projection it admitted is stored.
+    const candidate = joinSpokenCandidate(redacted.segments);
+    const allWithheld = onlyWithheldSpans(redacted.segments);
+
+    // A turn with no characters at all has nothing to measure, so it cannot breach a positive
+    // cap; it ends here. Anything else — whitespace, interims, a turn that is nothing but
+    // withheld markers — is measured, because the length the cap compares is the length of what
+    // was said, not of what survived replacement.
+    if (candidate.length === 0) {
+      return this.emptyTurn(event, authorization, scope, request, messageId);
     }
 
     const verdict = await guard.admitInbound({
@@ -342,7 +587,10 @@ export class VoiceChannelAdapter {
       channel: 'voice',
       endpointRef: authorization.numberId,
       eventId: event.eventId,
-      text: joined,
+      text: candidate,
+      // The size of the spoken turn as transcribed, before a withheld span was replaced by a
+      // marker. Only the count is passed: no part of the proof is retained or measured on.
+      measuredCodeUnits: Math.max(candidate.length, spokenCandidateCodeUnits(transcripts.segments)),
       at: request.receivedAt,
     });
     if (verdict.kind === 'unavailable') {
@@ -370,17 +618,49 @@ export class VoiceChannelAdapter {
       };
     }
 
+    // The platform admitted the text, but a turn that is only whitespace still carries no
+    // intent: it is ended here rather than persisted as an empty span or sent to the assistant.
+    if (verdict.text.trim().length === 0) {
+      return this.emptyTurn(event, authorization, scope, request, messageId);
+    }
+
     // The content is decided and check-pointed; only now does the delivery become accepted, so
     // a repeat of this event is a duplicate rather than a second transcript.
     const duplicate = await this.claimDelivery(authorization, event, request, messageId);
-    if (duplicate !== null) return duplicate;
+    if (duplicate !== null) {
+      // A claimed delivery is not a finished turn. The intake disposition is the record of
+      // whether the work this event was admitted for is durable: a completed one is a finished
+      // event, and a pending one is work this attempt has to finish from the sanitized
+      // checkpoint the first attempt already committed.
+      if (!verdict.pending) return duplicate;
+      return this.resumeAdmittedTurn({
+        event,
+        authorization,
+        scope,
+        request,
+        messageId,
+        admitted: verdict.text,
+        withheldSpans: redacted.withheldSpans,
+        onlyWithheldSpans: allWithheld,
+      });
+    }
 
-    // Only the admitted projection is persisted. A masked turn becomes one final span of the
-    // sanitized text; a clean turn keeps its own spans, so the transcript still lines up with
-    // the audio timeline.
-    const storedSegments = verdict.redacted
-      ? [{ text: verdict.text, offsetMs: 0, final: true, sensitivity: 'content' as const }]
-      : redacted.segments;
+    // Only the admitted projection is persisted, and every span that is stored or forwarded was
+    // part of the candidate the decision read. An admission that equals the candidate keeps the
+    // transcript's own spans, so the record still lines up with the audio timeline. A masked or
+    // otherwise rewritten admission becomes one final span of exactly the admitted text: the
+    // spans it replaced cannot be mapped back onto the rewrite, and none of them is stored.
+    const storedSegments: readonly VoiceTranscriptSegment[] =
+      verdict.redacted || verdict.text !== candidate
+        ? [
+            {
+              text: verdict.text,
+              offsetMs: redacted.segments[0]?.offsetMs ?? 0,
+              final: true,
+              sensitivity: 'content',
+            },
+          ]
+        : redacted.segments;
 
     const transition = await this.deps.sessions.applyEvent({
       ...scope,
@@ -400,9 +680,29 @@ export class VoiceChannelAdapter {
       };
     }
 
+    // The admitted transcript is durable, so the work this event was admitted for is finished:
+    // record the fenced completion that stops the next retry from deciding the same recording
+    // again. A completion that cannot be recorded leaves the checkpoint pending, and the retry
+    // resumes from it instead of losing the turn.
+    const completion = await this.completeTurn({
+      companyId: authorization.companyId,
+      numberId: authorization.numberId,
+      eventId: event.eventId,
+      messageId,
+      at: request.receivedAt,
+    });
+    if (completion === 'retry') {
+      return { kind: 'guard_unavailable', eventId: event.eventId, session };
+    }
+    if (completion === 'already_completed') {
+      // A concurrent attempt recorded the same delivery first. Only the winning completion may
+      // report the turn, so this attempt answers as a duplicate of it.
+      return { kind: 'duplicate', eventId: event.eventId, firstReceivedAt: session.updatedAt };
+    }
+
     // A verification-only turn must not reach the assistant, even though the marker text was
     // admitted: there is no customer intent left to act on.
-    if (isVerificationOnly(storedSegments)) {
+    if (allWithheld) {
       return { kind: 'withheld', eventId: event.eventId, session, code: 'verification_secret' };
     }
 
@@ -471,17 +771,161 @@ export class VoiceChannelAdapter {
     return { kind: 'duplicate', eventId: event.eventId, firstReceivedAt: delivery.firstReceivedAt };
   }
 
-  /** A withheld turn with no guard: the call state is read, never invented. */
-  private async withheld(
+  /**
+   * Records that the work one admitted event authorised is durably finished.
+   *
+   * The completion reference is derived from the message identity, so a retry that resumes the
+   * same event names the same completion. `retry` means the fenced transition was not written
+   * and the checkpoint is still pending.
+   */
+  private async completeTurn(input: {
+    readonly companyId: string;
+    readonly numberId: string;
+    readonly eventId: string;
+    readonly messageId: string;
+    readonly at: string;
+  }): Promise<'completed' | 'already_completed' | 'retry'> {
+    const guard = this.deps.guard;
+    if (guard === undefined) return 'retry';
+    const completion = await guard.completeInbound({
+      companyId: input.companyId,
+      channel: 'voice',
+      endpointRef: input.numberId,
+      eventId: input.eventId,
+      completionRef: `message:${input.messageId}`,
+      at: input.at,
+    });
+    if (completion.kind === 'completed') return 'completed';
+    if (completion.kind === 'already_completed') return 'already_completed';
+    // `unavailable` and `not_found` are both "no durable outcome was recorded": the caller asks
+    // the provider to retry rather than acknowledging work it cannot prove is finished.
+    return 'retry';
+  }
+
+  /**
+   * Finishes a turn whose delivery was claimed but whose intake is still pending.
+   *
+   * A previous attempt admitted the content, committed the sanitized checkpoint and claimed the
+   * delivery, then stopped — a restart, a crash in the call store, or an unavailable audit
+   * writer after the claim. The checkpoint is the evidence of what was said, so this attempt
+   * does not read the recording again and never re-transcribes it: it re-applies the same
+   * session event (idempotent by event id) with exactly the projection the checkpoint holds,
+   * records the completion, and reports the message the first attempt would have produced.
+   */
+  private async resumeAdmittedTurn(input: {
+    readonly event: Extract<VoiceProviderEvent, { kind: 'speech_transcript' | 'speech_audio' }>;
+    readonly authorization: { readonly companyId: string; readonly numberId: string; readonly toNumber: string };
+    readonly scope: Omit<VoiceSessionEvent, 'kind'>;
+    readonly request: VoiceCallbackRequest;
+    readonly messageId: string;
+    readonly admitted: string;
+    readonly withheldSpans: number;
+    readonly onlyWithheldSpans: boolean;
+  }): Promise<VoiceCallbackOutcome> {
+    const { event, authorization, scope, request, messageId } = input;
+    // One final span of exactly the admitted text: the recording and any fresh transcription of
+    // it are never part of what this attempt persists or forwards.
+    const storedSegments: readonly VoiceTranscriptSegment[] = [
+      { text: input.admitted, offsetMs: 0, final: true, sensitivity: 'content' },
+    ];
+    const transition = await this.deps.sessions.applyEvent({
+      ...scope,
+      kind: 'speech_transcript',
+      segments: storedSegments,
+      ...(event.consent === undefined ? {} : { reportedConsent: event.consent }),
+    });
+    const session = sessionFromTransition(transition);
+    if (session === null) {
+      return {
+        kind: 'invalid_event',
+        eventId: event.eventId,
+        reason: 'invalid_call_reference',
+        detail: 'the call session disappeared while the message was being finished',
+      };
+    }
+    // A stale or post-disconnect event is decided rather than resumed: the completion below
+    // records that this delivery is finished instead of leaving it pending for ever.
+    const stale =
+      transition.kind === 'applied' || transition.kind === 'duplicate'
+        ? null
+        : this.rejectedTransition(event.eventId, transition);
+
+    const completion = await this.completeTurn({
+      companyId: authorization.companyId,
+      numberId: authorization.numberId,
+      eventId: event.eventId,
+      messageId,
+      at: request.receivedAt,
+    });
+    if (completion === 'retry') {
+      return { kind: 'guard_unavailable', eventId: event.eventId, session };
+    }
+    if (completion === 'already_completed') {
+      return { kind: 'duplicate', eventId: event.eventId, firstReceivedAt: session.updatedAt };
+    }
+    if (stale !== null) return stale;
+    if (input.onlyWithheldSpans) {
+      return { kind: 'withheld', eventId: event.eventId, session, code: 'verification_secret' };
+    }
+
+    const normalized = normalizeVoiceTranscript({
+      event,
+      authorization,
+      request,
+      messageId,
+      provider: this.deps.codec.provider,
+      segments: storedSegments,
+    });
+    if (normalized.kind === 'invalid') {
+      return {
+        kind: 'invalid_event',
+        eventId: event.eventId,
+        reason: normalized.reason,
+        detail: normalized.detail,
+      };
+    }
+    this.logger.info('voice.message_resumed', {
+      eventId: event.eventId,
+      messageId: normalized.message.messageId,
+    });
+    return {
+      kind: 'message_accepted',
+      eventId: event.eventId,
+      session,
+      inbound: normalized.message,
+      withheldSpans: input.withheldSpans,
+      truncated: normalized.truncated,
+      onlyWithheldSpans: normalized.onlyWithheldSpans,
+    };
+  }
+
+  /**
+   * Ends a turn that carried no speech.
+   *
+   * The delivery is claimed before the empty event is applied, so a provider retry of a turn
+   * with nothing in it is a duplicate rather than another applied event, and the call state is
+   * recorded without any span. No decision is fabricated for a turn that has no content to
+   * decide; a turn that does have content is measured against the cap first and reaches this
+   * point only after the platform admitted it.
+   */
+  private async emptyTurn(
     event: Extract<VoiceProviderEvent, { kind: 'speech_transcript' | 'speech_audio' }>,
-    authorization: { companyId: string; numberId: string; toNumber: string },
+    authorization: { readonly companyId: string },
+    scope: Omit<VoiceSessionEvent, 'kind'>,
     request: VoiceCallbackRequest,
-    code: GuardReasonCode,
+    messageId: string,
   ): Promise<VoiceCallbackOutcome> {
-    const session =
-      (await this.deps.sessions.findById(authorization.companyId, event.call.callId)) ??
-      (await this.emptySession(event, authorization, request));
-    return { kind: 'withheld', eventId: event.eventId, session, code };
+    const duplicate = await this.claimDelivery(authorization, event, request, messageId);
+    if (duplicate !== null) return duplicate;
+    const transition = await this.deps.sessions.applyEvent({ ...scope, kind: 'speech_transcript' });
+    const ignored = this.rejectedTransition(event.eventId, transition);
+    if (ignored !== null) return ignored;
+    return {
+      kind: 'invalid_event',
+      eventId: event.eventId,
+      reason: 'transcript_empty',
+      detail: 'the event carried no speech',
+    };
   }
 
   /** The call state a transcript event would belong to when no speech was persisted. */
@@ -533,6 +977,9 @@ export class VoiceChannelAdapter {
     if (guard === undefined) {
       return { status: 'withheld', callId, messageId: outbound.messageId, code: 'guard_scope_missing' };
     }
+    // The resolution claim the reply asserts reaches the customer in the spoken text and on the
+    // receipt, so it is a candidate of this decision rather than a raw field carried through.
+    const projectionFields = outboundProjectionFields(outbound);
     const verdict = await guard.authorizeOutbound({
       companyId: session.companyId,
       channel: 'voice',
@@ -540,6 +987,10 @@ export class VoiceChannelAdapter {
       effectId: outbound.messageId,
       recipient: { channel: 'voice', address: session.callerNumber },
       text: outbound.content.text,
+      // Every other value the reply delivers is decided with the spoken text: the resolution
+      // claim a receipt carries is the one this decision took, not a raw field of the caller's
+      // document.
+      ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
       at: this.deps.clock(),
     });
     if (verdict.kind === 'unavailable') {
@@ -565,14 +1016,45 @@ export class VoiceChannelAdapter {
       };
     }
 
-    return speakOutboundMessage({
-      outbound: { ...outbound, content: { ...outbound.content, text: verdict.text } },
+    // The claim decides what is spoken: the stored body, the stored destination, the stored
+    // template identity and the decided claim fields this session's reply was bound to.
+    const prepared = projectClaimedMessage(outbound, {
+      recipient: verdict.recipient,
+      text: verdict.fields.text,
+      ...(verdict.template === undefined ? {} : { template: verdict.template }),
+      ...(verdict.fields.values === undefined ? {} : { values: verdict.fields.values }),
+    });
+    if (prepared.kind === 'refused') {
+      return {
+        status: 'withheld',
+        callId,
+        messageId: outbound.messageId,
+        code: prepared.code,
+        ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
+      };
+    }
+    const receipt = await speakOutboundMessage({
+      outbound: prepared.message,
       session,
       speechOutput: this.deps.speechOutput,
       gateway: this.deps.gateway,
       language: this.language,
       ...(this.deps.voiceId === undefined ? {} : { voiceId: this.deps.voiceId }),
     });
+    if (receipt.status === 'spoken') {
+      // The provider played the reply, so the recorded claim is settled as sent instead of being
+      // read later as an attempt with no known outcome. A synthesis or playback failure is not
+      // settled: the provider's answer for it is not a delivered reply.
+      await guard.settleOutbound({
+        companyId: session.companyId,
+        channel: 'voice',
+        endpointRef: session.numberId,
+        effectId: outbound.messageId,
+        claimToken: verdict.claimToken,
+        outcome: 'sent',
+      });
+    }
+    return receipt;
   }
 
   /**
@@ -629,21 +1111,103 @@ export class VoiceChannelAdapter {
     return this.deps.sessions.findById(companyId, callId);
   }
 
+  /**
+   * Decides whether this recording may be handed to speech-to-text.
+   *
+   * The deployment's allowlist authorizer is the only source of a trusted bound. Without one,
+   * with an unknown asset, with a format this channel does not transcribe, or with a trusted
+   * duration above the channel's own ceiling, nothing is transcribed. The provider's claimed
+   * duration is never used as the bound, so a body that omits or replaces it changes nothing.
+   */
+  private async authorizeAudio(
+    event: Extract<VoiceProviderEvent, { kind: 'speech_audio' }>,
+    authorization: { readonly companyId: string; readonly numberId: string },
+  ): Promise<
+    | { readonly kind: 'authorized'; readonly audio: AuthorizedSpeechAudio }
+    | {
+        readonly kind: 'rejected';
+        readonly reason: 'audio_not_authorized' | 'unsupported_audio' | 'audio_too_large';
+        readonly detail: string;
+      }
+  > {
+    const authorizer = this.deps.speechAudio;
+    if (authorizer === undefined) {
+      return {
+        kind: 'rejected',
+        reason: 'audio_not_authorized',
+        detail: 'this deployment does not authorise recordings for speech-to-text',
+      };
+    }
+    let decision;
+    try {
+      decision = await authorizer.authorize({
+        companyId: authorization.companyId,
+        numberId: authorization.numberId,
+        callId: event.call.callId,
+        assetId: event.audio.assetId,
+        offsetMs: event.offsetMs,
+        ...(event.audio.durationMs === undefined ? {} : { claimedDurationMs: event.audio.durationMs }),
+        ...(event.audio.format === undefined ? {} : { claimedFormat: event.audio.format }),
+      });
+    } catch {
+      // An authorizer that cannot answer authorises nothing: the reason is fixed copy.
+      return {
+        kind: 'rejected',
+        reason: 'audio_not_authorized',
+        detail: 'the recording could not be authorised',
+      };
+    }
+    if (decision.kind === 'refused') {
+      return { kind: 'rejected', reason: decision.reason, detail: decision.detail };
+    }
+    if (decision.durationMs > this.maxAudioDurationMs) {
+      return {
+        kind: 'rejected',
+        reason: 'audio_too_large',
+        detail: 'the recording is longer than this channel transcribes',
+      };
+    }
+    // The bound that was checked is the one that travels: the trusted duration and format from
+    // the deployment's record, for the asset id the allowlist matched.
+    return {
+      kind: 'authorized',
+      audio: {
+        assetId: event.audio.assetId,
+        durationMs: decision.durationMs,
+        format: decision.format,
+      },
+    };
+  }
+
+  /**
+   * The segments of one content-bearing event.
+   *
+   * A transcript event carries its own speech. A recording is only transcribed from the
+   * descriptor `authorizeAudio` returned, so the object the provider body carried is never the
+   * thing a vendor is given: without that authorisation nothing is sent at all.
+   */
   private async resolveTranscript(
     event: Extract<VoiceProviderEvent, { kind: 'speech_transcript' | 'speech_audio' }>,
     authorization: { companyId: string; numberId: string },
+    audio: AuthorizedSpeechAudio | undefined,
   ): Promise<
     { readonly kind: 'segments'; readonly segments: readonly VoiceTranscriptSegment[] } | { readonly kind: 'failed' }
   > {
     if (event.kind === 'speech_transcript') {
       return { kind: 'segments', segments: event.segments };
     }
+    if (audio === undefined) {
+      // Unreachable through `acceptCallback`, which authorises first; a recording without its
+      // authorisation is treated as one nothing was heard from.
+      this.logger.warn('voice.transcription_unauthorized', { eventId: event.eventId });
+      return { kind: 'failed' };
+    }
     const transcription = await this.deps.speechToText.transcribe({
       companyId: authorization.companyId,
       numberId: authorization.numberId,
       callId: event.call.callId,
       language: this.language,
-      audio: event.audio,
+      audio: { assetId: audio.assetId, durationMs: audio.durationMs, format: audio.format },
       offsetMs: event.offsetMs,
       correlationId: this.deps.ids(),
     });
@@ -704,11 +1268,6 @@ export class VoiceChannelAdapter {
         };
     }
   }
-}
-
-/** True when every spoken span was replaced by the verification marker. */
-function isVerificationOnly(segments: readonly { readonly text: string }[]): boolean {
-  return segments.length > 0 && segments.every((segment) => segment.text === REDACTED_SPEECH);
 }
 
 function payloadFailureReason(

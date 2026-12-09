@@ -1,6 +1,10 @@
 import {
   approvalSchema,
   caseSchema,
+  CONTRACT_VERSION,
+  guardDecisionSchema,
+  GUARD_RULESET_RELEASE,
+  GUARD_SCHEMA_VERSION,
   handoffSchema,
   isTerminalOperationStatus,
   operationSchema,
@@ -24,6 +28,7 @@ import type {
   DeliveryOutcome,
   DispatchClaim,
   DispatchContext,
+  GuardDecision,
   Handoff,
   InboundDeliveryRepository,
   Operation,
@@ -36,6 +41,9 @@ import type {
 
 import type {
   CurrentPolicyRecord,
+  DispatchRefusalAppend,
+  DispatchRefusalInput,
+  EffectGuardScope,
   ExecutionCall,
   ExecutionCaseRepository,
   ExecutionClock,
@@ -101,6 +109,7 @@ interface FakeState {
   leases: Map<string, FakeLease>;
   audits: AuditEvent[];
   deliveries: Set<string>;
+  guardDecisions: GuardDecision[];
 }
 
 function emptyState(): FakeState {
@@ -116,6 +125,7 @@ function emptyState(): FakeState {
     leases: new Map(),
     audits: [],
     deliveries: new Set(),
+    guardDecisions: [],
   };
 }
 
@@ -132,6 +142,7 @@ function cloneState(state: FakeState): FakeState {
     leases: new Map([...state.leases].map(([key, value]) => [key, structuredClone(value)])),
     audits: state.audits.map((event) => structuredClone(event)),
     deliveries: new Set(state.deliveries),
+    guardDecisions: state.guardDecisions.map((decision) => structuredClone(decision)),
   };
 }
 
@@ -152,6 +163,8 @@ export class FakeExecutionStore implements ExecutionStorePort {
   private depth = 0;
   /** Commit the next outermost transaction, then die. */
   crashAfterNextCommit = false;
+  /** Refuse every decision append, as an unavailable ledger would. */
+  guardLedgerUnavailable = false;
   private transactionCount = 0;
   private hooks = new Map<number, () => Promise<void>>();
   private crashBefore = new Set<number>();
@@ -224,6 +237,10 @@ export class FakeExecutionStore implements ExecutionStorePort {
   handoff(caseId: string): Handoff | undefined {
     return this.state.handoffs.get(caseId);
   }
+  /** The decisions the guard ledger holds, in append order. */
+  guardDecisions(): readonly GuardDecision[] {
+    return this.state.guardDecisions;
+  }
 
   async transaction<T>(companyId: string, work: (scope: ExecutionScope) => Promise<T>): Promise<T> {
     this.transactionCount += 1;
@@ -291,6 +308,7 @@ export class FakeExecutionStore implements ExecutionStorePort {
     const state = this.state;
     const clock = this.clock;
     const ids = this.ids;
+    const store = this;
     const requireCompany = this.requireCompany.bind(this);
 
     const cases: ExecutionCaseRepository = {
@@ -627,6 +645,67 @@ export class FakeExecutionStore implements ExecutionStorePort {
       },
     };
 
+    // The decision ledger, in the same in-memory state as everything else, so a refusal
+    // recorded inside a transaction is rolled back with it. `guardLedgerUnavailable` models a
+    // store whose ledger cannot take the row at all.
+    const guard: EffectGuardScope = {
+      async readQuoteBinding() {
+        return null;
+      },
+      async readGuardSettings() {
+        return null;
+      },
+      async appendGuardDecision(decision) {
+        if (store.guardLedgerUnavailable) throw new Error('the decision ledger is unavailable');
+        state.guardDecisions.push(structuredClone(decision));
+        return 'appended';
+      },
+      async latestGuardDecision(callCompanyId, logicalRequestId, stage) {
+        const matching = state.guardDecisions.filter(
+          (decision) =>
+            decision.companyId === callCompanyId &&
+            decision.logicalRequestId === logicalRequestId &&
+            decision.stage === stage,
+        );
+        const latest = matching[matching.length - 1];
+        return latest === undefined ? null : structuredClone(latest);
+      },
+      async recordDispatchRefusal(input: DispatchRefusalInput): Promise<DispatchRefusalAppend> {
+        if (store.guardLedgerUnavailable) throw new Error('the decision ledger is unavailable');
+        const latest = await guard.latestGuardDecision(input.companyId, input.operationId, 'effect_claim');
+        const decisionId = ids.uuid();
+        state.guardDecisions.push(
+          guardDecisionSchema.parse({
+            contractVersion: CONTRACT_VERSION,
+            schemaVersion: GUARD_SCHEMA_VERSION,
+            decisionId,
+            companyId: input.companyId,
+            logicalRequestId: input.operationId,
+            evaluationSequence: (latest?.evaluationSequence ?? 0) + 1,
+            stage: 'effect_claim',
+            action: input.action,
+            actor: { kind: 'automation' },
+            caseId: input.caseId,
+            proposalId: input.proposalId,
+            operationId: input.operationId,
+            ...(latest === null ? {} : { previousDecisionId: latest.decisionId }),
+            ...(input.businessDecisionId === undefined
+              ? {}
+              : { businessDecisionId: input.businessDecisionId }),
+            settingsRevision: 0,
+            rulesetRelease: GUARD_RULESET_RELEASE,
+            outcome: 'block',
+            winningRule: input.reasonCode,
+            reasonCodes: [input.reasonCode],
+            checkedRules: [input.reasonCode],
+            matchCounts: [],
+            occurredAt: input.occurredAt,
+          }),
+        );
+        return { kind: 'appended', decisionId };
+      },
+    };
+
     return {
       context: {
         transactionId: ids.uuid(),
@@ -638,6 +717,7 @@ export class FakeExecutionStore implements ExecutionStorePort {
       ownership,
       operations,
       audit,
+      guard,
       async loadDispatchContext(input: {
         companyId: string;
         operationId: string;

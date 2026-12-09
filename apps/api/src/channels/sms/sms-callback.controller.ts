@@ -6,6 +6,8 @@ import {
   type SmsClock,
 } from '@teekirol/integrations/channels/sms';
 
+import { callbackBodyHttpFailure, readCallbackBody, type CallbackHostRequest } from '../callback-host.js';
+
 /**
  * The provider callback endpoint.
  *
@@ -15,9 +17,11 @@ import {
  *
  * Two deployment requirements, both owned by the composition root:
  *
- * 1. `NestFactory.create(AppModule, { rawBody: true })`. The provider signature covers the
- *    exact request bytes; without `rawBody` the adapter refuses the callback rather than
- *    verifying a re-serialised body.
+ * 1. The bounded callback host bounds the body before any parser:
+ *    `NestFactory.create(AppModule, { bodyParser: false })` with `createCallbackHostModule()`
+ *    imported beside this module. The provider signature covers the exact request bytes, so the
+ *    controller only accepts a body the host read and stamped; a bootstrap that parses first is
+ *    refused instead of being verified against a re-serialisation.
  * 2. Route registration: the module that provides this controller is built by
  *    `createSmsChannelModule` and registered by the composition root, not here.
  */
@@ -26,8 +30,7 @@ export const SMS_CHANNEL_WORKFLOW = 'SMS_CHANNEL_WORKFLOW';
 export const SMS_CHANNEL_CLOCK = 'SMS_CHANNEL_CLOCK';
 
 /** The parts of the request this controller reads. Express satisfies this structurally. */
-export interface SmsHttpRequest {
-  readonly rawBody?: Buffer | string;
+export interface SmsHttpRequest extends CallbackHostRequest {
   readonly headers: Readonly<Record<string, string | string[] | undefined>>;
 }
 
@@ -50,22 +53,22 @@ export class SmsCallbackController {
   // does not see acknowledged. Refusals throw and carry their own status.
   @HttpCode(200)
   async callback(@Param('endpointId') endpointId: string, @Req() request: SmsHttpRequest): Promise<SmsCallbackAckBody> {
-    const rawBody = typeof request.rawBody === 'string' ? request.rawBody : request.rawBody?.toString('utf8');
-    if (rawBody === undefined) {
+    // The original bytes, bounded before any parser. A request without a recorded read is a
+    // composition fault, not a provider error, and is answered retryably rather than verified
+    // against a body nobody bounded.
+    const body = readCallbackBody(request);
+    if (body.kind !== 'verified') {
+      const problem = callbackBodyHttpFailure(body);
       throw new HttpException(
-        {
-          delivery: 'rejected',
-          reason: 'missing_raw_body',
-          detail: 'the request has no raw body; the provider signature cannot be verified',
-        },
-        400,
+        { delivery: 'rejected', reason: problem.body.code },
+        problem.statusCode,
       );
     }
 
     const result: SmsCallbackResult = await this.workflow.handleCallback({
       endpointId,
       headers: request.headers,
-      rawBody,
+      rawBody: body.text,
       receivedAt: this.clock.now(),
     });
 

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { GUARD_DETECTOR_RELEASE, type GuardSettingsRevision } from '@teekirol/shared-types';
+
 import {
   FIXTURE_COMPANY_ID,
   FIXTURE_KEY_ID,
@@ -10,6 +12,7 @@ import {
   createFixtureVoiceChannel,
   fixtureIdGenerator,
   fixtureProvisionedNumber,
+  type FixtureRecording,
 } from '../fixtures.js';
 import { signCallbackBody } from '../signature.js';
 import type { ProvisionedVoiceNumber, VoiceCallbackRequest, VoiceProviderEvent } from '../types.js';
@@ -56,6 +59,9 @@ function channelWith(
     readonly guard?: ReturnType<typeof createFixtureChannelGuard>;
     readonly numbers?: readonly ProvisionedVoiceNumber[];
     readonly maxAudioDurationMs?: number;
+    readonly recordings?: readonly FixtureRecording[];
+    readonly withoutSpeechAudioAuthorizer?: boolean;
+    readonly withoutGuard?: boolean;
   } = {},
 ) {
   return createFixtureVoiceChannel({
@@ -64,6 +70,9 @@ function channelWith(
     ...(options.guard === undefined ? {} : { guard: options.guard }),
     ...(options.numbers === undefined ? {} : { numbers: options.numbers }),
     ...(options.maxAudioDurationMs === undefined ? {} : { maxAudioDurationMs: options.maxAudioDurationMs }),
+    ...(options.recordings === undefined ? {} : { recordings: options.recordings }),
+    ...(options.withoutSpeechAudioAuthorizer === true ? { withoutSpeechAudioAuthorizer: true } : {}),
+    ...(options.withoutGuard === true ? { withoutGuard: true } : {}),
   });
 }
 
@@ -108,6 +117,146 @@ test('a card number withholds the turn, and nothing reaches the session or the a
   assert.equal(JSON.stringify(channel.guard.decisions()).includes(CARD_SENTINEL), false);
 });
 
+test('an interim span the final replaces is still decided, and its words are never persisted', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const outcome = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({
+        segments: [
+          // The provider's running recognition carried the address; the final does not.
+          segment(`Move it to Friday and mail ${EMAIL_SENTINEL}`, { final: false }),
+          segment('Move it to Friday please', { offsetMs: 800 }),
+        ],
+      }),
+    ),
+  );
+
+  assert.equal(outcome.kind, 'message_accepted');
+  if (outcome.kind !== 'message_accepted') return;
+  // The complete candidate was decided, so the interim's address was redacted on the record...
+  const [decision] = channel.guard.decisions().filter((entry) => entry.direction === 'inbound');
+  assert.equal(decision?.outcome, 'redact');
+  assert.deepEqual(decision?.reasonCodes, ['pii_email']);
+  // ...and nothing that carried it was persisted or forwarded.
+  assert.equal(JSON.stringify(outcome.session.transcript).includes(EMAIL_SENTINEL), false);
+  assert.equal(outcome.inbound.text.includes(EMAIL_SENTINEL), false);
+  assert.equal(JSON.stringify(channel.guard.checkpoints()).includes(EMAIL_SENTINEL), false);
+});
+
+test('an admitted turn keeps its own spans, offsets and finality in the session', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const outcome = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({
+        segments: [
+          segment('I need to move', { offsetMs: 200 }),
+          segment('my booking to Friday please', { offsetMs: 900 }),
+        ],
+      }),
+    ),
+  );
+
+  assert.equal(outcome.kind, 'message_accepted');
+  if (outcome.kind !== 'message_accepted') return;
+  assert.deepEqual(
+    outcome.session.transcript.map((span) => ({ text: span.text, offsetMs: span.offsetMs, final: span.final })),
+    [
+      { text: 'I need to move', offsetMs: 200, final: true },
+      { text: 'my booking to Friday please', offsetMs: 900, final: true },
+    ],
+  );
+});
+
+test('a masked turn is persisted as the single projection the decision admitted', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const outcome = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({
+        segments: [
+          segment('Move it to Friday', { offsetMs: 200 }),
+          segment(`and mail ${EMAIL_SENTINEL}`, { offsetMs: 900 }),
+        ],
+      }),
+    ),
+  );
+
+  assert.equal(outcome.kind, 'message_accepted');
+  if (outcome.kind !== 'message_accepted') return;
+  assert.equal(outcome.session.transcript.length, 1);
+  const [span] = outcome.session.transcript;
+  assert.equal(span?.final, true);
+  assert.equal(span?.offsetMs, 200, 'the turn keeps its place on the audio timeline');
+  assert.equal(span?.text.includes(EMAIL_SENTINEL), false);
+  assert.match(span?.text ?? '', /\[email\]/);
+  // The stored span is exactly the text the message carries.
+  assert.equal(span?.text, outcome.inbound.text);
+});
+
+test('the complete candidate is accepted at exactly the inclusive cap', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const outcome = await channel.adapter.acceptCallback(
+    await callback(transcriptEvent({ segments: [segment('a'.repeat(8000))] })),
+  );
+
+  assert.equal(outcome.kind, 'message_accepted');
+});
+
+test('one code unit past the cap withholds the whole turn', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const outcome = await channel.adapter.acceptCallback(
+    await callback(transcriptEvent({ segments: [segment('a'.repeat(8001))] })),
+  );
+
+  assert.equal(outcome.kind, 'withheld');
+  if (outcome.kind !== 'withheld') return;
+  assert.equal(outcome.code, 'body_too_large');
+  assert.equal(outcome.session.transcript.length, 0);
+});
+
+test('a stricter tenant limit withholds the turn at its own ceiling', async () => {
+  const tenantRevision: GuardSettingsRevision = {
+    contractVersion: '1.0',
+    companyId: FIXTURE_COMPANY_ID,
+    revision: 2,
+    publishedAt: FIXTURE_NOW,
+    publishedBy: { kind: 'operator' },
+    previousRevision: null,
+    limits: { messageBodyCodeUnits: 40 },
+    pii: [{ piiClass: 'email', direction: 'inbound', handling: 'redact' }],
+    detectorRelease: GUARD_DETECTOR_RELEASE,
+  };
+  const guard = createFixtureChannelGuard({ now: () => FIXTURE_NOW, revision: tenantRevision });
+  const channel = channelWith({ guard });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // Exactly the tenant ceiling is admitted; one more code unit is refused under the same revision.
+  const atCeiling = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ eventId: 'voice-event-0200', sequence: 2, segments: [segment('b'.repeat(40))] }),
+    ),
+  );
+  assert.equal(atCeiling.kind, 'message_accepted');
+
+  const overCeiling = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ eventId: 'voice-event-0201', sequence: 3, segments: [segment('c'.repeat(41))] }),
+    ),
+  );
+  assert.equal(overCeiling.kind, 'withheld');
+  if (overCeiling.kind !== 'withheld') return;
+  assert.equal(overCeiling.code, 'body_too_large');
+});
+
 test('the joined turn is decided before the contract truncates it', async () => {
   const channel = channelWith();
   await channel.adapter.acceptCallback(await callback(answeredEvent()));
@@ -123,8 +272,12 @@ test('the joined turn is decided before the contract truncates it', async () => 
   assert.equal(outcome.session.transcript.length, 0);
 });
 
-test('an over-long recording is refused before speech-to-text is called', async () => {
-  const channel = channelWith({ maxAudioDurationMs: 1_000 });
+test('an authorised recording above the channel ceiling is refused before speech-to-text', async () => {
+  const channel = channelWith({
+    maxAudioDurationMs: 1_000,
+    // The allowlist's own record of the recording is the bound, not the body's claim.
+    recordings: [{ assetId: 'rec-fixture-long', durationMs: 900_000, format: 'audio/wav' }],
+  });
   await channel.adapter.acceptCallback(await callback(answeredEvent()));
 
   const audioEvent: VoiceProviderEvent = {
@@ -138,6 +291,529 @@ test('an over-long recording is refused before speech-to-text is called', async 
   assert.equal(outcome.kind, 'invalid_event');
   if (outcome.kind !== 'invalid_event') return;
   assert.equal(outcome.reason, 'audio_too_large');
+  assert.equal(channel.speechToText.requests.length, 0);
+});
+
+test('the recording speech-to-text is given is the one the deployment authorised', async () => {
+  const channel = channelWith({
+    // The deployment's own record: 4.2 seconds of wav.
+    recordings: [{ assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' }],
+  });
+  channel.speechToText.queueTranscript('rec-fixture-known', {
+    status: 'ok',
+    text: 'I need to move my booking to Friday',
+    isFinal: true,
+    languageVariant: 'en-AU',
+    observedAt: FIXTURE_NOW,
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    // The body claims something quite different from the record, in every field.
+    audio: { assetId: 'rec-fixture-known', durationMs: 180_000, format: 'audio/mpeg' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'message_accepted');
+  // The port was given the trusted descriptor, not the object the provider body carried.
+  assert.equal(channel.speechToText.requests.length, 1);
+  assert.deepEqual(channel.speechToText.requests[0]?.audio, {
+    assetId: 'rec-fixture-known',
+    durationMs: 4_200,
+    format: 'audio/wav',
+  });
+  assert.equal(JSON.stringify(channel.speechToText.requests[0]).includes('180000'), false);
+});
+
+test('a deployment with no guard is a retryable fault before any recording reaches speech-to-text', async () => {
+  const channel = channelWith({
+    recordings: [{ assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' }],
+    withoutGuard: true,
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  // A missing durable guard has decided nothing, so nothing is acknowledged: the provider is
+  // asked to retry instead of the turn being withheld as if it had been decided.
+  assert.equal(outcome.kind, 'guard_unavailable');
+  if (outcome.kind !== 'guard_unavailable') return;
+  assert.equal(outcome.eventId, audioEvent.eventId);
+  // Not even the authorisation is asked for: a deployment without a guard does no speech I/O.
+  assert.equal(channel.speechToText.requests.length, 0);
+  assert.equal(channel.speechAudio.requests.length, 0);
+  // And the delivery was never claimed, so the retry is decided rather than a duplicate.
+  assert.equal(channel.deliveries.acceptedDeliveries, 1, 'only the lifecycle delivery is accepted');
+
+  const retry = await channel.adapter.acceptCallback(await callback(audioEvent));
+  assert.equal(retry.kind, 'guard_unavailable');
+  assert.equal(channel.speechToText.requests.length, 0);
+});
+
+test('a transcript turn is not persisted and stays retryable when the deployment has no guard', async () => {
+  const channel = channelWith({ withoutGuard: true });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const outcome = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
+
+  assert.equal(outcome.kind, 'guard_unavailable');
+  assert.equal(channel.deliveries.acceptedDeliveries, 1);
+  const session = await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01');
+  assert.equal(session?.transcript.length, 0);
+});
+
+test('an unreachable guard is a retryable fault before authorisation or speech I/O', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({
+    guard,
+    recordings: [{ assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' }],
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  // The content-free scoped read is the first thing the adapter asks for, and it fails.
+  guard.faults.fail(new Error('the settings ledger is down'));
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'guard_unavailable');
+  assert.equal(channel.speechAudio.requests.length, 0);
+  assert.equal(channel.speechToText.requests.length, 0);
+  assert.equal(channel.deliveries.acceptedDeliveries, 1);
+
+  // Once the guard answers, the same trusted fixture asset is transcribed exactly as registered.
+  guard.faults.clear();
+  const retried = await channel.adapter.acceptCallback(await callback(audioEvent));
+  assert.equal(retried.kind === 'message_accepted' || retried.kind === 'transcription_failed', true);
+  assert.equal(channel.speechAudio.requests.length, 1);
+  assert.equal(channel.speechToText.requests.length, 1);
+  assert.deepEqual(channel.speechToText.requests[0]?.audio, {
+    assetId: 'rec-fixture-known',
+    durationMs: 4_200,
+    format: 'audio/wav',
+  });
+});
+
+test('a recording the deployment will not transcribe is a durable typed refusal', async () => {
+  const guard = createFixtureChannelGuard();
+  // The trusted duration is above the channel's own ceiling, so this recording is refused
+  // before the vendor is asked to transcribe anything.
+  const channel = channelWith({
+    guard,
+    recordings: [{ assetId: 'rec-fixture-long', durationMs: 180_000, format: 'audio/wav' }],
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-long', durationMs: 180_000, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'invalid_event');
+  if (outcome.kind !== 'invalid_event') return;
+  assert.equal(outcome.reason, 'audio_too_large');
+  // Fixed copy: no authorizer or provider sentence reaches the result.
+  assert.equal(outcome.detail, 'the recording is longer than this channel transcribes');
+  assert.equal(channel.speechToText.requests.length, 0);
+  const [refusal] = guard.decisions();
+  assert.equal(refusal?.outcome, 'block');
+  assert.deepEqual(refusal?.reasonCodes, ['attachment_unsupported']);
+  assert.equal(refusal?.channel, 'voice');
+  assert.equal(refusal?.companyId, FIXTURE_COMPANY_ID);
+});
+
+test('an unrecordable audio refusal is a retryable fault, not a terminal answer', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({
+    guard,
+    recordings: [{ assetId: 'rec-fixture-long', durationMs: 180_000, format: 'audio/wav' }],
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-long', durationMs: 180_000, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  guard.faults.fail(new Error('the decision ledger is down'));
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'guard_unavailable');
+  assert.equal(channel.deliveries.acceptedDeliveries, 1);
+  assert.equal(channel.speechToText.requests.length, 0);
+});
+
+/** One authorised recording, as the deployment's own record describes it. */
+const KNOWN_RECORDING: FixtureRecording = {
+  assetId: 'rec-fixture-known',
+  durationMs: 4_200,
+  format: 'audio/wav',
+};
+
+/** The same recording presented by an allowlisted but different asset. */
+const OTHER_RECORDING: FixtureRecording = {
+  assetId: 'rec-fixture-other',
+  durationMs: 4_200,
+  format: 'audio/wav',
+};
+
+function spokenAudio(
+  recording: FixtureRecording,
+  options: { readonly callId?: string; readonly offsetMs?: number } = {},
+): VoiceProviderEvent {
+  return {
+    ...transcriptEvent({
+      segments: undefined,
+      ...(options.callId === undefined ? {} : { callId: options.callId }),
+    }),
+    kind: 'speech_audio',
+    // The body's own claim is ignored: only the deployment's record of the asset is used.
+    audio: { assetId: recording.assetId, durationMs: recording.durationMs, format: recording.format },
+    offsetMs: options.offsetMs ?? 0,
+  };
+}
+
+function queueSpokenTurn(channel: ReturnType<typeof channelWith>, recording: FixtureRecording, text: string): void {
+  channel.speechToText.queueTranscript(recording.assetId, {
+    status: 'ok',
+    text,
+    isFinal: true,
+    languageVariant: 'en-AU',
+    observedAt: FIXTURE_NOW,
+  });
+}
+
+test('a replayed recording is resumed from its checkpoint before speech-to-text is asked again', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The delivery is bound, read, admitted and claimed, then the completion cannot be written:
+  // the sanitized checkpoint stays pending and the recording has been transcribed exactly once.
+  guard.faults.failAfter(3, new Error('the decision ledger is down'));
+  const interrupted = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+
+  assert.equal(interrupted.kind, 'guard_unavailable');
+  assert.equal(channel.speechToText.requests.length, 1);
+  assert.equal(guard.checkpoints()[0]?.status, 'pending');
+
+  // The provider retries the same recording. The keyed witness proves it is the same original,
+  // so the checked checkpoint is resumed and the vendor is never asked for it a second time.
+  guard.faults.clear();
+  const resumed = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+
+  assert.equal(resumed.kind, 'message_accepted');
+  if (resumed.kind !== 'message_accepted') return;
+  assert.match(resumed.inbound.text, /move my booking/i);
+  assert.equal(channel.speechToText.requests.length, 1, 'the recording is not transcribed again');
+  assert.equal(guard.decisions().length, 1, 'the resumed turn is not decided again');
+  assert.equal(guard.checkpoints()[0]?.status, 'completed');
+  const session = await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01');
+  assert.equal(session?.transcript.length, 1, 'the turn is stored once');
+
+  // The turn is finished: a third delivery of the same recording answers from the checkpoint.
+  const repeat = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+  assert.equal(repeat.kind, 'duplicate');
+  assert.equal(channel.speechToText.requests.length, 1);
+});
+
+test('a recording that is not the original bound to the delivery is refused, not resumed', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING, OTHER_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+  queueSpokenTurn(channel, OTHER_RECORDING, 'I need to cancel everything');
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The first delivery of the recording is admitted and left pending by an interrupted completion.
+  guard.faults.failAfter(3, new Error('the decision ledger is down'));
+  await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+  guard.faults.clear();
+  assert.equal(guard.checkpoints()[0]?.status, 'pending');
+
+  // A different allowlisted recording arrives under the same delivery identity. The witness is a
+  // conflict, so the stored transcript is not resumed and neither recording is transcribed again.
+  const refused = await channel.adapter.acceptCallback(await callback(spokenAudio(OTHER_RECORDING)));
+
+  assert.equal(refused.kind, 'invalid_event');
+  if (refused.kind !== 'invalid_event') return;
+  assert.equal(refused.reason, 'audio_replay_conflict');
+  assert.equal(
+    channel.speechToText.requests.length,
+    1,
+    'the recording presented on the retry is never transcribed',
+  );
+  assert.equal(guard.checkpoints()[0]?.status, 'pending', 'the admitted checkpoint is untouched');
+  // The refusal is a durable, content-free record: it names the delivery, never the recording.
+  const refusal = guard.decisions().find((decision) => decision.reasonCodes.includes('replay_conflict'));
+  assert.equal(refusal?.outcome, 'block');
+  assert.equal(refusal?.channel, 'voice');
+  assert.equal(refusal?.companyId, FIXTURE_COMPANY_ID);
+  assert.equal(JSON.stringify(guard.decisions()).includes('rec-fixture'), false);
+  assert.equal(JSON.stringify(guard.checkpoints()).includes('rec-fixture'), false);
+});
+
+test('the bound original names the call and the speech offset, not only the recording', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The delivery is admitted and left pending by an interrupted completion, so the checkpoint
+  // and the witness of the first attempt are both there.
+  guard.faults.failAfter(3, new Error('the decision ledger is down'));
+  await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+  guard.faults.clear();
+  assert.equal(guard.checkpoints()[0]?.status, 'pending');
+  assert.equal(channel.speechToText.requests.length, 1);
+  assert.equal(channel.speechToText.requests[0]?.offsetMs, 0, 'the authenticated offset is what was read');
+
+  // The same delivery identity and the same registered asset, read from a later offset: the
+  // recording starts at a different span of speech, so it is not the original the checkpoint
+  // was taken for and is neither resumed nor handed to the vendor again.
+  const shifted = await channel.adapter.acceptCallback(
+    await callback(spokenAudio(KNOWN_RECORDING, { offsetMs: 2_400 })),
+  );
+  assert.equal(shifted.kind, 'invalid_event');
+  if (shifted.kind !== 'invalid_event') return;
+  assert.equal(shifted.reason, 'audio_replay_conflict');
+  assert.equal(channel.speechToText.requests.length, 1);
+  assert.equal(guard.checkpoints()[0]?.status, 'pending', 'the admitted checkpoint is untouched');
+});
+
+test('a delivery that recorded no checkpoint is transcribed again on the same original', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The witness is recorded, then the admission cannot be written: there is no checkpoint and
+  // the delivery is not claimed.
+  guard.faults.failAfter(2, new Error('the decision ledger is down'));
+  const interrupted = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+
+  assert.equal(interrupted.kind, 'guard_unavailable');
+  assert.equal(guard.checkpoints().length, 0);
+
+  // The same original arrives again. Nothing was admitted here, so the witness proves the
+  // delivery identical rather than proving a turn: the recording is read again, not refused.
+  guard.faults.clear();
+  const accepted = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+
+  assert.equal(accepted.kind, 'message_accepted');
+  assert.equal(channel.speechToText.requests.length, 2, 'the recording is transcribed again');
+  assert.equal(guard.checkpoints().length, 1);
+  assert.equal(guard.checkpoints()[0]?.status, 'completed');
+});
+
+test('a checkpoint whose original can no longer be proven is refused rather than resumed', async () => {
+  const guard = createFixtureChannelGuard({ ttlSeconds: 0 });
+  const channel = channelWith({ guard, recordings: [KNOWN_RECORDING] });
+  queueSpokenTurn(channel, KNOWN_RECORDING, 'I need to move my booking to Friday');
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const first = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+  assert.equal(first.kind, 'message_accepted');
+  assert.equal(channel.speechToText.requests.length, 1);
+
+  // The bounded comparison window has lapsed, so the stored projection cannot be attributed to
+  // this delivery with confidence: it is neither resumed nor read from the vendor again.
+  const refused = await channel.adapter.acceptCallback(await callback(spokenAudio(KNOWN_RECORDING)));
+
+  assert.equal(refused.kind, 'invalid_event');
+  if (refused.kind !== 'invalid_event') return;
+  assert.equal(refused.reason, 'audio_replay_conflict');
+  assert.equal(channel.speechToText.requests.length, 1);
+});
+
+test('the session store deduplicates by the scoped event id, so a replay applies nothing twice', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const event = transcriptEvent();
+  const first = await channel.adapter.acceptCallback(await callback(event));
+  assert.equal(first.kind, 'message_accepted');
+  const afterFirst = await channel.sessions.findById(FIXTURE_COMPANY_ID, event.call.callId);
+  assert.equal(afterFirst?.transcript.length, 1);
+
+  // The same provider event, replayed straight at the session store: the store itself reports a
+  // duplicate for the scoped event id and leaves the call state exactly as it was.
+  const number = fixtureProvisionedNumber();
+  const duplicate = await channel.sessions.applyEvent({
+    companyId: FIXTURE_COMPANY_ID,
+    callId: event.call.callId,
+    numberId: number.numberId,
+    callerNumber: event.call.fromNumber,
+    toNumber: number.number,
+    kind: 'speech_transcript',
+    sequence: event.sequence,
+    eventId: event.eventId,
+    occurredAt: event.occurredAt,
+    segments: [segment('a different retry body')],
+  });
+
+  assert.equal(duplicate.kind, 'duplicate');
+  const afterReplay = await channel.sessions.findById(FIXTURE_COMPANY_ID, event.call.callId);
+  assert.deepEqual(afterReplay, afterFirst);
+});
+
+test('a whitespace-only turn is measured against the cap, not dismissed as empty', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const overCap = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ eventId: 'voice-event-0300', sequence: 2, segments: [segment(' '.repeat(8001))] }),
+    ),
+  );
+  assert.equal(overCap.kind, 'withheld');
+  if (overCap.kind !== 'withheld') return;
+  assert.equal(overCap.code, 'body_too_large');
+  assert.equal(overCap.session.transcript.length, 0);
+
+  // Within the cap there is nothing to forward: the turn ends as empty speech and is not stored.
+  const empty = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ eventId: 'voice-event-0301', sequence: 3, segments: [segment('   ')] }),
+    ),
+  );
+  assert.equal(empty.kind, 'invalid_event');
+  if (empty.kind !== 'invalid_event') return;
+  assert.equal(empty.reason, 'transcript_empty');
+});
+
+test('a withheld proof cannot shorten the length the cap is measured on', async () => {
+  const channel = channelWith();
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The span is replaced by a short fixed marker before the turn is joined, so the text the
+  // platform decides is short. What the customer actually said was over the cap, and that is
+  // the length the limit is compared against.
+  const outcome = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({
+        eventId: 'voice-event-0310',
+        sequence: 2,
+        segments: [segment('1'.repeat(8001), { sensitivity: 'verification_response' })],
+      }),
+    ),
+  );
+
+  assert.equal(outcome.kind, 'withheld');
+  if (outcome.kind !== 'withheld') return;
+  assert.equal(outcome.code, 'body_too_large');
+  assert.equal(outcome.session.transcript.length, 0);
+  // Only the length is measured: none of the withheld digits is part of a decision or a record.
+  assert.equal(JSON.stringify(channel.guard.decisions()).includes('1111111111'), false);
+});
+
+test('a recording that is not on the allowlist is never transcribed', async () => {
+  const channel = channelWith({
+    recordings: [{ assetId: 'rec-fixture-known', durationMs: 4_200, format: 'audio/wav' }],
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-unknown', durationMs: 1_000, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'invalid_event');
+  if (outcome.kind !== 'invalid_event') return;
+  assert.equal(outcome.reason, 'audio_not_authorized');
+  assert.equal(channel.speechToText.requests.length, 0);
+  // The claim on the body was passed to the authorizer for comparison, never used as a bound.
+  assert.equal(channel.speechAudio.requests.length, 1);
+  assert.equal(channel.speechAudio.requests[0]?.claimedDurationMs, 1_000);
+  assert.equal(await channel.adapter.getCallSession(FIXTURE_COMPANY_ID, 'voice-call-fixture01') !== null, true);
+});
+
+test('a deployment with no audio authorizer transcribes nothing', async () => {
+  const channel = channelWith({ withoutSpeechAudioAuthorizer: true });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-known', durationMs: 1_000, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'invalid_event');
+  if (outcome.kind !== 'invalid_event') return;
+  assert.equal(outcome.reason, 'audio_not_authorized');
+  assert.equal(channel.speechToText.requests.length, 0);
+});
+
+test('an allowlisted recording for another call is refused for this one', async () => {
+  const channel = channelWith({
+    recordings: [
+      {
+        assetId: 'rec-fixture-scoped',
+        durationMs: 4_200,
+        format: 'audio/wav',
+        callId: 'voice-call-someone-else',
+      },
+    ],
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-scoped', durationMs: 4_200, format: 'audio/wav' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'invalid_event');
+  if (outcome.kind !== 'invalid_event') return;
+  assert.equal(outcome.reason, 'audio_not_authorized');
+  assert.equal(channel.speechToText.requests.length, 0);
+});
+
+test('an unsupported recording format fails closed', async () => {
+  const channel = channelWith({
+    // Cast through the fixture's own record: a deployment that registers an unsupported format
+    // still transcribes nothing.
+    recordings: [
+      { assetId: 'rec-fixture-unsupported', durationMs: 4_200, format: 'audio/amr' as 'audio/wav' },
+    ],
+  });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  const audioEvent: VoiceProviderEvent = {
+    ...transcriptEvent({ segments: undefined }),
+    kind: 'speech_audio',
+    audio: { assetId: 'rec-fixture-unsupported', format: 'audio/amr' as 'audio/wav' },
+    offsetMs: 0,
+  };
+  const outcome = await channel.adapter.acceptCallback(await callback(audioEvent));
+
+  assert.equal(outcome.kind, 'invalid_event');
+  if (outcome.kind !== 'invalid_event') return;
+  assert.equal(outcome.reason, 'unsupported_audio');
   assert.equal(channel.speechToText.requests.length, 0);
 });
 
@@ -158,7 +834,9 @@ test('the exact spoken reply is decided, and only its projection is synthesised'
   assert.match(request.text, /\[phone\]/);
   assert.equal(channel.gateway.spoken[0]?.text.includes(PHONE_SENTINEL), false);
   assert.equal(channel.guard.intents().length, 1);
-  assert.equal(channel.guard.intents()[0]?.status, 'claimed');
+  // The reply was spoken, so the claim is settled as sent against its own token rather than left
+  // looking like an unknown outcome.
+  assert.equal(channel.guard.intents()[0]?.status, 'sent');
 });
 
 test('a reply carrying a card number is withheld before synthesis', async () => {
@@ -191,6 +869,81 @@ test('an unavailable guard stops the turn and asks the provider to retry', async
   assert.equal(channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01') !== null, true);
   const session = await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01');
   assert.equal(session?.transcript.length, 0);
+});
+
+test('a refusal that cannot be written keeps the delivery unclaimed and the turn retryable', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The scoped refusal writer is the second guard transaction for this event: the admission
+  // permit comes first, and the withheld-span record is the one that fails.
+  guard.faults.failAfter(1, new Error('the decision ledger is down'));
+  const unrecorded = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ segments: [segment('my code is 482013', { sensitivity: 'verification_response' })] }),
+    ),
+  );
+
+  // Nothing durable was decided, so the delivery is not consumed and the provider is asked to
+  // retry: the recording is decided again on the retry instead of being dropped as a duplicate.
+  assert.equal(unrecorded.kind, 'guard_unavailable');
+  assert.equal(channel.deliveries.acceptedDeliveries, 1, 'only the lifecycle delivery is accepted');
+
+  guard.faults.clear();
+  const retried = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ segments: [segment('my code is 482013', { sensitivity: 'verification_response' })] }),
+    ),
+  );
+  assert.equal(retried.kind, 'withheld');
+  assert.equal(retried.kind === 'withheld' ? retried.code : '', 'verification_secret');
+  assert.equal(channel.deliveries.acceptedDeliveries, 2);
+  assert.equal(
+    guard.decisions().filter((decision) => decision.winningRule === 'verification_secret').length,
+    1,
+  );
+
+  // The turn is durably decided now, so a third delivery of the same event is a duplicate.
+  const repeat = await channel.adapter.acceptCallback(
+    await callback(
+      transcriptEvent({ segments: [segment('my code is 482013', { sensitivity: 'verification_response' })] }),
+    ),
+  );
+  assert.equal(repeat.kind, 'duplicate');
+});
+
+test('a turn claimed before a restart is finished from the checkpoint, not reported as a duplicate', async () => {
+  const guard = createFixtureChannelGuard();
+  const channel = channelWith({ guard });
+  await channel.adapter.acceptCallback(await callback(answeredEvent()));
+
+  // The admission permit and the intake decision commit, then the completion cannot be written:
+  // the delivery is claimed and the sanitized checkpoint stays pending.
+  guard.faults.failAfter(2, new Error('the decision ledger is down'));
+  const interrupted = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
+
+  assert.equal(interrupted.kind, 'guard_unavailable');
+  assert.equal(channel.deliveries.acceptedDeliveries, 2, 'the turn was claimed before the fault');
+  assert.equal(guard.checkpoints()[0]?.status, 'pending');
+  assert.equal(guard.decisions().length, 1, 'the content was decided exactly once');
+
+  // The provider retries the same event. The delivery is already claimed, but the intake is
+  // pending, so the turn is finished from the checkpoint rather than dropped as a duplicate.
+  guard.faults.clear();
+  const resumed = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
+
+  assert.equal(resumed.kind, 'message_accepted');
+  if (resumed.kind !== 'message_accepted') return;
+  assert.match(resumed.inbound.text, /move my booking/i);
+  assert.equal(guard.checkpoints()[0]?.status, 'completed');
+  assert.equal(guard.decisions().length, 1, 'resuming decides no second time');
+  const session = await channel.sessions.findById(FIXTURE_COMPANY_ID, 'voice-call-fixture01');
+  assert.equal(session?.transcript.length, 1, 'the turn is stored once, not twice');
+
+  // And the turn is finished: another delivery of the same event is a duplicate.
+  const repeat = await channel.adapter.acceptCallback(await callback(transcriptEvent()));
+  assert.equal(repeat.kind, 'duplicate');
 });
 
 test('an unavailable decision does not consume the delivery, so the retry is accepted', async () => {

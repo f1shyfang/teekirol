@@ -37,6 +37,10 @@
       "types": "./dist/channels/whatsapp/index.d.ts",
       "default": "./dist/channels/whatsapp/index.js"
     },
+    "./http": {
+      "types": "./dist/http/index.d.ts",
+      "default": "./dist/http/index.js"
+    },
     "./identity": {
       "types": "./dist/identity/index.d.ts",
       "default": "./dist/identity/index.js"

@@ -77,7 +77,9 @@ test('never hands a verification-only turn to the assistant, and records the tra
 });
 
 test('transcribes a recording the provider did not transcribe itself', async () => {
-  const channel = fixtureChannel();
+  const channel = fixtureChannel({
+    recordings: [{ assetId: 'rec-fixture-0001', durationMs: 4_200, format: 'audio/wav' }],
+  });
   channel.speechToText.queueTranscript('rec-fixture-0001', {
     status: 'ok',
     text: 'I need to move my booking to Friday please',
@@ -108,7 +110,9 @@ test('transcribes a recording the provider did not transcribe itself', async () 
 });
 
 test('reports an unheard recording instead of inventing text', async () => {
-  const channel = fixtureChannel();
+  const channel = fixtureChannel({
+    recordings: [{ assetId: 'rec-fixture-0002', durationMs: 3_100, format: 'audio/wav' }],
+  });
   const outcome = await channel.adapter.acceptCallback(
     await channel.transport.callback({
       kind: 'speech_audio',

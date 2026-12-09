@@ -285,6 +285,67 @@ export interface SpeechToTextPort {
   transcribe(request: SpeechTranscriptRequest): Promise<SpeechTranscriptResult>;
 }
 
+/** Recording formats this channel will hand to a transcriber. Anything else fails closed. */
+export const SUPPORTED_SPEECH_FORMATS = ['audio/wav', 'audio/mpeg', 'audio/ogg'] as const;
+
+export type SpeechAudioFormat = (typeof SUPPORTED_SPEECH_FORMATS)[number];
+
+export function isSupportedSpeechFormat(value: unknown): value is SpeechAudioFormat {
+  return (
+    typeof value === 'string' && (SUPPORTED_SPEECH_FORMATS as readonly string[]).includes(value)
+  );
+}
+
+/** Why a recording was not handed to speech-to-text. */
+export type VoiceAudioRejectionReason =
+  /** The recording is not on this deployment's explicit fixture allowlist. */
+  | 'audio_not_authorized'
+  /** The recording's format (or an absent format) is not one this channel transcribes. */
+  | 'unsupported_audio'
+  /** The recording is longer than this channel transcribes. */
+  | 'audio_too_large';
+
+/**
+ * Authorisation of one recording, decided before any speech-to-text call.
+ *
+ * The request carries what the provider *claimed* — an asset id, an offset and, if it sent
+ * them, a duration and a format — and the authorizer answers with the bounds this deployment
+ * trusts for that exact recording and call. A claimed duration is not a bound: it is
+ * replaceable by the same untrusted body that carried the asset id, so the trusted duration
+ * comes back from the allowlist and the adapter compares against that.
+ */
+export interface SpeechAudioAuthorizationRequest {
+  readonly companyId: string;
+  readonly numberId: string;
+  readonly callId: string;
+  readonly assetId: string;
+  readonly offsetMs: number;
+  /** The provider's own claim, for comparison only. Never used as a bound. */
+  readonly claimedDurationMs?: number;
+  /** The provider's own claim, checked against the supported formats. */
+  readonly claimedFormat?: string;
+}
+
+export type SpeechAudioAuthorization =
+  | {
+      readonly kind: 'authorized';
+      /** Trusted duration of the recording, from the deployment's own record. */
+      readonly durationMs: number;
+      readonly format: SpeechAudioFormat;
+    }
+  | { readonly kind: 'refused'; readonly reason: VoiceAudioRejectionReason; readonly detail: string };
+
+/**
+ * Authorises fixture and bounded speech for one routed call.
+ *
+ * A deployment supplies an allowlist authorizer (see `FixtureSpeechAudioAuthorizer`). The
+ * adapter refuses every recording when this port is absent, so a composition that omits it
+ * cannot transcribe unchecked audio by accident.
+ */
+export interface SpeechAudioAuthorizer {
+  authorize(request: SpeechAudioAuthorizationRequest): Promise<SpeechAudioAuthorization>;
+}
+
 export interface SpeechSynthesisRequest {
   readonly companyId: string;
   readonly callId: string;

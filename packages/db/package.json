@@ -15,7 +15,9 @@
     "test:unit": "tsc -p tsconfig.test.json && node --test dist-test/test/unit",
     "test:postgres": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/postgres",
     "verify": "npm run typecheck && npm run test:unit && npm run verify:postgres",
-    "verify:postgres": "bash scripts/verify-postgres.sh"
+    "verify:postgres": "bash scripts/verify-postgres.sh",
+    "legacy:sanitize": "tsx src/maintenance/legacy-sanitize-cli.ts",
+    "rehearse:legacy": "bash scripts/rehearse-legacy-sanitation.sh"
   },
   "dependencies": {
     "@prisma/client": "^6.8.0",

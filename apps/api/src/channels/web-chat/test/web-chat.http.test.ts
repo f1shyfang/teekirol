@@ -24,29 +24,37 @@ import {
 } from '@teekirol/guardrails';
 
 import { WebChatModule, type WebChatModuleOptions } from '../module.js';
+import { createWebContentGate } from '../../../guardrails/content-gate.js';
 
 /**
- * The channel claim guard for the development composition.
+ * The two platform guards for the development composition.
  *
  * The development module has no settings revision, so the code default profile decides every
- * candidate. It is a real decision service over an explicitly scoped in-memory store, not a
- * stub that allows everything: a refused reply never reaches the transport.
+ * candidate. Both guards are real decision services over one explicitly scoped in-memory
+ * store, not a stub that allows everything: a refused submission is never admitted and a
+ * refused reply never reaches the transport. The content gate is the same instance the module
+ * gives the controller and the development gateway, so the content intake reads back is the
+ * content the route admitted.
  */
-function developmentClaimGuard(): ReturnType<typeof createChannelContentGuard> {
+function developmentGuards(): {
+  readonly gate: ReturnType<typeof createWebContentGate>;
+  readonly claimGuard: ReturnType<typeof createChannelContentGuard>;
+} {
   const store = createInMemoryGuardStore();
+  const clock = { now: () => new Date().toISOString() };
   const decisions = new GuardDecisionService({
     store: store.unitOfWork,
-    clock: { now: () => new Date().toISOString() },
+    clock,
     ids: { next: () => randomUUID() },
   });
-  return createChannelContentGuard({
-    service: decisions,
-    clock: { now: () => new Date().toISOString() },
-    key: {
-      keyVersion: 'fixture.v1',
-      secret: 'fixture-only-web-chat-claim-key-not-for-deployment',
-    },
-  });
+  const key = {
+    keyVersion: 'fixture.v1',
+    secret: 'fixture-only-web-chat-claim-key-not-for-deployment',
+  };
+  return {
+    gate: createWebContentGate({ service: decisions, key }),
+    claimGuard: createChannelContentGuard({ service: decisions, clock, key }),
+  };
 }
 
 interface Harness {
@@ -56,11 +64,18 @@ interface Harness {
   readonly transport: RecordingChatTransport;
 }
 
-async function start(options: WebChatModuleOptions = {}): Promise<Harness> {
+async function start(options: Partial<WebChatModuleOptions> = {}): Promise<Harness> {
   const sessions = new InMemoryChatSessionStore();
   const transport = new RecordingChatTransport();
+  const guards = developmentGuards();
   const app = await NestFactory.create(
-    WebChatModule.forRoot({ sessions, transport, claimGuard: developmentClaimGuard(), ...options }),
+    WebChatModule.forRoot({
+      sessions,
+      transport,
+      ...options,
+      guard: options.guard ?? guards.gate,
+      claimGuard: options.claimGuard ?? guards.claimGuard,
+    }),
     { logger: false },
   );
   await app.listen(0, '127.0.0.1');
@@ -424,8 +439,10 @@ test('an invalid submission is a 400 with the field named', async (t) => {
     body: { clientMessageId: 'wc-2026-03-04-0001', text: '   ' },
   });
   assert.equal(empty.status, 400);
-  assert.equal(empty.body.code, 'empty_message');
-  assert.match(empty.body.detail, /needs text/);
+  // A blank body is scoped text the gate refuses, not a shape rejection: the durable decision
+  // is what the customer's client sees, and the guard suite asserts the same code.
+  assert.equal(empty.body.code, 'empty_text');
+  assert.match(empty.body.detail, /Enter a message/);
 
   const badId = await call<{ code: string }>(harness, {
     path: webChatEndpoints.messages,
@@ -447,3 +464,61 @@ async function binding(harness: Harness, sessionId: string): Promise<{ proposalI
   if (!proposalId || !parametersDigest) throw new Error('the case has no confirmation to make');
   return { proposalId, parametersDigest };
 }
+
+test('a reply the gate withholds never joins the development transcript', async (t) => {
+  const guards = developmentGuards();
+  const withheld = {
+    ...guards.gate,
+    // The gate refuses this reply and its fixed fallback, and decides no subsidiary field.
+    publishReply: async () => ({
+      kind: 'withhold' as const,
+      reason: { code: 'payment_credential', detail: 'withheld' },
+    }),
+    reviewField: async () => ({
+      kind: 'withhold' as const,
+      reason: { code: 'payment_credential', detail: 'withheld' },
+    }),
+  };
+  const harness = await start({ guard: withheld });
+  t.after(() => harness.app.close());
+
+  const sessionId = await startSession(harness);
+  const sent = await sendMessage(harness, sessionId, 'wc-2026-03-04-0009', 'I need to move my booking to Friday.');
+  assert.equal(sent.status, 202, 'the admitted message still stands');
+  assert.equal(harness.transport.sent.length, 0, 'nothing is handed to the transport');
+
+  const locked = await converse(harness, sessionId);
+  const caseId = locked.lockedCase?.caseId;
+  assert.ok(caseId);
+  await verify(harness, sessionId, caseId, '123456');
+  const conversation = await converse(harness, sessionId);
+  assert.equal(
+    conversation.transcript.length,
+    1,
+    'only the customer message is written: the withheld reply is not stored',
+  );
+  assert.equal(conversation.transcript[0]?.role, 'customer');
+});
+
+test('an undecided reply is withheld from the development transcript, not raised', async (t) => {
+  const guards = developmentGuards();
+  const unavailable = {
+    ...guards.gate,
+    publishReply: async () => ({ kind: 'unavailable' as const }),
+    reviewField: async () => ({ kind: 'unavailable' as const }),
+  };
+  const harness = await start({ guard: unavailable });
+  t.after(() => harness.app.close());
+
+  const sessionId = await startSession(harness);
+  const sent = await sendMessage(harness, sessionId, 'wc-2026-03-04-0010', 'I need to move my booking to Friday.');
+  assert.equal(sent.status, 202);
+
+  const locked = await converse(harness, sessionId);
+  const caseId = locked.lockedCase?.caseId;
+  assert.ok(caseId);
+  await verify(harness, sessionId, caseId, '123456');
+  const conversation = await converse(harness, sessionId);
+  assert.equal(conversation.transcript.length, 1, 'the reply nobody could decide is withheld');
+  assert.ok(conversation.view, 'the case status the customer already had still renders');
+});

@@ -8,7 +8,7 @@ import {
   type ChannelContentGuard,
   type GuardFingerprintKey,
   type GuardIdSource,
-  type GuardInboxCheckpointInput,
+  type GuardIntakeRecord,
   type GuardIntentRecord,
   type GuardUnitOfWork,
   type InMemoryGuardStore,
@@ -37,17 +37,39 @@ export const FIXTURE_GUARD_KEY: GuardFingerprintKey = {
 /** Lets a test make the guard's storage fail for the next calls it makes. */
 export class FixtureGuardFault {
   private pending: Error | null = null;
+  private skip = 0;
 
   fail(error: Error = new Error('guard storage is unavailable')): void {
     this.pending = error;
+    this.skip = 0;
+  }
+
+  /**
+   * Let `transactions` guard transactions succeed, then fail the next one.
+   *
+   * A channel path opens several transactions in order — the intake decision, the completion,
+   * a refusal read — and a test that needs the *second* or *third* to fail says so here instead
+   * of depending on how many calls happen to be made.
+   */
+  failAfter(transactions: number, error: Error = new Error('guard storage is unavailable')): void {
+    this.pending = error;
+    this.skip = Math.max(transactions, 0);
   }
 
   clear(): void {
     this.pending = null;
+    this.skip = 0;
   }
 
   take(): Error | null {
-    return this.pending;
+    if (this.pending === null) return null;
+    if (this.skip > 0) {
+      this.skip -= 1;
+      return null;
+    }
+    const failure = this.pending;
+    this.pending = null;
+    return failure;
   }
 }
 
@@ -66,7 +88,7 @@ export interface FixtureChannelGuard {
   readonly faults: FixtureGuardFault;
   readonly decisions: () => readonly GuardDecision[];
   readonly intents: () => readonly GuardIntentRecord[];
-  readonly checkpoints: () => readonly GuardInboxCheckpointInput[];
+  readonly checkpoints: () => readonly GuardIntakeRecord[];
   /** The fixed, content-free refusal copy for a code, for result assertions. */
   refusalDetail(code: string): string;
 }

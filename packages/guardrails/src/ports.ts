@@ -115,10 +115,53 @@ export type GuardInboxPutResult =
   | { readonly kind: 'duplicate' }
   | { readonly kind: 'conflict'; readonly existing: GuardInboxCheckpointInput };
 
+/**
+ * The intake disposition of one sanitized checkpoint.
+ *
+ * `pending` means the checkpoint exists but the downstream work it authorises has not been
+ * recorded as finished, so an ordinary retry resumes it. `completed` means exactly one
+ * attempt recorded that the work is done, so a retry answers from the durable outcome instead
+ * of running it again.
+ */
+export type GuardIntakeStatus = 'pending' | 'completed';
+
+/** A stored checkpoint together with its fenced intake disposition. */
+export type GuardIntakeRecord = GuardInboxCheckpointInput & {
+  readonly status: GuardIntakeStatus;
+  readonly completedAt?: string;
+  /** Derived from the stable downstream reference; stored instead of the reference itself. */
+  readonly completionToken?: string;
+};
+
+export type GuardIntakeCompleteResult =
+  | { readonly kind: 'completed'; readonly record: GuardIntakeRecord }
+  /** Another attempt already completed this intake; the first completion stands. */
+  | { readonly kind: 'already_completed'; readonly record: GuardIntakeRecord }
+  | { readonly kind: 'not_found' };
+
 export interface GuardInboxStore {
   put(input: GuardInboxCheckpointInput): Promise<GuardInboxPutResult>;
-  find(companyId: string, channel: Channel, deliveryRef: string): Promise<GuardInboxCheckpointInput | null>;
-  findByLogicalRequest(companyId: string, logicalRequestId: string): Promise<GuardInboxCheckpointInput | null>;
+  find(companyId: string, channel: Channel, deliveryRef: string): Promise<GuardIntakeRecord | null>;
+  findByLogicalRequest(companyId: string, logicalRequestId: string): Promise<GuardIntakeRecord | null>;
+  /**
+   * Fenced completion: only a `pending` checkpoint can be completed.
+   *
+   * The transition is one conditional update, so two attempts racing to finish the same
+   * delivery produce exactly one `completed` and one `already_completed`. A completed
+   * checkpoint is terminal: it is never returned to `pending`, so ordinary retries cannot
+   * re-run work whose outcome is already recorded.
+   *
+   * The record replaces a second transaction, so a caller that must finish local work and the
+   * intake together co-locates them; a caller whose local work lives in another store keeps
+   * that handler idempotent for the same stable delivery identity.
+   */
+  complete(input: {
+    readonly companyId: string;
+    readonly channel: Channel;
+    readonly deliveryRef: string;
+    readonly completionToken: string;
+    readonly completedAt: string;
+  }): Promise<GuardIntakeCompleteResult>;
 }
 
 export type GuardIntentStatus = 'pending' | 'claimed' | 'sent' | 'failed';
@@ -154,9 +197,34 @@ export type GuardIntentClaimResult =
   | { readonly kind: 'already_claimed'; readonly intent: GuardIntentRecord }
   | { readonly kind: 'not_found' };
 
+/** The definitive provider outcomes a dispatch attempt may record against its own claim. */
+export type GuardIntentOutcome = 'sent' | 'failed';
+
+export type GuardIntentSettleResult =
+  | { readonly kind: 'settled'; readonly intent: GuardIntentRecord }
+  /**
+   * The recorded claim is not the one this attempt holds — an earlier attempt's claim, or a
+   * scope that was already settled — so nothing was overwritten.
+   */
+  | { readonly kind: 'fenced'; readonly intent: GuardIntentRecord }
+  | { readonly kind: 'not_found' };
+
+export interface GuardOutboxQuery {
+  readonly channel?: Channel;
+  readonly status?: GuardIntentStatus;
+  readonly limit?: number;
+}
+
 export interface GuardOutboxStore {
   put(input: GuardOutboxIntentInput): Promise<GuardOutboxPutResult>;
   find(companyId: string, logicalRequestId: string): Promise<GuardIntentRecord | null>;
+  /**
+   * Tenant-scoped listing of recorded intents, for the operator lookup that follows an
+   * unknown send outcome. Routing material and projected fields are part of the record this
+   * returns to a caller inside the guard's own transaction; a caller that exposes it to an
+   * operator must project the safe references only.
+   */
+  list(companyId: string, query?: GuardOutboxQuery): Promise<readonly GuardIntentRecord[]>;
   /**
    * Conditional claim: only a pending intent can be won.
    *
@@ -172,6 +240,22 @@ export interface GuardOutboxStore {
     readonly claimedAt: string;
     readonly leaseExpiresAt: string;
   }): Promise<GuardIntentClaimResult>;
+  /**
+   * Record the definitive provider outcome of the attempt that holds the claim.
+   *
+   * The write is fenced by the exact claim token the dispatch attempt was granted, so an
+   * outcome can only ever be attributed to the attempt that produced it: a stale lease, a
+   * second attempt or a settled scope is reported as `fenced` and left as it was. A claimed
+   * intent with no recorded outcome therefore means the provider's answer is genuinely unknown,
+   * while an intent recorded as `sent` or `failed` is a definitive result and is never listed
+   * as an unknown one.
+   */
+  settle(input: {
+    readonly companyId: string;
+    readonly logicalRequestId: string;
+    readonly claimToken: string;
+    readonly status: GuardIntentOutcome;
+  }): Promise<GuardIntentSettleResult>;
 }
 
 /** One recorded candidate for a stable delivery/effect scope. */
@@ -218,6 +302,33 @@ export interface GuardFingerprintStore {
   find(companyId: string, scope: string): Promise<GuardFingerprintRow | null>;
 }
 
+/** The two identifier spaces a prior content-derived projection could have reached. */
+export type GuardIdAliasKind = 'logical_request' | 'decision';
+
+/**
+ * Stable outward aliases for prior identifiers.
+ *
+ * A guard decision written before this change could have a logical request — and therefore a
+ * decision identifier — derived from text. The stored row keeps its identifiers so every
+ * internal association and every historic ledger entry stays intact, and this port supplies the
+ * independently generated reference a reader sees instead. A stored identifier with no mapping
+ * is its own public identifier, which is the case for everything written since.
+ *
+ * Both lookups are company-scoped: a mapping never resolves across tenants.
+ */
+export interface GuardIdAliasStore {
+  publicIds(
+    companyId: string,
+    kind: GuardIdAliasKind,
+    storedIds: readonly string[],
+  ): Promise<ReadonlyMap<string, string>>;
+  storedIds(
+    companyId: string,
+    kind: GuardIdAliasKind,
+    publicIds: readonly string[],
+  ): Promise<ReadonlyMap<string, string>>;
+}
+
 export type GuardQuotePutResult =
   | { readonly kind: 'stored' }
   | { readonly kind: 'duplicate' }
@@ -236,6 +347,7 @@ export interface GuardScope {
   readonly outbox: GuardOutboxStore;
   readonly fingerprints: GuardFingerprintStore;
   readonly quotes: GuardQuoteBindingStore;
+  readonly aliases: GuardIdAliasStore;
 }
 
 /** Run `work` in one company-scoped transaction: commit on return, roll back on throw. */

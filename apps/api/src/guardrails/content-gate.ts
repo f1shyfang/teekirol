@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+import { webChatMessageId } from '@teekirol/integrations';
 import {
   CODE_CEILINGS,
   type ChannelAddress,
@@ -134,7 +135,15 @@ function fieldDisposition(evaluation: GuardEvaluation, text: string): Materializ
   };
 }
 
-/** A stable, opaque scope or identifier from the parts that define one logical candidate. */
+/**
+ * A stable, opaque scope or identifier from the parts that define one logical candidate.
+ *
+ * The parts must be scope only: a tenant, a conversation, a field name, a record id, a
+ * revision. Neither helper is ever handed candidate text, a length, a match count or a keyed
+ * digest of the content, because both produce a value that is served to operators — a scope
+ * string or an audited request identifier — and such a value must not let a reader confirm a
+ * guess at what was written.
+ */
 function opaque(prefix: string, parts: readonly string[], length = 32): string {
   const digest = createHash('sha256').update(parts.join('\u001f')).digest('hex');
   return `${prefix}${digest.slice(0, length)}`;
@@ -169,6 +178,8 @@ function intakeLogicalRequestId(
 export interface InboundAdmissionInput {
   readonly companyId: string;
   readonly sessionId: string;
+  /** The conversation's channel address: part of the contract message id, never a request field. */
+  readonly address: string;
   readonly clientMessageId: string;
   /** The complete submitted body, before any trimming. */
   readonly text: string;
@@ -229,12 +240,78 @@ export interface InboundRefusalInput {
 }
 
 export type ResumeInboundVerdict =
-  | { readonly kind: 'committed'; readonly text: string; readonly decisionId: string }
+  | {
+      readonly kind: 'committed';
+      readonly text: string;
+      readonly decisionId: string;
+      readonly checkpointId: string;
+      /** The contract message id the decision was recorded for, when it recorded one. */
+      readonly messageId?: string;
+    }
   /** Nothing was committed for this scope: ask for fresh input. */
   | { readonly kind: 'not_committed' }
   | { readonly kind: 'unavailable' };
 
-export interface WebContentGate {
+/**
+ * The server-only read of the content already admitted for one conversation and delivery.
+ *
+ * Intake depends on this, not on the text a caller hands it. The record it returns was written
+ * by the intake decision in the same transaction as that decision, so its text, its decision
+ * and its message identity are the ones the platform actually admitted for this tenant and
+ * this conversation.
+ */
+export interface CheckedInboundResolver {
+  resumeInbound(input: {
+    readonly companyId: string;
+    readonly sessionId: string;
+    readonly clientMessageId: string;
+  }): Promise<ResumeInboundVerdict>;
+}
+
+/** The linkage of an admitted pre-case message to the case it was attached to. */
+export interface CaseAttachmentInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly messageId: string;
+  /** The intake decision that admitted the message before the case existed. */
+  readonly intakeDecisionId: string;
+  readonly at: string;
+  /**
+   * The conversation and client delivery the attachment is for, as the intake resolved them.
+   *
+   * These are the server's own names for the delivery: they come from the session the caller
+   * authenticated and the delivery it accepted, not from the submitted message. They are what
+   * lets an admission written before message ids were recorded be attached by its exact scoped
+   * delivery instead of being stranded.
+   */
+  readonly delivery?: {
+    readonly sessionId: string;
+    /** The conversation address the session resolved to. */
+    readonly address: string;
+    readonly clientMessageId: string;
+  };
+}
+
+export type CaseAttachmentVerdict =
+  /** The linkage is recorded. `replayed` means this exact link already existed. */
+  | { readonly kind: 'linked'; readonly decisionId: string; readonly replayed: boolean }
+  /** No admitting intake decision covers this case and message, so nothing is linked. */
+  | { readonly kind: 'refused'; readonly reason: GateRefusal }
+  /** The ledger could not record the link: attach nothing and answer retryably. */
+  | { readonly kind: 'unavailable' };
+
+/**
+ * The append-only writer for that linkage, usable inside a caller's own transaction.
+ *
+ * The transcript writer and the message repository share the store's transaction, so the
+ * case/message attach and the decision that records it commit or roll back together.
+ */
+export interface CaseAttachmentLinker {
+  linkCase(input: CaseAttachmentInput): Promise<CaseAttachmentVerdict>;
+  linkCaseWithin(scope: GuardScope, input: CaseAttachmentInput): Promise<CaseAttachmentVerdict>;
+}
+
+export interface WebContentGate extends CheckedInboundResolver, CaseAttachmentLinker {
   admitInbound(input: InboundAdmissionInput): Promise<InboundVerdict>;
   /**
    * Persist a typed block for an authenticated submission the untrusted shape refused.
@@ -249,13 +326,22 @@ export interface WebContentGate {
    *
    * A retry after an unknown outcome carries no text: the content it resumes is the record
    * the intake decision already wrote, so nothing is replayed from a browser and nothing
-   * unchecked reaches intake.
+   * unchecked reaches intake. Intake uses it as the only source of admitted content, which is
+   * why it also returns the decision and the contract message id that record was written for.
    */
   resumeInbound(input: {
     readonly companyId: string;
     readonly sessionId: string;
     readonly clientMessageId: string;
   }): Promise<ResumeInboundVerdict>;
+  /**
+   * Record that an admitted pre-case message became this case's message.
+   *
+   * It is append-only and linked to the intake decision, so the ledger keeps both events: the
+   * refusal or allow taken before the case existed, and the attachment that followed it. The
+   * disposition is the one already recorded, so attaching never creates an approval.
+   */
+  linkCase(input: CaseAttachmentInput): Promise<CaseAttachmentVerdict>;
   publishReply(input: OutboundPublicationInput): Promise<OutboundVerdict>;
   /**
    * The same publication decision inside the caller's transaction.
@@ -272,12 +358,21 @@ export interface WebContentGate {
    * reference and a template id all reach the customer, so each is a candidate in its own
    * right and gets its own decision. The transcript writer calls this for every such field
    * with its own transaction, so the field decision and the row that carries the field commit
-   * or roll back together. Field ids are stable per reply, field and value: an unchanged value
-   * replays its recorded decision and a changed one is a new decision rather than a conflict
-   * against the value it replaced. No send intent is created, so a field check never grants
-   * transport authority of its own.
+   * or roll back together. Field ids are stable per reply and field, never per value: an
+   * unchanged value replays its recorded decision, and a value that differs from the recorded
+   * one is a linked refusal that withholds the field rather than an identifier derived from the
+   * text. No send intent is created, so a field check never grants transport authority of its
+   * own.
    */
   reviewFieldWithin(scope: GuardScope, input: ReplyFieldInput): Promise<MaterializedVerdict>;
+  /**
+   * The same field decision when the caller has no transaction to share.
+   *
+   * A simulated transcript that keeps its own rows is not inside the guard's store, so the
+   * field decision commits on its own. It is still the same slot, the same rules and the same
+   * exactness, and it still creates no send intent.
+   */
+  reviewField(input: ReplyFieldInput): Promise<MaterializedVerdict>;
   /**
    * Re-check a value that is about to be materialized for a customer or an operator.
    *
@@ -360,6 +455,39 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
     }
   };
 
+  /**
+   * The attachment request for one case link.
+   *
+   * The scoped delivery is derived here, from the conversation and client delivery intake
+   * authenticated — never from the submitted message — so a pre-message-id admission can only
+   * be attached through the exact delivery the platform itself wrote.
+   */
+  const attachmentRequest = (input: CaseAttachmentInput) => ({
+    companyId: input.companyId,
+    caseId: input.caseId,
+    messageId: input.messageId,
+    intakeDecisionId: input.intakeDecisionId,
+    at: input.at,
+    ...(input.delivery === undefined
+      ? {}
+      : {
+          legacyDelivery: {
+            channel: 'web_chat' as const,
+            deliveryRef: scopedDeliveryRef(input.delivery.sessionId, input.delivery.clientMessageId),
+            logicalRequestId: intakeLogicalRequestId(
+              input.companyId,
+              input.delivery.sessionId,
+              input.delivery.clientMessageId,
+            ),
+            messageId: webChatMessageId({
+              companyId: input.companyId,
+              address: input.delivery.address,
+              clientMessageId: input.delivery.clientMessageId,
+            }),
+          },
+        }),
+  });
+
   return {
     async admitInbound(input) {
       // A session with no company cannot be scoped; refuse before evaluating anything.
@@ -385,6 +513,60 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
         if (recorded === 'unavailable') return { kind: 'unavailable' };
         return { kind: 'refused', reason: refusalFor('empty_text') };
       }
+      // A conversation acquires its case after its first submission was admitted. The case is
+      // therefore not part of the admission scope: the scope is the stored admission for this
+      // tenant, conversation and delivery, and the case the message became is recorded as the
+      // explicit attachment beside it. Resolving the recorded scope here — rather than taking
+      // the case this attempt happens to know — keeps a resubmission of the same delivery equal
+      // after the case exists, without relaxing what any other channel binds.
+      let alreadyStored = false;
+      let storedCaseId: string | undefined;
+      try {
+        const stored = await options.service.readCheckpoint(
+          input.companyId,
+          'web_chat',
+          scopedDeliveryRef(input.sessionId, input.clientMessageId),
+        );
+        if (stored !== null) {
+          alreadyStored = true;
+          const original = await options.service.readDecision(input.companyId, stored.decisionId);
+          // A checkpoint that names no readable decision is an integrity fault: nothing may be
+          // admitted on the strength of it.
+          if (original === null) return { kind: 'unavailable' };
+          storedCaseId = original.caseId;
+          if (
+            input.caseId !== undefined &&
+            storedCaseId !== undefined &&
+            input.caseId !== storedCaseId
+          ) {
+            // The conversation may grow the case it acquired; it may never swap in another.
+            const recorded = await recordRefusal({
+              companyId: input.companyId,
+              sessionId: input.sessionId,
+              clientMessageId: input.clientMessageId,
+              reason: 'replay_conflict',
+              receivedAt: input.receivedAt,
+              caseId: input.caseId,
+            });
+            if (recorded === 'unavailable') return { kind: 'unavailable' };
+            return { kind: 'refused', reason: refusalFor('replay_conflict') };
+          }
+        }
+      } catch {
+        return { kind: 'unavailable' };
+      }
+      // The recorded case, never the one this attempt has since learned about: an unchanged
+      // resubmission therefore compares equal to the admission it already has.
+      const candidateCaseId = alreadyStored ? storedCaseId : input.caseId;
+      // The contract message this admission covers, derived from the conversation the session
+      // resolved to. It is written on the decision itself as well as on the checkpoint, so the
+      // case attachment that follows can prove the cited admission is the one for this exact
+      // message rather than one for another delivery in the same conversation.
+      const messageId = webChatMessageId({
+        companyId: input.companyId,
+        address: input.address,
+        clientMessageId: input.clientMessageId,
+      });
       try {
         const evaluation = await options.service.evaluateContent({
           companyId: input.companyId,
@@ -398,7 +580,8 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
           text: input.text.trim(),
           measuredCodeUnits: input.text.length,
           ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
-          ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+          ...(candidateCaseId === undefined ? {} : { caseId: candidateCaseId }),
+          messageId,
           effects: {
             ...(options.key === undefined
               ? {}
@@ -412,6 +595,7 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
             inbox: {
               channel: 'web_chat',
               deliveryRef: scopedDeliveryRef(input.sessionId, input.clientMessageId),
+              messageId,
             },
           },
         });
@@ -455,9 +639,23 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
           kind: 'committed',
           text: checkpoint.fields.text,
           decisionId: checkpoint.decisionId,
+          checkpointId: checkpoint.checkpointId,
+          ...(checkpoint.messageId === undefined ? {} : { messageId: checkpoint.messageId }),
         };
       } catch {
         return { kind: 'unavailable' };
+      }
+    },
+
+    async linkCase(input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'refused', reason: refusalFor('guard_scope_missing') };
+      }
+      try {
+        const linked = await options.service.recordAttachment(attachmentRequest(input));
+        return { kind: 'linked', decisionId: linked.decision.decisionId, replayed: !linked.created };
+      } catch (error) {
+        return attachmentFailure(error);
       }
     },
 
@@ -478,47 +676,45 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
           return { kind: 'unavailable' };
         }
       }
-      // One logical request per (field, value, revision): an unchanged value replays its
-      // recorded decision, and a value that legitimately changed is a new decision instead
-      // of a conflict against the one it replaced.
+      // One slot per (field, revision), and the audited identifier names only that slot — never
+      // the value, its length or any digest of it. Equality for a repeated read is established
+      // by the restricted keyed fingerprint recorded beside the decision, so the identifier
+      // cannot be used to test a guess at the stored content. A value that has legitimately
+      // changed takes the next sequence at this same content-free slot, which keeps its own
+      // decision without naming the text.
       const logicalRequestId = stableUuid('web-chat-materialized', [
         input.companyId,
         input.sessionId,
         input.fieldKey,
         String(revision),
-        input.text,
       ]);
+      const request = {
+        companyId: input.companyId,
+        logicalRequestId,
+        stage: 'legacy_projection' as const,
+        direction: input.direction ?? ('outbound' as const),
+        channel: 'web_chat' as const,
+        actor: { kind: 'service' as const },
+        text: input.text,
+        ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
+        ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+      };
       try {
-        const evaluation = await options.service.evaluateContent({
-          companyId: input.companyId,
-          logicalRequestId,
-          stage: 'legacy_projection',
-          direction: input.direction ?? 'outbound',
-          channel: 'web_chat',
-          actor: { kind: 'service' },
-          // The field's own recorded time, so an unchanged value produces the same decision
-          // and a repeat read replays it instead of appending a second row. It creates no send
-          // intent: a read can never become a transport effect.
-          text: input.text,
-          ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
-          ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
-          effects:
-            options.key === undefined
-              ? {}
-              : {
-                  fingerprint: {
-                    scope: opaque('web_chat:materialized:', [
-                      input.companyId,
-                      input.sessionId,
-                      input.fieldKey,
-                      String(revision),
-                      input.text,
-                    ]),
-                    key: options.key,
-                    expiresAt: expiry(input.at),
-                  },
+        const evaluation =
+          options.key === undefined
+            ? await options.service.evaluateContent({ ...request, evaluationSequence: 1 })
+            : await options.service.evaluateMaterialized({
+                ...request,
+                fingerprint: {
+                  scope: opaque(
+                    'web_chat:materialized:',
+                    [input.companyId, input.sessionId, input.fieldKey, String(revision)],
+                    24,
+                  ),
+                  key: options.key,
+                  expiresAt: expiry(input.at),
                 },
-        });
+              });
         if (evaluation.decision.outcome === 'block') {
           return {
             kind: 'withhold',
@@ -535,49 +731,11 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
     },
 
     async reviewFieldWithin(scope, input) {
-      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
-        return { kind: 'withhold', reason: refusalFor('guard_scope_missing') };
-      }
-      // One logical request per (reply, field, value): an unchanged value replays, and a value
-      // that legitimately changed is a new decision instead of a conflict with the old one.
-      const logicalRequestId = stableUuid('web-chat-reply-field', [
-        input.companyId,
-        input.messageId,
-        input.fieldKey,
-        input.text,
-      ]);
-      try {
-        const evaluation = await options.service.evaluateContentWithin(scope, {
-          companyId: input.companyId,
-          logicalRequestId,
-          stage: 'preparation',
-          direction: 'outbound',
-          channel: 'web_chat',
-          actor: { kind: 'automation' },
-          messageId: input.messageId,
-          text: input.text,
-          ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
-          ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
-          effects:
-            options.key === undefined
-              ? {}
-              : {
-                  fingerprint: {
-                    scope: opaque('web_chat:reply-field:', [
-                      input.companyId,
-                      input.messageId,
-                      input.fieldKey,
-                      input.text,
-                    ]),
-                    key: options.key,
-                    expiresAt: expiry(input.at),
-                  },
-                },
-        });
-        return fieldDisposition(evaluation, input.text);
-      } catch (error) {
-        return gateFailure(error);
-      }
+      return reviewFieldWith(scope, input);
+    },
+
+    async reviewField(input) {
+      return reviewFieldWith(null, input);
     },
 
     async publishReply(input) {
@@ -590,7 +748,89 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
         input,
       );
     },
+
+    async linkCaseWithin(scope, input) {
+      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+        return { kind: 'refused', reason: refusalFor('guard_scope_missing') };
+      }
+      try {
+        const linked = await options.service.recordAttachmentWithin(scope, attachmentRequest(input));
+        return { kind: 'linked', decisionId: linked.decision.decisionId, replayed: !linked.created };
+      } catch (error) {
+        return attachmentFailure(error);
+      }
+    },
   };
+
+  /**
+   * Decide one subsidiary field of a reply.
+   *
+   * `scope` is the caller's transaction when the field commits beside the row that carries it,
+   * and `null` when the caller has no transaction of its own — a simulated transcript, for
+   * example — so the decision takes its own. The rule is identical either way: one slot per
+   * reply and field, and no send intent, so a field check never grants transport authority.
+   */
+  async function reviewFieldWith(
+    scope: GuardScope | null,
+    input: ReplyFieldInput,
+  ): Promise<MaterializedVerdict> {
+    if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+      return { kind: 'withhold', reason: refusalFor('guard_scope_missing') };
+    }
+    // One slot per (reply, field), never per value. The audited identifier must not change
+    // with the text it decides: a repeat read is proved equal by the restricted keyed
+    // fingerprint, and a changed value takes the next sequence at the same slot.
+    const logicalRequestId = stableUuid('web-chat-reply-field', [
+      input.companyId,
+      input.messageId,
+      input.fieldKey,
+    ]);
+    const request = {
+      companyId: input.companyId,
+      logicalRequestId,
+      stage: 'preparation' as const,
+      direction: 'outbound' as const,
+      channel: 'web_chat' as const,
+      actor: { kind: 'automation' as const },
+      messageId: input.messageId,
+      text: input.text,
+      ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
+      ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+    };
+    // The restricted keyed comparison covers the field slot, never the value's text, so a
+    // repeat read is proved equal without the audited identifier naming the content.
+    const fingerprintScope = opaque(
+      'web_chat:reply-field:',
+      [input.companyId, input.messageId, input.fieldKey],
+      24,
+    );
+    try {
+      let evaluation: GuardEvaluation;
+      if (scope === null) {
+        evaluation =
+          options.key === undefined
+            ? await options.service.evaluateContent({ ...request, evaluationSequence: 1 })
+            : await options.service.evaluateMaterialized({
+                ...request,
+                fingerprint: { scope: fingerprintScope, key: options.key, expiresAt: expiry(input.at) },
+              });
+      } else {
+        evaluation =
+          options.key === undefined
+            ? await options.service.evaluateContentWithin(scope, {
+                ...request,
+                evaluationSequence: 1,
+              })
+            : await options.service.evaluateMaterializedWithin(scope, {
+                ...request,
+                fingerprint: { scope: fingerprintScope, key: options.key, expiresAt: expiry(input.at) },
+              });
+      }
+      return fieldDisposition(evaluation, input.text);
+    } catch (error) {
+      return gateFailure(error);
+    }
+  }
 
   /**
    * The one outbound decision, whichever transaction it runs in.
@@ -665,6 +905,24 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
  * an acknowledgement.
  */
 function gateFailure(error: unknown): { kind: 'unavailable' } {
+  if (
+    error instanceof GuardUnavailableError ||
+    error instanceof GuardConflictError ||
+    error instanceof GuardKeyRequiredError
+  ) {
+    return { kind: 'unavailable' };
+  }
+  return { kind: 'unavailable' };
+}
+
+/**
+ * A linkage that cannot be recorded leaves the message unattached.
+ *
+ * The intake decision it continues is read inside the same transaction as the append, so a
+ * missing, blocked or mismatched prior decision is an integrity failure rather than a policy
+ * refusal: the caller attaches nothing and answers retryably.
+ */
+function attachmentFailure(error: unknown): CaseAttachmentVerdict {
   if (
     error instanceof GuardUnavailableError ||
     error instanceof GuardConflictError ||

@@ -30,7 +30,15 @@ interface IngressRequest {
 }
 
 const GUARD_READ_ROLE = 'policy_admin';
-const STAGES: readonly GuardStage[] = ['intake', 'preparation', 'effect_claim', 'legacy_projection'];
+const STAGES: readonly GuardStage[] = [
+  'intake',
+  'preparation',
+  'effect_claim',
+  'legacy_projection',
+  'verification_reserve',
+  'verification_settle',
+  'verification_refuse',
+];
 
 @Controller('guard-decisions')
 export class GuardDecisionController {

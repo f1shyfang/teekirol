@@ -10,7 +10,13 @@ export { DEFAULT_CLAIM_LEASE_MS, assertCompany } from './context.js';
 export type { CaseMessageRepository } from './repositories/inbound.js';
 export type { ConciergeCaseRepository } from './repositories/cases.js';
 export type { ConciergeOperationRepository, DispatchRecords } from './repositories/operations.js';
+export { TERMINAL_VERIFICATION_STATUSES } from './repositories/verifications.js';
 export type {
+  AttemptReservation,
+  CompleteAttemptStoreInput,
+  CompleteAttemptStoreResult,
+  ReserveAttemptStoreInput,
+  ReserveAttemptStoreResult,
   SettleVerificationInput,
   VerificationRepository,
 } from './repositories/verifications.js';
@@ -23,3 +29,18 @@ export type { ApprovalRepository, DecideApprovalInput } from './repositories/app
 export type { HandoffRepository, UpdateHandoffStatusInput } from './repositories/handoffs.js';
 export type { ProposalRepository } from './repositories/proposals.js';
 export { createGuardRepository } from './repositories/guardrails.js';
+export {
+  LEGACY_ENTITIES,
+  MAX_SANITATION_BATCH,
+  PRIOR_PROJECTION_RELEASES,
+  LayerRefusal,
+  assertFixtureDataset,
+  createLegacySanitationClient,
+  projectLegacyIdentifiers,
+  runSanitation,
+} from './maintenance/legacy-sanitation.js';
+export type {
+  SanitationEntity,
+  SanitationOptions,
+  SanitationProgress,
+} from './maintenance/legacy-sanitation.js';

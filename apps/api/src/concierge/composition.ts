@@ -33,6 +33,7 @@ import { AssistantClient } from './assistant.js';
 import { createBookingFreshnessReader } from './booking-freshness.js';
 import { createLocalPilotVerificationProvider, VerificationMetadataStore } from './verification.js';
 import { createWebContentGate, type WebContentGate } from '../guardrails/content-gate.js';
+import { GuardDispatchReviewService } from '../guardrails/dispatch-review.service.js';
 import { GuardDecisionReadService } from '../guardrails/read.service.js';
 import { GuardSettingsService } from '../guardrails/settings.service.js';
 import { createBookingEffectGuard } from '../guardrails/effect-guard.js';
@@ -88,10 +89,15 @@ export interface ConciergeComposition {
   readonly contentGate: WebContentGate;
   /** The scoped claim guard the standalone reply helper needs before it may send. */
   readonly channelGuard: ChannelContentGuard;
-  /** Guard settings administration and the decision read, mounted by the Nest module. */
+  /**
+   * Guard settings administration, the decision read and the parked-dispatch review, mounted by
+   * the Nest module behind the same operator session resolver.
+   */
   readonly guardrails: {
     readonly settings: GuardSettingsService;
     readonly reads: GuardDecisionReadService;
+    /** Parked-dispatch review: claimed attempts whose provider outcome is unknown. */
+    readonly dispatches: GuardDispatchReviewService;
   };
   /** One pass of the expiry and recovery sweeps; also run at startup. */
   runMaintenance(): Promise<MaintenanceReport>;
@@ -224,6 +230,10 @@ export async function createConciergeComposition(
     key: guardKey,
   });
 
+  // The durable conversation records. Intake is resolved against them, so they are loaded
+  // before the repositories that read admitted content through them.
+  const sessions = new DurableChatSessionStore(config.files.chatSessions);
+
   const repositories = createConciergeRepositories({
     store,
     chatLockClient,
@@ -232,6 +242,13 @@ export async function createConciergeComposition(
     // The transcript is the delivery for web chat, so the publication decision and the saved
     // reply commit in one transaction.
     outbound: createTranscriptPublication({ gate: contentGate }),
+    // A message that acquires its case records that attachment in the same transaction, linked
+    // to the intake decision that admitted its content before the case existed.
+    attachments: contentGate,
+    // The public inbound writer takes its content from this checkpoint and its identifiers
+    // from the conversation record, so a caller cannot persist an unadmitted turn.
+    checkedInbound: contentGate,
+    sessions,
   });
 
   const connector = bookingSimulator(config, log);
@@ -298,8 +315,6 @@ export async function createConciergeComposition(
     freshness: createBookingFreshnessReader({ repositories, connector }),
   });
 
-  const sessions = new DurableChatSessionStore(config.files.chatSessions);
-
   const assistant = new AssistantClient({
     baseUrl: config.ai.baseUrl,
     token: config.ai.token,
@@ -337,6 +352,12 @@ export async function createConciergeComposition(
     handoffs: operator.handoffIntake,
     clock,
     log,
+    /**
+     * Intake writes a message only from the checkpoint this resolver returns: the sanitized
+     * content the intake decision recorded for exactly this conversation and delivery. The
+     * caller's copy of the text is never accepted, so a direct caller cannot become a turn.
+     */
+    guard: contentGate,
     /**
      * A held message — legacy, or checkpointed under an earlier revision — carries no
      * authority for the turn that is about to read it. Its stored text is decided here under
@@ -468,6 +489,7 @@ export async function createConciergeComposition(
   const guardrails = {
     settings: guardSettings,
     reads: new GuardDecisionReadService(guardService),
+    dispatches: new GuardDispatchReviewService(guardService),
   };
 
   return {

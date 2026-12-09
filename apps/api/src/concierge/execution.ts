@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { resolveGuardSettings } from '@teekirol/guardrails';
 import {
   bookingChangeConditionsSchema,
   bookingChangeParametersSchema,
@@ -32,6 +33,7 @@ import {
 } from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
+import { appendDispatchRefusal } from '../guardrails/dispatch-refusal.js';
 import type { ConciergeRepositories } from './repositories.js';
 
 /**
@@ -191,8 +193,16 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
               const result = await scope.guard.decisions.append(decision);
               return result.kind;
             },
-            latestGuardDecision: (callCompanyId, callLogicalRequestId) =>
-              scope.guard.decisions.latest(callCompanyId, callLogicalRequestId, 'effect_claim'),
+            latestGuardDecision: (callCompanyId, callLogicalRequestId, stage) =>
+              scope.guard.decisions.latest(callCompanyId, callLogicalRequestId, stage),
+            // A refused dispatch is recorded here, in the transaction that refused it, under
+            // the settings revision in force at that instant. The record links the operation,
+            // the proposal and the business decision; no business or provider detail is added.
+            recordDispatchRefusal: async (input) => {
+              const active = await scope.guard.settings.readActive(input.companyId);
+              const settingsRevision = active === null ? 0 : resolveGuardSettings(active).revision;
+              return appendDispatchRefusal(scope.guard.decisions, { ...input, settingsRevision });
+            },
           } satisfies EffectGuardScope,
           async loadDispatchContext(input): Promise<DispatchContextRecord> {
             let records;

@@ -5,7 +5,9 @@ import type {
   AuditEvent,
   GuardDecision,
   GuardQuoteBinding,
+  GuardReasonCode,
   GuardSettingsRevision,
+  GuardStage,
   CaseRepository,
   ClaimOperationDispatchInput,
   ConnectorExecutionResult,
@@ -187,12 +189,57 @@ export interface EffectGuardScope {
   readQuoteBinding(companyId: string, proposalId: string): Promise<GuardQuoteBinding | null>;
   readGuardSettings(companyId: string): Promise<GuardSettingsRevision | null>;
   appendGuardDecision(decision: GuardDecision): Promise<'appended' | 'duplicate' | 'conflict'>;
+  /**
+   * The most recent decision recorded for one logical request at one stage.
+   *
+   * The stage is part of the ledger's natural key, so a caller that only ever asked for the
+   * effect claim could not continue the sequence of a record kept at another stage. It is a
+   * required, forwarded argument for that reason.
+   */
   latestGuardDecision(
     companyId: string,
     logicalRequestId: string,
-    stage: 'effect_claim',
+    stage: GuardStage,
   ): Promise<GuardDecision | null>;
+  /**
+   * Append the gate result for a dispatch this layer refused, in the transaction that refused
+   * it, before the refusal is returned to the caller.
+   *
+   * The record is content-free by construction: the trusted scope the dispatch already
+   * resolved (company, case, proposal, operation), one bounded reason code and the opaque
+   * business decision reference. It says which rule stopped the attempt, never what anybody
+   * wrote and never what a provider answered. A ledger that cannot take the row must throw:
+   * the caller then fails retryably instead of acknowledging a refusal it never recorded.
+   */
+  recordDispatchRefusal(input: DispatchRefusalInput): Promise<DispatchRefusalAppend>;
 }
+
+/**
+ * One refused dispatch, as the decision ledger needs it.
+ *
+ * Every reference is opaque and internal. There is no detail field on purpose: the precise
+ * check is the reason code, and a provider message, an approval note or a business explanation
+ * must not reach the ledger.
+ */
+export interface DispatchRefusalInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly proposalId: string;
+  readonly operationId: string;
+  readonly action: ActionKind;
+  /** The bounded rule that refused the attempt. */
+  readonly reasonCode: GuardReasonCode;
+  /** The recorded business policy decision, when one was evaluated. */
+  readonly businessDecisionId?: string;
+  readonly occurredAt: string;
+}
+
+export type DispatchRefusalAppend =
+  | { readonly kind: 'appended'; readonly decisionId: string }
+  /** The same refusal was already recorded for this sequence. */
+  | { readonly kind: 'duplicate'; readonly decisionId: string }
+  /** Another decision already holds the sequence, so this refusal was not recorded. */
+  | { readonly kind: 'conflict' };
 
 /**
  * What a read taken just before the claim says about the authoritative quote.
@@ -241,6 +288,17 @@ export type EffectGuardVerdict =
       readonly decisionId: string;
       /** Conditions the provider must re-check with the write, when the action has any. */
       readonly conditions?: Readonly<Record<string, unknown>>;
+      /**
+       * The allow that admits exactly this claim, planned but not yet recorded.
+       *
+       * A refusal is evidence of a decision the platform already took, so the guard appends it
+       * itself before the claim is attempted. An allow is evidence of a *claim*: appending it
+       * up front would leave an admitted effect in the ledger for a claim the conditional update
+       * then refused. The execution service therefore appends this staged decision only after
+       * the claim was won, inside the same transaction, so a ledger fault rolls the claim back
+       * and no allow exists without the attempt it authorized.
+       */
+      readonly pendingDecision?: GuardDecision;
     }
   | {
       readonly kind: 'block';

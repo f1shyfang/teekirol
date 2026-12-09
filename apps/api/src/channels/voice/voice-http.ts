@@ -1,22 +1,23 @@
 import type { VoiceCallbackRequest } from '@teekirol/integrations/channels/voice';
 
+import { callbackBodyHttpFailure, readCallbackBody, type CallbackHostRequest } from '../callback-host.js';
+
 /**
  * The HTTP shapes the callback route needs.
  *
- * They are declared here instead of importing a body-parser type so the route can be
- * exercised without a framework and without depending on how the request object is
- * shaped. Nest's `rawBody` option puts the exact bytes on `rawBody`; signatures are
- * computed over those bytes, never over re-serialised JSON.
+ * They are declared here instead of importing a body-parser type so the route can be exercised
+ * without a framework and without depending on how the request object is shaped. The body comes
+ * from the shared bounded reader in `channels/callback-host.ts`, which reads the original bytes
+ * before any parser: signatures are computed over those bytes, and a parsed document is never
+ * re-serialised to stand in for them.
  */
 
 export interface VoiceHttpHeaders {
   readonly [name: string]: string | string[] | undefined;
 }
 
-export interface VoiceHttpRequest {
+export interface VoiceHttpRequest extends CallbackHostRequest {
   readonly headers: VoiceHttpHeaders;
-  /** Present when the app is created with `{ rawBody: true }`. A Buffer or a string. */
-  readonly rawBody?: unknown;
   readonly body?: unknown;
 }
 
@@ -35,47 +36,31 @@ export function normalizeHeaders(headers: VoiceHttpHeaders): Record<string, stri
 }
 
 export type VoiceHttpPayload =
-  | { readonly kind: 'raw'; readonly rawBody: string }
-  | { readonly kind: 'reserialised'; readonly rawBody: string }
-  | { readonly kind: 'missing' };
-
-interface TextDecoderLike {
-  decode(input: Uint8Array): string;
-}
+  | { readonly kind: 'read'; readonly rawBody: string }
+  | { readonly kind: 'unavailable'; readonly statusCode: number; readonly code: string };
 
 /**
  * Recovers the body that was signed.
  *
- * The raw bytes are the only trustworthy source. Re-serialising a parsed body is a
- * fallback that usually reproduces the same bytes, and the caller logs it, because a
- * mismatch shows up as a signature failure rather than as an accepted forgery.
+ * There is exactly one source: the bounded read the callback host recorded. A request without
+ * one is a composition fault (the application parsed first, or never mounted the host), and it
+ * fails closed with a retryable status instead of a re-serialised stand-in.
  */
 export function extractCallbackPayload(request: VoiceHttpRequest): VoiceHttpPayload {
-  const raw = request.rawBody;
-  if (typeof raw === 'string' && raw.length > 0) {
-    return { kind: 'raw', rawBody: raw };
-  }
-  if (raw instanceof Uint8Array) {
-    const Decoder = (globalThis as unknown as { TextDecoder?: new () => TextDecoderLike }).TextDecoder;
-    if (Decoder !== undefined) return { kind: 'raw', rawBody: new Decoder().decode(raw) };
-  }
-  if (typeof request.body === 'string' && request.body.length > 0) {
-    return { kind: 'reserialised', rawBody: request.body };
-  }
-  if (request.body !== null && typeof request.body === 'object') {
-    return { kind: 'reserialised', rawBody: JSON.stringify(request.body) };
-  }
-  return { kind: 'missing' };
+  const body = readCallbackBody(request);
+  if (body.kind === 'verified') return { kind: 'read', rawBody: body.text };
+  const problem = callbackBodyHttpFailure(body);
+  return { kind: 'unavailable', statusCode: problem.statusCode, code: problem.body.code };
 }
 
 /** Builds the channel's callback request from a framework request. */
 export function toVoiceCallbackRequest(input: {
   readonly request: VoiceHttpRequest;
-  readonly payload: Extract<VoiceHttpPayload, { rawBody: string }>;
+  readonly rawBody: string;
   readonly receivedAt: string;
 }): VoiceCallbackRequest {
   return {
-    rawBody: input.payload.rawBody,
+    rawBody: input.rawBody,
     headers: normalizeHeaders(input.request.headers),
     receivedAt: input.receivedAt,
   };

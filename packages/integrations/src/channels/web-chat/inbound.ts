@@ -46,6 +46,21 @@ export type NormalizedInbound =
   | { readonly kind: 'rejected'; readonly code: InboundRejectionCode; readonly detail: string };
 
 /**
+ * The contract message id of one browser submission.
+ *
+ * It is derived from the server-resolved session, so replaying the same client message id in
+ * the same conversation names the same message, and the id a content decision recorded can be
+ * compared with the id intake is about to write. The browser never supplies it.
+ */
+export function webChatMessageId(input: {
+  readonly companyId: string;
+  readonly address: string;
+  readonly clientMessageId: string;
+}): string {
+  return deterministicUuid(`${input.companyId}:web_chat:${input.address}:${input.clientMessageId}`);
+}
+
+/**
  * Normalise one authenticated web chat submission into a contract `inbound-message`.
  *
  * Only the server clock and the session record decide `receivedAt` and
@@ -96,9 +111,11 @@ export function normalizeInboundChatEvent(input: {
 
   const parsed = inboundMessageSchema.safeParse({
     contractVersion: '1.0',
-    messageId: deterministicUuid(
-      `${session.companyId}:web_chat:${session.address}:${event.clientMessageId}`,
-    ),
+    messageId: webChatMessageId({
+      companyId: session.companyId,
+      address: session.address,
+      clientMessageId: event.clientMessageId,
+    }),
     companyId: session.companyId,
     delivery: {
       channel: 'web_chat',
@@ -131,14 +148,53 @@ export function normalizeInboundChatEvent(input: {
  * J wires this to cases, identity and the AI proposal loop. `reply` is the customer
  * reply that side has already built and bound to an operation result with
  * `buildConciergeReply`; the adapter only sends it.
+ *
+ * The submission arrives with the server-resolved session id as well as the contract
+ * message. The id is a lookup key, not an authority: intake resolves the full session record
+ * from its own store and takes the admitted content from the durable checkpoint recorded for
+ * that conversation and delivery. A caller-built message, an id naming another conversation
+ * or text that no decision covers cannot therefore become accepted content.
  */
 export interface ChatIntake {
-  accept(message: InboundMessage): Promise<ChatIntakeResult>;
+  accept(input: ChatIntakeAcceptInput): Promise<ChatIntakeResult>;
+}
+
+export interface ChatIntakeAcceptInput {
+  readonly message: InboundMessage;
+  /** The conversation the submission was resolved to. Intake re-checks it. */
+  readonly sessionId: string;
 }
 
 export type ChatIntakeResult =
   | { readonly kind?: 'accepted'; readonly messageId?: string; readonly reply?: OutboundMessage }
   | { readonly kind: 'duplicate'; readonly messageId: string; readonly firstReceivedAt: string };
+
+/**
+ * Intake could not decide or could not record, so nothing was accepted.
+ *
+ * The submission is answered as a retryable service failure: no message row, no case and no
+ * reply was acknowledged, and the same delivery can be resumed.
+ */
+export class ChatIntakeUnavailableError extends Error {
+  constructor() {
+    super('web chat intake is unavailable');
+    this.name = 'ChatIntakeUnavailableError';
+  }
+}
+
+/**
+ * No checked content exists for this conversation and delivery.
+ *
+ * Intake writes a message only from the checkpoint a content decision recorded. A delivery
+ * with no such record, or one whose stored content belongs to another conversation or
+ * message, is refused rather than admitted on the caller's word.
+ */
+export class ChatIntakeNotAdmittedError extends Error {
+  constructor() {
+    super('web chat intake has no admitted content for this delivery');
+    this.name = 'ChatIntakeNotAdmittedError';
+  }
+}
 
 export type InboundChatOutcome =
   | { readonly kind: 'accepted'; readonly messageId: string; readonly reply?: OutboundMessage }
@@ -192,7 +248,7 @@ export async function acceptChatMessage(
     if (delivery.kind === 'duplicate') return delivery;
   }
 
-  const intake = await dependencies.intake.accept(message);
+  const intake = await dependencies.intake.accept({ message, sessionId: session.sessionId });
   if (intake.kind === 'duplicate') return intake;
   return { kind: 'accepted', messageId: intake.messageId ?? message.messageId, reply: intake.reply };
 }

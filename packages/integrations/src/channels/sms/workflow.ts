@@ -1,6 +1,17 @@
-import { guardRefusalDetail } from '@teekirol/guardrails';
-import { deliveryKey, type GuardReasonCode } from '@teekirol/shared-types';
+import {
+  deterministicGuardId,
+  guardRefusalDetail,
+  outboundProjectionFields,
+  projectClaimedMessage,
+} from '@teekirol/guardrails';
+import { deliveryKey, type GuardReasonCode, type InboundMessage } from '@teekirol/shared-types';
 
+import {
+  CALLBACK_BODY_MAX_BYTES,
+  checkCallbackBody,
+  resolveCallbackBodyCap,
+  type CallbackBodyFailure,
+} from '../../http/callback-body.js';
 import { measureSmsBody, SMS_MAX_SEGMENTS } from './content.js';
 import { normalizeSmsInbound, parseSmsBody } from './normalize.js';
 import type { SmsChannelDependencies } from './ports.js';
@@ -15,6 +26,7 @@ import type {
   SmsProviderMessage,
   SmsProviderReceipt,
   SmsRejection,
+  SmsRejectionReason,
   SmsReplyInstruction,
   SmsSendOutcome,
 } from './types.js';
@@ -35,15 +47,21 @@ import type {
  *    this delivery and never carries the body; an unavailable guard is retryable.
  * 5. **Normalise** — build assignment A's `inbound-message` from the admitted projection,
  *    without a case link and without an actor: the number is contact evidence, not identity.
- * 6. **Deduplicate** — record the delivery; a repeat stops here with no case event and no
- *    second reply.
- * 7. **Respond** — hand the accepted turn to the conversation layer.
- * 8. **Assess and send** — apply the identity and consent rules, then send through the
+ * 6. **Deduplicate** — record the delivery; a repeat of a *completed* intake stops here with
+ *    no case event and no second reply.
+ * 7. **Respond** — hand the accepted turn to the conversation layer, which is idempotent for
+ *    the delivery identity it is given.
+ * 8. **Complete** — record that the work the intake authorised is durably finished, as one
+ *    fenced transition per delivery.
+ * 9. **Assess and send** — apply the identity and consent rules, then send through the
  *    transport and report what the provider actually said.
  *
- * The conversation layer is called after the delivery is recorded, so a failure there
- * leaves an accepted delivery rather than a half-written case; it is called once per
- * accepted delivery, never for a duplicate.
+ * A repeat of a *pending* intake resumes at step 7: a restart, a worker crash or an exception
+ * downstream of the ledger leaves the checkpoint pending, so the retry finishes the same
+ * delivery instead of creating a second one. The canonical message identity and the reply's
+ * logical effect id are derived from that delivery, so both attempts name the same message,
+ * the same intake completion and the same single dispatch attempt. A downstream fault answers
+ * with a retryable result and a bounded reason; nothing from the exception is repeated.
  *
  * The platform guard sits on both sides. The *original* inbound text is decided and
  * checkpointed before the delivery ledger and before the conversation sees it, and the
@@ -61,11 +79,15 @@ export interface SmsChannelWorkflowOptions extends SmsChannelDependencies {
   readonly maxCallbackBytes?: number;
 }
 
-const DEFAULT_MAX_CALLBACK_BYTES = 262_144;
+const DEFAULT_MAX_CALLBACK_BYTES = CALLBACK_BODY_MAX_BYTES;
 
-/** UTF-8 byte length of a string, without assuming a Node buffer is available. */
-function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length;
+/** The typed rejection for a callback body the bounded reader would not hand over. */
+function callbackBodyRejection(failure: CallbackBodyFailure): SmsRejectionReason {
+  return failure === 'body_too_large'
+    ? 'oversized_callback'
+    : failure === 'unsupported_encoding'
+      ? 'unsupported_signature_version'
+      : 'malformed_payload';
 }
 
 export class SmsChannelWorkflow {
@@ -80,16 +102,26 @@ export class SmsChannelWorkflow {
       return reject('unknown_endpoint', 'no SMS endpoint is provisioned for this callback');
     }
 
-    // Bound the envelope before authenticating or parsing it. The limit is the smallest of the
-    // code ceiling and this endpoint's own; the number recorded is a size, never the bytes.
-    const maxCallbackBytes = this.options.maxCallbackBytes ?? DEFAULT_MAX_CALLBACK_BYTES;
-    const bodyBytes = utf8Bytes(envelope.rawBody);
-    if (bodyBytes > maxCallbackBytes) {
+    // Bound the envelope before authenticating or parsing it: the size is decided on the
+    // original bytes and the encoding before any decode or document is built. The limit is the
+    // smallest of the code ceiling and this endpoint's own; a number recorded is a size, never
+    // the bytes.
+    // An endpoint may accept less than the platform envelope, never more.
+    const maxCallbackBytes = resolveCallbackBodyCap(this.options.maxCallbackBytes ?? DEFAULT_MAX_CALLBACK_BYTES);
+    const bodyCheck = checkCallbackBody({
+      text: envelope.rawBody,
+      headers: envelope.headers,
+      maxBytes: maxCallbackBytes,
+    });
+    if (bodyCheck.kind === 'rejected') {
       return reject(
-        'oversized_callback',
-        `the callback body is ${bodyBytes} bytes, above the ${maxCallbackBytes} this endpoint accepts`,
+        callbackBodyRejection(bodyCheck.failure),
+        bodyCheck.failure === 'body_too_large'
+          ? `the callback body is ${bodyCheck.byteLength ?? 0} bytes, above the ${maxCallbackBytes} this endpoint accepts`
+          : 'the callback body could not be read as this endpoint accepts',
       );
     }
+    const bodyBytes = bodyCheck.byteLength;
 
     const authentication = await authenticateSmsCallback({
       envelope,
@@ -125,7 +157,10 @@ export class SmsChannelWorkflow {
     // one so the same decision refuses a delivery whose bytes this channel cannot screen.
     const guard = this.options.guard;
     if (guard === undefined) {
-      return blockedByGuard('guard_scope_missing', delivery, envelope.receivedAt);
+      // The callback is authenticated, but nothing here can decide it. That is not a refusal the
+      // platform recorded — there is no scoped decision and no checkpoint — so the provider is
+      // asked to retry rather than being told the message was terminally stopped.
+      return { kind: 'guard_unavailable' };
     }
     const verdict = await guard.admitInbound({
       companyId: endpoint.companyId,
@@ -145,7 +180,14 @@ export class SmsChannelWorkflow {
     const normalised = normalizeSmsInbound({
       delivery,
       endpoint,
-      messageId: this.options.ids.messageId(),
+      // Derived from the authenticated scope, never generated per attempt: a resumed callback
+      // presents the same canonical message identity it saved before, so a downstream handler
+      // keyed on it sees a retry rather than a second message.
+      messageId: deterministicGuardId('sms-inbound-message', [
+        endpoint.companyId,
+        endpoint.endpointId,
+        delivery.providerMessageId,
+      ]),
       receivedAt: envelope.receivedAt,
       // Exactly the admitted projection, never the raw body.
       admittedText: verdict.text,
@@ -164,23 +206,41 @@ export class SmsChannelWorkflow {
       deliveryId: inbound.delivery.deliveryId,
       receivedAt: inbound.delivery.receivedAt,
     });
-    if (ledgerOutcome.kind === 'duplicate') {
+    if (ledgerOutcome.kind === 'duplicate' && !verdict.pending) {
+      // The delivery is recorded and the intake is durably complete: this is a finished turn,
+      // so it is answered as a duplicate and nothing is run again.
       return { kind: 'duplicate', inbound, firstReceivedAt: ledgerOutcome.firstReceivedAt };
     }
 
+    // Either this attempt recorded the delivery, or a previous attempt recorded it and left
+    // the intake pending — a restart, a worker crash, or an exception downstream. Both resume
+    // here from the sanitized checkpoint, and `respond` is called with the same delivery
+    // identity, which is the idempotency the conversation port is required to provide.
     const turn: SmsInboundTurn = {
       message: inbound,
       endpoint,
       deliveryKey: deliveryKey(inbound),
       acceptedAt: now,
     };
-    const instruction: SmsReplyInstruction = await this.options.conversation.respond(turn);
+    let instruction: SmsReplyInstruction;
+    try {
+      instruction = await this.options.conversation.respond(turn);
+    } catch {
+      // The downstream step is indeterminate, so no durable outcome is recorded: the provider
+      // retries and the retry resumes the same delivery instead of a second one. Nothing from
+      // the exception travels.
+      return { kind: 'retry', reason: 'conversation_unavailable' };
+    }
 
     if (instruction.kind === 'no_reply') {
-      return { kind: 'no_reply', inbound, reason: instruction.reason };
+      return this.finish(endpoint, delivery, inbound, now, {
+        kind: 'no_reply',
+        inbound,
+        reason: instruction.reason,
+      });
     }
     if (instruction.kind === 'handoff') {
-      return this.handoff(turn, instruction, now);
+      return this.finish(endpoint, delivery, inbound, now, await this.handoff(turn, instruction, now));
     }
 
     const segmentLimit = Math.min(
@@ -196,8 +256,10 @@ export class SmsChannelWorkflow {
     });
     if (!decision.allowed) {
       // A consent or address refusal is a scoped decision too, and it must leave a
-      // content-free record even though nothing was rendered.
-      await guard.recordRefusal({
+      // content-free record even though nothing was rendered. A refusal that cannot be
+      // recorded is not a refusal the platform can stand behind, so it answers with a
+      // retryable fault instead of a terminal acknowledgement.
+      const recorded = await guard.recordRefusal({
         companyId: endpoint.companyId,
         channel: 'sms',
         endpointRef: endpoint.endpointId,
@@ -207,10 +269,58 @@ export class SmsChannelWorkflow {
         caseId: instruction.caseId,
         at: now,
       });
-      return { kind: 'blocked', inbound, block: decision.block };
+      if (recorded.kind === 'unavailable') {
+        // The refusal is not on the record, so the callback is not acknowledged: the retry
+        // resumes the same delivery and records the same refusal once.
+        return { kind: 'retry', reason: 'refusal_unavailable' };
+      }
+      return this.finish(endpoint, delivery, inbound, now, {
+        kind: 'blocked',
+        inbound,
+        block: decision.block,
+      });
     }
 
-    return this.sendReply(turn, instruction, decision.recipient, now, segmentLimit);
+    const reply = await this.sendReply(turn, instruction, decision.recipient, now, segmentLimit);
+    // A reply the channel could not even decide to send is retryable and leaves the intake
+    // pending, so the retry can still send it. Every decided outcome — sent, failed, unknown or
+    // fenced by the one-attempt claim — finishes the intake and is never resent.
+    if (reply.kind === 'guard_unavailable') return reply;
+    return this.finish(endpoint, delivery, inbound, now, reply);
+  }
+
+  /**
+   * Record the intake as durably finished and answer with the outcome it produced.
+   *
+   * The completion is the fenced transition that stops a retry from running the downstream
+   * work again, and its reference is the canonical message this delivery produced. A racing
+   * attempt that lost the transition is answered with a duplicate: the first completion stands,
+   * so a second reply is never sent for the same delivery.
+   */
+  private async finish(
+    endpoint: SmsEndpoint,
+    delivery: SmsProviderMessage,
+    inbound: InboundMessage,
+    now: string,
+    result: SmsCallbackResult,
+  ): Promise<SmsCallbackResult> {
+    const guard = this.options.guard;
+    if (guard === undefined) return { kind: 'guard_unavailable' };
+    const completion = await guard.completeInbound({
+      companyId: endpoint.companyId,
+      channel: 'sms',
+      endpointRef: endpoint.endpointId,
+      eventId: delivery.providerMessageId,
+      completionRef: `message:${inbound.messageId}`,
+      at: now,
+    });
+    if (completion.kind === 'unavailable' || completion.kind === 'not_found') {
+      return { kind: 'retry', reason: 'intake_unavailable' };
+    }
+    if (completion.kind === 'already_completed') {
+      return { kind: 'duplicate', inbound, firstReceivedAt: inbound.delivery.receivedAt };
+    }
+    return result;
   }
 
   /**
@@ -272,11 +382,35 @@ export class SmsChannelWorkflow {
     now: string,
     segmentLimit: number,
   ): Promise<SmsCallbackResult> {
-    const { provider, ids } = this.options;
+    const { provider } = this.options;
     const endpoint = turn.endpoint;
     const inbound = turn.message;
-    const outboundMessageId = ids.messageId();
-    const candidate = instruction.content.text.trim();
+    // Derived from the accepted delivery, so a retried callback names the same logical reply
+    // and the guard's one dispatch attempt fences a second send.
+    const outboundMessageId = deterministicGuardId('sms-outbound-message', [
+      endpoint.companyId,
+      endpoint.endpointId,
+      turn.deliveryKey,
+    ]);
+    // The *complete* logical reply is the candidate. It is not trimmed before it is decided:
+    // padding is part of what would be sent, and only the projection the guard admits leaves
+    // this adapter. `assessOutboundReply` has already refused a reply with no text at all.
+    const candidate = instruction.content.text;
+    // The other values the reply delivers — its resolution claim and any template identity —
+    // are candidates of the same decision, not fields the caller supplies afterwards.
+    const projectionFields = outboundProjectionFields(
+      buildOutboundMessage({
+        messageId: outboundMessageId,
+        caseId: instruction.caseId,
+        endpoint,
+        to: { channel: 'sms', address: recipient },
+        createdAt: now,
+        content: instruction.content,
+        resolutionClaim: instruction.resolutionClaim,
+        status: 'queued',
+        inReplyToMessageId: instruction.inReplyToMessageId ?? inbound.messageId,
+      }),
+    );
 
     // The exact text the transport would carry is decided, and its segments are measured on
     // that same text with this channel's own encoder.
@@ -297,6 +431,15 @@ export class SmsChannelWorkflow {
       text: candidate,
       measureSegments: (text) => measureSmsBody(text, segmentLimit).segments,
       endpointLimits: { smsSegments: segmentLimit },
+      // The template the endpoint would route this reply through is decided with the body, so
+      // a later attempt cannot name a different one.
+      ...(instruction.content.templateId === undefined
+        ? {}
+        : { template: { templateId: instruction.content.templateId } }),
+      // The resolution claim this reply asserts is delivered like the body: a next-step
+      // summary, a record label or an external reference reaches the customer, so it is part
+      // of the same candidate rather than a raw value carried into the send.
+      ...(projectionFields.length === 0 ? {} : { fields: projectionFields }),
       caseId: instruction.caseId,
       at: now,
     });
@@ -318,7 +461,38 @@ export class SmsChannelWorkflow {
       };
     }
 
-    const finalText = verdict.text;
+    // The claim decides the body, the destination, the template and the resolution claim: this
+    // attempt's own candidates were compared against that record before the claim was won, and
+    // nothing the caller supplied is used where the record has a value.
+    const claimed = projectClaimedMessage(
+      buildOutboundMessage({
+        messageId: outboundMessageId,
+        caseId: instruction.caseId,
+        endpoint,
+        to: { channel: 'sms', address: recipient },
+        createdAt: now,
+        content: instruction.content,
+        resolutionClaim: instruction.resolutionClaim,
+        status: 'queued',
+        inReplyToMessageId: instruction.inReplyToMessageId ?? inbound.messageId,
+      }),
+      {
+        recipient: verdict.recipient,
+        text: verdict.fields.text,
+        ...(verdict.template === undefined ? {} : { template: verdict.template }),
+        ...(verdict.fields.values === undefined ? {} : { values: verdict.fields.values }),
+      },
+    );
+    if (claimed.kind === 'refused') {
+      return {
+        kind: 'blocked',
+        inbound,
+        block: { reason: 'content_refused', detail: claimed.detail, code: claimed.code },
+      };
+    }
+    const finalText = claimed.message.content.text;
+    const claimedRecipient = claimed.message.to.address;
+    const claimedTemplateId = claimed.message.content.templateId;
     const measurement = measureSmsBody(finalText, segmentLimit);
     if (!measurement.fits) {
       // The measured text grew past the ceiling between the decision and the send.
@@ -335,11 +509,11 @@ export class SmsChannelWorkflow {
     }
 
     const request = provider.planSend({
-      to: recipient,
+      to: claimedRecipient,
       from: endpoint.address,
       text: finalText,
       idempotencyKey: outboundMessageId,
-      templateId: instruction.content.templateId,
+      ...(claimedTemplateId === undefined ? {} : { templateId: claimedTemplateId }),
       segments: measurement.segments,
     });
 
@@ -351,15 +525,34 @@ export class SmsChannelWorkflow {
       outcome = { kind: 'unknown', reason: 'transport' };
     }
 
+    // A definitive provider answer is written against the exact claim that dispatched this
+    // reply, so the attempt is recorded as sent or failed rather than left looking unknown. An
+    // unknown answer is never settled: it stays a claim, which is what keeps it out of a resend
+    // and visible for operator lookup. The settlement is best-effort in the sense that it never
+    // changes what the provider answered — a settlement that cannot be written leaves the same
+    // fenced claim behind.
+    if (outcome.kind !== 'unknown') {
+      await guard.settleOutbound({
+        companyId: endpoint.companyId,
+        channel: 'sms',
+        endpointRef: endpoint.endpointId,
+        effectId: outboundMessageId,
+        claimToken: verdict.claimToken,
+        outcome: outcome.kind === 'sent' ? 'sent' : 'failed',
+      });
+    }
+
     const status = outcome.kind === 'sent' ? 'sent' : outcome.kind === 'unknown' ? 'queued' : 'failed';
+    // The persisted reply is the projection the claim decided — its body, its template identity
+    // and its resolution claim — not the instruction's raw subsidiary fields.
     const outbound = buildOutboundMessage({
       messageId: outboundMessageId,
       caseId: instruction.caseId,
       endpoint,
-      to: { channel: 'sms', address: recipient },
+      to: claimed.message.to,
       createdAt: now,
-      content: { ...instruction.content, text: finalText },
-      resolutionClaim: instruction.resolutionClaim,
+      content: { ...claimed.message.content, text: finalText },
+      resolutionClaim: claimed.message.resolutionClaim,
       status,
       inReplyToMessageId: instruction.inReplyToMessageId ?? inbound.messageId,
     });

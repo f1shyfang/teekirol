@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 
-import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpException, UnauthorizedException } from '@nestjs/common';
 import {
   GuardDecisionService,
   createChannelContentGuard,
@@ -22,7 +22,9 @@ import {
   type WhatsAppBusinessNumber,
   type WhatsAppInboundService,
   type WhatsAppReplyService,
+  type CaseContinuityPort,
 } from '../channel-package.js';
+import { hostCallbackRequest } from '../../test/support/fixture-callback-host.js';
 import { readWhatsAppConfig, selectTransport } from '../config.js';
 import { WHATSAPP_INBOUND_SERVICE, WHATSAPP_REPLY_SERVICE } from '../tokens.js';
 import { WhatsAppChannelModule, type WhatsAppChannelModuleOptions } from '../whatsapp-channel.module.js';
@@ -120,26 +122,29 @@ interface RequestOptions {
   readonly signature?: string;
   readonly method?: string;
   readonly query?: Record<string, string | undefined>;
-  readonly asBuffer?: boolean;
+  /** Skip the bounded read, to prove the route fails closed without the callback host. */
+  readonly unbounded?: boolean;
 }
 
 /** The request object Nest hands the controller, without an HTTP server in the way. */
-function webhookRequest(
+async function webhookRequest(
   payload: unknown,
   options: RequestOptions = {},
-): WhatsAppHttpRequest {
+): Promise<WhatsAppHttpRequest> {
   const rawBody = options.rawBody ?? JSON.stringify(payload);
-  const rawBodyValue = options.asBuffer === true ? { toString: () => rawBody } : rawBody;
-  return {
+  const request = {
     method: options.method ?? 'POST',
     headers: {
       'content-type': 'application/json',
       'x-hub-signature-256': options.signature ?? signCallbackBody(rawBody, APP_SECRET),
     },
     query: options.query ?? {},
-    rawBody: rawBodyValue,
     body: payload,
   };
+  if (options.unbounded === true) return request;
+  // The composed callback host bounds the original bytes before any parser; the route only
+  // accepts that read. The fixture host runs the deployed middleware over the signed bytes.
+  return hostCallbackRequest(request, rawBody);
 }
 
 interface InboundHarness {
@@ -148,11 +153,14 @@ interface InboundHarness {
   readonly service: WhatsAppInboundService;
 }
 
-function createInboundHarness(options: { readonly appSecret?: string } = {}): InboundHarness {
+function createInboundHarness(
+  options: { readonly appSecret?: string; readonly continuity?: CaseContinuityPort } = {},
+): InboundHarness {
   const deliveries = createInMemoryDeliveryRepository();
   const service = createWhatsAppInboundService({
     numbers: createNumberRegistry([BUSINESS]),
     deliveries,
+    ...(options.continuity === undefined ? {} : { continuity: options.continuity }),
     appSecret: 'appSecret' in options ? options.appSecret : APP_SECRET,
     verifyToken: VERIFY_TOKEN,
     guard: fixtureGuard(),
@@ -181,9 +189,9 @@ async function thrownAsync(work: () => Promise<unknown>): Promise<Error> {
   return assert.fail('the call was expected to throw');
 }
 
-test('the subscription handshake answers the provider challenge', () => {
+test('the subscription handshake answers the provider challenge', async () => {
   const { controller } = createInboundHarness();
-  const request = webhookRequest(
+  const request = await webhookRequest(
     {},
     {
       method: 'GET',
@@ -195,9 +203,9 @@ test('the subscription handshake answers the provider challenge', () => {
   assert.equal(controller.verifySubscription(request), '1158201444');
 });
 
-test('the subscription handshake is refused with 403 for a wrong token', () => {
+test('the subscription handshake is refused with 403 for a wrong token', async () => {
   const { controller } = createInboundHarness();
-  const request = webhookRequest(
+  const request = await webhookRequest(
     {},
     {
       method: 'GET',
@@ -214,7 +222,7 @@ test('the subscription handshake is refused with 403 for a wrong token', () => {
 test('a signed callback is accepted and its delivery recorded once', async () => {
   const { controller, deliveries } = createInboundHarness();
 
-  const response = await controller.receiveCallback(webhookRequest(callbackBody()));
+  const response = await controller.receiveCallback(await webhookRequest(callbackBody()));
 
   assert.equal(response.status, 'processed');
   assert.equal(response.accepted, 1);
@@ -227,16 +235,52 @@ test('a signed callback is accepted and its delivery recorded once', async () =>
   assert.equal(deliveries.records[0].deliveryId, PROVIDER_MESSAGE_ID);
 });
 
-test('a callback whose raw body arrives as a buffer is still authenticated', async () => {
+test('a callback the host did not bound is refused instead of being re-serialised', async () => {
   const { controller, deliveries } = createInboundHarness();
-  const response = await controller.receiveCallback(webhookRequest(callbackBody(), { asBuffer: true }));
-  assert.equal(response.accepted, 1);
+  const error = await thrownAsync(async () =>
+    controller.receiveCallback(await webhookRequest(callbackBody(), { unbounded: true })),
+  );
+  assert.equal(error instanceof HttpException, true);
+  assert.equal((error as HttpException).getStatus(), 503);
+  assert.equal(deliveries.records.length, 0);
+});
+
+test('an infrastructure fault asks the provider to retry, and the retry finishes the delivery', async () => {
+  let failing = true;
+  const continuity: CaseContinuityPort = {
+    async resolveInbound() {
+      if (failing) throw new Error('the identity store is down');
+      return { kind: 'new_request' };
+    },
+  };
+  const { controller, deliveries } = createInboundHarness({ continuity });
+
+  const error = await thrownAsync(async () => controller.receiveCallback(await webhookRequest(callbackBody())));
+
+  // Mapped to the provider's retry answer, with no trace of the underlying failure.
+  assert.equal(error instanceof HttpException, true);
+  assert.equal((error as HttpException).getStatus(), 503);
+  assert.deepEqual((error as HttpException).getResponse(), {
+    status: 'retry',
+    accepted: 0,
+    duplicates: 0,
+    rejected: 0,
+    ignored: 0,
+    acceptedMessageIds: [],
+  });
+  assert.equal(deliveries.records.length, 1);
+
+  failing = false;
+  const retried = await controller.receiveCallback(await webhookRequest(callbackBody()));
+  assert.equal(retried.status, 'processed');
+  assert.equal(retried.accepted, 1);
+  assert.equal(retried.duplicates, 0);
   assert.equal(deliveries.records.length, 1);
 });
 
 test('an unsigned callback is refused with 401 and records nothing', async () => {
   const { controller, deliveries } = createInboundHarness();
-  const error = await thrownAsync(() => controller.receiveCallback(webhookRequest(callbackBody(), { signature: '' })));
+  const error = await thrownAsync(async () => controller.receiveCallback(await webhookRequest(callbackBody(), { signature: '' })));
 
   assert.equal(error instanceof UnauthorizedException, true);
   assert.equal((error as UnauthorizedException).getStatus(), 401);
@@ -246,15 +290,15 @@ test('an unsigned callback is refused with 401 and records nothing', async () =>
 test('a callback signed with another secret is refused', async () => {
   const { controller } = createInboundHarness();
   const rawBody = JSON.stringify(callbackBody());
-  const error = await thrownAsync(() =>
-    controller.receiveCallback(webhookRequest(callbackBody(), { signature: signCallbackBody(rawBody, 'not-the-secret') })),
+  const error = await thrownAsync(async () =>
+    controller.receiveCallback(await webhookRequest(callbackBody(), { signature: signCallbackBody(rawBody, 'not-the-secret') })),
   );
   assert.equal(error instanceof UnauthorizedException, true);
 });
 
 test('a deployment with no app secret refuses every callback', async () => {
   const { controller, deliveries } = createInboundHarness({ appSecret: undefined });
-  const error = await thrownAsync(() => controller.receiveCallback(webhookRequest(callbackBody())));
+  const error = await thrownAsync(async () => controller.receiveCallback(await webhookRequest(callbackBody())));
   assert.equal(error instanceof UnauthorizedException, true);
   assert.equal(deliveries.records.length, 0);
 });
@@ -262,8 +306,8 @@ test('a deployment with no app secret refuses every callback', async () => {
 test('a provider retry is acknowledged without a second case event', async () => {
   const { controller, deliveries } = createInboundHarness();
 
-  const first = await controller.receiveCallback(webhookRequest(callbackBody()));
-  const retry = await controller.receiveCallback(webhookRequest(callbackBody()));
+  const first = await controller.receiveCallback(await webhookRequest(callbackBody()));
+  const retry = await controller.receiveCallback(await webhookRequest(callbackBody()));
 
   assert.equal(first.accepted, 1);
   assert.equal(retry.accepted, 0);
@@ -274,8 +318,8 @@ test('a provider retry is acknowledged without a second case event', async () =>
 test('a body that is not JSON is refused with 400', async () => {
   const { controller, deliveries } = createInboundHarness();
   const rawBody = '{"object": "whatsapp_business_account",';
-  const error = await thrownAsync(() =>
-    controller.receiveCallback(webhookRequest(null, { rawBody })),
+  const error = await thrownAsync(async () =>
+    controller.receiveCallback(await webhookRequest(null, { rawBody })),
   );
 
   assert.equal(error instanceof BadRequestException, true);

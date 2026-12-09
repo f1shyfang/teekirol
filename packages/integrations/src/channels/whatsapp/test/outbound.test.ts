@@ -141,9 +141,9 @@ test('retrying the same reply reuses the recorded send instead of messaging twic
   const retry = await service.sendReply({ outbound: reply, conversation: CONVERSATION });
 
   assert.equal(first.kind, 'sent');
-  assert.equal(retry.kind, 'sent');
-  if (first.kind !== 'sent' || retry.kind !== 'sent') return;
-  assert.equal(retry.replayed, true);
+  // A retry is a recorded receipt, not a second send and not the caller's document again.
+  assert.equal(retry.kind, 'replayed');
+  if (first.kind !== 'sent' || retry.kind !== 'replayed') return;
   assert.equal(retry.providerMessageId, first.providerMessageId);
   assert.equal(transport.sent.length, 1);
 });

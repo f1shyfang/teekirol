@@ -13,6 +13,7 @@ import {
   webChatEndpoints,
   webChatRetryPath,
   type ChatIntake,
+  type ChatIntakeAcceptInput,
   type ChatIntakeResult,
   type ChatSessionResponse,
   type SendMessageResponse,
@@ -77,7 +78,8 @@ function scriptedIntake(replyText: string | null): ChatIntake & { readonly seen:
   const seen: InboundMessage[] = [];
   return {
     seen,
-    async accept(message: InboundMessage): Promise<ChatIntakeResult> {
+    async accept(input: ChatIntakeAcceptInput): Promise<ChatIntakeResult> {
+      const { message } = input;
       seen.push(message);
       if (replyText === null) return { kind: 'accepted', messageId: message.messageId };
       const { buildConciergeReply } = await import('@teekirol/integrations');
@@ -124,7 +126,7 @@ async function start(options: { readonly reply?: string | null } = {}): Promise<
       transport,
       companyId: COMPANY,
       gateway: {
-        accept: (message) => intake.accept(message),
+        accept: (input) => intake.accept(input),
         load: async () => ({ kind: 'no_case' }),
         verify: async () => ({
           outcome: 'not_available',
@@ -427,6 +429,57 @@ test('the same client message id in two sessions of one company is not a conflic
   } finally {
     await harness.app.close();
   }
+});
+
+test('a resubmission after the conversation acquires its case replays its admission', async () => {
+  const store = createInMemoryGuardStore();
+  store.seedRevision(revision);
+  const decisions = new GuardDecisionService({
+    store: store.unitOfWork,
+    clock: { now: () => NOW },
+    ids: { next: () => randomUUID() },
+  });
+  const gate = createWebContentGate({ service: decisions, key: KEY });
+  const input = {
+    companyId: COMPANY,
+    sessionId: 'session-replay-0001',
+    address: 'chat-session-replay0001',
+    clientMessageId: 'replay-000001',
+    text: 'Move my booking to Friday',
+    receivedAt: NOW,
+  };
+
+  // Intake commits while the conversation still has no case.
+  const first = await gate.admitInbound(input);
+  assert.equal(first.kind, 'admit');
+  const recorded = store.decisions().length;
+
+  // The same submission arrives again after intake opened the case and attached the message.
+  // The case is the explicit attachment, not part of the admission scope, so the replay is
+  // equal and returns the original decision unchanged.
+  const replay = await gate.admitInbound({
+    ...input,
+    caseId: CASE,
+    receivedAt: '2026-03-04T02:35:00.000Z',
+  });
+  assert.equal(replay.kind, 'admit');
+  if (first.kind === 'admit' && replay.kind === 'admit') {
+    assert.equal(replay.decisionId, first.decisionId, 'the recorded admission is replayed');
+    assert.equal(replay.text, first.text);
+    assert.equal(replay.replayed, true);
+  }
+  assert.equal(store.checkpoints().length, 1, 'one checkpoint per delivery scope');
+  assert.equal(store.decisions().length, recorded, 'the replay appends no decision');
+
+  // A submission admitted inside one case can never be resubmitted against another.
+  const bound = { ...input, clientMessageId: 'replay-000002', caseId: CASE };
+  assert.equal((await gate.admitInbound(bound)).kind, 'admit');
+  const swapped = await gate.admitInbound({
+    ...bound,
+    caseId: '11111111-2222-4333-8444-555555555555',
+  });
+  assert.equal(swapped.kind, 'refused');
+  assert.equal(store.checkpoints().length, 2, 'the swapped submission admits nothing');
 });
 
 test('generic text carrying the fixture proof is refused before anything is bound', async () => {

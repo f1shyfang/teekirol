@@ -1,21 +1,58 @@
 /**
- * Scoped verification metadata.
+ * Scoped verification metadata and durable attempt reservations.
  *
  * The secrets of a verification (codes, responses, documents) are never stored:
  * the contract only allows `secretsRecorded: false`, and the row is rejected if it
  * ever says otherwise. `settle` moves a verification from one status to the next
  * conditionally, synchronizes the current case summary, and records the first
  * successful verification milestone while the case is still newly opened.
+ *
+ * `reserveAttempt` and `completeAttempt` are the proof-check path. A slot is counted and
+ * numbered in one conditional statement *before* the provider is asked anything, so two
+ * answers arriving together cannot make more provider calls than the challenge allows, and a
+ * crash between the call and its result leaves the slot spent. The reservation carries no
+ * proof material: a number, the limits in force and a typed outcome.
+ *
+ * Beside that mutable state, each step appends typed, proof-free evidence to the company
+ * decision ledger in the same transaction: a reserve decision when the slot is taken, a
+ * settlement decision when it is finished or abandoned, and a refusal decision when a
+ * submission is refused before any slot exists. The evidence is keyed by the opaque
+ * verification id and the slot number, so a slot's history is a linked pair and a replay
+ * appends nothing.
  */
-import type { Verification, VerificationStatus } from '@teekirol/shared-types';
-import { verificationSchema } from '@teekirol/shared-types';
+import { randomUUID } from 'node:crypto';
 
-import { assertCompany, type RepositoryContext } from '../context.js';
+import {
+  CHALLENGE_REFUSE_STAGE,
+  CHALLENGE_RESERVATION_IDLE_SECONDS,
+  CHALLENGE_RESERVE_STAGE,
+  challengeBlockReason,
+  challengeDecisionId,
+  challengeRefusalDecision,
+  challengeReserveDecision,
+  challengeResultDecision,
+  effectiveChallengePolicy,
+  evaluateChallengeUse,
+  resolveChallengePolicy,
+  type ChallengeBlockReason,
+  type ChallengeRefusal,
+  type ChallengeResult,
+} from '@teekirol/guardrails';
+import {
+  GUARD_DEFAULT_SETTINGS_REVISION,
+  verificationSchema,
+  type GuardDecision,
+  type Verification,
+  type VerificationStatus,
+} from '@teekirol/shared-types';
+
+import { assertCompany, type RepositoryContext, type TransactionClient } from '../context.js';
 import { actionKindToDb, parseContract, toDate } from '../contract.js';
 import { conflict, notFound } from '../errors.js';
 import { translatePrismaError } from '../prisma-errors.js';
 import { readVerification } from '../read.js';
 import { toVerification } from '../serialize.js';
+import { createGuardRepository } from './guardrails.js';
 
 export interface SettleVerificationInput {
   readonly companyId: string;
@@ -33,17 +70,342 @@ export interface SettleVerificationInput {
   readonly notExpiredAfter?: string;
   readonly completedAt?: string;
   readonly failureReason?: Verification['failureReason'];
+  /**
+   * When set, the transition is refused while any reservation of this verification is still
+   * waiting for a result. A challenge cannot be declared exhausted while a slot it already
+   * gave out may still answer.
+   */
+  readonly requireNoPendingReservations?: boolean;
 }
+
+/** One durable, numbered proof-check slot. It holds no response and no provider material. */
+export interface AttemptReservation {
+  readonly reservationId: string;
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** 1-based slot number, assigned from the persisted count. The trusted reservation identity. */
+  readonly attemptNumber: number;
+  readonly reservedAt: string;
+  /** The effective limits in force when the slot was taken. The finish applies these. */
+  readonly effectiveLimit: number;
+  readonly effectiveExpiresAt: string;
+  readonly outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
+  readonly completedAt?: string;
+}
+
+export interface ReserveAttemptStoreInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The server instant the answer arrived; the expiry comparison uses it. */
+  readonly attemptedAt: string;
+  /** The count the caller last read. The spend only succeeds while it still holds. */
+  readonly expectedAttemptsUsed: number;
+  /** The effective attempt ceiling: the smaller of the baseline, the tenant revision and code. */
+  readonly attempts: number;
+  /** The effective lifetime, applied from the challenge's own issue instant. */
+  readonly lifetimeSeconds: number;
+}
+
+export type ReserveAttemptStoreResult =
+  | { readonly kind: 'reserved'; readonly verification: Verification; readonly reservation: AttemptReservation }
+  | { readonly kind: 'not_found' }
+  /** Another answer already spent this slot; the persisted count moved under the caller. */
+  | { readonly kind: 'attempt_conflict'; readonly verification: Verification }
+  /** The challenge may not consume an attempt: expired, exhausted, not pending or malformed. */
+  | { readonly kind: 'blocked'; readonly reason: ChallengeBlockReason; readonly verification: Verification };
+
+export interface CompleteAttemptStoreInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The reservation identity the store issued; never a value the caller invents. */
+  readonly reservationId: string;
+  readonly outcome: 'matched' | 'mismatched' | 'unknown';
+  /** The server instant the result was known, or the instant the outcome was abandoned. */
+  readonly completedAt: string;
+}
+
+export type CompleteAttemptStoreResult =
+  | { readonly kind: 'settled'; readonly verification: Verification }
+  /** The result is linked to the reservation, but the verification had already moved on. */
+  | {
+      readonly kind: 'superseded';
+      readonly verification: Verification;
+      readonly reason: 'verification_expired' | 'verification_not_pending';
+    }
+  /** This reservation is no longer the one that may finish: it is already complete. */
+  | { readonly kind: 'stale_reservation'; readonly verification: Verification }
+  | { readonly kind: 'not_found' };
+
+interface ReservationRow {
+  reservationId: string;
+  companyId: string;
+  verificationId: string;
+  attemptNumber: number;
+  reservedAt: Date;
+  effectiveLimit: number;
+  effectiveExpiresAt: Date;
+  outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
+  completedAt: Date | null;
+}
+
+function toReservation(row: ReservationRow): AttemptReservation {
+  return {
+    reservationId: row.reservationId,
+    companyId: row.companyId,
+    verificationId: row.verificationId,
+    attemptNumber: row.attemptNumber,
+    reservedAt: row.reservedAt.toISOString(),
+    effectiveLimit: row.effectiveLimit,
+    effectiveExpiresAt: row.effectiveExpiresAt.toISOString(),
+    outcome: row.outcome,
+    ...(row.completedAt === null ? {} : { completedAt: row.completedAt.toISOString() }),
+  };
+}
+
+/** Keep the case summary equal to the verification it summarizes. */
+async function syncCaseSummary(
+  tx: TransactionClient,
+  companyId: string,
+  verificationId: string,
+  caseId: string | null,
+  status: VerificationStatus,
+  expiresAt: Date,
+): Promise<void> {
+  if (caseId === null) return;
+  await tx.$queryRaw`
+    UPDATE "ServiceCase" c
+    SET "verificationStatus" = ${status}::"VerificationStatus",
+        "verificationExpiresAt" = ${expiresAt}::timestamptz,
+        "updatedAt" = CURRENT_TIMESTAMP
+    WHERE c."companyId" = ${companyId}::uuid
+      AND c."caseId" = ${caseId}::uuid
+      AND c."verificationId" = ${verificationId}::uuid
+  `;
+}
+
+/** The first successful challenge on a newly opened request advances the case step. */
+async function recordFirstVerification(
+  tx: TransactionClient,
+  companyId: string,
+  caseId: string,
+  verificationId: string,
+  completedAt: string,
+): Promise<void> {
+  await tx.serviceCase.updateMany({
+    where: { companyId, caseId, lastStep: 'request_opened' },
+    data: {
+      lastStepId: `identity-verified:${verificationId}`,
+      lastStep: 'identity_verified',
+      lastStepRecordedAt: toDate(completedAt),
+      lastStepOperationId: null,
+    },
+  });
+}
+
+/** Statuses after which a reserved but unanswered slot can never be applied. */
+export const TERMINAL_VERIFICATION_STATUSES: readonly VerificationStatus[] = [
+  'succeeded',
+  'failed',
+  'expired',
+  'locked',
+  'abandoned',
+];
 
 export interface VerificationRepository {
   record(verification: Verification): Promise<Verification>;
   findById(companyId: string, verificationId: string): Promise<Verification | null>;
   findForCase(companyId: string, caseId: string): Promise<Verification[]>;
   settle(input: SettleVerificationInput): Promise<Verification>;
+  /** Spend and number a slot before the provider is asked. */
+  reserveAttempt(input: ReserveAttemptStoreInput): Promise<ReserveAttemptStoreResult>;
+  /** Consume this reservation with the typed result, or with `unknown` when the outcome is not known. */
+  completeAttempt(input: CompleteAttemptStoreInput): Promise<CompleteAttemptStoreResult>;
+  findReservation(
+    companyId: string,
+    verificationId: string,
+    reservationId: string,
+  ): Promise<AttemptReservation | null>;
 }
 
 export function createVerificationRepository(context: RepositoryContext): VerificationRepository {
   const { tx, companyId } = context;
+  // The same transaction writes the slot and its evidence: the ledger repository is bound to
+  // the company scope, so no other tenant's decision can be appended from here.
+  const guard = createGuardRepository(context);
+
+  async function current(verificationId: string): Promise<Verification | null> {
+    return readVerification(tx, companyId, verificationId);
+  }
+
+  /** The tenant settings revision in force, recorded with every challenge decision. */
+  async function settingsRevision(): Promise<number> {
+    const active = await tx.guardSettingsCurrent.findUnique({
+      where: { companyId },
+      select: { revision: true },
+    });
+    return active === null ? GUARD_DEFAULT_SETTINGS_REVISION : active.revision;
+  }
+
+  /**
+   * Append one challenge decision inside the caller's transaction.
+   *
+   * An equal replay appends nothing and the recorded evidence stands. A *different* decision at
+   * the same slot is not a replay: the slot already says something else about this attempt, so
+   * the append throws and the transaction that would have advanced the reservation rolls back.
+   * A reservation or a completion can therefore never commit without the decision that names it.
+   */
+  async function appendChallengeDecision(decision: GuardDecision): Promise<void> {
+    const appended = await guard.decisions.append(decision);
+    if (appended.kind === 'conflict') {
+      throw conflict('the recorded challenge decision differs from this attempt', {
+        decisionId: decision.decisionId,
+        stage: decision.stage,
+        attemptNumber: decision.evaluationSequence,
+      });
+    }
+  }
+
+  /** The reservation decision of one slot, when the ledger has one for it. */
+  async function reservationDecisionLink(
+    verificationId: string,
+    attemptNumber: number,
+  ): Promise<string | undefined> {
+    const decisionId = challengeDecisionId(
+      companyId,
+      verificationId,
+      CHALLENGE_RESERVE_STAGE,
+      attemptNumber,
+    );
+    const row = await tx.guardDecisionRecord.findUnique({
+      where: { companyId_decisionId: { companyId, decisionId } },
+      select: { decisionId: true },
+    });
+    return row === null ? undefined : row.decisionId;
+  }
+
+  /**
+   * Record every slot still waiting for a result as `unknown`, with one settlement decision
+   * each, in the caller's transaction.
+   *
+   * A challenge that has just ended cannot apply such a slot: the finish would be superseded, so
+   * leaving it `pending` would only keep an ambiguous row alive. The slot stays spent — only its
+   * typed outcome is filled in. This is also the reconciliation for a reservation whose process
+   * died before it could report, and it is deliberately not done while a provider answer may
+   * still be in flight, unless the caller bounds it with `before`.
+   */
+  async function reconcilePendingReservations(input: {
+    readonly verificationId: string;
+    readonly caseId: string | null;
+    readonly at: string;
+    /** Only slots reserved at or before this instant, for an abandoned one found on reuse. */
+    readonly before?: string;
+  }): Promise<number> {
+    const rows = await tx.$queryRaw<{ attemptNumber: number; effectiveLimit: number }[]>`
+      UPDATE "VerificationAttemptReservation"
+      SET "outcome" = 'unknown'::"VerificationAttemptOutcome",
+          "completedAt" = ${input.at}::timestamptz
+      WHERE "companyId" = ${companyId}::uuid
+        AND "verificationId" = ${input.verificationId}::uuid
+        AND "outcome" = 'pending'
+        AND (${input.before ?? null}::timestamptz IS NULL
+             OR "reservedAt" <= ${input.before ?? null}::timestamptz)
+      RETURNING "attemptNumber", "effectiveLimit"
+    `;
+    if (rows.length === 0) return 0;
+    const revision = await settingsRevision();
+    for (const row of rows) {
+      // The update matched a row that was `pending`, so exactly one settlement decision is
+      // appended for it here; a second reconciliation finds no pending row and appends none.
+      await appendChallengeDecision(
+        challengeResultDecision(
+          {
+            companyId,
+            verificationId: input.verificationId,
+            ...(input.caseId === null ? {} : { caseId: input.caseId }),
+            attemptNumber: row.attemptNumber,
+            effectiveLimit: row.effectiveLimit,
+            settingsRevision: revision,
+            occurredAt: input.at,
+          },
+          'unknown',
+          await reservationDecisionLink(input.verificationId, row.attemptNumber),
+        ),
+      );
+    }
+    return rows.length;
+  }
+
+  /**
+   * Whether a recorded refusal is exactly the disposition this submission reached.
+   *
+   * Equality is the typed evidence, never the identifier alone: the stage, the decisive reason,
+   * the spent count and limit in force, the settings revision and the instant. A repeat of the
+   * same refusal at the same instant is that evidence and appends nothing.
+   */
+  function sameRefusal(recorded: GuardDecision, candidate: GuardDecision): boolean {
+    const recordedUnit = recorded.ruleUnit;
+    const candidateUnit = candidate.ruleUnit;
+    return (
+      recorded.stage === candidate.stage &&
+      recorded.outcome === candidate.outcome &&
+      recorded.winningRule === candidate.winningRule &&
+      recorded.settingsRevision === candidate.settingsRevision &&
+      recorded.occurredAt === candidate.occurredAt &&
+      recorded.caseId === candidate.caseId &&
+      recordedUnit?.unit === candidateUnit?.unit &&
+      recordedUnit?.checked === candidateUnit?.checked &&
+      recordedUnit?.ceiling === candidateUnit?.ceiling
+    );
+  }
+
+  /**
+   * The refusal evidence of a submission that never reached a slot.
+   *
+   * The decision is numbered by the refuse stage's own sequence, not by an attempt: a refused
+   * submission consumes no slot, and a challenge that cannot take attempts can legitimately be
+   * submitted against many times. The first record for a challenge is numbered at the position
+   * the submission would have taken, and every later distinct disposition continues from the
+   * latest one, linked to it. The caller holds the verification row lock, so one read of the
+   * latest decision and its natural successor is enough; no stage is scanned and no per-position
+   * cap limits how many dispositions a challenge may record.
+   *
+   * A repeat of the refusal already recorded is exactly equal, so it appends nothing and the
+   * caller is refused as before. Each row's bounded unit is the spent count and the limit in
+   * force, never the text of the submission.
+   */
+  async function appendRefusal(
+    verification: Verification,
+    reason: ChallengeRefusal,
+    attemptedAt: string,
+    effectiveLimit: number,
+  ): Promise<void> {
+    const revision = await settingsRevision();
+    const latest = await guard.decisions.latest(
+      companyId,
+      verification.verificationId,
+      CHALLENGE_REFUSE_STAGE,
+    );
+    const build = (sequence: number, previousDecisionId?: string): GuardDecision =>
+      challengeRefusalDecision(
+        {
+          companyId,
+          verificationId: verification.verificationId,
+          ...(verification.caseId === undefined ? {} : { caseId: verification.caseId }),
+          sequence,
+          attemptsUsed: verification.attempts.used,
+          effectiveLimit: Math.max(1, effectiveLimit),
+          settingsRevision: revision,
+          occurredAt: attemptedAt,
+        },
+        reason,
+        previousDecisionId,
+      );
+
+    if (latest !== null && sameRefusal(latest, build(latest.evaluationSequence))) return;
+
+    const sequence = latest === null ? verification.attempts.used + 1 : latest.evaluationSequence + 1;
+    await appendChallengeDecision(build(sequence, latest?.decisionId));
+  }
 
   return {
     async record(input: Verification): Promise<Verification> {
@@ -116,12 +478,17 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
                 v."attemptsUsed" < LEAST(v."attemptsLimit", 3)))
           AND (${input.notExpiredAfter ?? null}::timestamptz IS NULL OR
                v."expiresAt" > ${input.notExpiredAfter ?? null}::timestamptz)
+          AND (${input.requireNoPendingReservations ?? false} = false OR NOT EXISTS (
+                SELECT 1 FROM "VerificationAttemptReservation" r
+                WHERE r."companyId" = ${companyId}::uuid
+                  AND r."verificationId" = ${input.verificationId}::uuid
+                  AND r."outcome" = 'pending'::"VerificationAttemptOutcome"))
         RETURNING v."caseId", v."expiresAt"
       `;
 
       if (updated.length === 0) {
-        const current = await readVerification(tx, companyId, input.verificationId);
-        if (current === null) {
+        const row = await current(input.verificationId);
+        if (row === null) {
           throw notFound('the verification does not exist in this company', {
             verificationId: input.verificationId,
           });
@@ -129,36 +496,26 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         throw conflict('the verification changed since it was read', {
           verificationId: input.verificationId,
           expectedStatus: input.expectedStatus,
-          currentStatus: current.status,
+          currentStatus: row.status,
         });
       }
 
       const { caseId } = updated[0];
-      if (caseId !== null) {
-        await tx.$queryRaw`
-          UPDATE "ServiceCase" c
-          SET "verificationStatus" = ${input.status}::"VerificationStatus",
-              "verificationExpiresAt" = ${updated[0].expiresAt}::timestamptz,
-              "updatedAt" = CURRENT_TIMESTAMP
-          WHERE c."companyId" = ${companyId}::uuid
-            AND c."caseId" = ${caseId}::uuid
-            AND c."verificationId" = ${input.verificationId}::uuid
-        `;
+      // A verification that has just ended cannot apply a slot that is still waiting.
+      if (TERMINAL_VERIFICATION_STATUSES.includes(input.status)) {
+        await reconcilePendingReservations({
+          verificationId: input.verificationId,
+          caseId,
+          at: input.completedAt ?? input.notExpiredAfter ?? context.clock().toISOString(),
+        });
+      }
+      await syncCaseSummary(tx, companyId, input.verificationId, caseId, input.status, updated[0].expiresAt);
 
-        if (input.status === 'succeeded' && input.completedAt !== undefined) {
-          await tx.serviceCase.updateMany({
-            where: { companyId, caseId, lastStep: 'request_opened' },
-            data: {
-              lastStepId: `identity-verified:${input.verificationId}`,
-              lastStep: 'identity_verified',
-              lastStepRecordedAt: toDate(input.completedAt),
-              lastStepOperationId: null,
-            },
-          });
-        }
+      if (input.status === 'succeeded' && input.completedAt !== undefined && caseId !== null) {
+        await recordFirstVerification(tx, companyId, caseId, input.verificationId, input.completedAt);
       }
 
-      const stored = await readVerification(tx, companyId, input.verificationId);
+      const stored = await current(input.verificationId);
       if (stored === null) {
         throw notFound('the verification does not exist in this company', {
           verificationId: input.verificationId,
@@ -166,5 +523,313 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       }
       return stored;
     },
+
+    async reserveAttempt(input: ReserveAttemptStoreInput): Promise<ReserveAttemptStoreResult> {
+      assertCompany(context, input.companyId);
+      // The effective ceiling and lifetime are supplied by the caller from the revision in
+      // force; `resolveChallengePolicy` refuses anything above the code ceiling rather than
+      // clamping it, so a wider configuration cannot be slipped in through this path.
+      const policy = resolveChallengePolicy({
+        attempts: input.attempts,
+        lifetimeSeconds: input.lifetimeSeconds,
+      });
+
+      const before = await current(input.verificationId);
+      if (before === null) return { kind: 'not_found' };
+
+      // Lock the verification before touching any reservation of it. `completeAttempt`,
+      // `settle` and `transition` all take the verification row first and a reservation after,
+      // so reconciling reservations first here could deadlock a finishing attempt against a new
+      // one. The lock is also what makes the count below conditional on this exact read.
+      await tx.$queryRaw`
+        SELECT "verificationId" FROM "VerificationRecord"
+        WHERE "companyId" = ${companyId}::uuid AND "verificationId" = ${input.verificationId}::uuid
+        FOR UPDATE
+      `;
+
+      // A slot that no caller can still settle — its process died before the result was
+      // reported — is recorded as unknown before another slot is taken. The cutoff keeps a
+      // call that is genuinely in flight untouched: only a slot older than the provider bound
+      // is abandoned, and it stays spent.
+      const idleCutoff = new Date(
+        Date.parse(input.attemptedAt) - CHALLENGE_RESERVATION_IDLE_SECONDS * 1000,
+      ).toISOString();
+      await reconcilePendingReservations({
+        verificationId: input.verificationId,
+        caseId: before.caseId ?? null,
+        at: input.attemptedAt,
+        before: idleCutoff,
+      });
+
+      // The count is read under the lock: a finishing attempt may have changed the status or
+      // the spent count between the read above and this point.
+      const locked = await current(input.verificationId);
+      if (locked === null) return { kind: 'not_found' };
+      const decision = evaluateChallengeUse({
+        status: locked.status,
+        issuedAt: locked.startedAt,
+        expiresAt: locked.expiresAt,
+        attemptsUsed: locked.attempts.used,
+        attemptsLimit: locked.attempts.limit,
+        now: input.attemptedAt,
+        policy,
+      });
+      if (decision.kind === 'block') {
+        const reason = challengeBlockReason(decision.code);
+        await appendRefusal(locked, reason, input.attemptedAt, Math.min(locked.attempts.limit, policy.attempts));
+        return { kind: 'blocked', reason, verification: locked };
+      }
+      if (locked.attempts.used !== input.expectedAttemptsUsed) {
+        return { kind: 'attempt_conflict', verification: locked };
+      }
+
+      // One conditional statement spends the slot. Every condition the decision above checked
+      // is re-checked here, under the row lock, so the count cannot pass the effective limit and
+      // a legacy row with a longer stored lifetime cannot outlive the current one.
+      const spent = await tx.$queryRaw<{ attemptsUsed: number }[]>`
+        UPDATE "VerificationRecord" v
+        SET "attemptsUsed" = v."attemptsUsed" + 1
+        WHERE v."companyId" = ${companyId}::uuid
+          AND v."verificationId" = ${input.verificationId}::uuid
+          AND v."status" = 'pending'::"VerificationStatus"
+          AND v."attemptsUsed" = ${locked.attempts.used}
+          AND v."attemptsUsed" < ${decision.attemptsRemaining + locked.attempts.used}
+          AND v."expiresAt" > ${input.attemptedAt}::timestamptz
+          AND v."startedAt" + make_interval(secs => ${policy.lifetimeSeconds}::double precision)
+              > ${input.attemptedAt}::timestamptz
+        RETURNING v."attemptsUsed"
+      `;
+
+      if (spent.length === 0) {
+        const after = await current(input.verificationId);
+        if (after === null) return { kind: 'not_found' };
+        const retried = evaluateChallengeUse({
+          status: after.status,
+          issuedAt: after.startedAt,
+          expiresAt: after.expiresAt,
+          attemptsUsed: after.attempts.used,
+          attemptsLimit: after.attempts.limit,
+          now: input.attemptedAt,
+          policy,
+        });
+        if (retried.kind === 'block') {
+          const reason = challengeBlockReason(retried.code);
+          await appendRefusal(after, reason, input.attemptedAt, Math.min(after.attempts.limit, policy.attempts));
+          return { kind: 'blocked', reason, verification: after };
+        }
+        return { kind: 'attempt_conflict', verification: after };
+      }
+
+      const reservations = await tx.$queryRaw<ReservationRow[]>`
+        INSERT INTO "VerificationAttemptReservation" (
+          "reservationId", "companyId", "verificationId", "attemptNumber", "reservedAt",
+          "effectiveLimit", "effectiveExpiresAt", "outcome"
+        )
+        VALUES (
+          ${randomUUID()}::uuid, ${companyId}::uuid, ${input.verificationId}::uuid,
+          ${spent[0].attemptsUsed}, ${input.attemptedAt}::timestamptz,
+          ${decision.attemptsRemaining + locked.attempts.used}, ${decision.expiresAt}::timestamptz,
+          'pending'
+        )
+        RETURNING *
+      `;
+
+      const verification = await current(input.verificationId);
+      if (verification === null || reservations[0] === undefined) {
+        throw conflict('the attempt reservation was not recorded', {
+          verificationId: input.verificationId,
+          attemptNumber: spent[0].attemptsUsed,
+        });
+      }
+      const reservation = toReservation(reservations[0]);
+      // The slot and its evidence commit together: a reserved slot always names the attempt,
+      // the limit in force and the case it belongs to, and never the answer.
+      await appendChallengeDecision(
+        challengeReserveDecision({
+          companyId,
+          verificationId: input.verificationId,
+          ...(verification.caseId === undefined ? {} : { caseId: verification.caseId }),
+          attemptNumber: reservation.attemptNumber,
+          effectiveLimit: reservation.effectiveLimit,
+          settingsRevision: await settingsRevision(),
+          occurredAt: input.attemptedAt,
+        }),
+      );
+      return { kind: 'reserved', verification, reservation };
+    },
+
+    async completeAttempt(input: CompleteAttemptStoreInput): Promise<CompleteAttemptStoreResult> {
+      assertCompany(context, input.companyId);
+
+      // Lock the verification, then the reservation: this is the same order `settle`, `transition`
+      // and `reserveAttempt` take, so a finish cannot deadlock against them, and two finishers
+      // are serialized on the verification row before either touches a reservation.
+      await tx.$queryRaw`
+        SELECT "verificationId" FROM "VerificationRecord"
+        WHERE "companyId" = ${companyId}::uuid AND "verificationId" = ${input.verificationId}::uuid
+        FOR UPDATE
+      `;
+      const locked = await tx.$queryRaw<ReservationRow[]>`
+        SELECT * FROM "VerificationAttemptReservation"
+        WHERE "companyId" = ${companyId}::uuid AND "reservationId" = ${input.reservationId}::uuid
+        FOR UPDATE
+      `;
+      const row = await current(input.verificationId);
+      if (row === null) return { kind: 'not_found' };
+
+      const reservation = locked[0];
+      if (
+        reservation === undefined ||
+        reservation.verificationId !== input.verificationId ||
+        reservation.outcome !== 'pending'
+      ) {
+        // Already finished, or not this verification's slot: the earlier result stands.
+        return { kind: 'stale_reservation', verification: row };
+      }
+
+      // The result may only be applied while the challenge is live at *this* instant: the same
+      // server clock the caller sampled after the provider answered. A verdict that arrives at
+      // or after the effective expiry is recorded as a refusal, never as an applied result.
+      const recordExpiry = Date.parse(row.expiresAt);
+      const reservedExpiry = reservation.effectiveExpiresAt.getTime();
+      const finishedAt = Date.parse(input.completedAt);
+      const effectiveExpiry = Math.min(
+        Number.isFinite(recordExpiry) ? recordExpiry : reservedExpiry,
+        Number.isFinite(reservedExpiry) ? reservedExpiry : recordExpiry,
+      );
+      const live = row.status === 'pending' && !(finishedAt >= effectiveExpiry);
+      const recordedOutcome = live ? input.outcome : 'unknown';
+
+      // Consume the reservation. `pending` in the predicate means the transition happens once,
+      // even if a caller repeats this call.
+      const finished = await tx.$queryRaw<{ attemptNumber: number }[]>`
+        UPDATE "VerificationAttemptReservation"
+        SET "outcome" = ${recordedOutcome}::"VerificationAttemptOutcome",
+            "completedAt" = ${input.completedAt}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "reservationId" = ${input.reservationId}::uuid
+          AND "outcome" = 'pending'
+        RETURNING "attemptNumber"
+      `;
+      if (finished.length === 0) return { kind: 'stale_reservation', verification: row };
+
+      const result: ChallengeResult = live
+        ? input.outcome
+        : row.status !== 'pending'
+          ? 'not_pending'
+          : 'expired';
+      // One settlement decision per slot, appended in the same transaction as the outcome it
+      // describes. A superseded or abandoned result is a typed refusal, so a late match can
+      // never read as an allow.
+      await appendChallengeDecision(
+        challengeResultDecision(
+          {
+            companyId,
+            verificationId: input.verificationId,
+            ...(row.caseId === null ? {} : { caseId: row.caseId }),
+            attemptNumber: reservation.attemptNumber,
+            effectiveLimit: Math.min(row.attempts.limit, reservation.effectiveLimit),
+            settingsRevision: await settingsRevision(),
+            occurredAt: input.completedAt,
+          },
+          result,
+          await reservationDecisionLink(input.verificationId, reservation.attemptNumber),
+        ),
+      );
+
+      if (recordedOutcome === 'unknown' && live) {
+        // Unavailable, timed out or interrupted: the slot stays spent and nothing is granted.
+        return { kind: 'settled', verification: row };
+      }
+
+      if (!live) {
+        // The answer is recorded against the reservation, so the result link survives, but a
+        // late result never revives an expired or already terminal challenge.
+        return {
+          kind: 'superseded',
+          reason: row.status !== 'pending' ? 'verification_not_pending' : 'verification_expired',
+          verification: row,
+        };
+      }
+
+      if (input.outcome === 'mismatched') {
+        // The slot was counted when it was reserved: a mismatch only decides what the challenge
+        // has left, never how many times it was counted. A sibling slot that is still in flight
+        // may still answer, so reaching the reserved count alone does not lock the challenge.
+        const effectiveLimit = Math.min(row.attempts.limit, reservation.effectiveLimit);
+        const outstanding = await tx.verificationAttemptReservation.count({
+          where: { companyId, verificationId: input.verificationId, outcome: 'pending' },
+        });
+        const exhausted = row.attempts.used >= effectiveLimit && outstanding === 0;
+        const updated = await tx.$queryRaw<{ expiresAt: Date }[]>`
+          UPDATE "VerificationRecord" v
+          SET "status" = ${exhausted ? 'locked' : 'pending'}::"VerificationStatus",
+              "failureReason" = ${exhausted ? 'attempts_exhausted' : null},
+              "completedAt" = ${exhausted ? input.completedAt : null}::timestamptz
+          WHERE v."companyId" = ${companyId}::uuid
+            AND v."verificationId" = ${input.verificationId}::uuid
+            AND v."status" = 'pending'::"VerificationStatus"
+          RETURNING v."expiresAt"
+        `;
+        if (updated.length === 0) {
+          const after = await current(input.verificationId);
+          if (after === null) return { kind: 'not_found' };
+          return { kind: 'superseded', reason: 'verification_not_pending', verification: after };
+        }
+        await syncCaseSummary(
+          tx,
+          companyId,
+          input.verificationId,
+          row.caseId ?? null,
+          exhausted ? 'locked' : 'pending',
+          updated[0].expiresAt,
+        );
+        const after = await current(input.verificationId);
+        if (after === null) return { kind: 'not_found' };
+        return { kind: 'settled', verification: after };
+      }
+
+      // A match succeeds even when this was the last reserved slot: the count was spent at
+      // reservation time, so the finish never has to increment it again.
+      const updated = await tx.$queryRaw<{ caseId: string | null; expiresAt: Date }[]>`
+        UPDATE "VerificationRecord" v
+        SET "status" = 'succeeded'::"VerificationStatus",
+            "completedAt" = ${input.completedAt}::timestamptz,
+            "failureReason" = NULL
+        WHERE v."companyId" = ${companyId}::uuid
+          AND v."verificationId" = ${input.verificationId}::uuid
+          AND v."status" = 'pending'::"VerificationStatus"
+        RETURNING v."caseId", v."expiresAt"
+      `;
+      if (updated.length === 0) {
+        const after = await current(input.verificationId);
+        if (after === null) return { kind: 'not_found' };
+        return { kind: 'superseded', reason: 'verification_not_pending', verification: after };
+      }
+
+      await syncCaseSummary(tx, companyId, input.verificationId, updated[0].caseId, 'succeeded', updated[0].expiresAt);
+      if (updated[0].caseId !== null) {
+        await recordFirstVerification(tx, companyId, updated[0].caseId, input.verificationId, input.completedAt);
+      }
+      const after = await current(input.verificationId);
+      if (after === null) return { kind: 'not_found' };
+      return { kind: 'settled', verification: after };
+    },
+
+    async findReservation(
+      callCompanyId: string,
+      verificationId: string,
+      reservationId: string,
+    ): Promise<AttemptReservation | null> {
+      assertCompany(context, callCompanyId);
+      const rows = await tx.$queryRaw<ReservationRow[]>`
+        SELECT * FROM "VerificationAttemptReservation"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "verificationId" = ${verificationId}::uuid
+          AND "reservationId" = ${reservationId}::uuid
+      `;
+      return rows[0] === undefined ? null : toReservation(rows[0]);
+    },
+
   };
 }

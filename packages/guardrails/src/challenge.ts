@@ -8,15 +8,28 @@ import { CODE_CEILINGS, type GuardReasonCode, type VerificationStatus } from '@t
  * configured value above the ceiling is rejected rather than silently clamped. The expiry
  * instant itself is invalid: at `expiresAt` the challenge is expired.
  *
- * Attempts are spent by the persisted conditional update in the store, not by this module;
- * this module decides what the stored record means before such an update is attempted and
- * what a legacy record with a longer lifetime or a higher cap is allowed to do.
+ * Attempts are spent by the persisted conditional update that takes the numbered reservation
+ * in the store, not by this module; this module decides what the stored record means before
+ * such an update is attempted and what a legacy record with a longer lifetime or a higher cap
+ * is allowed to do. The decision is taken inside the reservation transaction, so it is the
+ * same decision whether the answer arrives on a web session or through a direct caller.
  */
 
 export interface ResolvedChallengePolicy {
   readonly attempts: number;
   readonly lifetimeSeconds: number;
 }
+
+/**
+ * How long a reserved slot may stay unfinished before an abandoned one is recorded as unknown.
+ *
+ * A reservation is taken before the provider is asked, so a process that dies in between
+ * leaves a slot that no caller will ever settle. Once it is older than this bound the slot is
+ * recorded as `unknown` — still spent, and now unambiguous — the next time the challenge is
+ * used. The bound is far above any provider call this platform allows; a challenge lifetime is
+ * at most 900 seconds, so a slot this old can never be applied successfully anyway.
+ */
+export const CHALLENGE_RESERVATION_IDLE_SECONDS = 60;
 
 export interface ConfiguredChallengePolicy {
   readonly attempts?: number;
@@ -65,6 +78,55 @@ export type ChallengeUseOutcome =
       readonly detail: string;
       readonly checkedRules: readonly GuardReasonCode[];
     };
+
+/**
+ * The effective challenge policy for one company: the smaller of the deployment baseline, the
+ * tenant revision published for that company and the code ceiling wins for both the attempt
+ * count and the lifetime.
+ *
+ * An absent tenant value inherits the baseline, and the baseline itself is bounded by
+ * `resolveChallengePolicy`, so a revision can only tighten. `null` means the company has
+ * published no revision at all; a revision that cannot be read is a fault the caller must
+ * handle, never a reason to fall back to this function.
+ */
+export function effectiveChallengePolicy(
+  baseline: ResolvedChallengePolicy,
+  tenant: ConfiguredChallengePolicy | null,
+): ResolvedChallengePolicy {
+  return resolveChallengePolicy({
+    attempts: Math.min(baseline.attempts, tenant?.attempts ?? CODE_CEILINGS.challengeAttempts),
+    lifetimeSeconds: Math.min(
+      baseline.lifetimeSeconds,
+      tenant?.lifetimeSeconds ?? CODE_CEILINGS.challengeLifetimeSeconds,
+    ),
+  });
+}
+
+/**
+ * A `ChallengeUseOutcome` block, in the vocabulary a consumed-attempt decision uses.
+ *
+ * The persisted record's own defects (a fractional cap, an unparseable timestamp) are
+ * reported apart from a legitimate refusal, so a caller can tell "this challenge is finished"
+ * from "this challenge cannot be judged".
+ */
+export type ChallengeBlockReason =
+  | 'verification_expired'
+  | 'attempts_exhausted'
+  | 'verification_not_pending'
+  | 'challenge_invalid';
+
+export function challengeBlockReason(code: GuardReasonCode): ChallengeBlockReason {
+  switch (code) {
+    case 'challenge_expired':
+      return 'verification_expired';
+    case 'challenge_attempts_exhausted':
+      return 'attempts_exhausted';
+    case 'challenge_not_pending':
+      return 'verification_not_pending';
+    default:
+      return 'challenge_invalid';
+  }
+}
 
 /**
  * Decide whether a stored challenge may still consume an attempt.

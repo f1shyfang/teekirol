@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { CODE_CEILINGS, type ActionKind, type AuthenticatedActor, type ServiceCase } from '@teekirol/shared-types';
 
 import { createCaseIdentityService, type CaseIdentityService, type StartVerificationOutcome } from '../../identity-service.js';
+import type { ChallengeLimitsReader } from '../../ports.js';
 import {
   BOOKING,
   CASE_ID,
@@ -32,6 +33,11 @@ export interface HarnessOptions {
   readonly attemptLimit?: number;
   readonly ttlSeconds?: number;
   readonly cases?: readonly ServiceCase[];
+  /**
+   * The tenant's published challenge limits, wired to both the service (issue-time read) and
+   * the store (reservation-time read), exactly as the composition root wires one reader.
+   */
+  readonly challengeLimits?: ChallengeLimitsReader;
 }
 
 export interface Harness {
@@ -58,7 +64,10 @@ export function createHarness(options: HarnessOptions = {}): Harness {
   const cases = new InMemoryCaseRepository(
     options.cases ?? [bookingCase(), confirmedBookingCase(), bookingCase({ caseId: '6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3930' })],
   );
-  const verifications = new InMemoryVerificationRepository(cases);
+  const verifications = new InMemoryVerificationRepository(
+    cases,
+    options.challengeLimits === undefined ? {} : { challengeLimits: options.challengeLimits },
+  );
   const audit = new RecordingAudit();
   const provider = new FakeProvider();
   const resources = new InMemoryResourceDirectory();
@@ -105,6 +114,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
       level: 'challenge',
       factor: 'voice_otp',
     },
+    ...(options.challengeLimits === undefined ? {} : { challengeLimits: options.challengeLimits }),
   });
 
   async function startBookingVerification(

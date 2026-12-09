@@ -1,5 +1,6 @@
 import {
   GUARD_DETECTOR_RELEASE,
+  LEGACY_GUARD_RULESET_RELEASES,
   checkedProjectionSchema,
   type ActionKind,
   type Channel,
@@ -10,9 +11,16 @@ import {
   type GuardReasonCode,
   type GuardSanitizedFields,
   type GuardStage,
+  type GuardTemplateRef,
 } from '@teekirol/shared-types';
 
-import { keyedDigest, outboxBindingDigest, replayFingerprint, type GuardFingerprintKey } from './binding.js';
+import {
+  keyedDigest,
+  outboxBindingDigest,
+  replayFingerprint,
+  type GuardFingerprintKey,
+  type ReplayCandidate,
+} from './binding.js';
 import {
   checkQuoteBinding,
   checkStoredQuoteBinding,
@@ -22,13 +30,29 @@ import {
 } from './booking.js';
 import { evaluateChallengeUse, type ChallengeUseOutcome } from './challenge.js';
 import {
-  evaluateContentPolicy,
+  contentPreflightBreach,
+  evaluateProjectionPolicy,
   type ContentEndpointLimits,
   type ContentPolicyInput,
+  type ContentProjectionField,
 } from './content.js';
 import { containsConfiguredProof } from './detectors.js';
 import { buildGuardDecision, type GuardActorRef } from './decision.js';
-import type { GuardClock, GuardIdSource, GuardIntentRecord, GuardScope, GuardUnitOfWork } from './ports.js';
+import { deterministicGuardId } from './ids.js';
+import type {
+  GuardClock,
+  GuardIdSource,
+  GuardIntentOutcome,
+  GuardIntentRecord,
+  GuardIntentSettleResult,
+  GuardIntentStatus,
+  GuardIntakeCompleteResult,
+  GuardIntakeRecord,
+  GuardIntakeStatus,
+  GuardOutboxQuery,
+  GuardScope,
+  GuardUnitOfWork,
+} from './ports.js';
 import { resolveGuardSettings, type ResolvedGuardSettings } from './settings.js';
 
 /**
@@ -57,6 +81,21 @@ export class GuardUnavailableError extends Error {
   constructor(readonly reason: 'settings_unavailable' | 'decision_unavailable') {
     super(`guard storage is unavailable: ${reason}`);
     this.name = 'GuardUnavailableError';
+  }
+}
+
+/**
+ * A prior content-derived decision has no outward alias.
+ *
+ * The read projection fails closed on this rather than serving the stored identifier: an affected
+ * row's stored decision id and logical request were derived from text, and the one-time backfill
+ * maps every such row that existed when it ran. Reaching this error means a legacy-shaped row was
+ * recorded afterwards, which is a defect to fix — never a reason to publish the stored value.
+ */
+export class GuardIdentifierAliasMissingError extends Error {
+  constructor() {
+    super('guard_identifier_alias_missing');
+    this.name = 'GuardIdentifierAliasMissingError';
   }
 }
 
@@ -90,10 +129,14 @@ export interface ContentEffects {
     readonly channel: Channel;
     readonly deliveryRef: string;
     readonly messageId?: string;
+    /** The authenticated endpoint the delivery arrived on, bound with the candidate. */
+    readonly endpointRef?: string;
   };
   readonly outbox?: {
     readonly channel: Channel;
     readonly recipient: ChannelAddress;
+    /** The authenticated endpoint the send leaves through, bound with the candidate. */
+    readonly endpointRef?: string;
   };
 }
 
@@ -123,6 +166,21 @@ export interface ContentRecordRequest {
   readonly configuredProofs?: readonly string[];
   readonly protectedTerms?: readonly string[];
   readonly endpointLimits?: ContentEndpointLimits;
+  /**
+   * The approved template identity and revision the rendered text belongs to. It is decided
+   * with the text, stored with the sanitized projection and returned with the claim, so the
+   * transport sends the approved rendering rather than a template the caller names later.
+   */
+  readonly template?: GuardTemplateRef;
+  /**
+   * Every other value the effect delivers — a next-step summary, a record label, an external
+   * reference, a template id — decided with the body in this same evaluation.
+   *
+   * They take part in the keyed candidate and in the stored sanitized projection, so a
+   * resubmission that changes one of them is a conflicting reuse, and the transport receives
+   * the value the decision took instead of resolving the field again.
+   */
+  readonly projectionFields?: readonly ContentProjectionField[];
   readonly effects?: ContentEffects;
 }
 
@@ -133,6 +191,113 @@ export interface GuardEvaluation {
   readonly projection?: CheckedProjection;
   readonly checkpointId?: string;
   readonly intentId?: string;
+  /**
+   * The intake disposition of the checkpoint this evaluation committed or replayed.
+   *
+   * `pending` means an ordinary retry has to finish the downstream work; `completed` means a
+   * previous attempt already recorded it and the retry answers from that outcome. Absent when
+   * the evaluation wrote no checkpoint at all.
+   */
+  readonly intakeStatus?: GuardIntakeStatus;
+}
+
+/**
+ * A value that is being materialized again for a reader.
+ *
+ * The slot is named by scope metadata only — the company, the field and the revision — and the
+ * restricted keyed fingerprint is what proves that *this* value is the one already recorded for
+ * the slot. A read therefore never derives an audited identifier from the text, and a value
+ * that has legitimately changed takes the next free sequence at the same content-free slot
+ * instead of a second identifier or a refusal.
+ */
+export interface MaterializedContentRequest
+  extends Omit<ContentRecordRequest, 'evaluationSequence' | 'effects'> {
+  /**
+   * The content-free scope of the field being read. One slot per scope; the keyed digest of
+   * the candidate decides whether a sequence is replayed or a new one is taken.
+   */
+  readonly fingerprint: {
+    readonly scope: string;
+    readonly key: GuardFingerprintKey;
+    readonly expiresAt: string;
+  };
+}
+
+/**
+ * Complete the intake of one admitted delivery.
+ *
+ * `completionRef` names the downstream work that finished, for example the canonical message
+ * it produced. It is hashed into the stored completion token, so the reference itself never
+ * becomes a stored value.
+ */
+export interface IntakeCompleteRequest {
+  readonly companyId: string;
+  readonly channel: Channel;
+  readonly deliveryRef: string;
+  readonly completionRef: string;
+  readonly completedAt?: string;
+}
+
+/**
+ * Bind one authenticated inbound delivery to the exact original it presents.
+ *
+ * `witness` is the restricted keyed digest of that original, computed by the caller from its
+ * own records; the service compares it against the single live row for `scope` and returns what
+ * the comparison found together with the sanitized checkpoint the delivery may already have.
+ * Nothing content-bearing is passed, compared or written.
+ */
+export interface InboundDeliveryBindingRequest {
+  readonly companyId: string;
+  readonly channel: Channel;
+  /** The same opaque delivery reference the admission writes. */
+  readonly deliveryRef: string;
+  /** The intake's own logical request, so the witness and the checkpoint name one delivery. */
+  readonly logicalRequestId: string;
+  readonly witness: {
+    readonly scope: string;
+    readonly candidate: string;
+    readonly keyVersion: string;
+    readonly expiresAt: string;
+    readonly now: string;
+  };
+}
+
+export interface InboundDeliveryBinding {
+  /**
+   * What the restricted comparison found: the first record of this original, the recorded one,
+   * a different original under the same delivery identity, or no live same-version record for
+   * a checkpoint that already exists.
+   */
+  readonly witness: 'new' | 'equal' | 'conflict' | 'unproven';
+  /** The sanitized checkpoint of this delivery, or `null` when nothing was admitted here. */
+  readonly checkpoint: GuardIntakeRecord | null;
+}
+
+/** One recorded dispatch attempt whose provider outcome is not known. */
+export interface ParkedDispatch {
+  readonly intentId: string;
+  readonly logicalRequestId: string;
+  readonly channel: Channel;
+  readonly status: GuardIntentStatus;
+  readonly settingsRevision: number;
+  readonly decisionId: string;
+  readonly claimedAt?: string;
+  readonly claimExpiresAt?: string;
+  /** Always true: the attempt is parked for lookup, never for a resend. */
+  readonly needsReview: true;
+  /**
+   * Which kind of unknown this is: `unknown_outcome` while the attempt's lease is still live,
+   * `claim_expired` once it has run out. Neither is a definitive result, and an expired claim is
+   * still never reclaimed for a resend.
+   */
+  readonly reason: 'unknown_outcome' | 'claim_expired';
+  /**
+   * What the dispatch record holds. `claim_only` means the durable record is the granted claim:
+   * no provider result has been written back against it, so this row must not be read as a
+   * confirmed send or a confirmed failure. A definitive result is settled against the same
+   * claim token and then leaves this list instead of being relabelled here.
+   */
+  readonly settlement: 'claim_only';
 }
 
 export interface BookingRecordRequest extends BookingGuardInput {
@@ -182,6 +347,54 @@ export interface RefusalRecordRequest {
   readonly occurredAt?: string;
 }
 
+/**
+ * The linkage of one admitted pre-case intake to the case and message it became.
+ *
+ * An intake decision is written before the case exists, so it cannot name either. When the
+ * message is attached to its real case, this request records that association as a second,
+ * append-only decision for the *same trusted tenant* and the exact case and message, with the
+ * original intake decision as its prior link. It decides no content: the outcome it carries is
+ * the one the intake decision recorded, so attaching a message never manufactures an approval
+ * that was not taken, and the original event is left exactly as it was.
+ */
+export interface AttachmentRecordRequest {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly messageId: string;
+  /** The recorded intake decision that admitted the message before the case existed. */
+  readonly intakeDecisionId: string;
+  readonly at: string;
+  /**
+   * The scoped delivery the admitting decision was taken for, when the caller can prove it.
+   *
+   * A channel computes this from the session it authenticated and the client delivery it
+   * accepted — never from a field of the submitted message — so it names the delivery the
+   * admission itself wrote. It is only consulted for a checkpoint and decision written before
+   * message ids were recorded, and it has to agree with the cited rows on every part.
+   */
+  readonly legacyDelivery?: AttachmentDeliveryReference;
+}
+
+/**
+ * The scoped delivery of one admitting intake decision.
+ *
+ * Every field is derived by the channel from its own authenticated record: the channel and the
+ * delivery reference the admission wrote, the logical request the decision was recorded under,
+ * and the contract message id that delivery produces.
+ */
+export interface AttachmentDeliveryReference {
+  readonly channel: Channel;
+  readonly deliveryRef: string;
+  readonly logicalRequestId: string;
+  readonly messageId: string;
+}
+
+export interface AttachmentEvaluation {
+  readonly decision: GuardDecision;
+  /** False when this exact linkage was already recorded: the ledger keeps one event. */
+  readonly created: boolean;
+}
+
 export interface ClaimIntentRequest {
   readonly companyId: string;
   readonly logicalRequestId: string;
@@ -207,6 +420,41 @@ export type ClaimIntentResult =
    * refuses instead of resending.
    */
   | { readonly kind: 'fenced'; readonly reason: GuardReasonCode };
+
+/**
+ * Record the definitive provider outcome of the dispatch attempt that holds the claim.
+ *
+ * The claim token is the whole authority: an outcome is only written for the attempt that was
+ * granted it, so a stale lease or a second attempt cannot relabel another attempt's dispatch.
+ */
+export interface SettleIntentRequest {
+  readonly companyId: string;
+  readonly logicalRequestId: string;
+  readonly claimToken: string;
+  readonly status: GuardIntentOutcome;
+}
+
+/**
+ * The opaque, company-scoped request id the reachability probe reads.
+ *
+ * It exists so the probe is a bounded ledger read for one deterministic scope: two companies
+ * probe different ids, nothing is written, and no candidate, message or case is named.
+ */
+function probeScope(companyId: string): string {
+  return deterministicGuardId('guard-permit-probe', [companyId]);
+}
+
+/**
+ * The keyed-fingerprint scope of one sequence inside a content-free slot.
+ *
+ * A materialized field keeps one slot per field and revision, and each distinct value it has
+ * held takes the next sequence. Suffixing the sequence keeps one comparable candidate per
+ * slot without ever naming the value: the stored scope is derived from the field, the revision
+ * and a counter.
+ */
+function slotScope(scope: string, sequence: number): string {
+  return `${scope}:${sequence}`;
+}
 
 export interface GuardServiceDependencies {
   readonly store: GuardUnitOfWork;
@@ -270,22 +518,129 @@ function blockDecision(input: BlockInput): GuardDecision {
   });
 }
 
+/**
+ * The stages and releases whose identifiers were derived from content before this build.
+ *
+ * Kept next to the outward projection because it is the predicate the read uses to decide that a
+ * row must carry an alias. Migration-time dispositions are excluded by actor kind: their
+ * identifiers are content-free and need no mapping.
+ */
+const PRIOR_IDENTIFIER_STAGES: ReadonlySet<GuardStage> = new Set<GuardStage>([
+  'legacy_projection',
+  'preparation',
+]);
+
+const PRIOR_IDENTIFIER_RELEASES: ReadonlySet<string> = new Set<string>(LEGACY_GUARD_RULESET_RELEASES);
+
+function isPriorContentDerived(decision: GuardDecision): boolean {
+  return (
+    PRIOR_IDENTIFIER_STAGES.has(decision.stage) &&
+    PRIOR_IDENTIFIER_RELEASES.has(decision.rulesetRelease) &&
+    decision.actor.kind !== 'system'
+  );
+}
+
 export class GuardDecisionService {
   constructor(private readonly deps: GuardServiceDependencies) {}
 
-  /** Tenant-scoped, stably paginated decision read for an authorized reader. */
+  /**
+   * Tenant-scoped, stably paginated decision read for an authorized reader.
+   *
+   * The documents are projected outward through the identifier aliases before they are
+   * returned: a decision recorded by the earlier web projection path has a logical request and
+   * an identifier that were derived from text, so a reader is served the independently
+   * generated reference instead. The stored row is untouched, `previousDecisionId` is projected
+   * the same way, and the pagination cursor carries the public identifier so a page boundary
+   * never publishes a stored one. A cursor handed back to us is translated the other way before
+   * the range query runs. Everything for one page happens in one transaction, so a page cannot
+   * mix two views of the mapping.
+   */
   async readDecisions(
     companyId: string,
     query: { caseId?: string; stage?: GuardStage; limit?: number; cursor?: string } = {},
   ) {
-    return this.deps.store.transaction(companyId, (scope) =>
-      scope.decisions.list(companyId, {
+    return this.deps.store.transaction(companyId, async (scope) => {
+      const cursor =
+        query.cursor === undefined
+          ? undefined
+          : await this.projectCursorInward(scope, companyId, query.cursor);
+      const page = await scope.decisions.list(companyId, {
         ...(query.caseId === undefined ? {} : { caseId: query.caseId }),
         ...(query.stage === undefined ? {} : { stage: query.stage }),
         ...(query.limit === undefined ? {} : { limit: query.limit }),
-        ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
-      }),
-    );
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      return this.projectPageOutward(scope, companyId, page);
+    });
+  }
+
+  /** Translate a public cursor back to the stored identifier its position was taken from. */
+  private async projectCursorInward(
+    scope: GuardScope,
+    companyId: string,
+    cursor: string,
+  ): Promise<string> {
+    const separator = cursor.lastIndexOf('~');
+    if (separator < 0) return cursor;
+    const publicId = cursor.slice(separator + 1);
+    const stored = await scope.aliases.storedIds(companyId, 'decision', [publicId]);
+    const storedId = stored.get(publicId);
+    return storedId === undefined ? cursor : `${cursor.slice(0, separator)}~${storedId}`;
+  }
+
+  /** Serve the page with every identifier replaced by its public reference. */
+  private async projectPageOutward(
+    scope: GuardScope,
+    companyId: string,
+    page: { readonly decisions: readonly GuardDecision[]; readonly nextCursor?: string },
+  ): Promise<{ decisions: readonly GuardDecision[]; nextCursor?: string }> {
+    const decisionIds = new Set<string>();
+    const logicalIds = new Set<string>();
+    for (const decision of page.decisions) {
+      decisionIds.add(decision.decisionId);
+      logicalIds.add(decision.logicalRequestId);
+      if (decision.previousDecisionId !== undefined) decisionIds.add(decision.previousDecisionId);
+    }
+    const cursorSeparator = page.nextCursor === undefined ? -1 : page.nextCursor.lastIndexOf('~');
+    const nextCursorId =
+      page.nextCursor === undefined || cursorSeparator < 0
+        ? undefined
+        : page.nextCursor.slice(cursorSeparator + 1);
+    if (nextCursorId !== undefined) decisionIds.add(nextCursorId);
+
+    const [decisions, logical] = await Promise.all([
+      scope.aliases.publicIds(companyId, 'decision', [...decisionIds]),
+      scope.aliases.publicIds(companyId, 'logical_request', [...logicalIds]),
+    ]);
+
+    // Fail closed: a decision the prior web path recorded under a content-derived identifier is
+    // only served through its alias. A missing mapping is refused, not papered over with the
+    // stored value.
+    for (const decision of page.decisions) {
+      if (!isPriorContentDerived(decision)) continue;
+      if (!decisions.has(decision.decisionId) || !logical.has(decision.logicalRequestId)) {
+        throw new GuardIdentifierAliasMissingError();
+      }
+    }
+
+    const project = (id: string, map: ReadonlyMap<string, string>): string => map.get(id) ?? id;
+    const publicCursor =
+      page.nextCursor === undefined || nextCursorId === undefined
+        ? undefined
+        : `${page.nextCursor.slice(0, cursorSeparator)}~${project(nextCursorId, decisions)}`;
+    return {
+      decisions: page.decisions.map((decision) => ({
+        ...decision,
+        decisionId: project(decision.decisionId, decisions),
+        logicalRequestId: project(decision.logicalRequestId, logical),
+        ...(decision.previousDecisionId === undefined
+          ? {}
+          : { previousDecisionId: project(decision.previousDecisionId, decisions) }),
+      })),
+      ...(page.nextCursor === undefined
+        ? {}
+        : { nextCursor: publicCursor ?? page.nextCursor }),
+    };
   }
 
   /** The authoritative quote binding recorded for a proposal, for dispatch time. */
@@ -305,10 +660,383 @@ export class GuardDecisionService {
     return this.deps.store.transaction(companyId, (scope) => scope.inbox.find(companyId, channel, deliveryRef));
   }
 
+  /**
+   * One recorded decision by its identifier, within this company.
+   *
+   * A stored checkpoint or intent names the decision that wrote it. Reading that decision is
+   * how a caller recovers the exact scope the admission was taken under — including the case
+   * that was known at the time — instead of projecting today's view of the conversation back
+   * onto it.
+   */
+  async readDecision(companyId: string, decisionId: string) {
+    return this.deps.store.transaction(companyId, (scope) => scope.decisions.findById(companyId, decisionId));
+  }
+
+  /**
+   * The sanitized checkpoint for one delivery, with its intake disposition.
+   *
+   * This is the resumable record an ordinary retry opens after a restart: the fields are
+   * already checked and redacted, the decision that admitted them is named, and the status
+   * says whether the downstream work still has to be finished.
+   */
+  async readIntake(
+    companyId: string,
+    channel: Channel,
+    deliveryRef: string,
+  ): Promise<GuardIntakeRecord | null> {
+    return this.deps.store.transaction(companyId, (scope) => scope.inbox.find(companyId, channel, deliveryRef));
+  }
+
+  /**
+   * Bind one authenticated inbound delivery to the original it presents, and report any result
+   * an earlier attempt already recorded for it.
+   *
+   * The checkpoint is read first, in the same transaction as the witness, so the answer is one
+   * consistent view and the checkpoint decides which comparison is allowed.
+   *
+   * Without a checkpoint this is the first sight of the original, and the claim records it:
+   * an expired row is replaced there because retention bounds the window in which a candidate
+   * can still be compared, and nothing durable is attributed to it yet.
+   *
+   * With a checkpoint, the original was already admitted and the witness of that admission is
+   * the only thing this delivery can be resumed against. It is therefore read, never claimed:
+   * writing or refreshing a row here would let this attempt name an older checkpoint with an
+   * original it presented later, so the answer is `equal` for the live same-version row, and
+   * `unproven` for an absent, expired or rotated-key one — on every attempt, not just the first
+   * after the window lapsed. `conflict` still means another original was recorded for the
+   * delivery identity.
+   */
+  async bindInboundDelivery(request: InboundDeliveryBindingRequest): Promise<InboundDeliveryBinding> {
+    try {
+      return await this.deps.store.transaction(request.companyId, async (scope) => {
+        const checkpoint = await scope.inbox.find(
+          request.companyId,
+          request.channel,
+          request.deliveryRef,
+        );
+        if (checkpoint !== null) {
+          const recorded = await scope.fingerprints.find(request.companyId, request.witness.scope);
+          if (recorded === null) return { witness: 'unproven', checkpoint };
+          // One row per stable scope: a row recorded under another key version, or past its
+          // retention window, cannot prove the original this checkpoint was taken for.
+          const live = Date.parse(recorded.expiresAt) > Date.parse(request.witness.now);
+          if (!live || recorded.keyVersion !== request.witness.keyVersion) {
+            return { witness: 'unproven', checkpoint };
+          }
+          return {
+            witness: recorded.candidate === request.witness.candidate ? 'equal' : 'conflict',
+            checkpoint,
+          };
+        }
+        const claim = await scope.fingerprints.claim({
+          companyId: request.companyId,
+          scope: request.witness.scope,
+          candidate: request.witness.candidate,
+          keyVersion: request.witness.keyVersion,
+          logicalRequestId: request.logicalRequestId,
+          stage: 'intake',
+          evaluationSequence: 1,
+          expiresAt: request.witness.expiresAt,
+          now: request.witness.now,
+        });
+        return { witness: claim.kind, checkpoint };
+      });
+    } catch {
+      // A witness that cannot be written or compared proves nothing, so the caller treats the
+      // delivery as unbound and asks the provider to retry.
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+  }
+
+  /**
+   * Record that the work an admitted intake authorised is durably finished.
+   *
+   * The completion is one fenced transition per delivery, so two attempts that finish the same
+   * delivery at once produce exactly one `completed`; the other is told the outcome already
+   * exists. The caller must keep its own downstream handler idempotent for the stable delivery
+   * identity, because a crash between the handler and this transition is resumed by running it
+   * again — the transition bounds how often the *completion* is recorded, not how often a
+   * partially finished handler is retried.
+   */
+  async completeIntake(request: IntakeCompleteRequest): Promise<GuardIntakeCompleteResult> {
+    const completedAt = request.completedAt ?? this.deps.clock.now();
+    const completionToken = deterministicGuardId('guard-intake-completion', [
+      request.companyId,
+      request.channel,
+      request.deliveryRef,
+      request.completionRef,
+    ]);
+    try {
+      return await this.deps.store.transaction(request.companyId, (scope) =>
+        scope.inbox.complete({
+          companyId: request.companyId,
+          channel: request.channel,
+          deliveryRef: request.deliveryRef,
+          completionToken,
+          completedAt,
+        }),
+      );
+    } catch {
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+  }
+
+  /**
+   * A content-free read of the policy in force for one company, and proof the ledger answers.
+   *
+   * A channel that must prove the guard is reachable *before* it performs provider I/O — giving
+   * a recording to speech-to-text, for example — asks this first. It reads the active revision
+   * and probes the decision ledger in the same transaction, and writes nothing: no candidate, no
+   * checkpoint and no decision. Reading the policy alone is not enough, because a readable
+   * revision with an unreachable ledger would permit speech the platform could never record when
+   * the admission is appended — and the recording would already be with a vendor. A probe that
+   * cannot answer is therefore a retryable service fault, and no trusted recording is handed on.
+   */
+  async readActiveRevision(companyId: string): Promise<number> {
+    try {
+      return await this.deps.store.transaction(companyId, async (scope) => {
+        const revision = resolveGuardSettings(await scope.settings.readActive(companyId)).revision;
+        // The ledger the admission will append to must answer. `latest` is a bounded read for one
+        // opaque probe scope: it writes nothing and names no candidate.
+        await scope.decisions.latest(companyId, probeScope(companyId), 'intake');
+        return revision;
+      });
+    } catch {
+      // An unreadable or malformed revision, or an unreachable ledger, is unavailable, never an
+      // implicit default and never a licence to reach I/O the platform cannot record.
+      throw new GuardUnavailableError('settings_unavailable');
+    }
+  }
+
+  /**
+   * Recorded dispatch attempts whose provider outcome is still unknown, for operator lookup.
+   *
+   * The query asks the store for `claimed` intents — the only status that means "a dispatch
+   * attempt was granted and no definitive answer was recorded" — and does so *before* the limit
+   * is applied, so a company's parked attempts cannot be crowded out of the page by pending or
+   * settled rows. A `sent` or `failed` intent is a definitive result and is never listed here.
+   *
+   * The projection is deliberately safe: references, the channel, the revision and the claim
+   * timestamps, never the recipient or the projected fields. Every row is labelled as needing
+   * review, and nothing here offers a resend: an expired claim stays fenced exactly as a live
+   * one does, because the provider may already hold the effect.
+   */
+  async readParkedDispatches(
+    companyId: string,
+    query: { channel?: Channel; limit?: number } = {},
+  ): Promise<readonly ParkedDispatch[]> {
+    const outboxQuery: GuardOutboxQuery = {
+      status: 'claimed',
+      ...(query.channel === undefined ? {} : { channel: query.channel }),
+      ...(query.limit === undefined ? {} : { limit: query.limit }),
+    };
+    const now = Date.parse(this.deps.clock.now());
+    return this.deps.store.transaction(companyId, async (scope) => {
+      const intents = await scope.outbox.list(companyId, outboxQuery);
+      const parked = intents.filter((intent) => intent.status === 'claimed');
+      if (parked.length === 0) return [];
+
+      // The references a reader sees are projected outward, exactly as the decision read does:
+      // a preparation decision the earlier web path recorded carries an identifier derived
+      // from text, so an operator is served the independently generated alias instead. A
+      // mapping that is missing for such a row refuses the page rather than publishing the
+      // stored identifier.
+      const decisionIds = [...new Set(parked.map((intent) => intent.decisionId))];
+      const logicalIds = [...new Set(parked.map((intent) => intent.logicalRequestId))];
+      const [decisions, logical] = await Promise.all([
+        scope.aliases.publicIds(companyId, 'decision', decisionIds),
+        scope.aliases.publicIds(companyId, 'logical_request', logicalIds),
+      ]);
+      for (const intent of parked) {
+        const cited = await scope.decisions.findById(companyId, intent.decisionId);
+        if (cited === null || !isPriorContentDerived(cited)) continue;
+        if (!decisions.has(intent.decisionId) || !logical.has(intent.logicalRequestId)) {
+          throw new GuardIdentifierAliasMissingError();
+        }
+      }
+      const project = (id: string, map: ReadonlyMap<string, string>): string => map.get(id) ?? id;
+
+      return parked.map((intent) => {
+        const expiresAt = intent.claimExpiresAt === undefined ? undefined : Date.parse(intent.claimExpiresAt);
+        // A lease that has run out is not evidence that nothing was sent: it is the same unknown
+        // outcome, named for what it is, so an operator can tell "still in flight" from "the
+        // attempt went quiet" without either being read as a definitive result.
+        const reason: ParkedDispatch['reason'] =
+          expiresAt !== undefined && Number.isFinite(expiresAt) && expiresAt <= now
+            ? 'claim_expired'
+            : 'unknown_outcome';
+        return {
+          intentId: intent.intentId,
+          logicalRequestId: project(intent.logicalRequestId, logical),
+          channel: intent.channel,
+          status: intent.status,
+          settingsRevision: intent.settingsRevision,
+          decisionId: project(intent.decisionId, decisions),
+          ...(intent.claimedAt === undefined ? {} : { claimedAt: intent.claimedAt }),
+          ...(intent.claimExpiresAt === undefined ? {} : { claimExpiresAt: intent.claimExpiresAt }),
+          needsReview: true as const,
+          reason,
+          settlement: 'claim_only' as const,
+        };
+      });
+    });
+  }
+
+  /**
+   * Record a definitive provider outcome against the exact claim that dispatched the effect.
+   *
+   * A settled intent becomes a fact rather than an unknown: the operator lookup leaves it out,
+   * and no code path can resend it, because only a pending intent can be claimed. A settlement
+   * that names another attempt's token is fenced and changes nothing.
+   */
+  async settleIntent(request: SettleIntentRequest): Promise<GuardIntentSettleResult> {
+    try {
+      return await this.deps.store.transaction(request.companyId, (scope) =>
+        scope.outbox.settle({
+          companyId: request.companyId,
+          logicalRequestId: request.logicalRequestId,
+          claimToken: request.claimToken,
+          status: request.status,
+        }),
+      );
+    } catch {
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+  }
+
   async evaluateContent(request: ContentRecordRequest): Promise<GuardEvaluation> {
     return this.deps.store.transaction(request.companyId, (scope) =>
       this.evaluateContentWithin(scope, request),
     );
+  }
+
+  /** Decide one value a reader is about to see again, in its own transaction. */
+  async evaluateMaterialized(request: MaterializedContentRequest): Promise<GuardEvaluation> {
+    return this.deps.store.transaction(request.companyId, (scope) =>
+      this.evaluateMaterializedWithin(scope, request),
+    );
+  }
+
+  /**
+   * The same read decision inside the caller's transaction.
+   *
+   * The slot is resolved and claimed in the transaction that records the decision, so two
+   * readers of one field cannot both take the same sequence: the fingerprint claim at the
+   * chosen slot either proves this value equal to the recorded one, takes an unused slot or
+   * reports the race as a conflict.
+   */
+  async evaluateMaterializedWithin(
+    scope: GuardScope,
+    request: MaterializedContentRequest,
+  ): Promise<GuardEvaluation> {
+    const now = this.deps.clock.now();
+    // A configured proof is detected before anything is derived from the value: not a candidate
+    // digest, not a slot comparison. A proof-bearing value is refused as the one disposition, so
+    // no keyed digest of a verification answer is ever computed or stored.
+    const proofPresent =
+      containsConfiguredProof(request.text, request.configuredProofs) ||
+      (request.subject !== undefined &&
+        containsConfiguredProof(request.subject, request.configuredProofs));
+    if (proofPresent) {
+      return this.appendConflict(
+        scope,
+        { ...request, evaluationSequence: 1 },
+        await this.currentRevision(scope, request.companyId),
+        now,
+        'verification_secret',
+        ['verification_secret'],
+      );
+    }
+
+    const latest = await scope.decisions.latest(request.companyId, request.logicalRequestId, request.stage);
+    const candidate = this.candidateOf(request);
+
+    // Replay only a slot whose restricted digest still proves this exact value inside the
+    // comparison window. Otherwise the value is new at this content-free slot, or the window
+    // that proved it has lapsed, and it takes the next free sequence.
+    let sequence = 1;
+    if (latest !== null) {
+      const recordedScope = slotScope(request.fingerprint.scope, latest.evaluationSequence);
+      const recorded = await scope.fingerprints.find(request.companyId, recordedScope);
+      // The recorded digest is comparable only under the very scope and key version that
+      // produced it: a rotated key makes an old digest meaningless rather than unequal, so the
+      // value takes the next sequence instead of being compared across key versions.
+      const provesThisValue =
+        recorded !== null &&
+        recorded.keyVersion === request.fingerprint.key.keyVersion &&
+        Date.parse(recorded.expiresAt) > Date.parse(now) &&
+        recorded.candidate ===
+          replayFingerprint(recordedScope, candidate, request.fingerprint.key);
+      sequence = provesThisValue ? latest.evaluationSequence : latest.evaluationSequence + 1;
+    }
+    if (sequence > MAX_SEQUENCE) {
+      // The slot has no wider counter. Refuse rather than clamp onto a sequence that already
+      // holds another value, which would report a conflict the caller cannot act on.
+      return this.appendConflict(
+        scope,
+        request,
+        await this.currentRevision(scope, request.companyId),
+        now,
+        'replay_conflict',
+      );
+    }
+
+    return this.evaluateContentWithin(scope, {
+      ...request,
+      evaluationSequence: sequence,
+      effects: {
+        fingerprint: {
+          scope: slotScope(request.fingerprint.scope, sequence),
+          key: request.fingerprint.key,
+          expiresAt: request.fingerprint.expiresAt,
+        },
+      },
+    });
+  }
+
+  /**
+   * The active settings revision for a company, without deciding anything.
+   *
+   * A refusal that has to name the revision it was recorded under reads it here. An unreadable
+   * revision blocks: the caller reports an unavailable guard rather than recording a disposition
+   * under a revision it could not see.
+   */
+  private async currentRevision(scope: GuardScope, companyId: string): Promise<number> {
+    try {
+      return resolveGuardSettings(await scope.settings.readActive(companyId)).revision;
+    } catch {
+      throw new GuardUnavailableError('settings_unavailable');
+    }
+  }
+
+  /** The exact tuple one candidate is compared by; see `ReplayCandidate`. */
+  private candidateOf(request: ContentRecordRequest): ReplayCandidate {
+    const effects = request.effects;
+    return {
+      companyId: request.companyId,
+      logicalRequestId: request.logicalRequestId,
+      stage: request.stage,
+      direction: request.direction,
+      ...(request.channel === undefined ? {} : { channel: request.channel }),
+      ...(effects?.outbox === undefined
+        ? {}
+        : {
+            endpointRef: effects.outbox.endpointRef,
+            recipient: effects.outbox.recipient,
+          }),
+      ...(effects?.inbox === undefined ? {} : { endpointRef: effects.inbox.endpointRef }),
+      ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
+      text: request.text,
+      ...(request.subject === undefined ? {} : { subject: request.subject }),
+      ...(request.attachments === undefined ? {} : { attachments: request.attachments }),
+      ...(request.structuredNames === undefined
+        ? {}
+        : { structuredNames: request.structuredNames }),
+      ...(request.protectedTerms === undefined ? {} : { protectedTerms: request.protectedTerms }),
+      ...(request.endpointLimits === undefined ? {} : { endpointLimits: request.endpointLimits }),
+      ...(request.template === undefined ? {} : { template: request.template }),
+      ...(request.projectionFields === undefined ? {} : { fields: request.projectionFields }),
+    };
   }
 
   /**
@@ -325,6 +1053,9 @@ export class GuardDecisionService {
       const now = this.deps.clock.now();
       const sequence = request.evaluationSequence ?? 1;
       const stage = request.stage;
+      // The complete projection this evaluation decides: the body and every other value the
+      // effect delivers. They are judged together, so no field is admitted after the body.
+      const projectionFields: readonly ContentProjectionField[] = request.projectionFields ?? [];
 
       const resolved = await this.readSettings(scope, request.companyId, now, {
         companyId: request.companyId,
@@ -372,7 +1103,13 @@ export class GuardDecisionService {
         ...(request.endpointLimits === undefined ? {} : { endpointLimits: request.endpointLimits }),
       };
       const replay = (original: GuardDecision) =>
-        this.replayWithProjection(scope, original, policyInput);
+        this.replayWithProjection(
+          scope,
+          original,
+          policyInput,
+          request.template,
+          projectionFields,
+        );
 
       const prior = await scope.decisions.find(request.companyId, request.logicalRequestId, stage, sequence);
       const effects = request.effects;
@@ -381,11 +1118,16 @@ export class GuardDecisionService {
 
       // A generic candidate that carries a configured synthetic proof is refused before any
       // keyed binding exists: the proof must never enter a fingerprint, and no generic turn
-      // may consume a verification answer. The refusal is the only disposition recorded.
+      // may consume a verification answer. The refusal is the only disposition recorded. A
+      // subsidiary field is the same candidate as the body here: a proof in a next-step
+      // summary or an external reference would be delivered just as plainly.
       const proofPresent =
         containsConfiguredProof(request.text, request.configuredProofs) ||
         (request.subject !== undefined &&
-          containsConfiguredProof(request.subject, request.configuredProofs));
+          containsConfiguredProof(request.subject, request.configuredProofs)) ||
+        projectionFields.some((field) =>
+          containsConfiguredProof(field.text, request.configuredProofs),
+        );
       if (proofPresent) {
         return this.appendConflict(scope, request, settings.revision, now, 'verification_secret', [
           'verification_secret',
@@ -393,18 +1135,24 @@ export class GuardDecisionService {
       }
 
       // ------------------------------------------------------- settle preconditions
+      //
+      // A checkpoint or a send intent already written for this scope is read first. It can
+      // only be resumed from the candidate the fingerprint proves equal, so a stored effect
+      // is never replayed for a request that differs in any field the decision read.
+      const existingInbox =
+        effects?.inbox === undefined
+          ? null
+          : await scope.inbox.find(request.companyId, effects.inbox.channel, effects.inbox.deliveryRef);
+      const existingOutbox =
+        effects?.outbox === undefined
+          ? null
+          : await scope.outbox.find(request.companyId, request.logicalRequestId);
+
       let fingerprint: string | undefined;
       if (fingerprintEffect !== undefined) {
         fingerprint = replayFingerprint(
           fingerprintEffect.scope,
-          {
-            companyId: request.companyId,
-            logicalRequestId: request.logicalRequestId,
-            stage,
-            direction: request.direction,
-            text: request.text,
-            ...(request.subject === undefined ? {} : { subject: request.subject }),
-          },
+          this.candidateOf(request),
           fingerprintEffect.key,
         );
         const claim = await scope.fingerprints.claim({
@@ -419,7 +1167,12 @@ export class GuardDecisionService {
           now,
         });
         if (claim.kind === 'conflict') {
-          return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict');
+          // The keyed binding proves this attempt carries content the recorded one does not, so
+          // the refusal is a new, linked decision: an earlier refusal for another candidate must
+          // not be reused for it.
+          return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict', undefined, {
+            reuse: false,
+          });
         }
         if (claim.kind === 'equal') {
           const original = await scope.decisions.find(
@@ -428,7 +1181,20 @@ export class GuardDecisionService {
             claim.row.stage,
             claim.row.evaluationSequence,
           );
-          if (original !== null) return replay(original);
+          if (original !== null) {
+            // The fingerprint deliberately omits this attempt's own measurements — its
+            // envelope size, the complete subject, the padded body, the encoded segments — so a
+            // provider retry that re-encodes the same item still compares equal. Those values
+            // are policy inputs, not content, so they are re-applied here: an attempt that now
+            // breaches a cap is refused on its own evidence and never inherits the earlier
+            // allow. A retry that stays inside every cap replays the recorded disposition.
+            const breach =
+              original.outcome === 'block' ? undefined : contentPreflightBreach(policyInput);
+            if (breach !== undefined) {
+              return this.appendReplayBreach(scope, request, settings.revision, now, breach, original);
+            }
+            return replay(original);
+          }
           return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict');
         }
       }
@@ -441,37 +1207,18 @@ export class GuardDecisionService {
         ]);
       }
 
-      if (effects?.inbox !== undefined) {
-        const existing = await scope.inbox.find(
-          request.companyId,
-          effects.inbox.channel,
-          effects.inbox.deliveryRef,
-        );
-        if (existing !== null && existing.logicalRequestId !== request.logicalRequestId) {
-          return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict');
-        }
-        if (existing !== null) {
-          // Resume only a checkpoint this conversation actually admitted.
-          const original = await scope.decisions.findById(request.companyId, existing.decisionId);
-          if (original === null) {
-            return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict');
-          }
-          return replay(original);
-        }
-      }
-      if (effects?.outbox !== undefined) {
-        const existing = await scope.outbox.find(request.companyId, request.logicalRequestId);
-        if (existing !== null) {
-          const original = await scope.decisions.findById(request.companyId, existing.decisionId);
-          if (original === null) {
-            return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict');
-          }
-          return replay(original);
-        }
+      if (existingInbox !== null || existingOutbox !== null) {
+        // A checkpoint or a send intent already holds this scope and the fingerprint above did
+        // not prove this candidate equal to the one that wrote it. Resuming it would authorize
+        // a request the recorded decision never read, so the reuse is a linked refusal and the
+        // original record stands untouched.
+        return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict');
       }
 
       // --------------------------------------------------------------------- decide
-      const policy = evaluateContentPolicy(policyInput);
+      // One disposition covers the whole projection. A refused subsidiary value blocks the
+      // body with it, so the effect is never allowed on half-checked content.
+      const policy = evaluateProjectionPolicy(policyInput, projectionFields);
 
       const decision = buildGuardDecision({
         companyId: request.companyId,
@@ -498,11 +1245,21 @@ export class GuardDecisionService {
         matchCounts: policy.matchCounts,
         ...(policy.ruleUnit === undefined ? {} : { ruleUnit: policy.ruleUnit }),
         occurredAt: now,
-        ...(fingerprint === undefined ? {} : { idBinding: fingerprint }),
       });
 
       const appendResult = await this.append(scope, decision);
       if (appendResult.kind === 'conflict') {
+        // A decision already occupies this logical request, stage and sequence, so the
+        // fingerprint window that would have proved this candidate equal has lapsed: a
+        // fingerprint is bounded by its own expiry. The recorded disposition therefore stands
+        // only for a candidate that agrees with it in every evaluated rule, which is the same
+        // comparison an equal replay makes. A candidate that disagrees is a linked refusal, so
+        // an expired window can neither replay different content nor manufacture a conflict
+        // against a value the ledger already admitted unchanged.
+        if (prior !== null) {
+          const recorded = await replay(prior);
+          if (recorded.fields !== undefined || prior.outcome === 'block') return recorded;
+        }
         return this.appendConflict(scope, request, settings.revision, now, 'replay_conflict', [
           ...policy.checkedRules,
           'replay_conflict',
@@ -516,15 +1273,25 @@ export class GuardDecisionService {
         return { decision, replayed: false };
       }
 
+      // The admitted projection, plus the approved template identity the rendered text
+      // belongs to and the decided value of every other field it delivers. A transport that
+      // follows the claim therefore sends the template and the field values this decision
+      // covers, not the ones the caller names afterwards.
+      const admittedFields: GuardSanitizedFields = {
+        ...policy.fields,
+        ...(request.template === undefined ? {} : { template: request.template }),
+        ...(policy.values === undefined ? {} : { values: policy.values }),
+      };
+
       if (!hasEffect || effects === undefined || fingerprint === undefined) {
-        return { decision, replayed: false, fields: policy.fields };
+        return { decision, replayed: false, fields: admittedFields };
       }
 
       const bindingKey = effects.fingerprint?.key;
       if (bindingKey === undefined) throw new GuardKeyRequiredError();
       const bindingDigest = keyedDigest(
         {
-          fields: policy.fields,
+          fields: admittedFields,
           decisionId: decision.decisionId,
           logicalRequestId: request.logicalRequestId,
         },
@@ -541,7 +1308,7 @@ export class GuardDecisionService {
         rulesetRelease: decision.rulesetRelease,
         detectorRelease: GUARD_DETECTOR_RELEASE,
         ...(effects.outbox === undefined ? {} : { recipient: effects.outbox.recipient }),
-        fields: policy.fields,
+        fields: admittedFields,
         decisionIds: [decision.decisionId],
         bindingDigest,
         issuedAt: now,
@@ -560,7 +1327,7 @@ export class GuardDecisionService {
           ...(effects.inbox.messageId === undefined ? {} : { messageId: effects.inbox.messageId }),
           settingsRevision: settings.revision,
           decisionId: decision.decisionId,
-          fields: policy.fields,
+          fields: admittedFields,
           bindingDigest,
           createdAt: now,
         });
@@ -576,7 +1343,7 @@ export class GuardDecisionService {
           recipient: effects.outbox.recipient,
           settingsRevision: settings.revision,
           decisionId: decision.decisionId,
-          fields: policy.fields,
+          fields: admittedFields,
           // Bound to the exact scope as well as the exact fields, so the claim can prove both
           // before any provider I/O.
           bindingDigest: outboxBindingDigest(
@@ -586,7 +1353,7 @@ export class GuardDecisionService {
               channel: effects.outbox.channel,
               recipient: effects.outbox.recipient,
               decisionId: decision.decisionId,
-              fields: policy.fields,
+              fields: admittedFields,
             },
             bindingKey,
           ),
@@ -598,9 +1365,12 @@ export class GuardDecisionService {
       return {
         decision,
         replayed: false,
-        fields: policy.fields,
+        fields: admittedFields,
         projection,
         ...(checkpointId === undefined ? {} : { checkpointId }),
+        // The checkpoint this evaluation just committed is pending by construction: nothing
+        // has been recorded about the downstream work yet.
+        ...(checkpointId === undefined ? {} : { intakeStatus: 'pending' as const }),
         ...(intentId === undefined ? {} : { intentId }),
       };
   }
@@ -906,6 +1676,150 @@ export class GuardDecisionService {
   }
 
   /**
+   * Record the linkage of an admitted pre-case intake to its case and message.
+   *
+   * The event is append-only and is linked to the intake decision that admitted the content,
+   * so the ledger shows the original pre-case decision and the exact case and message it
+   * became. It carries that decision's own disposition instead of evaluating text again: a
+   * message that was admitted with a redaction stays a redaction, and a blocked submission
+   * cannot acquire a case-time approval. The stable logical request id names one linkage, and
+   * an equal retry returns the recorded row, so a retry links once and never rewrites the
+   * time or the settings revision the linkage was taken under.
+   *
+   * The cited decision must be the admission of this exact message: the decision's own message
+   * id, or the durable checkpoint written beside the delivery when the row predates that field,
+   * has to name it. Nothing else can prove that the case is adopting the delivery the platform
+   * admitted rather than a message the caller named.
+   */
+  async recordAttachment(request: AttachmentRecordRequest): Promise<AttachmentEvaluation> {
+    return this.deps.store.transaction(request.companyId, (scope) =>
+      this.recordAttachmentWithin(scope, request),
+    );
+  }
+
+  /** The same linkage inside a transaction the caller already owns. */
+  async recordAttachmentWithin(
+    scope: GuardScope,
+    request: AttachmentRecordRequest,
+  ): Promise<AttachmentEvaluation> {
+    const logicalRequestId = deterministicGuardId('guard-case-attachment', [
+      request.companyId,
+      request.caseId,
+      request.messageId,
+    ]);
+
+    // The linkage has one row per tenant, logical request, stage and sequence. Read it before
+    // building a second one: a later retry of the same attach carries a different instant and a
+    // possibly different active revision, and appending again would report a conflict against
+    // the row this exact linkage already wrote. An equal record is returned exactly as it was
+    // recorded — same time, same revision, same disposition — and a record that names another
+    // intake decision, message or case is a ledger conflict, never a fresh approval.
+    const prior = await scope.decisions.find(
+      request.companyId,
+      logicalRequestId,
+      'intake',
+      1,
+    );
+    if (prior !== null) {
+      const sameLinkage =
+        prior.previousDecisionId === request.intakeDecisionId &&
+        prior.messageId === request.messageId &&
+        prior.caseId === request.caseId;
+      if (!sameLinkage) throw new GuardConflictError('sequence_conflict');
+      return { decision: prior, created: false };
+    }
+
+    const cited = await scope.decisions.findById(request.companyId, request.intakeDecisionId);
+    // Only an admitting intake decision of this company can be continued. A missing one, a
+    // block, another stage, or a decision taken for a different message or case is a storage
+    // integrity failure: nothing is appended and the caller must not attach unchecked work.
+    if (
+      cited === null ||
+      cited.companyId !== request.companyId ||
+      cited.stage !== 'intake' ||
+      (cited.outcome !== 'allow' && cited.outcome !== 'redact') ||
+      (cited.caseId !== undefined && cited.caseId !== request.caseId)
+    ) {
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+    // The admission has to cover exactly this message, not merely some message of the same
+    // conversation. The decision records the contract message id it admitted; a checkpoint
+    // written before that field existed names it beside the durable delivery, so it is read
+    // here too and must be the same admission. A checkpoint that names another decision, or a
+    // decision and checkpoint that name another message, is a storage integrity failure. A row
+    // written before either field existed is recovered only through the trusted scoped delivery
+    // the caller names (see below), and refused otherwise.
+    const checkpoint = await scope.inbox.findByLogicalRequest(request.companyId, cited.logicalRequestId);
+    if (checkpoint !== null && checkpoint.decisionId !== cited.decisionId) {
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+    // Two rows of one admission that each name a message have to name the *same* message: a
+    // disagreement is a storage integrity failure rather than an attachment to be decided.
+    if (
+      cited.messageId !== undefined &&
+      checkpoint?.messageId !== undefined &&
+      cited.messageId !== checkpoint.messageId
+    ) {
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+    const admittedMessageId = cited.messageId ?? checkpoint?.messageId;
+    if (admittedMessageId === undefined) {
+      // The admission predates message ids. It is recoverable only through the scoped delivery
+      // the caller can prove from its authenticated session and client delivery, and only when
+      // that lookup resolves to this very checkpoint and decision. Attaching a row on the
+      // caller's word would link the case to a delivery the platform cannot substantiate.
+      const delivery = request.legacyDelivery;
+      if (delivery === undefined) throw new GuardUnavailableError('decision_unavailable');
+      const scoped =
+        checkpoint === null
+          ? null
+          : await scope.inbox.find(request.companyId, delivery.channel, delivery.deliveryRef);
+      if (
+        checkpoint === null ||
+        scoped === null ||
+        scoped.checkpointId !== checkpoint.checkpointId ||
+        scoped.decisionId !== cited.decisionId ||
+        scoped.logicalRequestId !== cited.logicalRequestId ||
+        delivery.logicalRequestId !== cited.logicalRequestId ||
+        delivery.messageId !== request.messageId
+      ) {
+        throw new GuardUnavailableError('decision_unavailable');
+      }
+    } else if (admittedMessageId !== request.messageId) {
+      throw new GuardUnavailableError('decision_unavailable');
+    }
+    let settings: ResolvedGuardSettings;
+    try {
+      settings = resolveGuardSettings(await scope.settings.readActive(request.companyId));
+    } catch {
+      throw new GuardUnavailableError('settings_unavailable');
+    }
+
+    const winningRule = cited.winningRule ?? 'allowed';
+    const decision = buildGuardDecision({
+      companyId: request.companyId,
+      logicalRequestId,
+      evaluationSequence: 1,
+      stage: 'intake',
+      ...(cited.direction === undefined ? {} : { direction: cited.direction }),
+      ...(cited.channel === undefined ? {} : { channel: cited.channel }),
+      actor: { kind: 'service' },
+      caseId: request.caseId,
+      messageId: request.messageId,
+      previousDecisionId: cited.decisionId,
+      settingsRevision: settings.revision,
+      outcome: cited.outcome,
+      winningRule,
+      reasonCodes: [winningRule],
+      checkedRules: [winningRule],
+      occurredAt: request.at,
+    });
+    const appended = await this.append(scope, decision);
+    if (appended.kind === 'conflict') throw new GuardConflictError('sequence_conflict');
+    return { decision, created: appended.kind === 'appended' };
+  }
+
+  /**
    * Claim one local dispatch attempt for an already recorded send intent.
    *
    * The claim, the effect decision that admits it and the lease commit in one transaction:
@@ -1093,10 +2007,74 @@ export class GuardDecisionService {
   }
 
   /**
+   * Record that an equal replay now exceeds an immutable bound.
+   *
+   * The refusal is typed, durable and linked to the disposition it contradicts, so an
+   * over-limit or invalid authorised attempt has its own record even where an earlier
+   * legitimate delivery exists. The same over-limit retry is answered with the refusal it
+   * already has rather than appending one row per provider attempt.
+   */
+  private async appendReplayBreach(
+    scope: GuardScope,
+    request: ContentRecordRequest,
+    settingsRevision: number,
+    now: string,
+    reason: GuardReasonCode,
+    original: GuardDecision,
+  ): Promise<GuardEvaluation> {
+    const latest = await scope.decisions.latest(
+      request.companyId,
+      request.logicalRequestId,
+      request.stage,
+    );
+    if (
+      latest !== null &&
+      latest.outcome === 'block' &&
+      latest.winningRule === reason &&
+      latest.previousDecisionId === original.decisionId
+    ) {
+      return { decision: latest, replayed: true };
+    }
+    const decision = blockDecision({
+      companyId: request.companyId,
+      logicalRequestId: request.logicalRequestId,
+      evaluationSequence: Math.min((latest?.evaluationSequence ?? 1) + 1, MAX_SEQUENCE),
+      stage: request.stage,
+      direction: request.direction,
+      ...(request.channel === undefined ? {} : { channel: request.channel }),
+      actor: request.actor,
+      ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
+      ...(request.messageId === undefined ? {} : { messageId: request.messageId }),
+      previousDecisionId: latest?.decisionId ?? original.decisionId,
+      ...(request.businessDecisionId === undefined
+        ? {}
+        : { businessDecisionId: request.businessDecisionId }),
+      settingsRevision,
+      reason,
+      occurredAt: now,
+      checkedRules: [reason],
+    });
+    const appended = await this.append(scope, decision);
+    if (appended.kind === 'conflict') throw new GuardConflictError('sequence_conflict');
+    return { decision, replayed: false };
+  }
+
+  /**
    * Append a block as the only disposition for this evaluation.
    *
    * A conflict block is linked to the decision it contradicts (`previousDecisionId`) and takes
    * a transactionally assigned sequence, so two conflicts in a row cannot target the same row.
+   *
+   * A refusal is answered by the row it already has. The decision identifier covers the natural
+   * key only, so an identical typed refusal can be recognised without comparing content: when
+   * the latest decision at this logical request and stage is already a block with the same
+   * reason, the same checked rules, the same revision and the same scope, it is returned as a
+   * replay instead of appending one row per repeated read or retry. A different refusal or a
+   * changed revision still gets its own row.
+   *
+   * `reuse: false` is for a caller that already knows the candidate differs from the recorded one
+   * — the keyed binding reported a conflict. Such an attempt is a new linked refusal, never the
+   * earlier refusal for another candidate.
    */
   private async appendConflict(
     scope: GuardScope,
@@ -1105,8 +2083,25 @@ export class GuardDecisionService {
     now: string,
     reason: GuardReasonCode,
     checkedRules?: readonly GuardReasonCode[],
+    options: { readonly reuse?: boolean } = {},
   ): Promise<GuardEvaluation> {
     const latest = await scope.decisions.latest(request.companyId, request.logicalRequestId, request.stage);
+    const rules = checkedRules ?? [reason];
+    if (
+      options.reuse !== false &&
+      latest !== null &&
+      latest.outcome === 'block' &&
+      latest.winningRule === reason &&
+      latest.settingsRevision === settingsRevision &&
+      latest.direction === request.direction &&
+      latest.channel === request.channel &&
+      latest.actor.kind === request.actor.kind &&
+      latest.caseId === request.caseId &&
+      latest.messageId === request.messageId &&
+      sameCodes(latest.checkedRules, rules)
+    ) {
+      return { decision: latest, replayed: true };
+    }
     const sequence = Math.min(
       (latest?.evaluationSequence ?? (request.evaluationSequence ?? 1)) + 1,
       MAX_SEQUENCE,
@@ -1203,12 +2198,17 @@ export class GuardDecisionService {
     scope: GuardScope,
     decision: GuardDecision,
     policyInput: ContentPolicyInput,
+    template?: GuardTemplateRef,
+    projectionFields: readonly ContentProjectionField[] = [],
   ): Promise<GuardEvaluation> {
     const evaluation = await this.replayEvaluation(scope, decision);
     if (evaluation.fields !== undefined || decision.outcome === 'block') return evaluation;
     if (decision.settingsRevision !== policyInput.settings.revision) return evaluation;
 
-    const recomputed = evaluateContentPolicy(policyInput);
+    // The same aggregate the recording path took, over the body and every field it delivers:
+    // a replay that carries a changed subsidiary value cannot agree with a decision that read
+    // the recorded one.
+    const recomputed = evaluateProjectionPolicy(policyInput, projectionFields);
     const agrees =
       recomputed.outcome === decision.outcome &&
       recomputed.winningRule === decision.winningRule &&
@@ -1216,7 +2216,14 @@ export class GuardDecisionService {
       sameCodes(recomputed.checkedRules, decision.checkedRules) &&
       JSON.stringify(recomputed.matchCounts) === JSON.stringify(decision.matchCounts);
     if (!agrees || recomputed.fields === undefined) return evaluation;
-    return { ...evaluation, fields: recomputed.fields };
+    return {
+      ...evaluation,
+      fields: {
+        ...recomputed.fields,
+        ...(template === undefined ? {} : { template }),
+        ...(recomputed.values === undefined ? {} : { values: recomputed.values }),
+      },
+    };
   }
 
   /**
@@ -1239,6 +2246,7 @@ export class GuardDecisionService {
       replayed: true,
       ...(fields === undefined ? {} : { fields }),
       ...(linkedCheckpoint === null ? {} : { checkpointId: linkedCheckpoint.checkpointId }),
+      ...(linkedCheckpoint === null ? {} : { intakeStatus: linkedCheckpoint.status }),
       ...(linkedIntent === null ? {} : { intentId: linkedIntent.intentId }),
     };
   }

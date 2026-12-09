@@ -11,5 +11,8 @@ export * from './settings.service.js';
 export * from './read.service.js';
 export * from './settings.controller.js';
 export * from './decisions.controller.js';
+export * from './dispatch-review.service.js';
+export * from './dispatches.controller.js';
 export * from './module.js';
 export * from './effect-guard.js';
+export * from './dispatch-refusal.js';

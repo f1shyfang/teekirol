@@ -48,6 +48,8 @@ export interface IgnoredProviderEvent {
   readonly providerMessageId?: string;
   /** Present when the business number resolved and the item carried customer content. */
   readonly companyId?: string;
+  /** The authenticated business number the item arrived on, when it resolved. */
+  readonly phoneNumberId?: string;
 }
 
 export interface NormalizedInbound {
@@ -199,6 +201,7 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             detail: `message type ${messageType} has no text body this adapter can normalise`,
             providerMessageId,
             ...(number === undefined ? {} : { companyId: number.companyId }),
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -227,8 +230,11 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
           continue;
         }
 
-        const body = asText(asRecord(rawMessage.text).body)?.trim();
-        if (body === undefined || body === '') {
+        // The complete logical body, exactly as the provider sent it. A body is never trimmed
+        // before it is measured or decided: whitespace is part of the candidate the platform
+        // has to account for, and only the projection the guard admits is forwarded or stored.
+        const body = asText(asRecord(rawMessage.text).body);
+        if (body === undefined || body.trim() === '') {
           problems.push({
             reason: 'empty_text',
             detail: 'the message had no text to interpret',

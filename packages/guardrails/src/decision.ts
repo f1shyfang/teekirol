@@ -21,10 +21,22 @@ import { deterministicGuardId } from './ids.js';
 /**
  * Build one guard decision.
  *
- * The identifier is derived from the binding fields, so replaying the same evaluation in
- * another process yields the same decision. Nothing here accepts text, an address, a
- * detector span or a free-text explanation: the record can only carry bounded typed
- * outcomes and internal references.
+ * The identifier is derived from the *natural key only*: the company, the logical request,
+ * the stage and the evaluation sequence. Those four values are already the ledger's
+ * uniqueness constraint, so one stored row exists per key and a replay in another process
+ * yields the same identifier. The outcome, the winning rule, the reason codes and, above
+ * all, any derivative of the candidate content are deliberately absent:
+ *
+ * - an identifier never carries a digest of the text, a keyed fingerprint of it, or anything
+ *   else from which a candidate could be guessed or confirmed by comparison;
+ * - two attempts at the same slot therefore produce the same identifier, and equality of the
+ *   content they carried is established by the restricted keyed fingerprint and by exact
+ *   typed agreement with the recorded decision, never by the identifier itself;
+ * - a refusal that follows a recorded decision takes the next sequence, so it can be its own
+ *   row without changing the identifier scheme.
+ *
+ * Nothing here accepts text, an address, a detector span or a free-text explanation: the
+ * record can only carry bounded typed outcomes and internal references.
  */
 
 export interface GuardActorRef {
@@ -56,12 +68,6 @@ export interface GuardDecisionInput {
   readonly matchCounts?: readonly GuardMatchCount[];
   readonly ruleUnit?: GuardRuleUnit;
   readonly occurredAt: string;
-  /**
-   * Optional keyed binding of the evaluated input. It participates only in the derived
-   * identifier, never in the stored document, so different content at the same sequence
-   * cannot reuse an earlier decision's identifier.
-   */
-  readonly idBinding?: string;
 }
 
 function optional<T>(value: T | undefined, key: string): Record<string, T> {
@@ -71,14 +77,13 @@ function optional<T>(value: T | undefined, key: string): Record<string, T> {
 export function buildGuardDecision(input: GuardDecisionInput): GuardDecision {
   const reasonCodes = [...new Set(input.reasonCodes)].slice(0, 20);
   const checkedRules = [...new Set(input.checkedRules)].slice(0, 40);
+  // The natural key only. See the note above: nothing about the candidate, its outcome or a
+  // fingerprint of it may reach this identifier.
   const decisionId = deterministicGuardId('guard-decision', [
     input.companyId,
     input.logicalRequestId,
     input.stage,
     String(input.evaluationSequence),
-    input.outcome,
-    reasonCodes.join(','),
-    input.idBinding ?? '',
   ]);
 
   return guardDecisionSchema.parse({

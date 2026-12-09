@@ -13,6 +13,8 @@ import {
 } from '@nestjs/common';
 import {
   CHAT_SESSION_HEADER,
+  ChatIntakeNotAdmittedError,
+  ChatIntakeUnavailableError,
   WEB_CHAT_BASE_PATH,
   acceptChatMessage,
   createChatSession,
@@ -227,10 +229,12 @@ export class WebChatController {
     // The complete submitted body is measured and decided before trimming and before the
     // optional delivery ledger: a refusal is audited for this scoped session either way.
     let text = submission.text;
-    if (this.gate !== null) {
-      const verdict = await this.gate.admitInbound({
+    const gate = this.requireGate();
+    {
+      const verdict = await gate.admitInbound({
         companyId: session.companyId,
         sessionId: session.sessionId,
+        address: session.address,
         clientMessageId: submission.clientMessageId,
         text: submission.text,
         receivedAt: this.clock.now(),
@@ -266,13 +270,14 @@ export class WebChatController {
     @Param('clientMessageId') clientMessageId: string,
   ): Promise<SendMessageResponse> {
     const session = await this.requireSession(sessionId);
-    if (!deliveryIdSchema.safeParse(clientMessageId).success || this.gate === null) {
+    const gate = this.requireGate();
+    if (!deliveryIdSchema.safeParse(clientMessageId).success) {
       throw new HttpException(
         { code: 'intake_not_committed', detail: 'Type your message again to send it.' },
         409,
       );
     }
-    const resume = await this.gate.resumeInbound({
+    const resume = await gate.resumeInbound({
       companyId: session.companyId,
       sessionId: session.sessionId,
       clientMessageId,
@@ -309,18 +314,38 @@ export class WebChatController {
     const request = parseBody(sendMessageRequestSchema, { clientMessageId, text });
     const useLedger = mode === 'new' && this.deliveries !== null;
 
-    const outcome = await acceptChatMessage(
-      {
-        sessions: this.sessions,
-        ...(useLedger ? { deliveries: this.deliveries as InboundDeliveryRepository } : {}),
-        intake: this.gateway,
-      },
-      {
-        sessionId: session.sessionId,
-        receivedAt: this.clock.now(),
-        event: { clientMessageId: request.clientMessageId, text: request.text },
-      },
-    );
+    let outcome;
+    try {
+      outcome = await acceptChatMessage(
+        {
+          sessions: this.sessions,
+          ...(useLedger ? { deliveries: this.deliveries as InboundDeliveryRepository } : {}),
+          intake: this.gateway,
+        },
+        {
+          sessionId: session.sessionId,
+          receivedAt: this.clock.now(),
+          event: { clientMessageId: request.clientMessageId, text: request.text },
+        },
+      );
+    } catch (error) {
+      // Intake admits a message only from the content decision recorded for this conversation
+      // and delivery. A ledger fault is retryable and a delivery with no such decision is
+      // refused; neither is an acceptance, and neither stores anything.
+      if (error instanceof ChatIntakeUnavailableError) {
+        throw new HttpException(
+          { code: 'chat_unavailable', detail: 'Chat is unavailable right now. Try again shortly.' },
+          503,
+        );
+      }
+      if (error instanceof ChatIntakeNotAdmittedError) {
+        throw new HttpException(
+          { code: 'intake_not_committed', detail: 'Type your message again to send it.' },
+          409,
+        );
+      }
+      throw error;
+    }
 
     if (outcome.kind === 'unknown_session') throw unauthorized();
     if (outcome.kind === 'rejected') {
@@ -345,18 +370,15 @@ export class WebChatController {
           transport: this.transport,
           ledger: this.replies,
           sentAt: this.clock.now(),
-          // The exact recipient and content are claimed under this conversation's scope
-          // before the transport runs, so this helper carries its own authority.
-          ...(this.claimGuard === null
-            ? {}
-            : {
-                guard: this.claimGuard,
-                scope: {
-                  companyId: session.companyId,
-                  channel: 'web_chat' as const,
-                  endpointRef: session.sessionId,
-                },
-              }),
+          // The exact recipient, content and claim fields are decided and claimed under this
+          // conversation's scope before the transport runs, so this helper carries its own
+          // authority. Without the claim guard there is no reply to deliver.
+          guard: this.requireClaimGuard(),
+          scope: {
+            companyId: session.companyId,
+            channel: 'web_chat' as const,
+            endpointRef: session.sessionId,
+          },
         });
         if (sent.kind === 'guard_unavailable') {
           // The reply was not decided, so it was not delivered: a retryable service failure,
@@ -377,8 +399,7 @@ export class WebChatController {
     reason: 'invalid_request_shape',
     clientMessageId?: string,
   ): Promise<void> {
-    const gate = this.gate;
-    if (gate === null) return;
+    const gate = this.requireGate();
     const recorded = await gate.refuseInbound({
       companyId: session.companyId,
       sessionId: session.sessionId,
@@ -432,13 +453,27 @@ export class WebChatController {
     const request = parseBody(confirmationRequestSchema, body);
     const session = await this.requireSession(sessionId);
 
-    return this.gateway.confirm({
-      session,
-      caseId: request.caseId,
-      proposalId: request.proposalId,
-      parametersDigest: request.parametersDigest,
-      now: this.clock.now(),
-    });
+    try {
+      return await this.gateway.confirm({
+        session,
+        caseId: request.caseId,
+        proposalId: request.proposalId,
+        parametersDigest: request.parametersDigest,
+        now: this.clock.now(),
+      });
+    } catch (error) {
+      // A confirmation persists the link to the exact parameters before it dispatches, so an
+      // unavailable guard is the same retryable failure the ordinary message path reports — the
+      // same status and the same fixed body — and never a confirmation the customer was told had
+      // been taken. A retry resumes the work the first attempt committed.
+      if (error instanceof ChatIntakeUnavailableError) {
+        throw new HttpException(
+          { code: 'chat_unavailable', detail: 'Chat is unavailable right now. Try again shortly.' },
+          503,
+        );
+      }
+      throw error;
+    }
   }
 
   private async requireSession(sessionId: string | undefined): Promise<ChatSession> {
@@ -446,6 +481,36 @@ export class WebChatController {
     const session = await this.sessions.find(sessionId);
     if (!session) throw unauthorized();
     return session;
+  }
+
+  /**
+   * The content gate every authenticated route depends on.
+   *
+   * The module refuses to compose a normal or development web chat without it, so this is the
+   * defence for a controller built by hand: an absent gate is a retryable service failure, not
+   * permission to admit, publish or render content unchecked.
+   */
+  private requireGate(): WebContentGate {
+    const gate = this.gate;
+    if (gate === null) {
+      throw new HttpException(
+        { code: 'chat_unavailable', detail: 'Chat is unavailable right now. Try again shortly.' },
+        503,
+      );
+    }
+    return gate;
+  }
+
+  /** The claim guard a reply needs before any transport call. Absent means nothing is sent. */
+  private requireClaimGuard(): ChannelContentGuard {
+    const guard = this.claimGuard;
+    if (guard === null) {
+      throw new HttpException(
+        { code: 'chat_unavailable', detail: 'Chat is unavailable right now. Try again shortly.' },
+        503,
+      );
+    }
+    return guard;
   }
 
   private async conversationResponse(session: ChatSession): Promise<ChatSessionResponse> {
@@ -502,8 +567,9 @@ export class WebChatController {
     transcript: readonly ChatMessageView[],
     now: string,
   ): Promise<{ readonly view: CustomerChatView; readonly transcript: readonly ChatMessageView[] }> {
-    const gate = this.gate;
-    if (gate === null) return { view, transcript };
+    // A conversation with content is only rendered under the gate. Without it the fields
+    // would be served as stored, so the read fails closed instead.
+    const gate = this.requireGate();
 
     const review = async (
       fieldKey: string,
@@ -596,7 +662,9 @@ export class WebChatController {
     reply: OutboundMessage,
   ): Promise<OutboundMessage | null> {
     const gate = this.gate;
-    if (gate === null) return reply;
+    // No gate means no publication decision, and an undecided reply is never published. The
+    // accepted message and its operation status stand; only the reply is withheld.
+    if (gate === null) return null;
     const verdict = await gate.publishReply({
       companyId: session.companyId,
       sessionId: session.sessionId,

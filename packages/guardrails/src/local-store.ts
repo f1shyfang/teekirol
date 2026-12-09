@@ -14,7 +14,9 @@ import type {
   GuardInboxCheckpointInput,
   GuardInboxStore,
   GuardIntentRecord,
+  GuardIntakeRecord,
   GuardOutboxIntentInput,
+  GuardOutboxQuery,
   GuardOutboxStore,
   GuardQuoteBindingStore,
   GuardScope,
@@ -43,7 +45,7 @@ interface LocalState {
   readonly settings: Map<string, Map<number, GuardSettingsRevision>>;
   readonly active: Map<string, number>;
   readonly decisions: GuardDecision[];
-  readonly inbox: Map<string, GuardInboxCheckpointInput>;
+  readonly inbox: Map<string, GuardIntakeRecord>;
   readonly outbox: Map<string, GuardIntentRecord>;
   readonly fingerprints: Map<string, GuardFingerprintRow>;
   readonly quotes: Map<string, GuardQuoteBinding>;
@@ -216,6 +218,26 @@ function decisionStore(state: LocalState, companyId: string): GuardDecisionStore
   };
 }
 
+/**
+ * The stored checkpoint without its intake life cycle, so a repeated `put` compares the
+ * document it was given rather than the completion a later retry recorded beside it.
+ */
+function checkpointDocument(record: GuardIntakeRecord): GuardInboxCheckpointInput {
+  return {
+    checkpointId: record.checkpointId,
+    companyId: record.companyId,
+    logicalRequestId: record.logicalRequestId,
+    channel: record.channel,
+    deliveryRef: record.deliveryRef,
+    ...(record.messageId === undefined ? {} : { messageId: record.messageId }),
+    settingsRevision: record.settingsRevision,
+    decisionId: record.decisionId,
+    fields: record.fields,
+    bindingDigest: record.bindingDigest,
+    createdAt: record.createdAt,
+  };
+}
+
 function inboxStore(state: LocalState, companyId: string): GuardInboxStore {
   return {
     async put(input) {
@@ -223,11 +245,11 @@ function inboxStore(state: LocalState, companyId: string): GuardInboxStore {
       const key = inboxKey(input.companyId, input.channel, input.deliveryRef);
       const existing = state.inbox.get(key);
       if (existing !== undefined) {
-        return canonicalJson(existing) === canonicalJson(input)
+        return canonicalJson(checkpointDocument(existing)) === canonicalJson(input)
           ? { kind: 'duplicate' }
-          : { kind: 'conflict', existing };
+          : { kind: 'conflict', existing: checkpointDocument(existing) };
       }
-      state.inbox.set(key, structuredClone(input));
+      state.inbox.set(key, { ...structuredClone(input), status: 'pending' });
       return { kind: 'stored' };
     },
     async find(scopeCompany, channel, deliveryRef) {
@@ -241,6 +263,23 @@ function inboxStore(state: LocalState, companyId: string): GuardInboxStore {
           (row) => row.companyId === companyId && row.logicalRequestId === logicalRequestId,
         ) ?? null
       );
+    },
+    async complete(input) {
+      assertCompany(input.companyId, companyId, 'the inbox completion');
+      const key = inboxKey(input.companyId, input.channel, input.deliveryRef);
+      const existing = state.inbox.get(key);
+      if (existing === undefined) return { kind: 'not_found' };
+      // A completed checkpoint is terminal: only the first completion wins, and a later
+      // attempt is told the work is already durable rather than being allowed to run it again.
+      if (existing.status === 'completed') return { kind: 'already_completed', record: existing };
+      const completed: GuardIntakeRecord = {
+        ...existing,
+        status: 'completed',
+        completedAt: input.completedAt,
+        completionToken: input.completionToken,
+      };
+      state.inbox.set(key, completed);
+      return { kind: 'completed', record: completed };
     },
   };
 }
@@ -271,6 +310,20 @@ function outboxStore(state: LocalState, companyId: string): GuardOutboxStore {
       assertCompany(scopeCompany, companyId, 'the outbox read');
       return state.outbox.get(outboxKey(companyId, logicalRequestId)) ?? null;
     },
+    async list(scopeCompany, query: GuardOutboxQuery = {}) {
+      assertCompany(scopeCompany, companyId, 'the outbox read');
+      const limit = Math.min(Math.max(query.limit ?? 50, 1), 200);
+      return [...state.outbox.values()]
+        .filter((row) => row.companyId === companyId)
+        .filter((row) => query.channel === undefined || row.channel === query.channel)
+        .filter((row) => query.status === undefined || row.status === query.status)
+        .sort(
+          (left, right) =>
+            (left.claimedAt ?? left.createdAt).localeCompare(right.claimedAt ?? right.createdAt) ||
+            left.intentId.localeCompare(right.intentId),
+        )
+        .slice(0, limit);
+    },
     async claim(input) {
       assertCompany(input.companyId, companyId, 'the outbox claim');
       const key = outboxKey(input.companyId, input.logicalRequestId);
@@ -292,6 +345,21 @@ function outboxStore(state: LocalState, companyId: string): GuardOutboxStore {
       state.outbox.set(key, claimed);
       return { kind: 'claimed', intent: claimed };
     },
+    async settle(input) {
+      assertCompany(input.companyId, companyId, 'the outbox settlement');
+      const key = outboxKey(input.companyId, input.logicalRequestId);
+      const existing = state.outbox.get(key);
+      if (existing === undefined) return { kind: 'not_found' };
+      // Only the attempt that holds the recorded claim may say what the provider answered.
+      // Anything else — an expired lease from another attempt, a settled scope, a pending
+      // intent — is fenced, so a definitive outcome is never attributed to the wrong attempt.
+      if (existing.status !== 'claimed' || existing.claimToken !== input.claimToken) {
+        return { kind: 'fenced', intent: existing };
+      }
+      const settled: GuardIntentRecord = { ...existing, status: input.status };
+      state.outbox.set(key, settled);
+      return { kind: 'settled', intent: settled };
+    },
   };
 }
 
@@ -303,7 +371,9 @@ function fingerprintStore(state: LocalState, companyId: string): GuardFingerprin
       const existing = state.fingerprints.get(key);
       const live = existing !== undefined && Date.parse(existing.expiresAt) > Date.parse(input.now);
       if (live) {
-        return existing.candidate === input.candidate
+        // A digest recorded under another key version cannot prove this candidate equal: the
+        // two were derived with different keys, so the claim is a conflict rather than a match.
+        return existing.candidate === input.candidate && existing.keyVersion === input.keyVersion
           ? { kind: 'equal', row: existing }
           : { kind: 'conflict', row: existing };
       }
@@ -354,6 +424,16 @@ function buildScope(state: LocalState, companyId: string): GuardScope {
     outbox: outboxStore(state, companyId),
     fingerprints: fingerprintStore(state, companyId),
     quotes: quoteStore(state, companyId),
+    // The local store holds no prior-projection mappings: every identifier it records was
+    // generated from a natural key, so there is nothing to project away.
+    aliases: {
+      async publicIds() {
+        return new Map();
+      },
+      async storedIds() {
+        return new Map();
+      },
+    },
   };
 }
 
@@ -361,10 +441,12 @@ export interface InMemoryGuardStore {
   readonly unitOfWork: GuardUnitOfWork;
   /** Direct read access for assertions; never used by production wiring. */
   readonly decisions: () => readonly GuardDecision[];
-  readonly checkpoints: () => readonly GuardInboxCheckpointInput[];
+  readonly checkpoints: () => readonly GuardIntakeRecord[];
   readonly intents: () => readonly GuardIntentRecord[];
   readonly quotes: () => readonly GuardQuoteBinding[];
   readonly settings: () => readonly GuardSettingsRevision[];
+  /** Restricted witness rows as stored: digests and their window, never a candidate value. */
+  readonly fingerprints: () => readonly GuardFingerprintRow[];
   /** Seed a revision directly, as a migration or fixture would. */
   seedRevision(revision: GuardSettingsRevision): void;
 }
@@ -412,6 +494,7 @@ export function createInMemoryGuardStore(): InMemoryGuardStore {
     intents: () => [...state.outbox.values()],
     quotes: () => [...state.quotes.values()],
     settings: () => [...state.settings.values()].flatMap((versions) => [...versions.values()]),
+    fingerprints: () => [...state.fingerprints.values()],
     seedRevision(revision) {
       const versions = state.settings.get(revision.companyId) ?? new Map<number, GuardSettingsRevision>();
       versions.set(revision.revision, revision);

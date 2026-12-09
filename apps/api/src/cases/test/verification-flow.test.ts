@@ -206,7 +206,7 @@ test('the expiry sweeper marks due verifications once', async () => {
   assert.deepEqual(await harness.service.expireDueVerifications(COMPANY, EXPIRES), { checked: 0, expired: 0 });
 });
 
-test('a provider outage spends no attempt and never verifies', async () => {
+test('a provider outage never verifies, and the slot it reserved stays spent', async () => {
   const harness = createHarness();
   const started = await harness.startBookingVerification(CHAT_SESSION);
   assert.equal(started.kind, 'started');
@@ -237,9 +237,20 @@ test('a provider outage spends no attempt and never verifies', async () => {
   if (unknown.kind !== 'retry') return;
   assert.equal(unknown.reason, 'outcome_unknown');
 
+  // The provider was asked twice, so two slots were reserved before those calls and both stay
+  // spent: an outage can never raise the number of answers a challenge will consider.
   const stored = await harness.verifications.find(COMPANY, started.verification.verificationId);
   assert.equal(stored?.verification.status, 'pending');
-  assert.equal(stored?.verification.attempts.used, 0);
+  assert.equal(stored?.verification.attempts.used, 2);
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, started.verification.verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'unknown'],
+      [2, 'unknown'],
+    ],
+  );
 
   const recovered = await harness.service.submitVerificationResult({
     companyId: COMPANY,
@@ -249,6 +260,8 @@ test('a provider outage spends no attempt and never verifies', async () => {
     correlationId: 'correlation-recovered',
   });
   assert.equal(recovered.kind, 'verified');
+  if (recovered.kind !== 'verified') return;
+  assert.equal(recovered.verification.attemptsUsed, 3);
 });
 
 test('an answer on another conversation is refused rather than treated as continuity', async () => {

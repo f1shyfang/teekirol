@@ -19,6 +19,8 @@ import { ConciergeModule } from '../module.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const originalText = 'Please move my booking to Friday at 10:00.';
+/** Text a browser sends when it reuses a delivery id for a submission that differs. */
+const changedText = 'Changed text on retry.';
 const verificationCode = '482013';
 const initialTime = '2026-03-01T00:00:00.000Z';
 const laterTime = '2026-03-01T00:00:01.000Z';
@@ -268,18 +270,49 @@ for (const cut of ['receipt', 'case', 'reply'] as const) {
         where: { companyId, direction: 'inbound' },
       });
 
-      // Restart with the same DB and browser session. Race two retries against each other.
+      // Restart with the same DB and browser session. The retry is two separate attempts: the
+      // same delivery id carrying different text, and then the submission that was accepted.
       await running.close();
       now = laterTime;
       running = await startPilot(options);
-      const deliveries = await Promise.all([
-        send(running.url, session, clientMessageId, 'Changed text on retry'),
-        send(running.url, session, clientMessageId, originalText),
-      ]);
-      const results = await Promise.all(deliveries.map(readSendResponse));
-      assert.deepEqual(results.map((row) => row.outcome).sort(), [cut === 'reply' ? 'duplicate' : 'accepted', 'duplicate']);
-      assert.ok(results.every((row) => row.messageId === original.messageId));
       const prisma = running.composition.store.prisma;
+
+      // Reusing the delivery id with different text is refused on the entry point itself and
+      // never becomes work: the accepted message is not replaced and its recovery is not
+      // resumed from input the content decision never covered.
+      const changed = await send(running.url, session, clientMessageId, changedText);
+      assert.equal(changed.status, 400);
+      assert.equal(((await changed.json()) as { code: string }).code, 'replay_conflict');
+      const held = await prisma.caseMessage.findMany({ where: { companyId } });
+      assert.equal(held.some((row) => row.text === changedText), false);
+      const admitted = held.filter((row) => row.direction === 'inbound');
+      assert.equal(admitted.length, 1, 'the refused reuse admits no message');
+      assert.equal(admitted[0]?.messageId, original.messageId);
+      assert.equal(admitted[0]?.text, originalText);
+      assert.equal(admitted[0]?.receivedAt?.toISOString(), initialTime);
+      assert.equal(
+        held.filter((row) => row.direction === 'outbound').length,
+        cut === 'reply' ? 1 : 0,
+        'the refused reuse records no reply of its own',
+      );
+      // The refusal is durable, linked to the admission it replayed and free of any content.
+      const intake = await prisma.guardDecisionRecord.findMany({
+        where: { companyId, stage: 'intake' },
+        orderBy: [{ evaluationSequence: 'asc' }],
+      });
+      const accepted = intake.find((row) => row.outcome === 'allow');
+      assert.ok(accepted);
+      const conflict = intake.find((row) => row.winningRule === 'replay_conflict');
+      assert.ok(conflict, 'the changed reuse leaves a typed refusal');
+      assert.equal(conflict.outcome, 'block');
+      assert.equal(conflict.previousDecisionId, accepted.decisionId);
+      assert.equal(JSON.stringify(conflict).includes(changedText), false);
+      assert.equal(JSON.stringify(conflict).includes(originalText), false);
+
+      // The exactly unchanged retry is the one that recovers.
+      const retried = await readSendResponse(await send(running.url, session, clientMessageId, originalText));
+      assert.equal(retried.outcome, cut === 'reply' ? 'duplicate' : 'accepted');
+      assert.equal(retried.messageId, original.messageId);
       const rows = await prisma.caseMessage.findMany({ where: { companyId } });
       const inbound = rows.find((row) => row.direction === 'inbound');
       const outbound = rows.find((row) => row.direction === 'outbound');
@@ -462,7 +495,35 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       await running.close();
       if (scenario === 'verification expiry') now = '2026-03-01T00:16:00.000Z';
       running = await startPilot(options);
-      const retry = await readSendResponse(await send(running.url, session, deliveryId, 'Changed text on retry'));
+      const prisma = running.composition.store.prisma;
+      // The same delivery id with different text is refused on the entry point and resumes
+      // nothing: the recorded confirmation is not replaced, no second answer is admitted and the
+      // assistant is not asked again.
+      const changed = await send(running.url, session, deliveryId, changedText);
+      assert.equal(changed.status, 400);
+      assert.equal(((await changed.json()) as { code: string }).code, 'replay_conflict');
+      const held = await prisma.caseMessage.findMany({
+        where: { companyId, caseId, direction: 'inbound', text: changedText },
+      });
+      assert.deepEqual(held, [], 'the changed reuse admits no message');
+      assert.equal(
+        await prisma.caseMessage.count({
+          where: { companyId, caseId, direction: 'inbound', text: 'Yes, move it.' },
+        }),
+        1,
+        'the recorded confirmation is not replaced',
+      );
+      const conflict = await prisma.guardDecisionRecord.findFirst({
+        where: { companyId, stage: 'intake', winningRule: 'replay_conflict' },
+        orderBy: { evaluationSequence: 'desc' },
+      });
+      assert.ok(conflict, 'the changed reuse leaves a typed refusal');
+      assert.equal(conflict.outcome, 'block');
+      assert.equal(JSON.stringify(conflict).includes(changedText), false);
+      assert.equal(assistantCalls, 2);
+
+      // The exactly unchanged submission is the one that recovers.
+      const retry = await readSendResponse(await send(running.url, session, deliveryId, 'Yes, move it.'));
       assert.equal(retry.outcome, 'accepted');
       if (scenario === 'verification expiry') {
         assert.deepEqual(await running.composition.repositories.operations.listForCase(companyId, caseId), []);

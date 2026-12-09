@@ -32,9 +32,39 @@ import { contractVersionSchema } from './version.js';
 /** Version of this additive guard contract family. */
 export const GUARD_SCHEMA_VERSION = 1;
 
-/** The deterministic guard ruleset this build implements. Part of every decision. */
-export const GUARD_RULESET_RELEASE = 'guard.rules.1';
-export type GuardRulesetRelease = typeof GUARD_RULESET_RELEASE;
+/**
+ * The deterministic guard ruleset this build implements. Part of every decision.
+ *
+ * It is bumped whenever the identifier a decision is recorded under changes derivation, so the
+ * release is the discriminator between rows that carry a content-free identifier and rows the
+ * earlier web projection path derived from text. `guard.rules.1` rows are read additively but
+ * are never written by this build, which is what lets the identifier remediation select the
+ * historical rows once and only once.
+ */
+export const GUARD_RULESET_RELEASE = 'guard.rules.2';
+
+/**
+ * Releases written before every identifier was content-free.
+ *
+ * A row carrying one of these is a candidate for the outward identifier alias: its logical
+ * request — and through it its decision identifier — may have been derived from text. No current
+ * writer emits them, so a repeat of the remediation cannot reach a newly recorded row.
+ */
+export const LEGACY_GUARD_RULESET_RELEASES = ['guard.rules.1'] as const;
+
+export type GuardRulesetRelease =
+  | typeof GUARD_RULESET_RELEASE
+  | (typeof LEGACY_GUARD_RULESET_RELEASES)[number];
+
+/**
+ * Accept either this build's release or a release written before content-free identifiers.
+ *
+ * The parser is additive on purpose: a stored historical decision must still parse, otherwise a
+ * reader could not project its outward alias at all.
+ */
+const RULESET_RELEASES = [GUARD_RULESET_RELEASE, ...LEGACY_GUARD_RULESET_RELEASES] as const;
+
+export const guardRulesetReleaseSchema = z.enum(RULESET_RELEASES);
 
 /** The deterministic local detector release this build implements. */
 export const GUARD_DETECTOR_RELEASE = 'detectors.v1';
@@ -66,8 +96,23 @@ export const CODE_CEILINGS = Object.freeze({
   bookingCurrency: 'AUD',
 });
 
-/** The stage of one logical candidate a decision is recorded at. */
-export const guardStageSchema = z.enum(['intake', 'preparation', 'effect_claim', 'legacy_projection']);
+/**
+ * The stage of one logical candidate a decision is recorded at.
+ *
+ * `verification_reserve` takes a numbered challenge slot, `verification_settle` records the
+ * typed result of that slot, and `verification_refuse` records a submission refused before a
+ * slot was taken. Their logical request is the opaque verification id and their evaluation
+ * sequence is the reserved attempt number, so one slot has at most one decision per stage.
+ */
+export const guardStageSchema = z.enum([
+  'intake',
+  'preparation',
+  'effect_claim',
+  'legacy_projection',
+  'verification_reserve',
+  'verification_settle',
+  'verification_refuse',
+]);
 export type GuardStage = z.infer<typeof guardStageSchema>;
 
 export const guardDirectionSchema = z.enum(['inbound', 'outbound']);
@@ -139,6 +184,12 @@ export const guardReasonCodeSchema = z.enum([
   'challenge_attempts_exhausted',
   'challenge_not_pending',
   'challenge_ceiling_invalid',
+  /** A numbered challenge slot was taken before the provider was asked anything. */
+  'challenge_reserved',
+  /** The provider reported a definitive wrong answer for the reserved slot. */
+  'challenge_mismatched',
+  /** The provider reported no usable verdict; the slot stays spent and grants nothing. */
+  'challenge_unknown',
   'consent_missing',
   'messaging_window_closed',
   'verification_required',
@@ -147,6 +198,26 @@ export const guardReasonCodeSchema = z.enum([
   'template_unapproved',
   'legacy_unchecked',
   'fallback_refused',
+  /**
+   * The business dispatch gate refused the effect. One code per coarse business reason, so a
+   * reader of the ledger never has to infer which rule stopped the claim from free text. The
+   * business decision and its approval stay their own records; these only say which gate rule
+   * the dispatch was refused on.
+   */
+  'dispatch_policy_denied',
+  'dispatch_approval_missing',
+  'dispatch_scope_mismatch',
+  'dispatch_ownership_handoff',
+  'dispatch_verification_expired',
+  'dispatch_confirmation_stale',
+  'dispatch_terminal_operation',
+  'dispatch_reconciliation_required',
+  /** The recorded decision named a policy or version that is no longer in force. */
+  'dispatch_policy_superseded',
+  /** No policy is in force for the action, so there is nothing to dispatch under. */
+  'dispatch_policy_unavailable',
+  /** The connector now offers weaker guarantees than the prepared operation was recorded with. */
+  'dispatch_connector_weakened',
 ]);
 export type GuardReasonCode = z.infer<typeof guardReasonCodeSchema>;
 
@@ -223,7 +294,7 @@ export const guardDecisionSchema = z
     operationId: uuidSchema.optional(),
     previousDecisionId: uuidSchema.optional(),
     settingsRevision: z.number().int().min(0).max(1_000_000),
-    rulesetRelease: z.literal(GUARD_RULESET_RELEASE),
+    rulesetRelease: guardRulesetReleaseSchema,
     detectorRelease: z.literal(GUARD_DETECTOR_RELEASE).optional(),
     businessDecisionId: uuidSchema.optional(),
     outcome: guardOutcomeSchema,
@@ -304,12 +375,61 @@ export const GUARD_PLACEHOLDERS: Readonly<Record<GuardPiiClass, string>> = Objec
 /** Placeholder used when one union of overlapping spans covers more than one class. */
 export const GUARD_MIXED_PLACEHOLDER = '[redacted]';
 
+/**
+ * The approved template a rendered send belongs to.
+ *
+ * A channel that can only deliver an approved template renders it before the decision, so the
+ * identity and the revision of the template are part of what was decided. They are stored
+ * with the sanitized projection and handed back with the claim, so the transport sends the
+ * approved rendering instead of whatever template the caller names on a later attempt.
+ */
+export const guardTemplateRefSchema = z
+  .object({
+    templateId: z.string().min(1).max(160),
+    /** The template revision, when the catalogue versions its renderings. */
+    version: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+export type GuardTemplateRef = z.infer<typeof guardTemplateRefSchema>;
+
+/**
+ * One other value a message delivers, decided with its body.
+ *
+ * `exact` marks a reference, a template identity or a grounded fact: those are published
+ * exactly as decided or refused outright, because a masked value would assert something else.
+ */
+export const guardProjectedFieldSchema = z
+  .object({
+    key: z.string().min(1).max(64),
+    text: z.string().max(CODE_CEILINGS.messageBodyCodeUnits),
+    exact: z.boolean(),
+  })
+  .strict();
+
+export type GuardProjectedField = z.infer<typeof guardProjectedFieldSchema>;
+
 /** The sanitized fields a guarded projection may carry. */
 export const guardSanitizedFieldsSchema = z
   .object({
     text: z.string().max(CODE_CEILINGS.messageBodyCodeUnits),
     subject: z.string().max(CODE_CEILINGS.emailSubjectCodeUnits).optional(),
     segments: z.number().int().min(1).max(CODE_CEILINGS.smsSegments).optional(),
+    template: guardTemplateRefSchema.optional(),
+    /**
+     * The decided value of every other field the message delivers, keyed by its stable name
+     * within the reply, for example `resolutionClaim.summary` or `content.templateId`.
+     *
+     * They are stored and bound with the admitted projection, so a transport sends the value
+     * the decision took rather than resolving the field again, and a changed value is a new
+     * decision instead of a silent substitution behind an admitted body.
+     */
+    values: z
+      .record(z.string().min(1).max(64), z.string().max(CODE_CEILINGS.messageBodyCodeUnits))
+      .refine((values) => Object.keys(values).length <= 8, {
+        message: 'a projection carries at most eight decided field values',
+      })
+      .optional(),
   })
   .strict();
 
@@ -337,7 +457,7 @@ export const checkedProjectionSchema = z
     stage: guardStageSchema,
     logicalRequestId: uuidSchema,
     settingsRevision: z.number().int().min(0).max(1_000_000),
-    rulesetRelease: z.literal(GUARD_RULESET_RELEASE),
+    rulesetRelease: guardRulesetReleaseSchema,
     detectorRelease: z.literal(GUARD_DETECTOR_RELEASE),
     recipient: channelAddressSchema.optional(),
     fields: guardSanitizedFieldsSchema,

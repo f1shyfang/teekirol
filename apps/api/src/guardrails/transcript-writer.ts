@@ -1,8 +1,19 @@
 import { deterministicUuid } from '@teekirol/integrations';
-import { GuardUnavailableError, type GuardScope } from '@teekirol/guardrails';
+import {
+  GuardUnavailableError,
+  outboundProjectionFields,
+  withProjectedFields,
+  type GuardScope,
+} from '@teekirol/guardrails';
 import type { OutboundMessage } from '@teekirol/shared-types';
 
-import type { WebContentGate } from './content-gate.js';
+import type {
+  MaterializedVerdict,
+  OutboundPublicationInput,
+  OutboundVerdict,
+  ReplyFieldInput,
+  WebContentGate,
+} from './content-gate.js';
 
 /**
  * The guarded transcript writer.
@@ -28,6 +39,12 @@ import type { WebContentGate } from './content-gate.js';
  * A *policy* refusal is the opposite: it is deliberately recorded, so publication is omitted
  * by returning `null` — throwing would roll the refusals back and report an outage for a
  * decision the platform made on purpose.
+ *
+ * The development gateway keeps its conversation rows in memory rather than in the guard's
+ * store, so it uses the same admission through `createStandaloneReplyPublication`. That path
+ * opens the decisions in their own transactions instead of sharing one, and every other rule —
+ * the reply scope, the subsidiary fields, the exactness rule and the fixed fallback — is the
+ * same, so a simulated transcript cannot publish what the durable one would refuse.
  */
 
 /** Fixed copy shown when the platform refuses a reply. It carries no customer content. */
@@ -44,77 +61,26 @@ export interface TranscriptPublication {
   publish(scope: GuardScope, message: OutboundMessage): Promise<OutboundMessage | null>;
 }
 
+/** The same publication for a caller whose rows live outside the guard's store. */
+export interface StandaloneReplyPublication {
+  /** Decide and return the reply to keep, or `null` when nothing may be published. */
+  publish(message: OutboundMessage): Promise<OutboundMessage | null>;
+}
+
 export interface TranscriptPublicationOptions {
   readonly gate: WebContentGate;
 }
 
-/** One delivered value of a reply other than its body. */
-interface SubsidiaryField {
-  /** Stable field name within the reply; part of the decision's logical request id. */
-  readonly key: string;
-  readonly text: string;
-  /**
-   * A grounded claim or a reference must stay exactly as recorded: masking part of it would
-   * change what the reply asserts, so any sensitivity withholds instead of redacting.
-   */
-  readonly exact: boolean;
+export interface StandaloneReplyPublicationOptions {
+  readonly gate: Pick<WebContentGate, 'publishReply' | 'reviewField'>;
 }
 
 /**
- * The display values a reply carries besides its body.
- *
- * `next_step.summary` is prose the automation wrote, so a masked projection can still say the
- * same thing. A confirmed or recorded claim and a template id are references, so they are
- * published unchanged or not at all.
+ * The fields a reply carries besides its body come from the shared projection module, so this
+ * writer and the standalone send helper in the transport package check the same set with the
+ * same exactness rule. A reference or template identity the guard would have to mask is a
+ * refusal in both, never a partly substituted claim.
  */
-function subsidiaryFields(message: OutboundMessage): readonly SubsidiaryField[] {
-  const fields: SubsidiaryField[] = [];
-  const claim = message.resolutionClaim;
-  if (claim.kind === 'next_step') {
-    fields.push({ key: 'resolutionClaim.summary', text: claim.summary, exact: false });
-  }
-  if (claim.kind === 'answer_from_record') {
-    fields.push({ key: 'resolutionClaim.sourceRecord', text: claim.sourceRecord, exact: true });
-  }
-  if (claim.kind === 'action_confirmed') {
-    fields.push({
-      key: 'resolutionClaim.externalReference',
-      text: claim.externalReference,
-      exact: true,
-    });
-  }
-  if (message.content.templateId !== undefined) {
-    fields.push({ key: 'content.templateId', text: message.content.templateId, exact: true });
-  }
-  return fields;
-}
-
-/** The reply with its guarded field values in place of the originals. */
-function withGuardedFields(
-  message: OutboundMessage,
-  guarded: ReadonlyMap<string, string>,
-): OutboundMessage {
-  const claim = message.resolutionClaim;
-  const summary = guarded.get('resolutionClaim.summary');
-  const sourceRecord = guarded.get('resolutionClaim.sourceRecord');
-  const externalReference = guarded.get('resolutionClaim.externalReference');
-  const templateId = guarded.get('content.templateId');
-  return {
-    ...message,
-    content: {
-      ...message.content,
-      ...(templateId === undefined ? {} : { templateId }),
-    },
-    resolutionClaim:
-      claim.kind === 'next_step' && summary !== undefined
-        ? { kind: 'next_step', summary }
-        : claim.kind === 'answer_from_record' && sourceRecord !== undefined
-          ? { ...claim, sourceRecord }
-          : claim.kind === 'action_confirmed' && externalReference !== undefined
-            ? { ...claim, externalReference }
-            : claim,
-  };
-}
 
 /** The platform's own fixed reply, derived from the refused message so a retry names it. */
 function fixedFallback(message: OutboundMessage): OutboundMessage {
@@ -138,80 +104,136 @@ type Admission =
   | { readonly kind: 'refused' }
   | { readonly kind: 'unavailable' };
 
+/**
+ * Where one reply's decisions are recorded.
+ *
+ * The transcript writer passes closures over its own transaction; the development gateway
+ * passes the gate's own-transaction methods. Nothing else differs between them.
+ */
+interface ReplyDeciders {
+  publishReply(input: OutboundPublicationInput): Promise<OutboundVerdict>;
+  reviewField(input: ReplyFieldInput): Promise<MaterializedVerdict>;
+}
+
+/**
+ * Admit one message: the body first, because it binds the recipient, then every subsidiary
+ * field. A field is never rewritten into anything the guard did not check, and a field that
+ * is refused refuses the message.
+ */
+async function admitReply(
+  deciders: ReplyDeciders,
+  message: OutboundMessage,
+): Promise<Admission> {
+  const verdict = await deciders.publishReply({
+    companyId: message.companyId,
+    // The transcript writer owns a saved reply; the browser session that happened to
+    // trigger it does not.
+    sessionId: 'transcript',
+    messageId: message.messageId,
+    text: message.content.text,
+    to: message.to,
+    createdAt: message.createdAt,
+    caseId: message.caseId,
+  });
+  if (verdict.kind === 'unavailable') return { kind: 'unavailable' };
+  if (verdict.kind === 'withhold') return { kind: 'refused' };
+
+  // The decision covers the exact projection it admitted, so the saved body is that
+  // projection and not the raw text.
+  const admitted: OutboundMessage = {
+    ...message,
+    content: { ...message.content, text: verdict.text },
+  };
+
+  const fields = outboundProjectionFields(admitted);
+  if (fields.length === 0) return { kind: 'admitted', message: admitted };
+
+  const guarded = new Map<string, string>();
+  for (const field of fields) {
+    const fieldVerdict = await deciders.reviewField({
+      companyId: admitted.companyId,
+      messageId: admitted.messageId,
+      fieldKey: field.key,
+      text: field.text,
+      at: admitted.createdAt,
+      caseId: admitted.caseId,
+    });
+    if (fieldVerdict.kind === 'unavailable') return { kind: 'unavailable' };
+    if (fieldVerdict.kind === 'withhold') return { kind: 'refused' };
+    // A masked reference would assert something else, so only an exact value is published.
+    if (fieldVerdict.redacted && field.exact) return { kind: 'refused' };
+    guarded.set(field.key, fieldVerdict.text);
+  }
+  return { kind: 'admitted', message: withProjectedFields(admitted, guarded) };
+}
+
+/**
+ * Decide the reply, or its fixed fallback.
+ *
+ * `unavailable` is raised, because nothing was decided and the caller must not treat the
+ * message as either published or refused.
+ */
+async function publishReply(
+  deciders: ReplyDeciders,
+  message: OutboundMessage,
+): Promise<OutboundMessage | null> {
+  const admitted = await admitReply(deciders, message);
+  if (admitted.kind === 'unavailable') {
+    throw new GuardUnavailableError('decision_unavailable');
+  }
+  if (admitted.kind === 'admitted') return admitted.message;
+
+  // The reply is refused, so the only thing the platform may still publish is its own
+  // fixed copy — and only when that copy passes its own decisions at this revision. It
+  // has its own id and its own decisions, so a refused reply cannot be smuggled back in
+  // under a fallback label.
+  const fallback = await admitReply(deciders, fixedFallback(message));
+  if (fallback.kind === 'unavailable') {
+    throw new GuardUnavailableError('decision_unavailable');
+  }
+  if (fallback.kind === 'admitted') return fallback.message;
+
+  // The fixed copy was refused as well. Both refusals are durable, so the reply is omitted
+  // rather than raised: no row is saved, no second fallback is attempted, and the operation
+  // status stays exactly as it was.
+  return null;
+}
+
 export function createTranscriptPublication(
   options: TranscriptPublicationOptions,
 ): TranscriptPublication {
-  /**
-   * Admit one message: the body first, because it binds the recipient, then every subsidiary
-   * field. A field is never rewritten into anything the guard did not check, and a field that
-   * is refused refuses the message.
-   */
-  const admit = async (scope: GuardScope, message: OutboundMessage): Promise<Admission> => {
-    const verdict = await options.gate.publishReplyWithin(scope, {
-      companyId: message.companyId,
-      // The transcript writer owns a saved reply; the browser session that happened to
-      // trigger it does not.
-      sessionId: 'transcript',
-      messageId: message.messageId,
-      text: message.content.text,
-      to: message.to,
-      createdAt: message.createdAt,
-      caseId: message.caseId,
-    });
-    if (verdict.kind === 'unavailable') return { kind: 'unavailable' };
-    if (verdict.kind === 'withhold') return { kind: 'refused' };
-
-    // The decision covers the exact projection it admitted, so the saved body is that
-    // projection and not the raw text.
-    const admitted: OutboundMessage = {
-      ...message,
-      content: { ...message.content, text: verdict.text },
-    };
-
-    const fields = subsidiaryFields(admitted);
-    if (fields.length === 0) return { kind: 'admitted', message: admitted };
-
-    const guarded = new Map<string, string>();
-    for (const field of fields) {
-      const fieldVerdict = await options.gate.reviewFieldWithin(scope, {
-        companyId: admitted.companyId,
-        messageId: admitted.messageId,
-        fieldKey: field.key,
-        text: field.text,
-        at: admitted.createdAt,
-        caseId: admitted.caseId,
-      });
-      if (fieldVerdict.kind === 'unavailable') return { kind: 'unavailable' };
-      if (fieldVerdict.kind === 'withhold') return { kind: 'refused' };
-      // A masked reference would assert something else, so only an exact value is published.
-      if (fieldVerdict.redacted && field.exact) return { kind: 'refused' };
-      guarded.set(field.key, fieldVerdict.text);
-    }
-    return { kind: 'admitted', message: withGuardedFields(admitted, guarded) };
-  };
-
   return {
-    async publish(scope, message) {
-      const admitted = await admit(scope, message);
-      if (admitted.kind === 'unavailable') {
-        throw new GuardUnavailableError('decision_unavailable');
-      }
-      if (admitted.kind === 'admitted') return admitted.message;
+    publish: (scope, message) =>
+      publishReply(
+        {
+          publishReply: (input) => options.gate.publishReplyWithin(scope, input),
+          reviewField: (input) => options.gate.reviewFieldWithin(scope, input),
+        },
+        message,
+      ),
+  };
+}
 
-      // The reply is refused, so the only thing the platform may still publish is its own
-      // fixed copy — and only when that copy passes its own decisions at this revision. It
-      // has its own id and its own decisions, so a refused reply cannot be smuggled back in
-      // under a fallback label.
-      const fallback = await admit(scope, fixedFallback(message));
-      if (fallback.kind === 'unavailable') {
-        throw new GuardUnavailableError('decision_unavailable');
+export function createStandaloneReplyPublication(
+  options: StandaloneReplyPublicationOptions,
+): StandaloneReplyPublication {
+  return {
+    publish: async (message) => {
+      try {
+        return await publishReply(
+          {
+            publishReply: (input) => options.gate.publishReply(input),
+            reviewField: (input) => options.gate.reviewField(input),
+          },
+          message,
+        );
+      } catch (error) {
+        // A simulated transcript has no durable transaction to roll back. A reply nobody could
+        // decide is therefore withheld exactly like a refused one, and the caller keeps the
+        // status it already had rather than showing content the guard never checked.
+        if (error instanceof GuardUnavailableError) return null;
+        throw error;
       }
-      if (fallback.kind === 'admitted') return fallback.message;
-
-      // The fixed copy was refused as well. Both refusals are durable in this transaction, so
-      // the reply is omitted rather than raised: no row is saved, no second fallback is
-      // attempted, and the case status and any earlier operation stay exactly as they were.
-      return null;
     },
   };
 }

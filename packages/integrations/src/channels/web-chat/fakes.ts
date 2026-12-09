@@ -6,7 +6,7 @@ import type {
   RecordInboundDeliveryInput,
 } from '@teekirol/shared-types';
 
-import type { ChatIntake } from './inbound.js';
+import type { ChatIntake, ChatIntakeAcceptInput } from './inbound.js';
 import type { OutboundChatTransport, OutboundReplyLedger, SendChatResult } from './outbound.js';
 import { chatSessionSchema, type ChatSession, type ChatSessionStore } from './session.js';
 
@@ -119,8 +119,8 @@ export class RecordingChatIntake implements ChatIntake {
 
   constructor(private readonly replyFor?: (message: InboundMessage) => OutboundMessage | undefined) {}
 
-  async accept(message: InboundMessage): Promise<{ reply?: OutboundMessage }> {
-    this.accepted.push(message);
-    return { reply: this.replyFor?.(message) };
+  async accept(input: ChatIntakeAcceptInput): Promise<{ reply?: OutboundMessage }> {
+    this.accepted.push(input.message);
+    return { reply: this.replyFor?.(input.message) };
   }
 }

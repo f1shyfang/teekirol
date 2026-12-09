@@ -26,10 +26,13 @@ import type {
   GuardDecisionQuery,
   GuardInboxCheckpointInput,
   GuardIntentRecord,
+  GuardIntakeRecord,
   GuardOutboxIntentInput,
+  GuardOutboxQuery,
   GuardScope,
 } from '@teekirol/guardrails';
 import {
+  GUARD_RULESET_RELEASE,
   guardDecisionSchema,
   guardQuoteBindingSchema,
   guardSanitizedFieldsSchema,
@@ -138,7 +141,8 @@ function toDecision(row: GuardDecisionRecord): GuardDecision {
   );
 }
 
-function toCheckpoint(row: GuardInboxCheckpoint): GuardInboxCheckpointInput {
+/** The stored checkpoint document, without its intake life cycle. */
+function toCheckpointDocument(row: GuardInboxCheckpoint): GuardInboxCheckpointInput {
   return {
     checkpointId: row.checkpointId,
     companyId: row.companyId,
@@ -151,6 +155,15 @@ function toCheckpoint(row: GuardInboxCheckpoint): GuardInboxCheckpointInput {
     fields: parseFields(row.fields),
     bindingDigest: row.bindingDigest,
     createdAt: toIso(row.createdAt),
+  };
+}
+
+function toCheckpoint(row: GuardInboxCheckpoint): GuardIntakeRecord {
+  return {
+    ...toCheckpointDocument(row),
+    status: row.intakeStatus,
+    ...(row.completedAt === null ? {} : { completedAt: toIso(row.completedAt) }),
+    ...(row.completionToken === null ? {} : { completionToken: row.completionToken }),
   };
 }
 
@@ -312,7 +325,7 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
           ${companyId}::uuid, ${revision.revision}, ${revision.contractVersion}, NOW(),
           ${revision.publishedBy.kind}, ${revision.publishedBy.actorId ?? null}::uuid,
           ${revision.previousRevision}, ${JSON.stringify(revision.limits)}::jsonb,
-          ${JSON.stringify(revision.pii)}::jsonb, ${revision.detectorRelease}, ${'guard.rules.1'}
+          ${JSON.stringify(revision.pii)}::jsonb, ${revision.detectorRelease}, ${GUARD_RULESET_RELEASE}
         )
         ON CONFLICT ("companyId", "revision") DO NOTHING
         RETURNING *`;
@@ -339,7 +352,7 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
           ${publicationDecisionId(companyId, revision.revision)}::uuid, ${companyId}::uuid,
           ${publicationRequestId(companyId, revision.revision)}::uuid, 1, 'preparation',
           NULL, NULL, NULL, 'operator', ${revision.publishedBy.actorId ?? null}::uuid,
-          NULL, NULL, NULL, NULL, NULL, ${revision.revision}, ${'guard.rules.1'},
+          NULL, NULL, NULL, NULL, NULL, ${revision.revision}, ${GUARD_RULESET_RELEASE},
           ${revision.detectorRelease}, NULL, 'allow', 'allowed',
           ARRAY['allowed']::"GuardReasonCode"[], ARRAY['allowed']::"GuardReasonCode"[],
           '[]'::jsonb, NULL, ${row.publishedAt}
@@ -520,7 +533,7 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
         },
       });
       if (existing !== null) {
-        const stored = toCheckpoint(existing);
+        const stored = toCheckpointDocument(existing);
         return equalJson(stored, { ...input, fields }) ? { kind: 'duplicate' } : { kind: 'conflict', existing: stored };
       }
       try {
@@ -552,7 +565,7 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
             },
           });
           if (stored === null) throw error;
-          return { kind: 'conflict', existing: toCheckpoint(stored) };
+          return { kind: 'conflict', existing: toCheckpointDocument(stored) };
         }
         throw error;
       }
@@ -573,6 +586,37 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
         orderBy: [{ createdAt: 'desc' }],
       });
       return row === null ? null : toCheckpoint(row);
+    },
+
+    async complete(input) {
+      assertCompany(context, input.companyId);
+      // One conditional update: only a pending intake can be taken to completed, so two
+      // attempts racing to finish the same delivery produce exactly one completion and the
+      // other reads the outcome that already stands. A completed intake is never returned to
+      // pending, so a retry cannot re-run work whose result is durable.
+      const updated = await tx.guardInboxCheckpoint.updateMany({
+        where: {
+          companyId,
+          channel: input.channel,
+          deliveryRef: input.deliveryRef,
+          intakeStatus: 'pending',
+        },
+        data: {
+          intakeStatus: 'completed',
+          completedAt: toDate(input.completedAt),
+          completionToken: input.completionToken,
+        },
+      });
+      const current = await tx.guardInboxCheckpoint.findUnique({
+        where: { companyId_channel_deliveryRef: { companyId, channel: input.channel, deliveryRef: input.deliveryRef } },
+      });
+      if (current === null) return { kind: 'not_found' };
+      const record = toCheckpoint(current);
+      // The winner is the attempt whose conditional update matched, not the one whose derived
+      // token happens to equal the stored one. Two attempts finishing the same delivery usually
+      // name the same completion reference, so comparing tokens would let both report a
+      // completion and a caller could run the downstream work twice.
+      return updated.count === 1 ? { kind: 'completed', record } : { kind: 'already_completed', record };
     },
   };
 
@@ -636,6 +680,20 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
       return row === null ? null : toIntent(row);
     },
 
+    async list(callCompanyId, query: GuardOutboxQuery = {}) {
+      assertCompany(context, callCompanyId);
+      const rows = await tx.guardOutboxIntent.findMany({
+        where: {
+          companyId,
+          ...(query.channel === undefined ? {} : { channel: query.channel }),
+          ...(query.status === undefined ? {} : { status: query.status }),
+        },
+        orderBy: [{ claimedAt: 'asc' }, { intentId: 'asc' }],
+        take: Math.min(Math.max(query.limit ?? 50, 1), 200),
+      });
+      return rows.map(toIntent);
+    },
+
     async claim(input) {
       assertCompany(context, input.companyId);
       // Only a pending intent can be won, so the transition is exactly `pending -> claimed`.
@@ -662,6 +720,29 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
       return updated.count === 0
         ? { kind: 'already_claimed', intent: toIntent(current) }
         : { kind: 'claimed', intent: toIntent(current) };
+    },
+
+    async settle(input) {
+      assertCompany(context, input.companyId);
+      // The claim token is part of the condition, so the definitive outcome can only be written
+      // by the attempt that was granted the claim: a stale lease, a second attempt or an already
+      // settled scope matches no row and is reported as fenced.
+      const updated = await tx.guardOutboxIntent.updateMany({
+        where: {
+          companyId,
+          logicalRequestId: input.logicalRequestId,
+          status: 'claimed',
+          claimToken: input.claimToken,
+        },
+        data: { status: input.status },
+      });
+      const current = await tx.guardOutboxIntent.findUnique({
+        where: { companyId_logicalRequestId: { companyId, logicalRequestId: input.logicalRequestId } },
+      });
+      if (current === null) return { kind: 'not_found' };
+      return updated.count === 1
+        ? { kind: 'settled', intent: toIntent(current) }
+        : { kind: 'fenced', intent: toIntent(current) };
     },
   };
 
@@ -718,7 +799,9 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
         candidate: existing.candidate,
         expiresAt: toIso(existing.expiresAt),
       };
-      return existing.candidate === input.candidate
+      // A digest recorded under another key version cannot prove this candidate equal: the two
+      // were derived with different keys, so the claim is a conflict rather than a match.
+      return existing.candidate === input.candidate && existing.keyVersion === input.keyVersion
         ? { kind: 'equal', row }
         : { kind: 'conflict', row };
     },
@@ -796,5 +879,34 @@ export function createGuardRepository(context: RepositoryContext): GuardScope {
     },
   };
 
-  return { settings, decisions, inbox, outbox, fingerprints, quotes };
+  /**
+   * Stable outward aliases for prior content-derived identifiers.
+   *
+   * A mapping exists only for a decision the earlier web projection path recorded, and it is
+   * written once by the sanitation entry point. Both directions are company-scoped; a stored
+   * identifier with no mapping is its own public identifier.
+   */
+  const aliases: GuardScope['aliases'] = {
+    async publicIds(callCompanyId, kind, storedIds) {
+      assertCompany(context, callCompanyId);
+      if (storedIds.length === 0) return new Map();
+      const rows = await tx.legacyIdAlias.findMany({
+        where: { companyId, kind, storedId: { in: [...new Set(storedIds)] } },
+        select: { storedId: true, publicId: true },
+      });
+      return new Map(rows.map((row) => [row.storedId, row.publicId]));
+    },
+
+    async storedIds(callCompanyId, kind, publicIds) {
+      assertCompany(context, callCompanyId);
+      if (publicIds.length === 0) return new Map();
+      const rows = await tx.legacyIdAlias.findMany({
+        where: { companyId, kind, publicId: { in: [...new Set(publicIds)] } },
+        select: { storedId: true, publicId: true },
+      });
+      return new Map(rows.map((row) => [row.publicId, row.storedId]));
+    },
+  };
+
+  return { settings, decisions, inbox, outbox, fingerprints, quotes, aliases };
 }

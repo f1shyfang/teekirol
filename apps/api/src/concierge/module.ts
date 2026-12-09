@@ -155,6 +155,7 @@ export class ConciergeModule {
         GuardrailsModule.forRoot({
           settings: composition.guardrails.settings,
           reads: composition.guardrails.reads,
+          dispatches: composition.guardrails.dispatches,
           sessions: composition.operator.sessions,
         }),
       ],
