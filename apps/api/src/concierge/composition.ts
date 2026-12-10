@@ -4,8 +4,11 @@ import type { InMemoryBookingProvider } from '@teekirol/integrations';
 import {
   InMemoryBookingProvider as InMemoryBookingProviderClass,
   createBookingConnector,
+  createHttpBookingProvider,
   pilotBookingSeed,
   type BookingConnector,
+  type BookingProvider,
+  type HttpFetchLike,
 } from '@teekirol/integrations';
 import { PrismaClient, createConciergeStore, type ConciergeStore } from '@teekirol/db';
 import { GuardDecisionService, type GuardFingerprintKey, type GuardIdSource } from '@teekirol/guardrails';
@@ -38,7 +41,7 @@ import {
 } from './booking-fixture-store.js';
 import { ConciergeChatGateway } from './chat-gateway.js';
 import { DurableChatSessionStore } from './chat-session-store.js';
-import { loadConciergeConfig, type ConciergeConfig } from './config.js';
+import { loadConciergeConfig, type ConciergeConfig, type SharedBookingFixtureConfig } from './config.js';
 import {
   createExecutionWiring,
   systemClock,
@@ -73,10 +76,15 @@ import { createGuardUnitOfWork } from '../guardrails/unit-of-work.js';
  *   web chat controller → ConciergeChatGateway
  *        → CaseIdentityService (C) → PostgreSQL
  *        → BookingConnector (G) → local fixture simulator (durable JSON)
+ *          or, with `CONCIERGE_SHARED_BOOKING_FIXTURE=1`, → shared fixture process over loopback
  *        → AI service (F) over loopback with a service token
  *        → PolicyRegistry (D) → PostgreSQL
  *        → ExecutionService/RecoveryService (E) → PostgreSQL + connector
  *   operator console → OperatorHandoffsModule (I) → the same PostgreSQL records
+ *
+ * One connector is chosen and passed to every consumer — customer turns, the operator console
+ * and the recovery sweep — so the mutation, its operation record and its reconciliation are
+ * always the same backend.
  */
 
 export interface ConciergeComposition {
@@ -198,11 +206,12 @@ function stableGuardId(seed: string, scope: string): string {
 }
 
 /**
- * The one capability the evaluator holds over the booking simulator: read the last snapshot.
+ * The one capability the evaluator holds over the booking state: read the last snapshot.
  *
  * It is `load` and nothing else — no `save`, no connector, no reconciliation handle — so a
  * finding can be corroborated by the independent ledger without any path that could write to
- * it, charge a fee or dispatch a change.
+ * it, charge a fee or dispatch a change. The simulator writes the file by default; with a
+ * shared fixture process it is that process's file and this deployment only reads it.
  */
 function bookingLedger(store: LocalBookingFixtureStore): AnalyticsFixtureLedger {
   return { load: () => store.load() };
@@ -244,6 +253,62 @@ function bookingSimulator(
   const connector = createBookingConnector(provider, { clock: () => new Date(clock.now()) });
   log(
     `concierge booking: local fixture simulator (${connector.connectorId}, environment=${provider.environment}); state ${config.files.bookingFixture}. No external booking backend is selected.`,
+  );
+  return connector;
+}
+
+/**
+ * The one fetch the shared fixture is reached through.
+ *
+ * The adapter builds every request from the configured origin, and this wrapper proves it: a
+ * URL that no longer starts at that origin is refused before a socket is opened, and a
+ * redirect is an error rather than a second hop, so no answer and no write can arrive from
+ * another host or over another scheme.
+ */
+function sharedFixtureFetch(origin: string): HttpFetchLike {
+  return async (url, init) => {
+    if (!url.startsWith(`${origin}/`)) {
+      throw new Error('the booking adapter left the shared fixture origin');
+    }
+    return globalThis.fetch(url, { ...init, redirect: 'error' });
+  };
+}
+
+/**
+ * The shared booking fixture process, as this deployment's one booking backend.
+ *
+ * The process owns the bookings, the slots, the operation ledger, the invocation record and
+ * every mutation; this side keeps no store and no snapshot path, so it has no way to write
+ * any of them. It is reached through the documented HTTP adapter, and the provider the
+ * connector sees is restated as `fixture` with the adapter's guarantees: these are local
+ * fixture results, never sandbox evidence, whatever the adapter calls itself. The connector
+ * id is the one the in-process simulator has always reported, so an operation an earlier run
+ * persisted still resolves to the same backend when recovery looks it up after a restart.
+ */
+function sharedBookingFixtureConnector(
+  fixture: SharedBookingFixtureConfig,
+  log: (line: string) => void,
+  clock: { now(): string },
+): BookingConnector {
+  const remote = createHttpBookingProvider({
+    baseUrl: fixture.baseUrl,
+    providerId: fixture.providerId,
+    headers: () => ({ authorization: `Bearer ${fixture.token}` }),
+    fetch: sharedFixtureFetch(fixture.baseUrl),
+  });
+  const provider: BookingProvider = {
+    providerId: remote.providerId,
+    environment: 'fixture',
+    guarantees: remote.guarantees,
+    getBooking: remote.getBooking.bind(remote),
+    listAvailability: remote.listAvailability.bind(remote),
+    quoteChange: remote.quoteChange.bind(remote),
+    applyChange: remote.applyChange.bind(remote),
+    getOperation: remote.getOperation.bind(remote),
+  };
+  const connector = createBookingConnector(provider, { clock: () => new Date(clock.now()) });
+  log(
+    `concierge booking: shared fixture process at ${fixture.baseUrl} (${connector.connectorId}, environment=${provider.environment}); the process owns the state, this deployment holds no recorder credential and no external booking backend is selected.`,
   );
   return connector;
 }
@@ -348,10 +413,14 @@ export async function createConciergeComposition(
     sessions,
   });
 
-  // One durable ledger for both readers: the simulator writes it, and the evaluator holds
-  // only `load` over the same file.
+  // One durable ledger for the readers and, by default, the one the simulator writes. A shared
+  // fixture process writes the snapshot instead, so the store here stays a read-only view of
+  // the same file for the Coach negotiation: this deployment never saves it.
   const bookingFixture = createLocalBookingFixtureStore({ filePath: config.files.bookingFixture });
-  const connector = bookingSimulator(config, log, bookingFixture, clock);
+  const connector =
+    config.sharedBookingFixture === null
+      ? bookingSimulator(config, log, bookingFixture, clock)
+      : sharedBookingFixtureConnector(config.sharedBookingFixture, log, clock);
 
   const ids: IdGenerator = {
     next(kind) {
