@@ -70,7 +70,7 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
 
   const port = Number(process.env.PORT ?? 3001);
-  const host = process.env.CONCIERGE_HOST ?? '127.0.0.1';
+  const host = config.listenerHost;
   await app.listen(port, host);
 
   console.log(

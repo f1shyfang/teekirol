@@ -171,6 +171,9 @@ export interface AnalyticsWorkerConfig {
  * the listener must all be loopback, and the two actor sessions must carry their own tokens
  * and grants. Turning the option off pauses claims and reads in place; every queued
  * generation is kept, so re-enabling catches up rather than starting over.
+ *
+ * Off is also inert configuration: no actor session, lease or fee-fixture override is read,
+ * so a stray variable cannot half-grant a Coach session or point a reader at a file.
  */
 export interface AnalyticsConfig {
   readonly enabled: boolean;
@@ -184,6 +187,14 @@ export interface ConciergeConfig {
   readonly companyId: string;
   readonly companyName: string;
   readonly databaseUrl: string;
+  /**
+   * The one listener address this pilot binds and reports.
+   *
+   * Unset, empty and whitespace-only all mean loopback: the pilot is a local process and a
+   * blank value cannot name an address. Resolved once, so the address the boot check
+   * validates is the address `listen` binds and the startup line prints.
+   */
+  readonly listenerHost: string;
   readonly ai: {
     readonly baseUrl: string;
     /** Service-to-service bearer token; required when the URL is not loopback. */
@@ -200,7 +211,8 @@ export interface ConciergeConfig {
      *
      * It holds synthetic quotes and offer receipts for the local rehearsal, never customer
      * data: with no file at this path the reader answers nothing and fee evidence stays
-     * unproven, which is what an ordinary deployment sees.
+     * unproven, which is what an ordinary deployment sees. Read only when the analytics
+     * option is on.
      */
     readonly feeProofFixture: string;
   };
@@ -235,6 +247,14 @@ export class ConciergeConfigError extends Error {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The operator actor the pilot uses when `CONCIERGE_OPERATOR_ID` does not name one. */
+const DEFAULT_OPERATOR_ACTOR_ID = 'eeeeeeee-0000-4000-8000-000000000001';
+
+/** The one spelling uuids compare in: the pattern is case-insensitive, so `EEEE…` is `eeee…`. */
+function canonicalUuid(value: string): string {
+  return value.trim().toLowerCase();
+}
 
 function required(env: NodeJS.ProcessEnv, name: string, issues: string[]): string {
   const value = env[name];
@@ -520,17 +540,30 @@ function uuidList(env: NodeJS.ProcessEnv, name: string, issues: string[]): strin
   return values;
 }
 
+/** The inert evaluator lease a deployment gets when it never opted in. */
+const DEFAULT_ANALYTICS_LEASE_MS = 60_000;
+
+/** The ordinary operator identity an enabled Coach session may never alias. */
+interface OrdinaryOperatorIdentity {
+  readonly token: string;
+  /** Canonical form of the actor the operator console acts as. */
+  readonly actorKey: string;
+}
+
 /**
  * Read the fixture analytics option.
  *
  * Three decisions keep an unchanged pilot working:
  *
- * - with the option off, nothing is required and no session is created, so a deployment
- *   that never opted in needs no analytics configuration at all;
+ * - with the option off, nothing is read: no actor session, lease or fee-fixture override is
+ *   parsed, so an ordinary deployment keeps the inert defaults and a stray variable cannot
+ *   half-grant a Coach session or point a reader at a file;
  * - with the option on, both actor sessions are required, each with its own token, actor id
  *   and explicit grants, because a half-configured grant boundary is worse than none;
- * - a session variable that is set while the option is off is refused rather than ignored,
- *   so a deployment cannot believe it granted something it does not honour.
+ * - an enabled session may not alias the ordinary operator: not its bearer, and not its
+ *   actor id, including the default id the operator gets when none is configured. An
+ *   operator bearer carries no Coach grants, so a session naming that actor would hand the
+ *   ordinary console a Coach boundary.
  *
  * The tokens are only ever compared here and passed to the authenticator; no message quotes
  * one.
@@ -538,35 +571,27 @@ function uuidList(env: NodeJS.ProcessEnv, name: string, issues: string[]): strin
 function loadAnalyticsConfig(
   env: NodeJS.ProcessEnv,
   mode: string | null,
-  operatorToken: string,
+  operator: OrdinaryOperatorIdentity,
+  enabled: boolean,
   issues: string[],
 ): AnalyticsConfig {
-  const enabled = flag(env, 'CONCIERGE_ANALYTICS_ENABLED', issues);
-  const worker: AnalyticsWorkerConfig = {
-    leaseMs: integer(env, 'CONCIERGE_ANALYTICS_WORKER_LEASE_MS', 60_000, issues),
-  };
-
   if (enabled && mode !== CONCIERGE_MODE) {
     issues.push(
       'CONCIERGE_ANALYTICS_ENABLED requires CONCIERGE_MODE=fixture: the analytics slice reads synthetic records only',
     );
   }
+  if (!enabled) {
+    return { enabled, worker: { leaseMs: DEFAULT_ANALYTICS_LEASE_MS }, sessions: [] };
+  }
+
+  const worker: AnalyticsWorkerConfig = {
+    leaseMs: integer(env, 'CONCIERGE_ANALYTICS_WORKER_LEASE_MS', DEFAULT_ANALYTICS_LEASE_MS, issues),
+  };
   if (worker.leaseMs < 5_000) {
     issues.push('CONCIERGE_ANALYTICS_WORKER_LEASE_MS must be at least 5000');
   }
 
   const suffixes = ['_TOKEN', '_ID', '_NAME', '_CAPABILITIES', '_CASES', '_PROVISIONAL'] as const;
-  const anySessionValue = ANALYTICS_ACTOR_SESSIONS.some((actor) =>
-    suffixes.some((suffix) => (env[`CONCIERGE_ANALYTICS_${actor}${suffix}`]?.trim() ?? '') !== ''),
-  );
-  if (!enabled) {
-    if (anySessionValue) {
-      issues.push(
-        'A CONCIERGE_ANALYTICS_READER_*, CONCIERGE_ANALYTICS_REVIEWER_* or CONCIERGE_ANALYTICS_AUTHOR_* variable is set without CONCIERGE_ANALYTICS_ENABLED: the local analytics sessions are only honoured when the option is on',
-      );
-    }
-    return { enabled, worker, sessions: [] };
-  }
 
   const sessions: AnalyticsActorSessionConfig[] = [];
   for (const actor of ANALYTICS_ACTOR_SESSIONS) {
@@ -581,14 +606,18 @@ function loadAnalyticsConfig(
     if (token.length < ANALYTICS_TOKEN_MINIMUM) {
       issues.push(`${prefix}_TOKEN must be at least ${ANALYTICS_TOKEN_MINIMUM} characters`);
     }
-    if (token === operatorToken) {
+    if (token === operator.token) {
       issues.push(
         `${prefix}_TOKEN must differ from CONCIERGE_OPERATOR_TOKEN: an ordinary operator bearer does not grant analytics access`,
       );
     }
-    const actorId = read('_ID');
+    const actorId = canonicalUuid(read('_ID'));
     if (!UUID.test(actorId)) {
       issues.push(`${prefix}_ID must be a uuid naming the actor this session authenticates as`);
+    } else if (actorId === operator.actorKey) {
+      issues.push(
+        `${prefix}_ID must differ from CONCIERGE_OPERATOR_ID: a Coach session authenticates as its own actor, never as the ordinary operator`,
+      );
     }
     const capabilities = analyticsGrants(env, `${prefix}_CAPABILITIES`, issues);
     if (capabilities.length === 0) {
@@ -643,6 +672,9 @@ function isLoopbackUrl(value: string): boolean {
  * Local-only defaults (fixture files, the contract fixture's booking and company ids) are
  * deliberate: they describe the local pilot, and every one of them can be overridden. The
  * verification answer and the operator token have no default at all.
+ *
+ * The listener host is resolved once here, so the boot check, `listen` and the startup line
+ * all use the same address.
  */
 export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): ConciergeConfig {
   const issues: string[] = [];
@@ -689,14 +721,26 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
   } else if (operatorToken.length < 24) {
     issues.push('CONCIERGE_OPERATOR_TOKEN must be at least 24 characters');
   }
+  // The ordinary operator identity is resolved once, default included, so the Coach check
+  // compares against the actor and bearer this process actually honours.
+  const operatorActorId = uuid(env, 'CONCIERGE_OPERATOR_ID', DEFAULT_OPERATOR_ACTOR_ID, issues);
+
+  const analyticsEnabled = flag(env, 'CONCIERGE_ANALYTICS_ENABLED', issues);
 
   const directory = env.CONCIERGE_FIXTURE_DIR?.trim() || join('.concierge');
+  // Analytics-only override: with the option off the path stays at its inert default, so an
+  // ordinary deployment is never steered at a fee fixture file.
+  const feeProofFile = join(directory, 'fee-proof-fixture.json');
+  const feeProofFixture = analyticsEnabled
+    ? env.CONCIERGE_ANALYTICS_FEE_PROOF_FILE?.trim() || feeProofFile
+    : feeProofFile;
 
   const config: ConciergeConfig = {
     mode: CONCIERGE_MODE,
     companyId,
     companyName: env.CONCIERGE_PILOT_COMPANY_NAME?.trim() || 'Teekirol pilot company',
     databaseUrl,
+    listenerHost: env.CONCIERGE_HOST?.trim() || '127.0.0.1',
     ai: {
       baseUrl: aiUrl.replace(/\/$/, ''),
       token: aiToken,
@@ -709,8 +753,7 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
       chatSessions: env.CONCIERGE_CHAT_SESSION_FILE?.trim() || join(directory, 'chat-sessions.json'),
       verificationMetadata:
         env.CONCIERGE_VERIFICATION_FILE?.trim() || join(directory, 'verification-records.json'),
-      feeProofFixture:
-        env.CONCIERGE_ANALYTICS_FEE_PROOF_FILE?.trim() || join(directory, 'fee-proof-fixture.json'),
+      feeProofFixture,
     },
     booking: {
       bookingId: uuid(env, 'CONCIERGE_PILOT_BOOKING_ID', PILOT_BOOKING.bookingId, issues),
@@ -737,17 +780,18 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
     },
     operator: {
       token: operatorToken,
-      actorId: uuid(
-        env,
-        'CONCIERGE_OPERATOR_ID',
-        'eeeeeeee-0000-4000-8000-000000000001',
-        issues,
-      ),
+      actorId: operatorActorId,
       displayName: env.CONCIERGE_OPERATOR_NAME?.trim() || 'Pilot operator',
       role: env.CONCIERGE_OPERATOR_ROLE?.trim() || 'booking_supervisor',
     },
     team: loadTeamConfig(env, mode, companyId, issues),
-    analytics: loadAnalyticsConfig(env, mode, operatorToken, issues),
+    analytics: loadAnalyticsConfig(
+      env,
+      mode,
+      { token: operatorToken, actorKey: canonicalUuid(operatorActorId) },
+      analyticsEnabled,
+      issues,
+    ),
     policy: {
       policyId: env.CONCIERGE_POLICY_ID?.trim() || 'booking-changes',
       version: env.CONCIERGE_POLICY_VERSION?.trim() || '1.0.0',
@@ -787,8 +831,8 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
         'CONCIERGE_ANALYTICS_ENABLED is a local rehearsal: CONCIERGE_AI_URL must be loopback',
       );
     }
-    const listener = env.CONCIERGE_HOST?.trim();
-    if (listener !== undefined && listener !== '' && !isLoopbackHost(listener)) {
+    // The effective host, not the raw variable: `main` binds and reports this same value.
+    if (!isLoopbackHost(config.listenerHost)) {
       issues.push(
         'CONCIERGE_ANALYTICS_ENABLED is a local rehearsal: CONCIERGE_HOST must be a loopback address',
       );
