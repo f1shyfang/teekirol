@@ -502,6 +502,9 @@ async function freshResolution({
     feeMinor: quote.fee.amountMinor, currency: quote.fee.currency, now: proofAt,
   });
   if (authoritativeQuote === null) throw new Error('The local connector quote is not an authoritative booking fact.');
+  await composition.repositories.cases.recordProposal(proposal);
+  const policy = createPolicyRegistry(composition.policyRepository);
+  await composition.repositories.cases.recordDecision(await policy.evaluateProposal({ proposal, now: proofAt }));
   const guards = new GuardDecisionService({
     store: createGuardUnitOfWork(composition.store), clock: { now: () => proofAt }, ids: { next: () => randomUUID() },
   });
@@ -518,9 +521,6 @@ async function freshResolution({
     throw new Error('The guard preparation returned ' + prepared.result.outcome + ':' +
       prepared.result.reasonCodes.join(','));
   }
-  await composition.repositories.cases.recordProposal(proposal);
-  const policy = createPolicyRegistry(composition.policyRepository);
-  await composition.repositories.cases.recordDecision(await policy.evaluateProposal({ proposal, now: proofAt }));
   setClock(now() + 1_000);
   const confirmation = {
     caseId, proposalId: proposal.proposalId, parametersDigest: proposal.parametersDigest, acknowledgedEffects: true,
