@@ -23,6 +23,9 @@ export default function OperatorLayout() {
             <NavLink className="operator-nav-link" to="/operator/cases">
               Case queue
             </NavLink>
+            <NavLink className="operator-nav-link" to="/operator/coach">
+              Coach
+            </NavLink>
           </nav>
         </div>
       </header>

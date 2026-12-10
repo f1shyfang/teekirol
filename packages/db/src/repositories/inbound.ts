@@ -10,21 +10,51 @@ import type {
   InboundDeliveryRepository,
   InboundMessage,
   OutboundMessage,
+  OutboundProducer,
   RecordInboundDeliveryInput,
 } from '@teekirol/shared-types';
-import { channelAddressSchema, deliveryIdSchema, inboundMessageSchema, outboundMessageSchema } from '@teekirol/shared-types';
+import {
+  channelAddressSchema,
+  deliveryIdSchema,
+  inboundMessageSchema,
+  outboundMessageSchema,
+  timestampSchema,
+  uuidSchema,
+} from '@teekirol/shared-types';
 
 import { assertCompany, type RepositoryContext } from '../context.js';
+import { captureInboundTurn, captureOutboundReply, observeAttachment, observeInboundOnCase } from '../analytics/capture.js';
 import { parseContract, toDate } from '../contract.js';
-import { conflict, contractViolation } from '../errors.js';
+import { conflict, contractViolation, notFound } from '../errors.js';
 import { translatePrismaError } from '../prisma-errors.js';
 import { toInboundMessage, toOutboundMessage } from '../serialize.js';
 
 export interface CaseMessageRepository {
   /** Deduplicate the delivery, then append the message. Nothing is appended twice. */
   recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
-  /** Append a customer-facing reply. Replaying the same message id is a no-op. */
-  recordOutbound(message: OutboundMessage): Promise<OutboundMessage>;
+  /**
+   * Append a customer-facing reply. Replaying the same message id is a no-op.
+   *
+   * `producer` is what the writing component declares about the turn: who authored it and
+   * the operation revision it had read. A caller that does not declare it leaves the turn
+   * unknown, which is a real answer, rather than being recorded as automation.
+   */
+  recordOutbound(message: OutboundMessage, producer?: OutboundProducer): Promise<OutboundMessage>;
+  /**
+   * Mirror a receipt the adapter already recorded onto the reply that composed it.
+   *
+   * `recordOutbound` only states what the case wrote down, so its status is never proof
+   * of delivery. This is the one place a delivery is proved, and it only proves the
+   * delivery it was handed: the outbound must exist in this company and case as an
+   * outbound message, the receipt must not predate composition, and the row must not
+   * already carry another receipt. The receipt id, the authenticated flag and the
+   * provider time are written together with the delivered status, so a row either has a
+   * real receipt or none.
+   *
+   * An exact replay returns the same receipt. A receipt that disagrees with a stored one,
+   * or that names a message this scope does not hold, refuses instead of overwriting.
+   */
+  recordOutboundDeliveryReceipt(input: RecordOutboundDeliveryReceiptInput): Promise<OutboundDeliveryReceipt>;
   hasReplyTo(companyId: string, address: string, messageId: string): Promise<boolean>;
   recordConfirmationLink(message: InboundMessage, proposalId: string): Promise<void>;
   findConfirmationLink(message: InboundMessage): Promise<string | null>;
@@ -56,6 +86,87 @@ interface DeliveryInsert {
   readonly firstReceivedAt: Date;
   readonly messageId: string;
   readonly receivedAt: Date;
+}
+
+/**
+ * A receipt an adapter recorded itself, handed in for one already-composed reply.
+ *
+ * This is the trusted path: the caller is a transport or fixture adapter in the process
+ * that observed the provider acknowledgement, not an HTTP caller echoing back a body it
+ * was given. Every field is an assertion about something the adapter already stored, and
+ * this operation only mirrors it onto the outbound row that composed the message.
+ */
+export interface RecordOutboundDeliveryReceiptInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  /** The outbound message id this repository composed the reply under. */
+  readonly messageId: string;
+  /** The provider receipt id, unique per channel address. */
+  readonly deliveryId: string;
+  /** When the provider acknowledged the delivery, not when this call ran. */
+  readonly receivedAt: string;
+}
+
+/**
+ * The delivery a case now records for its reply.
+ *
+ * A fresh write and an exact replay return the same value, so a caller that retries
+ * cannot tell the two apart and has no reason to compensate.
+ */
+export interface OutboundDeliveryReceipt {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly messageId: string;
+  readonly deliveryId: string;
+  readonly receivedAt: string;
+  readonly status: 'delivered';
+}
+
+interface RecordedReceiptRow {
+  readonly deliveryId: string | null;
+  readonly deliveryAuthenticated: boolean | null;
+  readonly receivedAt: Date | null;
+  readonly createdAt: Date;
+  readonly caseId: string | null;
+  readonly direction: string;
+}
+
+interface ReceiptScope {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly messageId: string;
+}
+
+const RECEIPT_COLUMNS = {
+  caseId: true,
+  direction: true,
+  deliveryId: true,
+  deliveryAuthenticated: true,
+  receivedAt: true,
+  createdAt: true,
+} as const;
+
+/** Same instant, whatever offset the caller spelled it in. */
+function sameInstant(recorded: string, receivedAt: Date): boolean {
+  return new Date(recorded).getTime() === receivedAt.getTime();
+}
+
+/** True when the row already speaks about a delivery, whether complete or not. */
+function carriesReceipt(row: RecordedReceiptRow): boolean {
+  return row.deliveryId !== null || row.receivedAt !== null || row.deliveryAuthenticated !== null;
+}
+
+/** The receipt a row proves, or null when the row does not carry a complete one. */
+function deliveredReceipt(scope: ReceiptScope, row: RecordedReceiptRow): OutboundDeliveryReceipt | null {
+  if (row.deliveryId === null || row.receivedAt === null || row.deliveryAuthenticated !== true) return null;
+  return {
+    companyId: scope.companyId,
+    caseId: scope.caseId,
+    messageId: scope.messageId,
+    deliveryId: row.deliveryId,
+    receivedAt: row.receivedAt.toISOString(),
+    status: 'delivered',
+  };
 }
 
 function deliveryKey(message: InboundMessage) {
@@ -120,6 +231,10 @@ export function createDeliveryRepository(context: RepositoryContext): InboundDel
   };
 }
 
+async function setAssociationClock(context: RepositoryContext): Promise<void> {
+  await context.tx.$executeRaw`SELECT set_config('teekirol.analytics_associated_at', ${context.clock().toISOString()}, true)`;
+}
+
 export function createMessageRepository(context: RepositoryContext): CaseMessageRepository {
   return {
     async recordInbound(input: InboundMessage): Promise<DeliveryOutcome> {
@@ -159,6 +274,8 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
           delivery: { ...message.delivery, receivedAt: receipt.receivedAt.toISOString() },
         };
       }
+
+      if (message.caseId !== undefined) await setAssociationClock(context);
 
       const appended = await context.tx.$queryRaw<{ messageId: string }[]>`
         INSERT INTO "CaseMessage" (
@@ -209,6 +326,22 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
           messageId: stored.messageId,
           firstReceivedAt: receipt.firstReceivedAt.toISOString(),
         };
+      }
+
+      // The turn and its analytics side records commit with the message. The hold is
+      // opened from this message's own text and delivery, never from a later scan.
+      await captureInboundTurn(context, message);
+      if (message.caseId !== undefined) {
+        await observeInboundOnCase(context, {
+          companyId: context.companyId,
+          caseId: message.caseId,
+          messageId: message.messageId,
+          text: message.text,
+          contentKind: message.contentType,
+          deliveryId: message.delivery.deliveryId,
+          deliveryAuthenticated: message.delivery.authenticated,
+          observedAt: toDate(message.delivery.receivedAt),
+        });
       }
 
       return { kind: 'accepted', messageId: message.messageId };
@@ -306,7 +439,7 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
       return row === null ? null : toInboundMessage(row);
     },
 
-    async recordOutbound(input: OutboundMessage): Promise<OutboundMessage> {
+    async recordOutbound(input: OutboundMessage, producer?: OutboundProducer): Promise<OutboundMessage> {
       const message = parseContract(outboundMessageSchema, input, 'outbound message');
       assertCompany(context, message.companyId);
 
@@ -348,16 +481,135 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
           messageId: message.messageId,
         });
       }
-      return toOutboundMessage(stored);
+      const reply = toOutboundMessage(stored);
+      // The reply basis records what this producer had observed, in the reply's own
+      // transaction, so a later reconciliation cannot rewrite the issuance history.
+      await captureOutboundReply(context, reply, producer);
+      return reply;
+    },
+
+    async recordOutboundDeliveryReceipt(input): Promise<OutboundDeliveryReceipt> {
+      assertCompany(context, input.companyId);
+      // The scope is a composite of tenant and case, and the message id only selects
+      // inside it: an id that belongs to another company or another case refuses.
+      const scope: ReceiptScope = {
+        companyId: parseContract(uuidSchema, input.companyId, 'company id'),
+        caseId: parseContract(uuidSchema, input.caseId, 'case id'),
+        messageId: parseContract(uuidSchema, input.messageId, 'outbound message id'),
+      };
+      const deliveryId = parseContract(deliveryIdSchema, input.deliveryId, 'delivery receipt id');
+      const receivedAt = toDate(parseContract(timestampSchema, input.receivedAt, 'delivery receipt time'));
+
+      // One trusted transport receipt represents one outbound message in this tenant.
+      const receiptKey = `coach-outbound-receipt:${scope.companyId}:${deliveryId}`;
+      await context.tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${receiptKey}, 0))`;
+      const claimed = await context.tx.caseMessage.findFirst({
+        where: {
+          companyId: scope.companyId, direction: 'outbound', deliveryId, deliveryAuthenticated: true,
+          messageId: { not: scope.messageId },
+        },
+        select: { messageId: true },
+      });
+      if (claimed !== null) throw conflict('the transport receipt is already held by another message', { deliveryId });
+
+      const stored = await context.tx.caseMessage.findFirst({
+        where: { companyId: scope.companyId, caseId: scope.caseId, messageId: scope.messageId, direction: 'outbound' },
+        select: RECEIPT_COLUMNS,
+      });
+      if (stored === null) {
+        throw notFound('the outbound message is not held by this company and case', { ...scope });
+      }
+      // A receipt older than the reply it acknowledges cannot come from the provider
+      // that acknowledged this reply, so it is refused rather than trimmed.
+      if (receivedAt.getTime() < stored.createdAt.getTime()) {
+        throw contractViolation('the delivery receipt predates the composed reply', {
+          messageId: scope.messageId,
+          receivedAt: receivedAt.toISOString(),
+          composedAt: stored.createdAt.toISOString(),
+        });
+      }
+
+      if (carriesReceipt(stored)) {
+        const recorded = deliveredReceipt(scope, stored);
+        if (recorded !== null && recorded.deliveryId === deliveryId && sameInstant(recorded.receivedAt, receivedAt)) {
+          return recorded;
+        }
+        throw conflict('the outbound message already records a different delivery receipt', {
+          messageId: scope.messageId,
+          recordedDeliveryId: stored.deliveryId,
+          recordedReceivedAt: stored.receivedAt === null ? null : stored.receivedAt.toISOString(),
+          deliveryId,
+          receivedAt: receivedAt.toISOString(),
+        });
+      }
+
+      // The write itself repeats the scope and re-checks that nothing was recorded in
+      // between, so two adapters cannot both win and neither can overwrite a receipt.
+      const updated = await context.tx.$queryRaw<{ receivedAt: Date }[]>`
+        UPDATE "CaseMessage"
+        SET "deliveryId" = ${deliveryId},
+            "deliveryAuthenticated" = true,
+            "receivedAt" = ${receivedAt.toISOString()}::timestamptz,
+            "status" = 'delivered'
+        WHERE "companyId" = ${scope.companyId}::uuid
+          AND "caseId" = ${scope.caseId}::uuid
+          AND "messageId" = ${scope.messageId}::uuid
+          AND "direction" = 'outbound'
+          AND "deliveryId" IS NULL
+          AND "deliveryAuthenticated" IS NULL
+          AND "receivedAt" IS NULL
+          AND "createdAt" <= ${receivedAt.toISOString()}::timestamptz
+        RETURNING "receivedAt"
+      `;
+
+      const written = updated[0];
+      if (written !== undefined) {
+        return {
+          companyId: scope.companyId,
+          caseId: scope.caseId,
+          messageId: scope.messageId,
+          deliveryId,
+          receivedAt: written.receivedAt.toISOString(),
+          status: 'delivered',
+        };
+      }
+
+      const raced = await context.tx.caseMessage.findFirst({
+        where: { companyId: scope.companyId, caseId: scope.caseId, messageId: scope.messageId, direction: 'outbound' },
+        select: RECEIPT_COLUMNS,
+      });
+      if (raced === null) {
+        throw conflict('the delivery receipt conflicted with a row that is no longer visible', {
+          messageId: scope.messageId,
+        });
+      }
+      const concurrent = deliveredReceipt(scope, raced);
+      if (
+        concurrent !== null &&
+        concurrent.deliveryId === deliveryId &&
+        sameInstant(concurrent.receivedAt, receivedAt)
+      ) {
+        return concurrent;
+      }
+      throw conflict('the outbound message records a different delivery receipt', {
+        messageId: scope.messageId,
+        recordedDeliveryId: raced.deliveryId,
+        deliveryId,
+      });
     },
 
     async attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean> {
       assertCompany(context, companyId);
+      await setAssociationClock(context);
       const result = await context.tx.caseMessage.updateMany({
         where: { companyId, messageId, caseId: null },
         data: { caseId },
       });
-      return result.count === 1;
+      if (result.count !== 1) return false;
+      // The attachment retires the provisional identity (in the capture trigger) and
+      // observes this turn as a case turn in the same commit.
+      await observeAttachment(context, { caseId, messageId });
+      return true;
     },
 
     async listForCase(companyId, caseId, limit = 200, window = 'earliest') {

@@ -1,4 +1,5 @@
 import {
+  buildDispatchAuthorization,
   CONTRACT_VERSION,
   isTerminalOperationStatus,
   isUnknownOutcome,
@@ -424,6 +425,49 @@ export class ExecutionService {
       }
 
       const operation = claim.operation;
+      // Analytics observes the binding this guard just proved, in the same transaction as
+      // the claim: the actor and subject, the confirmation instant and this dispatch
+      // instant, the policy revision, the operation key and the resource. It is a record of
+      // what was authorised, not a second authorisation decision.
+      //
+      // The confirmation instant is read from the record written when the customer
+      // confirmed. If that record is missing, or it does not prove this confirmation, no
+      // binding is written: the dispatch proceeds exactly as before, and the missing proof
+      // stays missing instead of being manufactured from the case's current summary.
+      if (
+        scope.analytics !== undefined &&
+        context.verification !== null &&
+        context.decision !== null &&
+        context.proposal.confirmation !== undefined &&
+        binding.kind === 'bound'
+      ) {
+        const confirmation = context.proposal.confirmation;
+        const confirmationBinding = await scope.analytics.confirmationBindings.find({
+          companyId: request.companyId,
+          proposalId: context.proposal.proposalId,
+          parametersDigest: confirmation.parametersDigest,
+        });
+        if (confirmationBinding !== null) {
+          await scope.analytics.dispatchAuthorizations.record(
+            buildDispatchAuthorization({
+              authorizationId: this.ids.uuid(),
+              actor: context.actor,
+              serviceCase: context.serviceCase,
+              proposal: context.proposal,
+              operation,
+              verification: context.verification,
+              confirmationBinding,
+              decision: context.decision,
+              ...(context.approval === null ? {} : { approvalId: context.approval.approvalId }),
+              resource: { type: binding.resourceType, id: binding.resourceId },
+              permittedActions: context.verification.scope.actions,
+              claimToken: claim.claimToken,
+              dispatchAt: claim.claimedAt,
+              recordedAt: now,
+            }),
+          );
+        }
+      }
       const attemptNumber = operation.attempts.length + 1;
       await scope.cases.recordPendingAction({
         companyId: request.companyId,
