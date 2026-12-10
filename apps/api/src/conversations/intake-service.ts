@@ -5,6 +5,7 @@ import {
   Prisma,
   type ConciergeStore,
   type ConciergeTransactionScope,
+  type ConversationScope,
   type IntakeConversation,
   type IntakeKid,
   type IntakePrincipal,
@@ -30,6 +31,7 @@ import {
   type ConversationFailure,
   type ConversationFailureReason,
 } from './outcomes.js';
+import type { ConversationSessionLock } from './ports.js';
 import { intersectScopes } from './scopes.js';
 
 /**
@@ -57,6 +59,20 @@ import { intersectScopes } from './scopes.js';
  * The guard decision, its sanitized checkpoint, the restricted witness, the receipt and the sole
  * turn commit together, so a crash leaves no half-admitted message id behind. Nothing private
  * leaves the transaction: the outcome carries only the receipt.
+ *
+ * The bodyless retry answers the same receipt without a body. It decides the same credential,
+ * route scope, subject and path identifiers — C and M, both refused before any ownership lookup, so
+ * a malformed M names no owner and leaves no owned audit behind — then reads the receipt under the
+ * conversation's row lock: the original 202 while the receipt is recoverable, `replay_unavailable`
+ * once it is spent or past its replay window, and — after an absent message id has been spent as a
+ * content-free tombstone under a grant the same transaction re-read with a fresh clock —
+ * `intake_not_committed`, so a repeated retry and a late original converge on one answer. A live
+ * receipt that still holds the unresolved slot is additionally bound to the presenting kid when the
+ * scopes its locked rows grant hold the continuation grant of read *and* send; the binding is taken
+ * under the conversation's session lock in a transaction of its own, after the row transaction that
+ * decided the receipt has been released, and it never re-runs the precheck as authority: the owner
+ * and address the precheck resolved are pinned, and a re-lock that resolves anybody else is refused
+ * before any authority is appended.
  */
 
 /** The witness domain: a digest of one delivery's exact text, not a content fingerprint. */
@@ -65,7 +81,7 @@ const WITNESS_HEX = /^[a-f0-9]{64}$/;
 /** The one bounded `Retry-After` every 503 of this service carries, in seconds. */
 const TEMPORARY_RETRY_AFTER_SECONDS = 1;
 /**
- * How many times one send may run whole.
+ * How many times one send or one retry may run whole.
  *
  * Only a genuine serialization or unique race re-runs the attempt, and a retry re-authenticates,
  * re-locks and re-reads the clock, so nothing is resumed from a transaction PostgreSQL aborted.
@@ -76,6 +92,16 @@ const MIN_RETRY_LIMIT = 1;
 const MAX_RETRY_LIMIT = 5;
 /** The stored member a send needs, evaluated on the scopes the locked rows actually grant. */
 const SEND_SCOPE = 'conversations_send' as const;
+/**
+ * The continuation grant a retry binding moves.
+ *
+ * Finishing unresolved work needs both halves: a kid that may only send can recover the receipt of
+ * the message it sent, but it may not become the credential that continues that work.
+ */
+const CONTINUATION_SCOPES: readonly ConversationScope[] = [
+  'conversations_read',
+  'conversations_send',
+];
 /** The guard refusals that name an unusable request rather than refused content. */
 const SHAPE_REFUSALS: readonly string[] = [
   'empty_text',
@@ -93,6 +119,21 @@ export interface ConversationSendRequest {
   readonly clientMessageId: string;
   /** The text exactly as submitted: measured, witnessed and admitted without normalisation. */
   readonly text: string;
+}
+
+/**
+ * The bodyless retry of one message id.
+ *
+ * It names the same credential, subject and path identifiers as a send and nothing else: the
+ * original body is never re-presented, never compared and never stored again.
+ */
+export interface ConversationRetryRequest {
+  readonly authorization: string | null | undefined;
+  readonly subject: string | null | undefined;
+  /** C: the public conversation id, a canonical lowercase UUIDv4. */
+  readonly conversationId: string;
+  /** M: the client message id, a canonical lowercase UUIDv4. */
+  readonly clientMessageId: string;
 }
 
 /** The 202 receipt, exactly as the wire contract states it. */
@@ -123,7 +164,16 @@ export interface ConversationSendServiceOptions {
   readonly retainedWitnessKeys?: readonly GuardFingerprintKey[];
   /** Exact synthetic proof values that must never be witnessed or admitted. */
   readonly configuredProofs?: readonly string[];
-  /** Attempts one send may take, 1–5. Nothing is retried beyond this bound. */
+  /**
+   * The conversation's own session lock, as the legacy intake already provides it.
+   *
+   * An authorized rebind is the only caller of it: the binding is taken under that advisory lock,
+   * on the collection's dedicated connection, so no protected transaction has to hold it or
+   * reacquire it. It is required, because a rebind that cannot serialize on the conversation is
+   * not an authorized binding at all.
+   */
+  readonly withChatSession: ConversationSessionLock;
+  /** Attempts one send or retry may take, 1–5. Nothing is retried beyond this bound. */
   readonly retryLimit?: number;
   /** The injected server clock: callers never supply an instant. */
   readonly now?: () => Date;
@@ -137,6 +187,51 @@ interface SendInput {
   readonly text: string;
 }
 
+/** The scoped shape both a send and a retry lock through: one tuple, one conversation. */
+interface LockScopeInput {
+  readonly access: AuthenticatedConversationAccess;
+  readonly subjectBindings: readonly SubjectBinding[];
+  readonly conversationId: string;
+  /**
+   * The owner an unprotected resolution already proposed, when there is one.
+   *
+   * The lock refuses a subject that now resolves to a different owner instead of re-pointing at it,
+   * and a caller that pins one still compares the owner and address it locked with its own.
+   */
+  readonly expectedOwnerId?: string;
+}
+
+/** A bodyless retry's authenticated request: the same scope and path, and no text. */
+interface RetryInput extends LockScopeInput {
+  readonly clientMessageId: string;
+}
+
+/**
+ * A retry that decided to bind, carrying the conversation the precheck resolved.
+ *
+ * The owner and the private address are read again inside the protected rebind and have to agree
+ * with these before any authority is appended, so a binding never crosses to a conversation the
+ * precheck did not resolve. The address only keys the session lock; it is never part of an answer,
+ * never logged and never returned.
+ */
+interface RetryBinding extends RetryInput {
+  /** The owner the precheck resolved: the rebind refuses a conversation owned by anyone else. */
+  readonly expectedOwnerId: string;
+  readonly address: string;
+}
+
+/** The rows one attempt re-read under their locks, with the instant it read them under. */
+type LockedTarget =
+  | {
+      readonly kind: 'locked';
+      readonly principal: IntakePrincipal;
+      readonly kid: IntakeKid;
+      readonly conversation: IntakeConversation;
+      readonly at: Date;
+    }
+  /** The lock's own answer: a grant or a conversation refused before any receipt is read. */
+  | { readonly kind: 'refused'; readonly outcome: ConversationSendOutcome };
+
 /**
  * One attempt's result: settled answers the caller, retry hands the delivery back to the bounded
  * loop above it, which re-authorizes and re-locks from scratch.
@@ -144,6 +239,9 @@ interface SendInput {
 type AttemptResult =
   | { readonly kind: 'settled'; readonly outcome: ConversationSendOutcome }
   | { readonly kind: 'retry' };
+
+/** What one retry's receipt transaction decided: the answer, or a binding still to be taken. */
+type RetryDecision = AttemptResult | { readonly kind: 'rebind'; readonly binding: RetryBinding };
 
 /** The scope one audited refusal is named by: a usable delivery id, or an opaque reference. */
 interface RefusalScope {
@@ -161,6 +259,7 @@ export class ConversationSendService {
   private readonly witnessKey: GuardFingerprintKey;
   private readonly witnessKeys: ReadonlyMap<string, GuardFingerprintKey>;
   private readonly proofs: readonly string[];
+  private readonly sessionLock: ConversationSessionLock;
   private readonly retryLimit: number;
   private readonly now: () => Date;
 
@@ -173,7 +272,7 @@ export class ConversationSendService {
       retryLimit > MAX_RETRY_LIMIT
     ) {
       throw new TypeError(
-        `the send retry limit must be an integer between ${MIN_RETRY_LIMIT} and ${MAX_RETRY_LIMIT}`,
+        `the retry limit must be an integer between ${MIN_RETRY_LIMIT} and ${MAX_RETRY_LIMIT}`,
       );
     }
     const keys = new Map<string, GuardFingerprintKey>([
@@ -192,6 +291,7 @@ export class ConversationSendService {
     this.witnessKey = options.witnessKey;
     this.witnessKeys = keys;
     this.proofs = options.configuredProofs ?? [];
+    this.sessionLock = options.withChatSession;
     this.retryLimit = retryLimit;
     this.now = options.now ?? (() => new Date());
   }
@@ -207,6 +307,32 @@ export class ConversationSendService {
       if (result.kind === 'settled') return result.outcome;
     }
     // A delivery that lost every attempt to a race is answered retryably, never unbounded.
+    return temporarilyUnavailable('serialization_conflict');
+  }
+
+  /**
+   * The bodyless retry of one message id: no text is accepted, required or re-sent.
+   *
+   * It authenticates exactly as a send does — credential, the `retry` route scope, subject, then C
+   * — and repeats that whole authentication per attempt, so a bounded re-run re-authorizes instead
+   * of resuming. The receipt itself is decided under the conversation's row lock: the original 202
+   * while it is recoverable, `replay_unavailable` once it is spent or expired, and
+   * `intake_not_committed` after an absent message id has been spent as a content-free tombstone.
+   * A live receipt that still holds the unresolved turn is additionally bound to this presenting kid
+   * when that kid holds the continuation grant, which happens under the conversation's session lock
+   * in a transaction of its own — never inside the row transaction that read the receipt.
+   */
+  async retry(request: ConversationRetryRequest): Promise<ConversationSendOutcome> {
+    // Syntactic credential refusal first, for the same reason the send decides it first: the
+    // rest of the order hangs off it, and a retry must re-authorize per attempt anyway.
+    const parsed = this.authenticator.parseAuthorization(request.authorization);
+    if (!parsed.ok) return conversationFailure('invalid_credential', parsed.reason);
+
+    for (let attempt = 1; attempt <= this.retryLimit; attempt += 1) {
+      const result = await this.attemptRetry(parsed.credential, request);
+      if (result.kind === 'settled') return result.outcome;
+    }
+    // An empty retry applies no effect, so a lost race is answered retryably, never unbounded.
     return temporarilyUnavailable('serialization_conflict');
   }
 
@@ -236,31 +362,102 @@ export class ConversationSendService {
     try {
       return settled(await this.store.transaction(access.companyId, (tx) => this.runSend(tx, input)));
     } catch (error) {
-      // A genuine race re-runs the whole attempt: two writers of one unique row, a transaction
-      // PostgreSQL aborted, or a reservation that found the receipt another writer committed.
-      // Nothing else is replayed.
-      if (isSerializationConflict(error)) return { kind: 'retry' };
-      // The lock's own authority answer. The transaction is already rolled back, so the refusal
-      // leaves no receipt, no checkpoint and no refusal record behind.
-      if (error instanceof IntakeRollbackError) return settled(error.outcome);
-      if (error instanceof IntakeUnavailableError) {
-        return settled(temporarilyUnavailable(error.reason));
-      }
-      // One subject whose retained aliases name two owners is a crossed write, refused rather
-      // than resolved by picking one.
-      if (isConciergePersistenceError(error) && error.code === 'conflict') {
-        return settled(temporarilyUnavailable('subject_alias_conflict'));
-      }
-      // Anything else came out of the transaction boundary itself: one bounded typed 503 with one
-      // Retry-After, never a raw error, message or identifier.
-      return settled(temporarilyUnavailable('persistence_unavailable'));
+      return this.attemptFailure(error);
     }
   }
 
-  private async runSend(
+  /**
+   * One whole authentication and empty retry, in the same order: credential, the `retry` scope,
+   * subject, then both path identifiers C and M, then the locked conversation and its receipt.
+   *
+   * The receipt decision runs in a transaction of its own, so it releases its locks before an
+   * authorized rebind takes the conversation's session lock. A genuine race at either stage re-runs
+   * the whole attempt, which re-authenticates and re-locks from scratch.
+   */
+  private async attemptRetry(
+    credential: ConversationBearerCredential,
+    request: ConversationRetryRequest,
+  ): Promise<AttemptResult> {
+    const authenticated = await this.authenticator.authenticateCredential(credential);
+    if (!authenticated.ok) return settled(authenticated);
+    const { access } = authenticated;
+    const scopeFailure = this.authenticator.authorizeOperation(access, 'retry');
+    if (scopeFailure !== null) return settled(scopeFailure);
+    const bound = this.authenticator.bindSubject(request.subject, access);
+    if (!bound.ok) return settled(bound);
+    // Both path identifiers are judged before anything is locked, so neither a malformed C nor a
+    // malformed M can mask the answer the conversation itself would give, and no row is read for
+    // either. A retry's M is a path identifier like C, not a body field: it is refused here, before
+    // any owner is resolved, so the refusal carries no owned content audit.
+    if (!isCanonicalUuidV4(request.conversationId)) {
+      return settled(conversationFailure('invalid_request', 'malformed_conversation_id'));
+    }
+    if (!isCanonicalUuidV4(request.clientMessageId)) {
+      return settled(conversationFailure('invalid_request', 'malformed_client_message_id'));
+    }
+
+    const input: RetryInput = {
+      access,
+      subjectBindings: bound.subjectBindings,
+      conversationId: request.conversationId,
+      clientMessageId: request.clientMessageId,
+    };
+    let decision: RetryDecision;
+    try {
+      decision = await this.store.transaction(access.companyId, (tx) => this.runRetry(tx, input));
+    } catch (error) {
+      return this.attemptFailure(error);
+    }
+    // The row transaction that decided the receipt has committed or rolled back and released its
+    // locks; only now is the conversation's session lock taken, for the binding alone.
+    if (decision.kind !== 'rebind') return decision;
+    try {
+      return settled(await this.rebind(decision.binding));
+    } catch (error) {
+      return this.attemptFailure(error);
+    }
+  }
+
+  /**
+   * One attempt answered a failure: a genuine race re-runs the whole attempt and every other
+   * answer — a lock's authority refusal included — is final for the call.
+   */
+  private attemptFailure(error: unknown): AttemptResult {
+    // A genuine race re-runs the whole attempt: two writers of one unique row, a transaction
+    // PostgreSQL aborted, or a reservation that found the receipt another writer committed.
+    // Nothing else is replayed.
+    if (isSerializationConflict(error)) return { kind: 'retry' };
+    // The lock's own authority answer. The transaction is already rolled back, so the refusal
+    // leaves no receipt, no checkpoint and no refusal record behind.
+    if (error instanceof IntakeRollbackError) return settled(error.outcome);
+    if (error instanceof IntakeUnavailableError) {
+      return settled(temporarilyUnavailable(error.reason));
+    }
+    // One subject whose retained aliases name two owners is a crossed write, refused rather
+    // than resolved by picking one.
+    if (isConciergePersistenceError(error) && error.code === 'conflict') {
+      return settled(temporarilyUnavailable('subject_alias_conflict'));
+    }
+    // Anything else came out of the transaction boundary itself: one bounded typed 503 with one
+    // Retry-After, never a raw error, message or identifier.
+    return settled(temporarilyUnavailable('persistence_unavailable'));
+  }
+
+  /**
+   * Re-read the authenticated tuple, its owner and the owner's conversation under their locks.
+   *
+   * The clock is read with the locked rows in hand, so grant, scope and retention are judged
+   * against the database's current state rather than any pre-lock read. The grant is decided first
+   * and covers every outcome the lock can return: a credential that expired, was revoked or lost
+   * the send scope while this call waited for the lock keeps its own `401`/`403` precedence over the
+   * `404` an absent owner or conversation would otherwise answer. An absent owner and an absent,
+   * retired or unowned conversation are one answer: this principal has no such resource, and
+   * nothing is created to make one.
+   */
+  private async lockTarget(
     tx: ConciergeTransactionScope,
-    input: SendInput,
-  ): Promise<ConversationSendOutcome> {
+    input: LockScopeInput,
+  ): Promise<LockedTarget> {
     const { access } = input;
     const locked = await tx.intake.lockAccess({
       companyId: access.companyId,
@@ -269,28 +466,221 @@ export class ConversationSendService {
       kidId: access.kidId,
       conversationId: input.conversationId,
       aliases: input.subjectBindings.map(({ keyVersion, subjectHmac }) => ({ keyVersion, subjectHmac })),
+      ...(input.expectedOwnerId === undefined ? {} : { expectedOwnerId: input.expectedOwnerId }),
     });
     if (locked.kind === 'credential_not_found') {
-      return conversationFailure('invalid_credential', 'unknown_kid');
+      return { kind: 'refused', outcome: conversationFailure('invalid_credential', 'unknown_kid') };
     }
 
-    // The clock is read with the locked rows in hand, so grant, scope and retention are judged
-    // against the database's current state rather than the pre-lock read. The grant is decided
-    // first and covers every outcome the lock can return: a credential that expired, was revoked
-    // or lost the send scope while this call waited for the lock keeps its own `401`/`403`
-    // precedence over the `404` an absent owner or conversation would otherwise answer.
     const at = this.now();
     const refusedGrant = grantRefusal(locked.principal, locked.kid, at);
-    if (refusedGrant !== null) return refusedGrant;
-    // An absent owner and an absent, retired or unowned conversation are one answer: this
-    // principal has no such resource, and nothing is created to make one.
-    if (locked.kind !== 'locked') return conversationFailure('not_found', 'conversation_not_found');
+    if (refusedGrant !== null) return { kind: 'refused', outcome: refusedGrant };
+    if (locked.kind !== 'locked') {
+      return { kind: 'refused', outcome: conversationFailure('not_found', 'conversation_not_found') };
+    }
 
     const { principal, kid, conversation } = locked;
     // Past its retention deadline the conversation keeps its receipt tombstones but admits and
     // replays nothing.
     const refusedConversation = conversationRefusal(conversation, at);
-    if (refusedConversation !== null) return refusedConversation;
+    if (refusedConversation !== null) return { kind: 'refused', outcome: refusedConversation };
+    return { kind: 'locked', principal, kid, conversation, at };
+  }
+
+  /**
+   * One empty retry of one message id, decided under the conversation's row lock.
+   *
+   * Nothing here reads, requires or compares text, and M arrives already judged as a path
+   * identifier: an existing receipt is answered from its own row, and an absent one is spent as a
+   * tombstone before it is refused, with the grant re-read immediately before that spend. A live
+   * receipt that still holds the unresolved turn is bound to this presenting kid only when the
+   * scopes its locked rows grant hold the read *and* send halves of the continuation grant; that
+   * binding is returned to the caller, because it has to be taken under the session lock in a
+   * transaction of its own.
+   */
+  private async runRetry(
+    tx: ConciergeTransactionScope,
+    input: RetryInput,
+  ): Promise<RetryDecision> {
+    const { access } = input;
+    const delivery = {
+      companyId: access.companyId,
+      principalId: access.principalId,
+      conversationId: input.conversationId,
+      clientMessageId: input.clientMessageId,
+    };
+    const target = await this.lockTarget(tx, input);
+    if (target.kind === 'refused') return settled(target.outcome);
+    const { principal, kid, conversation, at } = target;
+
+    const existing = await tx.intake.readReceipt(delivery);
+    if (existing === null) {
+      // Nothing was ever admitted under this message id, so the id is spent as a content-free
+      // tombstone *before* the caller is told that: a repeated retry reads that tombstone and a
+      // delayed original send cannot enter afterward, so both converge on the same definitive 409.
+      //
+      // The clock and the locked grant are read once more immediately before that spend: a kid that
+      // expired, was revoked or lost its scope while this call read the receipt must not consume an
+      // M, and the refusal is answered without writing a receipt, checkpoint or guard decision.
+      const spendAt = this.now();
+      const refusedGrant = grantRefusal(principal, kid, spendAt);
+      if (refusedGrant !== null) return settled(refusedGrant);
+
+      const spent = await tx.intake.recordNegative(delivery);
+      if (spent.kind === 'not_open') {
+        return settled(conversationFailure('not_found', 'conversation_not_found'));
+      }
+      if (spent.kind === 'already_recorded') {
+        // A row already holds this M, so nothing was spent and this retry may not claim the message
+        // was absent: it answers from the receipt that now stands, decided under this same lock.
+        return settled(this.spentReceipt(spent.receipt, this.now()) ?? accepted(spent.receipt));
+      }
+      return settled(conversationFailure('intake_not_committed', 'intake_not_committed'));
+    }
+
+    const refusedReceipt = this.spentReceipt(existing, at);
+    if (refusedReceipt !== null) return settled(refusedReceipt);
+
+    const occupied = await tx.intake.readOccupiedTurn(delivery);
+    const holdsTurn = occupied !== null && occupied.clientMessageId === delivery.clientMessageId;
+    // The continuation grant this binding would move is decided on the scopes the locked rows grant
+    // now, not on the set the request authenticated with before the lock.
+    const lockedScopes = intersectScopes(principal.scopeCeiling, kid.scopes);
+    const mayBind =
+      holdsTurn && grantsContinuation(lockedScopes) && existing.eligibleKidId !== access.kidId;
+    if (!mayBind) {
+      // The original receipt is everything this retry recovers: a send-only credential recovers it
+      // without moving the continuation authority, and so does a receipt whose turn was released
+      // or one already bound to this kid.
+      return settled(accepted(existing));
+    }
+    return {
+      kind: 'rebind',
+      binding: {
+        ...input,
+        expectedOwnerId: conversation.ownerId,
+        address: conversation.address,
+      },
+    };
+  }
+
+  /**
+   * Bind this retry's kid to the exact receipt, under the conversation's session lock.
+   *
+   * The row transaction that decided the receipt has released its locks by now, so the advisory
+   * lock is taken through the collection's own session port — outside any protected transaction,
+   * and never reacquired inside one — and the binding then runs in a transaction of its own.
+   */
+  private rebind(binding: RetryBinding): Promise<ConversationSendOutcome> {
+    const { companyId } = binding.access;
+    return this.sessionLock(companyId, binding.address, () =>
+      this.store.transaction(companyId, (tx) => this.runRebind(tx, binding)),
+    );
+  }
+
+  /**
+   * The protected binding itself: the authority, the owner, C and the same M are re-locked and the
+   * clock is retaken before the append, because the precheck that asked for this binding is only a
+   * filter. An owner, tenant, kid, conversation or deadline that moved since then decides here.
+   */
+  private async runRebind(
+    tx: ConciergeTransactionScope,
+    binding: RetryBinding,
+  ): Promise<ConversationSendOutcome> {
+    const { access } = binding;
+    const delivery = {
+      companyId: access.companyId,
+      principalId: access.principalId,
+      conversationId: binding.conversationId,
+      clientMessageId: binding.clientMessageId,
+    };
+    const target = await this.lockTarget(tx, binding);
+    if (target.kind === 'refused') return target.outcome;
+    const { principal, kid, conversation } = target;
+
+    // The owner and the address the empty retry resolved are pinned into this transaction: the
+    // precheck is only a filter, so a conversation this lock now resolves to another owner, or one
+    // whose address is no longer the one the session lock was taken on, is refused before any
+    // authority is appended and nothing crosses from one conversation to another.
+    if (
+      conversation.ownerId !== binding.expectedOwnerId ||
+      conversation.address !== binding.address
+    ) {
+      return temporarilyUnavailable('conversation_binding_mismatch');
+    }
+
+    // The continuation grant is re-decided on the rows this transaction locked: a kid that lost
+    // either half of it since the empty retry read it becomes the authority of nothing.
+    if (!grantsContinuation(intersectScopes(principal.scopeCeiling, kid.scopes))) {
+      return conversationFailure('insufficient_scope', 'missing_scope');
+    }
+
+    // The exact receipt of this conversation and message id, read under the conversation lock that
+    // this transaction holds and the repository repeats before it appends.
+    const existing = await tx.intake.readReceipt(delivery);
+    if (existing === null) return conversationFailure('not_found', 'conversation_not_found');
+
+    // The clock is retaken immediately before the append, so the binding answers for the state this
+    // transaction now holds rather than the state the empty retry saw.
+    const at = this.now();
+    const refusedGrant = grantRefusal(principal, kid, at) ?? conversationRefusal(conversation, at);
+    if (refusedGrant !== null) return refusedGrant;
+    const refusedReceipt = this.spentReceipt(existing, at);
+    if (refusedReceipt !== null) return refusedReceipt;
+
+    // A receipt that already names this kid needs no second binding: the authority history is
+    // append-only, so a repeat of the same retry adds nothing to it.
+    if (existing.eligibleKidId === access.kidId) return accepted(existing);
+
+    const appended = await tx.intake.reauthorize({ ...delivery, kidId: access.kidId });
+    if (appended.kind === 'bound') return accepted(existing);
+    if (appended.kind === 'not_found') {
+      return conversationFailure('not_found', 'conversation_not_found');
+    }
+    // A kid that is not a live grant of this conversation's principal moves nothing; the refusal is
+    // the bounded credential answer, never a partial binding.
+    if (appended.kind === 'kid_mismatch') {
+      return conversationFailure('invalid_credential', 'unknown_kid');
+    }
+    // The receipt moved under these locks — its turn was released, or it was spent or withheld —
+    // so the answer is built from the receipt as it now stands: the original 202 while that is
+    // still recoverable, and its typed 409 otherwise.
+    return this.spentReceipt(appended.receipt, at) ?? accepted(appended.receipt);
+  }
+
+  /**
+   * The bodyless refusal of a receipt already in hand, or `null` while it is recoverable.
+   *
+   * A negative tombstone carries no admission, so it can only answer that no content exists. An
+   * accepted receipt is recoverable exactly while the replay access it proves is open: it is
+   * admitted, carries its message id and acceptance instant, was not disposed and is inside its
+   * replay window — the same liveness the repository binds a retry under. A retry presents no text,
+   * so nothing here compares bodies: an unreadable witness is not what makes a bodyless replay
+   * unavailable.
+   */
+  private spentReceipt(existing: IntakeReceipt, at: Date): ConversationFailure | null {
+    if (existing.state === 'negative') {
+      return conversationFailure('intake_not_committed', 'intake_not_committed');
+    }
+    const { messageId, acceptedAt, disposedAt, replayExpiresAt } = existing;
+    const recoverable =
+      existing.state === 'accepted' &&
+      messageId !== null &&
+      acceptedAt !== null &&
+      disposedAt === null &&
+      replayExpiresAt !== null &&
+      replayExpiresAt.getTime() > at.getTime();
+    return recoverable ? null : conversationFailure('replay_unavailable', 'witness_unavailable');
+  }
+
+  private async runSend(
+    tx: ConciergeTransactionScope,
+    input: SendInput,
+  ): Promise<ConversationSendOutcome> {
+    const { access } = input;
+    const target = await this.lockTarget(tx, input);
+    if (target.kind === 'refused') return target.outcome;
+    const { principal, kid, conversation, at } = target;
 
     if (!isCanonicalUuidV4(input.clientMessageId)) {
       // An owned but unusable message id is still an owned refusal, so it leaves a durable typed
@@ -542,6 +932,16 @@ function conversationRefusal(
   return null;
 }
 
+/**
+ * Whether a credential may take the continuation authority of one unresolved receipt.
+ *
+ * Both halves are required: recovering the receipt of a message one sent is a send-only caller's
+ * business, but becoming the credential that finishes that work needs read as well.
+ */
+function grantsContinuation(scopes: readonly ConversationScope[]): boolean {
+  return CONTINUATION_SCOPES.every((scope) => scopes.includes(scope));
+}
+
 /** The receipt outcome, built only from an admitted receipt of this exact delivery. */
 function accepted(receipt: IntakeReceipt): ConversationAcceptedOutcome {
   const { messageId, acceptedAt } = receipt;
@@ -628,7 +1028,7 @@ function isSerializationConflict(error: unknown): boolean {
   );
 }
 
-/** One settled attempt, as the bounded loop in `send` reads it. */
+/** One settled attempt, as the bounded loops in `send` and `retry` read it. */
 function settled(outcome: ConversationSendOutcome): AttemptResult {
   return { kind: 'settled', outcome };
 }

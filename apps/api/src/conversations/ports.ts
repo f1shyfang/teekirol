@@ -127,6 +127,20 @@ export interface ConversationCredentialReader {
   readCredential(kidId: string): Promise<StoredCredentialKid | null>;
 }
 
+/**
+ * The existing session lock of one conversation, keyed by its company and private address.
+ *
+ * It is the composition's own `withChatSession`: the work runs on the dedicated connection that
+ * holds the conversation's advisory lock, so a protected section never waits for it and never
+ * reacquires it. The implementation is the repository function the legacy intake already uses; the
+ * retry service only needs the one shape, so it is named here instead of importing that module.
+ */
+export type ConversationSessionLock = <T>(
+  companyId: string,
+  address: string,
+  work: () => Promise<T>,
+) => Promise<T>;
+
 export interface ConversationStartStore extends ConversationCredentialReader {
   /** Runs the whole start decision in one serializable PostgreSQL transaction. */
   serializable<T>(work: (tx: ConversationStartTransaction) => Promise<T>): Promise<T>;
