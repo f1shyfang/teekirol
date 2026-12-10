@@ -399,6 +399,7 @@ export function createConciergeRepositories(
           expectedAttemptsUsed: input.expectedAttemptsUsed,
           attempts: policy.attempts,
           lifetimeSeconds: policy.lifetimeSeconds,
+          ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
         });
         switch (stored.kind) {
           case 'not_found':
@@ -406,6 +407,14 @@ export function createConciergeRepositories(
           case 'attempt_conflict':
           case 'blocked':
             return { ...stored, record: await withMetadata(stored.verification) };
+          case 'recorded':
+            return {
+              kind: 'replayed' as const,
+              record: await withMetadata(stored.verification),
+              reservation: stored.reservation,
+              outcome: stored.outcome,
+              attemptsRemaining: stored.attemptsRemaining,
+            };
           case 'reserved':
             return {
               kind: 'reserved' as const,
@@ -534,6 +543,27 @@ export function createConciergeRepositories(
       } catch {
         return { kind: 'unavailable' as const };
       }
+    },
+
+    /**
+     * Which slot this exact submission already holds, if it holds one.
+     *
+     * One scoped read inside the company's transaction: nothing is reserved, decided or sent, so a
+     * decided challenge can answer a repeat of a submission it already accounted for without
+     * appending a second disposition. It takes the same per-company settings fence a reservation
+     * takes, before the store locks the challenge row and reads the slot, so the order is the one
+     * every writer of this challenge already uses and a recorded answer is read from a settled
+     * state rather than from under a reserve or a finish.
+     */
+    async attemptOutcomeForSubmission(input) {
+      return open(input.companyId, async (scope) => {
+        await scope.guard.settings.fence(input.companyId);
+        return scope.verifications.attemptOutcomeForSubmission({
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          submissionId: input.submissionId,
+        });
+      });
     },
 
     async listDueForExpiry(companyId, at, limit = 50) {

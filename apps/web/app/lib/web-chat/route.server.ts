@@ -113,7 +113,11 @@ function pageData(
   };
 }
 
-function errorData(message: string | null, sessionId: string | null): ChatRouteData {
+function errorData(
+  message: string | null,
+  sessionId: string | null,
+  retryVerification?: ChatRouteData['retryVerification'],
+): ChatRouteData {
   return {
     sessionFingerprint: sessionFingerprint(sessionId),
     view: null,
@@ -125,18 +129,54 @@ function errorData(message: string | null, sessionId: string | null): ChatRouteD
     notice: null,
     errors: {},
     loadError: message,
+    ...(retryVerification === undefined ? {} : { retryVerification }),
   };
 }
 
+/**
+ * The fixed notice for an outage, with the submission's own opaque retry when there is one.
+ *
+ * The retry is supplied only by the submission that named it, in the same request that carried the
+ * session, so an outage never draws one session's submission onto another's page. It holds the
+ * scope the shared request schema accepted and the reference the rendered form sent — never the
+ * proof, the transcript or any provider answer — and it is what the page needs to resend the same
+ * submission instead of losing it with the conversation it could not read.
+ */
 function conversationUnavailable(
   sessionId: string,
   headers = new Headers(),
+  retryVerification?: ChatRouteData['retryVerification'],
 ): Response {
   headers.set('cache-control', 'no-store');
-  return json(errorData(CHAT_UNAVAILABLE_NOTICE, sessionId), {
+  return json(errorData(CHAT_UNAVAILABLE_NOTICE, sessionId, retryVerification), {
     status: 503,
     headers,
   });
+}
+
+/**
+ * The opaque retry of one submission the browser has already made.
+ *
+ * The scope is the one the shared request schema just accepted — including its optional, already
+ * parsed submission reference — so the value names the submission the API holds. A form that named
+ * no reference is answered with nothing: no other value could name that submission again, and the
+ * page must not invent one.
+ */
+function submittedRetry(
+  scope: {
+    readonly caseId: string;
+    readonly action: string;
+    readonly submissionId?: string;
+  },
+  requestNewCode: boolean,
+): ChatRouteData['retryVerification'] {
+  if (scope.submissionId === undefined) return undefined;
+  return {
+    caseId: scope.caseId,
+    action: scope.action as ActionKind,
+    submissionId: scope.submissionId,
+    requestNewCode,
+  };
 }
 
 export async function chatLoader({ request, context }: LoaderFunctionArgs): Promise<Response> {
@@ -148,6 +188,18 @@ export async function chatLoader({ request, context }: LoaderFunctionArgs): Prom
   if (existing) {
     try {
       const conversation = await api.loadConversation({ sessionId: existing });
+      // A read that issues a different credential ends this document here instead of rendering the
+      // replacement beside what the browser already holds: the redirect carries the new cookie and
+      // the fresh GET loads that conversation. Rendering it would put a new session on the page the
+      // browser is still holding, action data included.
+      if (conversation.session.sessionId !== existing) {
+        return redirect('/concierge/chat', {
+          headers: {
+            'Cache-Control': 'no-store',
+            'Set-Cookie': chatCookieHeader(conversation.session.sessionId, secure),
+          },
+        });
+      }
       headers.set('Set-Cookie', chatCookieHeader(conversation.session.sessionId, secure));
       return json(pageData(conversation), { headers });
     } catch (error) {
@@ -161,7 +213,15 @@ export async function chatLoader({ request, context }: LoaderFunctionArgs): Prom
           headers,
         });
       }
-      // The session expired server-side: start a new conversation rather than looping.
+      // The session expired server-side. The document the browser holds may already carry action
+      // data answered for that session, and a replacement session rendered into this response would
+      // serialize that old data beside the new one however React treats a fingerprint mismatch. So
+      // the boundary is here: the stale cookie is cleared with no-store and the browser is sent to
+      // the same route, where the fresh GET — with no session to resume — starts the replacement.
+      // Nothing of the expired document is rendered, including when starting one then fails.
+      return redirect('/concierge/chat', {
+        headers: { 'Cache-Control': 'no-store', 'Set-Cookie': clearChatCookie(secure) },
+      });
     }
   }
 
@@ -309,15 +369,19 @@ type VerificationRefusal = { code: string } | { message: string };
  * A local refusal that never carries proof text.
  *
  * The authenticated conversation is reloaded so the page keeps the trusted API's own durable
- * retry reference, and the customer's field or notice is the only thing the response adds. When
- * that reload returns 401 or 503, the shared action handler resets the session or displays
- * the unavailable notice. Other read failures keep the original field refusal. No form text
- * is ever echoed.
+ * retry reference, and the customer's field or notice is the only thing the response adds. A read
+ * that cannot be served for the same reason the proof surface is unavailable answers with the
+ * fixed outage notice and keeps the submission's own opaque retry, so an outage does not cost the
+ * customer the submission they just made. An expired session leaves through the action's own 401
+ * handling, which resets the browser to a fresh page and so carries no retry data with it — there
+ * is no conversation left that a retry could belong to. Other read failures keep the original field
+ * refusal, which keeps the same reference. No form text is ever echoed.
  */
 async function safeVerificationRefusal(
   api: WebChatApi,
   sessionId: string,
   refusal: VerificationRefusal,
+  retryVerification?: ChatRouteData['retryVerification'],
 ): Promise<Response> {
   try {
     const conversation = await api.loadConversation({ sessionId });
@@ -328,13 +392,11 @@ async function safeVerificationRefusal(
       { status: 400, headers: { 'Cache-Control': 'no-store' } },
     );
   } catch (error) {
-    if (
-      error instanceof WebChatApiError &&
-      (error.status === 401 || error.status === 503)
-    ) {
-      throw error;
+    if (error instanceof WebChatApiError && error.status === 401) throw error;
+    if (error instanceof WebChatApiError && error.status === 503) {
+      return conversationUnavailable(sessionId, new Headers(), retryVerification);
     }
-    return json('code' in refusal ? { ...errorData(null, sessionId), errors: { code: refusal.code } } : errorData(refusal.message, sessionId), {
+    return json('code' in refusal ? { ...errorData(null, sessionId, retryVerification), errors: { code: refusal.code } } : errorData(refusal.message, sessionId, retryVerification), {
       status: 400,
       headers: { 'Cache-Control': 'no-store' },
     });
@@ -375,23 +437,33 @@ async function submitVerification(
   if (!scope.success) {
     // The same scope, minus the proof, decides on its own whether the failure was the code at
     // all: nested union issues on an overlong or blank proof would otherwise be reported as a
-    // broken scope. A scope the schema still refuses there is a reload; anything else refused
-    // only because of the proof is a field refusal for the code input.
+    // broken scope. A scope the schema still refuses there is a reload and carries no metadata;
+    // anything else refused only because of the proof is a field refusal for the code input, and it
+    // keeps the submission's own opaque retry so the answer can be presented again by reference.
     const scopeOnly = verificationRequestSchema.safeParse({ ...scopeFields, requestNewCode: true });
     if (!scopeOnly.success) {
       return safeVerificationRefusal(api, sessionId, { message: VERIFICATION_SCOPE_RELOAD_NOTICE });
     }
-    return safeVerificationRefusal(api, sessionId, {
-      code: rawCode.trim().length === 0 ? VERIFICATION_CODE_BLANK_NOTICE : VERIFICATION_CODE_REFUSED_NOTICE,
-    });
+    return safeVerificationRefusal(
+      api,
+      sessionId,
+      {
+        code: rawCode.trim().length === 0 ? VERIFICATION_CODE_BLANK_NOTICE : VERIFICATION_CODE_REFUSED_NOTICE,
+      },
+      submittedRetry(scopeOnly.data, requestNewCode),
+    );
   }
 
   const parsed = scope.data;
+  // The scope the shared schema just accepted and the reference it parsed: from here on they are
+  // the opaque retry of this submission, so an outage, a local refusal or an unreadable conversation
+  // still leaves the customer the submission they made.
+  const retryVerification = submittedRetry(parsed, requestNewCode);
   // Only a schema-valid code is trimmed: whitespace around a real code is presentation, while
   // whitespace alone is no code at all and is refused here instead of being sent as a proof.
   const code = requestNewCode ? undefined : rawCode.trim();
   if (code !== undefined && code.length === 0) {
-    return safeVerificationRefusal(api, sessionId, { code: VERIFICATION_CODE_BLANK_NOTICE });
+    return safeVerificationRefusal(api, sessionId, { code: VERIFICATION_CODE_BLANK_NOTICE }, retryVerification);
   }
 
   let result: VerificationResponse;
@@ -409,22 +481,18 @@ async function submitVerification(
     // Any typed upstream 4xx is a refusal the customer can act on: fixed copy only, never the
     // upstream detail, with the retry the trusted API now holds loaded back rather than invented.
     if (error instanceof WebChatApiError && error.status >= 400 && error.status < 500) {
-      return safeVerificationRefusal(api, sessionId, requestNewCode ? { message: VERIFICATION_CODE_REFUSED_NOTICE } : { code: VERIFICATION_CODE_REFUSED_NOTICE });
+      return safeVerificationRefusal(
+        api,
+        sessionId,
+        requestNewCode ? { message: VERIFICATION_CODE_REFUSED_NOTICE } : { code: VERIFICATION_CODE_REFUSED_NOTICE },
+        retryVerification,
+      );
     }
     // The trusted API has already turned a proof repository or identity outage into its own
     // fixed `chat_unavailable` 503, and a transport failure or unknown outcome means the same
     // thing to the customer. The conversation is not reloaded, because it may be unavailable for
     // the same reason, and only the scope just parsed and a named submission reference travel
     // back so the same submission can be retried immediately with its exact reference.
-    const retryVerification: ChatRouteData['retryVerification'] =
-      submissionId.length === 0
-        ? undefined
-        : {
-            caseId: parsed.caseId,
-            action: parsed.action as ActionKind,
-            submissionId,
-            requestNewCode,
-          };
     return json(
       {
         ...errorData(null, sessionId),
@@ -436,7 +504,17 @@ async function submitVerification(
   }
   if (result.outcome === 'verified') return redirect('/concierge/chat');
 
-  const conversation = await api.loadConversation({ sessionId });
+  let conversation: ChatSessionResponse;
+  try {
+    conversation = await api.loadConversation({ sessionId });
+  } catch (error) {
+    // The submission was answered but the conversation could not be read back. An expired session
+    // keeps its own reset; any other read failure is an outage the page states with fixed copy,
+    // and it keeps the same submission's opaque retry so the answer that was just decided can be
+    // presented again by reference rather than lost with the transcript.
+    if (error instanceof WebChatApiError && error.status === 401) throw error;
+    return conversationUnavailable(sessionId, new Headers(), retryVerification);
+  }
   const newCodeSent = requestNewCode && result.outcome === 'expired';
   return json(
     pageData(conversation, {

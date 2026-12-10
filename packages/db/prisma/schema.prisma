@@ -456,8 +456,21 @@ model VerificationAttemptReservation {
   effectiveExpiresAt DateTime                   @db.Timestamptz(3)
   outcome            VerificationAttemptOutcome @default(pending)
   completedAt        DateTime?                  @db.Timestamptz(3)
+  /// The opaque, tenant- and challenge-scoped identity of the submission this slot was taken for.
+  ///
+  /// Derived from the tenant, the challenge and the submission reference the server accepted —
+  /// never the offered answer, the challenge handle or a hash of either — so the same reference
+  /// finds the same slot in every process and after a restart. Nullable: a slot written before
+  /// this column existed, or one whose caller named no usable submission, belongs to no
+  /// submission and is never matched by a repeat. Unique per challenge, so one submission can
+  /// never hold two slots however often, or however concurrently, it is presented.
+  submissionRef      String?                    @db.Uuid
 
   @@unique([companyId, verificationId, attemptNumber])
+  // Named explicitly: the generated name for this index outruns PostgreSQL's 63-byte identifier
+  // limit, which truncates it to a different string than Prisma's own truncation and reports drift
+  // against the migration. One short name, written identically here and in the migration.
+  @@unique([companyId, verificationId, submissionRef], map: "VerificationReservation_scope_submission_key")
   @@index([companyId, verificationId, outcome])
   @@index([companyId, outcome, reservedAt])
 }

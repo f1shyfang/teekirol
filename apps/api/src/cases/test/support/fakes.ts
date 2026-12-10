@@ -35,6 +35,7 @@ import {
 
 import type {
   AttemptReservation,
+  AttemptSlotRecord,
   AuditRepository,
   CaseRepository,
   ChallengeLimitsReader,
@@ -204,6 +205,8 @@ export class InMemoryCaseRepository implements CaseRepository {
 export interface InMemoryAttemptReservation extends AttemptReservation {
   readonly outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
   readonly completedAt?: string;
+  /** The scoped identity of the submission the slot was taken for, or `null` when it named none. */
+  readonly submissionRef: string | null;
 }
 
 export interface InMemoryVerificationOptions {
@@ -262,6 +265,24 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       (entry) => entry.companyId === companyId && entry.logicalRequestId === logicalRequestId,
     );
     return found === undefined ? undefined : clone(found);
+  }
+
+  /**
+   * The reservation one submission spent, when it spent one. Test inspection only.
+   *
+   * Keyed the way the store keys it — tenant, challenge and the derived submission reference — so a
+   * test can prove that a repeat of a submission is the slot it already holds.
+   */
+  reservationForSubmission(
+    companyId: string,
+    verificationId: string,
+    submissionId: string,
+  ): InMemoryAttemptReservation | undefined {
+    const submissionRef = challengeSubmissionRequestId(companyId, verificationId, submissionId);
+    const found = (this.reservations.get(key(companyId, verificationId)) ?? []).find(
+      (entry) => entry.submissionRef === submissionRef,
+    );
+    return found === undefined ? undefined : { ...found };
   }
 
   /** Every challenge decision for one verification, in append order. Test inspection only. */
@@ -450,6 +471,31 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       now: input.attemptedAt,
       policy,
     });
+    // A repeat of a submission this challenge already gave a slot to is answered from that slot:
+    // no second slot, no second decision and no second provider call. The pure judgement above
+    // runs first, so a replay also reports the budget in force now, even when a cap was tightened
+    // or the challenge has ended since the slot was taken. The hit itself returns before any
+    // refusal is appended or any slot is spent.
+    const submissionRef =
+      input.submissionId === undefined
+        ? null
+        : challengeSubmissionRequestId(input.companyId, input.verificationId, input.submissionId);
+    const existing =
+      submissionRef === null
+        ? undefined
+        : (this.reservations.get(key(input.companyId, input.verificationId)) ?? []).find(
+            (entry) => entry.submissionRef === submissionRef,
+          );
+    if (existing !== undefined) {
+      return {
+        kind: 'replayed',
+        record: clone(current),
+        reservation: { ...existing },
+        outcome: existing.outcome,
+        attemptsRemaining: decision.kind === 'usable' ? decision.attemptsRemaining : 0,
+      };
+    }
+
     if (decision.kind === 'block') {
       const reason = challengeBlockReason(decision.code);
       this.appendRefusal(
@@ -477,6 +523,7 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       effectiveLimit: decision.attemptsRemaining + current.verification.attempts.used,
       effectiveExpiresAt: decision.expiresAt,
       outcome: 'pending',
+      submissionRef,
     };
     settled.push(reservation);
     this.reservations.set(key(input.companyId, input.verificationId), settled);
@@ -509,11 +556,18 @@ export class InMemoryVerificationRepository implements VerificationRepository {
     if (current === undefined) return { kind: 'not_found' };
     const list = this.reservations.get(key(input.companyId, input.verificationId)) ?? [];
     const reservation = list.find((entry) => entry.reservationId === input.reservation.reservationId);
-    if (
-      reservation === undefined ||
-      reservation.outcome !== 'pending' ||
-      reservation.verificationId !== input.verificationId
-    ) {
+    if (reservation === undefined || reservation.verificationId !== input.verificationId) {
+      return { kind: 'stale_reservation', record: clone(current) };
+    }
+    if (reservation.outcome !== 'pending') {
+      // This slot already carries its answer, so nothing may be applied twice and no decision is
+      // appended for it a second time. That answer stands: a replay of a slot that matched or
+      // mismatched is a stale reservation, whatever the challenge has done since. The one exception
+      // is a slot reconciled as `unknown` when the challenge succeeded — the late answer it belongs
+      // to can no longer affect the challenge — which is reported as superseded.
+      if (reservation.outcome === 'unknown' && current.verification.status === 'succeeded') {
+        return { kind: 'superseded', reason: 'verification_not_pending', record: clone(current) };
+      }
       return { kind: 'stale_reservation', record: clone(current) };
     }
 
@@ -603,6 +657,18 @@ export class InMemoryVerificationRepository implements VerificationRepository {
     };
     const updated: VerificationRecord = { ...current, verification: granted };
     this.records.set(key(input.companyId, input.verificationId), updated);
+    // The challenge has just succeeded, so no sibling slot it gave out can still be applied, and
+    // the sibling can no longer affect the challenge: each one is reconciled here as a proof-free
+    // `unknown` with exactly one linked settlement decision, keeping the slot it spent and the
+    // decisions already recorded for it. Nothing about the grant changes. This fake applies the
+    // steps in order and does not model a transaction, so the rollback the runtime's store gets is
+    // asserted by the disposable PostgreSQL suite rather than here.
+    this.reconcile({
+      companyId: input.companyId,
+      verificationId: input.verificationId,
+      ...(granted.caseId === undefined ? {} : { caseId: granted.caseId }),
+      at: input.completedAt,
+    });
     const caseId = granted.caseId;
     if (
       caseId !== undefined &&
@@ -699,6 +765,24 @@ export class InMemoryVerificationRepository implements VerificationRepository {
       ),
     );
     return { kind: 'recorded', reason: input.reason, replayed: false };
+  }
+
+  async attemptOutcomeForSubmission(input: {
+    readonly companyId: string;
+    readonly verificationId: string;
+    readonly submissionId: string;
+  }): Promise<AttemptSlotRecord | null> {
+    const submissionRef = challengeSubmissionRequestId(
+      input.companyId,
+      input.verificationId,
+      input.submissionId,
+    );
+    const found = (this.reservations.get(key(input.companyId, input.verificationId)) ?? []).find(
+      (entry) => entry.submissionRef === submissionRef,
+    );
+    return found === undefined
+      ? null
+      : { outcome: found.outcome, effectiveLimit: found.effectiveLimit };
   }
 
   async listDueForExpiry(companyId: string, at: string): Promise<readonly VerificationRecord[]> {

@@ -293,7 +293,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       submissionId: stored.submissionId,
     };
 
-    if (latest.verification.status === 'pending') return offer;
+    if (latest.verification.status === 'pending') {
+      // The challenge is still open, so the offer turns on this submission's own slot. With no
+      // slot, a slot still waiting or a recorded mismatch whose typed acknowledgement is still
+      // owed, the durable offer stands: it only re-presents the customer's submission for the
+      // open challenge. A slot this submission durably settled without a verdict is the one case
+      // that retires it — repeating that reference can never decide anything — so the normal
+      // healthy verification form presents a fresh reference instead.
+      const slot = await this.repositories.verifications.attemptOutcomeForSubmission({
+        companyId: this.config.companyId,
+        verificationId: latest.verification.verificationId,
+        submissionId: stored.submissionId,
+      });
+      const settledWithoutVerdict = slot !== null && slot.outcome !== 'pending' && slot.outcome !== 'mismatched';
+      return settledWithoutVerdict ? null : offer;
+    }
     if (latest.verification.status !== 'succeeded' || !readAuthorized) return null;
 
     const exact = await this.repositories.hasSuccessfulProofSubmission({

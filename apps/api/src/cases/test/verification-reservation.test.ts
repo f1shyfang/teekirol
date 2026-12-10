@@ -727,21 +727,38 @@ test('a slot left pending by a crash is never handed out again when the customer
   const outcome = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-restart');
   assert.equal(outcome.kind, 'verified');
 
+  // The abandoned slot is reconciled by the success itself: nobody can still report it, the
+  // sibling can no longer affect the challenge, and observation of a later provider verdict is
+  // uncertain — so it is recorded as an `unknown` result. The slot stays spent and it is settled
+  // once, in the same step that granted the challenge, beside the slot that matched.
   assert.deepEqual(
     harness.verifications
       .reservationsFor(COMPANY, verificationId)
       .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
     [
-      [1, 'pending'],
+      [1, 'unknown'],
       [2, 'matched'],
     ],
+  );
+  const decisions = harness.verifications.decisionsFor(COMPANY, verificationId);
+  const abandonedReserve = decisions.find(
+    (decision) => decision.stage === 'verification_reserve' && decision.evaluationSequence === 1,
+  );
+  const abandonedSettle = decisions.find(
+    (decision) => decision.stage === 'verification_settle' && decision.evaluationSequence === 1,
+  );
+  assert.ok(abandonedReserve !== undefined && abandonedSettle !== undefined);
+  assert.equal(
+    abandonedSettle?.previousDecisionId,
+    abandonedReserve?.decisionId,
+    'the abandoned slot keeps one settlement decision, linked to its own reserve record',
   );
   const stored = await harness.verifications.find(COMPANY, verificationId);
   assert.equal(stored?.verification.attempts.used, 2, 'the abandoned slot was never handed out again');
   assert.equal(harness.provider.checksFor(verificationId), 1);
 
-  // A later answer against the abandoned slot is linked to it but never applied: the challenge
-  // already has its outcome, so a late result cannot advance it or revive it.
+  // A later answer against the abandoned slot is refused as superseded and never applied: the
+  // challenge already has its outcome, so a late result cannot advance it or revive it.
   const late = await harness.verifications.completeAttempt({
     companyId: COMPANY,
     verificationId,
@@ -1017,4 +1034,380 @@ test('a normal settlement keeps the effective lifetime and mints the actor at th
     'the settled record carries the effective deadline, not the superseded deployment lifetime',
   );
   assert.equal(stored?.verification.status, 'succeeded');
+});
+
+// ------------------------------------------------------ one submission holds one slot
+
+test('a repeated submission reference is answered from the slot it already holds, even at lockout', async () => {
+  const harness = createHarness({ attemptLimit: 1 });
+  const { verificationId } = await start(harness);
+
+  // The one permitted answer is wrong, so the challenge locks with its only slot spent and this
+  // submission's answer decided by that slot.
+  const first = await submit(
+    harness,
+    verificationId,
+    'not-the-code-9f2a',
+    'correlation-repeat-first',
+    'submission-repeat',
+  );
+  assert.equal(first.kind, 'incorrect_response');
+  if (first.kind !== 'incorrect_response') return;
+  assert.equal(first.attemptsRemaining, 0);
+  assert.equal(
+    harness.verifications.reservationForSubmission(COMPANY, verificationId, 'submission-repeat')?.outcome,
+    'mismatched',
+  );
+  const checks = harness.provider.checksFor(verificationId);
+
+  // The same submission is presented again — with the matching code this time — against a
+  // challenge that is already locked. It is the submission that was refused, so it is answered as
+  // that refusal: no new slot, no new decision, no provider call, and no fresh lockout report.
+  const replay = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-repeat-second',
+    'submission-repeat',
+  );
+  assert.equal(replay.kind, 'incorrect_response');
+  if (replay.kind !== 'incorrect_response') return;
+  assert.equal(replay.attemptsRemaining, 0, 'the budget is the one the slot spent');
+  assert.equal(replay.recovery, first.recovery, 'the recorded refusal is the same typed answer');
+  assert.equal(harness.provider.checksFor(verificationId), checks, 'the replay never reaches the provider');
+
+  assert.equal(
+    harness.verifications.reservationsFor(COMPANY, verificationId).length,
+    1,
+    'the replay took no second slot',
+  );
+  assert.equal(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-repeat'),
+    undefined,
+    'the replay appended no terminal disposition',
+  );
+  assert.deepEqual(
+    harness.verifications
+      .decisionsFor(COMPANY, verificationId)
+      .map((decision) => [decision.stage, decision.winningRule]),
+    [
+      ['verification_reserve', 'challenge_reserved'],
+      ['verification_settle', 'challenge_mismatched'],
+    ],
+    'the slot and its one settlement decision stand for the submission',
+  );
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'locked');
+  assert.equal(stored?.verification.attempts.used, 1, 'the challenge spent exactly one slot');
+  assert.equal(harness.audit.events.length, 0, 'nothing was granted');
+
+  // A different reference is a different submission. It has no slot of its own, so it is refused on
+  // the record, which is the contract a decided challenge already had.
+  const distinct = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-repeat-distinct',
+    'submission-distinct',
+  );
+  assert.equal(distinct.kind, 'denied');
+  if (distinct.kind !== 'denied') return;
+  assert.equal(distinct.reason, 'attempts_exhausted');
+  assert.ok(
+    harness.verifications.decisionForSubmission(COMPANY, verificationId, 'submission-distinct') !== undefined,
+    'a submission with no slot of its own is still refused on the record',
+  );
+  assert.equal(harness.provider.checksFor(verificationId), checks, 'still no proof call');
+});
+
+test('one submission presented twice at once spends one slot and asks the provider once', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let checks = 0;
+  harness.provider.beforeCheck = async () => {
+    checks += 1;
+    if (checks === 1) await held;
+  };
+
+  // The first presentation of the submission is held inside its provider call, with its slot
+  // already spent and waiting.
+  const first = submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-once-first', 'submission-once');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // The same reference arrives again while that slot is still in flight. It is the same
+  // submission, so it is told to retry rather than given a second slot.
+  const second = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-once-second', 'submission-once');
+  assert.equal(second.kind, 'retry');
+  if (second.kind !== 'retry') return;
+  assert.equal(second.reason, 'attempt_conflict');
+
+  release?.();
+  const settled = await first;
+  assert.equal(settled.kind, 'verified');
+
+  // Independent oracles: the provider, the slots, the evidence and the grant.
+  assert.equal(harness.provider.checksFor(verificationId), 1, 'one submission is one proof call');
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [[1, 'matched']],
+    'one submission holds one slot',
+  );
+  assert.deepEqual(
+    harness.verifications
+      .decisionsFor(COMPANY, verificationId)
+      .map((decision) => [decision.stage, decision.evaluationSequence, decision.winningRule]),
+    [
+      ['verification_reserve', 1, 'challenge_reserved'],
+      ['verification_settle', 1, 'allowed'],
+    ],
+    'one slot leaves one reserve and one settlement decision',
+  );
+  assert.equal(harness.audit.events.length, 1, 'the submission is granted once');
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 1, 'the challenge spent one slot');
+});
+
+test('a success settles its waiting sibling once, and the sibling’s late answer is superseded', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let checks = 0;
+  harness.provider.beforeCheck = async () => {
+    checks += 1;
+    if (checks === 1) await held;
+  };
+
+  // The first submission reserves its slot and is held inside the provider call.
+  const waiting = submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-sibling-waiting', 'submission-waiting');
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // A second submission takes the next slot and matches. Its success settles the sibling that is
+  // still waiting, in the same step: nobody can still apply that slot, so it is recorded as an
+  // `unknown` result and stays spent.
+  const matched = await submit(harness, verificationId, FIXTURE_RESPONSE, 'correlation-sibling-matched', 'submission-matched');
+  assert.equal(matched.kind, 'verified');
+  if (matched.kind !== 'verified') return;
+
+  const grantedExpiry = matched.verification.expiresAt;
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'unknown'],
+      [2, 'matched'],
+    ],
+    'the sibling keeps its spent slot and gets a typed, proof-free outcome',
+  );
+  assert.deepEqual(
+    harness.verifications
+      .decisionsFor(COMPANY, verificationId)
+      .map((decision) => [decision.stage, decision.evaluationSequence, decision.winningRule]),
+    [
+      ['verification_reserve', 1, 'challenge_reserved'],
+      ['verification_reserve', 2, 'challenge_reserved'],
+      ['verification_settle', 2, 'allowed'],
+      ['verification_settle', 1, 'challenge_unknown'],
+    ],
+    'each slot keeps exactly one settlement decision',
+  );
+  assert.equal(harness.audit.events.length, 1, 'the challenge is granted once');
+  assert.equal(harness.provider.checksFor(verificationId), 2, 'two submissions, two proof calls');
+
+  // The held answer now arrives. It is linked to its slot but never applied: the challenge already
+  // has its outcome, so nothing is granted, spent or decided a second time.
+  release?.();
+  const late = await waiting;
+  assert.equal(late.kind, 'denied');
+  if (late.kind !== 'denied') return;
+  assert.equal(late.reason, 'verification_not_pending');
+
+  assert.deepEqual(
+    harness.verifications
+      .reservationsFor(COMPANY, verificationId)
+      .map((reservation) => [reservation.attemptNumber, reservation.outcome]),
+    [
+      [1, 'unknown'],
+      [2, 'matched'],
+    ],
+    'the late answer rewrites no slot',
+  );
+  assert.deepEqual(
+    harness.verifications.decisionsFor(COMPANY, verificationId).map((decision) => decision.stage),
+    ['verification_reserve', 'verification_reserve', 'verification_settle', 'verification_settle'],
+    'the late answer appends no second disposition',
+  );
+  assert.equal(harness.audit.events.length, 1, 'the grant is still exactly one');
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.status, 'succeeded');
+  assert.equal(stored?.verification.attempts.used, 2, 'each submitted answer kept its spent slot');
+  assert.equal(stored?.verification.expiresAt, grantedExpiry, 'the grant keeps the deadline it was applied against');
+});
+
+test('a repeat of a wrong answer reports the budget its own slot left, and a fresh submission still answers', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  const wrong = await submit(
+    harness,
+    verificationId,
+    'not-the-code-9f2a',
+    'correlation-live-first',
+    'submission-live',
+  );
+  assert.equal(wrong.kind, 'incorrect_response');
+  if (wrong.kind !== 'incorrect_response') return;
+  assert.equal(wrong.attemptsRemaining, 2);
+  const checks = harness.provider.checksFor(verificationId);
+
+  // The same submission is presented again — with the matching code this time — against a
+  // challenge that is still live. It is the submission that was refused, so it stays refused: the
+  // same typed answer, the budget that slot left, no second slot, no disposition and no provider
+  // call.
+  const replay = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-live-replay',
+    'submission-live',
+  );
+  assert.equal(replay.kind, 'incorrect_response');
+  if (replay.kind !== 'incorrect_response') return;
+  assert.equal(replay.attemptsRemaining, 2, 'a replay never advertises more than the guarded budget');
+  assert.equal(replay.recovery, wrong.recovery, 'the recorded refusal is the same typed answer');
+  assert.equal(harness.provider.checksFor(verificationId), checks, 'the replay never reaches the provider');
+  assert.deepEqual(
+    harness.verifications.decisionsFor(COMPANY, verificationId).map((decision) => decision.stage),
+    ['verification_reserve', 'verification_settle'],
+    'the replay appended no second disposition',
+  );
+
+  // A fresh reference is a different submission, so it takes the next slot under the normal budget
+  // and decides the challenge.
+  const fresh = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-live-fresh',
+    'submission-fresh',
+  );
+  assert.equal(fresh.kind, 'verified');
+});
+
+test('a submission whose slot settled without a verdict is only replayed, and its budget stays answerable', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  harness.provider.throwOnNextCheck = new Error('adapter exploded');
+  const first = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-unknown-first',
+    'submission-unknown',
+  );
+  assert.equal(first.kind, 'retry');
+  if (first.kind !== 'retry') return;
+  assert.equal(first.reason, 'outcome_unknown');
+  const checks = harness.provider.checksFor(verificationId);
+
+  // The slot this submission spent has durably settled without a verdict, so presenting that same
+  // reference again is only ever the same bounded answer: nothing is spent, nothing is decided and
+  // the provider is not asked again.
+  const replay = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-unknown-replay',
+    'submission-unknown',
+  );
+  assert.equal(replay.kind, 'retry');
+  if (replay.kind !== 'retry') return;
+  assert.equal(replay.reason, 'outcome_unknown', 'an unknown settlement stays distinct from a pending one');
+  assert.equal(harness.provider.checksFor(verificationId), checks);
+  assert.equal(
+    harness.verifications.reservationsFor(COMPANY, verificationId).length,
+    1,
+    'the replay took no second slot',
+  );
+  assert.deepEqual(
+    harness.verifications.decisionsFor(COMPANY, verificationId).map((decision) => decision.stage),
+    ['verification_reserve', 'verification_settle'],
+    'the replay appended no second disposition',
+  );
+
+  // The healthy browser is not pinned to that reference: a fresh one is a different submission, and
+  // the challenge still has budget, so it takes the next slot and decides the challenge.
+  const fresh = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-unknown-fresh',
+    'submission-fresh',
+  );
+  assert.equal(fresh.kind, 'verified');
+  const stored = await harness.verifications.find(COMPANY, verificationId);
+  assert.equal(stored?.verification.attempts.used, 2, 'the settled slot stayed spent, and only it was');
+});
+
+test('a replay of the submission that matched is the decided challenge, and its slot is never re-applied', async () => {
+  const harness = createHarness();
+  const { verificationId } = await start(harness);
+
+  const verified = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-match-first',
+    'submission-match',
+  );
+  assert.equal(verified.kind, 'verified');
+  const checks = harness.provider.checksFor(verificationId);
+
+  // The decided challenge is reported as it stands: no slot, no disposition and no provider call,
+  // and the gateway's own exact success resume stays the only path that finishes the held turn.
+  const replay = await submit(
+    harness,
+    verificationId,
+    FIXTURE_RESPONSE,
+    'correlation-match-replay',
+    'submission-match',
+  );
+  assert.equal(replay.kind, 'denied');
+  if (replay.kind !== 'denied') return;
+  assert.equal(replay.reason, 'verification_not_pending');
+  assert.equal(harness.provider.checksFor(verificationId), checks);
+  assert.equal(harness.audit.events.length, 1, 'the grant is still exactly one');
+  assert.deepEqual(
+    harness.verifications.decisionsFor(COMPANY, verificationId).map((decision) => decision.stage),
+    ['verification_reserve', 'verification_settle'],
+    'the replay appended no second disposition',
+  );
+
+  // Nor is the matched slot consumed twice: a direct replay of its completion is the stale
+  // reservation an already-answered slot has.
+  const reservation = harness.verifications.reservationForSubmission(COMPANY, verificationId, 'submission-match');
+  assert.ok(reservation !== undefined, 'the matched submission holds its slot');
+  if (reservation === undefined) return;
+  assert.equal(reservation.outcome, 'matched');
+  const repeated = await harness.verifications.completeAttempt({
+    companyId: COMPANY,
+    verificationId,
+    reservation,
+    outcome: 'mismatched',
+    completedAt: START,
+    policy: POLICY,
+  });
+  assert.equal(repeated.kind, 'stale_reservation');
 });

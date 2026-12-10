@@ -295,6 +295,7 @@ test('expired verification hides booking history until a fresh code succeeds', a
   const verified = await verify(harness, sessionId, lockedCase.caseId, '123456');
   assert.equal(verified.body.outcome, 'verified');
   const { proposalId, parametersDigest } = await binding(harness, sessionId);
+  now = '2026-03-04T02:15:01.000Z';
   const confirmed = await call<ConfirmationResponse>(harness, {
     path: webChatEndpoints.confirmation,
     method: 'POST',
@@ -384,7 +385,8 @@ test('a slot lost before the write fails the change and offers the remaining tim
 });
 
 test('an unknown write outcome stays pending for review instead of reporting success', async (t) => {
-  const harness = await start({ devScenario: 'unknown_outcome' });
+  let now = '2026-03-04T02:15:00.000Z';
+  const harness = await start({ devScenario: 'unknown_outcome', clock: { now: () => now } });
   t.after(() => harness.app.close());
 
   const sessionId = await startSession(harness);
@@ -393,6 +395,7 @@ test('an unknown write outcome stays pending for review instead of reporting suc
   await verify(harness, sessionId, caseId, '123456');
 
   const { proposalId, parametersDigest } = await binding(harness, sessionId);
+  now = '2026-03-04T02:15:01.000Z';
   const result = await call<ConfirmationResponse>(harness, {
     path: webChatEndpoints.confirmation,
     method: 'POST',

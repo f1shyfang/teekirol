@@ -12,6 +12,9 @@ export type { ConciergeCaseRepository } from './repositories/cases.js';
 export type { ConciergeOperationRepository, DispatchRecords } from './repositories/operations.js';
 export { TERMINAL_VERIFICATION_STATUSES } from './repositories/verifications.js';
 export type {
+  AttemptOutcomeLookupInput,
+  AttemptOutcomeState,
+  AttemptSlotRecord,
   AttemptReservation,
   CompleteAttemptStoreInput,
   CompleteAttemptStoreResult,

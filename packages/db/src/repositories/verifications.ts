@@ -11,7 +11,10 @@
  * numbered in one conditional statement *before* the provider is asked anything, so two
  * answers arriving together cannot make more provider calls than the challenge allows, and a
  * crash between the call and its result leaves the slot spent. The reservation carries no
- * proof material: a number, the limits in force and a typed outcome.
+ * proof material: a number, the limits in force, a typed outcome and the opaque identity of the
+ * submission it was taken for. One submission therefore holds one slot: a repeat of the same
+ * reference is answered from the slot it already has, and a success reconciles every sibling
+ * slot that is still waiting in the same transaction that grants it.
  *
  * Beside that mutable state, each step appends typed, proof-free evidence to the company
  * decision ledger in the same transaction: a reserve decision when the slot is taken, a
@@ -107,6 +110,14 @@ export interface ReserveAttemptStoreInput {
   readonly attempts: number;
   /** The effective lifetime, applied from the challenge's own issue instant. */
   readonly lifetimeSeconds: number;
+  /**
+   * The opaque submission reference the server accepted for this attempt, when it had one.
+   *
+   * It names the submission, never the offered answer: the identity written with the slot is
+   * derived from the tenant, the challenge and this value, so the same reference finds the slot
+   * it already has instead of taking a second one.
+   */
+  readonly submissionId?: string;
 }
 
 export type ReserveAttemptStoreResult =
@@ -115,7 +126,20 @@ export type ReserveAttemptStoreResult =
   /** Another answer already spent this slot; the persisted count moved under the caller. */
   | { readonly kind: 'attempt_conflict'; readonly verification: Verification }
   /** The challenge may not consume an attempt: expired, exhausted, not pending or malformed. */
-  | { readonly kind: 'blocked'; readonly reason: ChallengeBlockReason; readonly verification: Verification };
+  | { readonly kind: 'blocked'; readonly reason: ChallengeBlockReason; readonly verification: Verification }
+  /**
+   * This submission already has a slot: nothing was spent, nothing was appended and the caller is
+   * answered from the outcome on record, even when the challenge has since been locked.
+   * `attemptsRemaining` is the budget the pure judgement reports under the policy in force now;
+   * the slot's own recorded effective limit is left as recorded.
+   */
+  | {
+      readonly kind: 'recorded';
+      readonly verification: Verification;
+      readonly reservation: AttemptReservation;
+      readonly outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
+      readonly attemptsRemaining: number;
+    };
 
 export interface CompleteAttemptStoreInput {
   readonly companyId: string;
@@ -183,6 +207,30 @@ export type RecordTerminalSubmissionStoreResult =
   | { readonly kind: 'recorded'; readonly reason: ChallengeRefusal; readonly replayed: boolean }
   | { readonly kind: 'not_found' };
 
+/** The typed state one slot can hold. `pending` means the provider may still answer it. */
+export type AttemptOutcomeState = 'pending' | 'matched' | 'mismatched' | 'unknown';
+
+/** One submission's slot, as the durable record holds it: its typed state and the ceiling it spent. */
+export interface AttemptSlotRecord {
+  readonly outcome: AttemptOutcomeState;
+  /** The attempt ceiling recorded with the slot, which a remaining count is read from. */
+  readonly effectiveLimit: number;
+}
+
+/**
+ * One submission, asked which slot it already spent on this challenge.
+ *
+ * The identity is the tenant, the challenge and the opaque reference the server accepted for the
+ * submission — never the offered answer, the challenge handle or a clock reading. The reference is
+ * derived the same way the slot wrote it, so a repeat of a submission finds that submission's slot
+ * and nothing else, in every process and after a restart.
+ */
+export interface AttemptOutcomeLookupInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionId: string;
+}
+
 /**
  * One submission, asked whether it is the one this challenge succeeded on.
  *
@@ -207,6 +255,7 @@ interface ReservationRow {
   effectiveExpiresAt: Date;
   outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
   completedAt: Date | null;
+  submissionRef: string | null;
 }
 
 function toReservation(row: ReservationRow): AttemptReservation {
@@ -255,16 +304,17 @@ function effectiveExpiry(
 const SUBMISSION_REF = /^[A-Za-z0-9._:-]{1,120}$/;
 
 /**
- * The tenant- and challenge-scoped identity of one successful submission, or `null`.
+ * The tenant- and challenge-scoped identity of one submission, or `null`.
  *
  * Derived with the guardrail's own submission scope from the tenant, the challenge and the
- * explicit reference the server accepted, so the stored value names the submission wherever it
- * is recomputed — in another process, after a restart — and a different submission of the same
- * challenge names a different one, even in the same tick. `null` means the caller named no
- * usable submission: an absent value or one outside the accepted shape must not be attributed
- * to a success.
+ * explicit reference the server accepted, so the value names the submission wherever it is
+ * recomputed — in another process, after a restart — and a different submission of the same
+ * challenge names a different one, even in the same tick. The same derivation writes the slot
+ * the submission took and the success it earned, so the two can never disagree about which
+ * submission they belong to. `null` means the caller named no usable submission: an absent value
+ * or one outside the accepted shape is never attributed to a slot or a success.
  */
-function deriveSuccessfulSubmissionRef(
+function deriveSubmissionRef(
   companyId: string,
   verificationId: string,
   submissionId: string | undefined,
@@ -343,6 +393,18 @@ export interface VerificationRepository {
   recordTerminalSubmission(
     input: RecordTerminalSubmissionStoreInput,
   ): Promise<RecordTerminalSubmissionStoreResult>;
+  /**
+   * The typed outcome the slot of exactly this submission already has, or `null`.
+   *
+   * One scoped read, appending nothing: a submission that named no usable reference, one whose
+   * slot predates the reference, and a submission that never took a slot all answer `null`, which
+   * is the difference between "this submission is undecided" and "this submission was answered".
+   * It reads under the same fence the reserve and the finish take — the challenge row, then the
+   * slot — so a recorded answer is never read from under a write that is still in progress.
+   */
+  attemptOutcomeForSubmission(
+    input: AttemptOutcomeLookupInput,
+  ): Promise<AttemptSlotRecord | null>;
   /**
    * Whether this challenge's success belongs to exactly this submission.
    *
@@ -691,6 +753,7 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       // the spent count between the read above and this point.
       const locked = await current(input.verificationId);
       if (locked === null) return { kind: 'not_found' };
+
       const decision = evaluateChallengeUse({
         status: locked.status,
         issuedAt: locked.startedAt,
@@ -700,6 +763,34 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         now: input.attemptedAt,
         policy,
       });
+
+      // A repeat of a submission this challenge already gave a slot to is answered from that
+      // slot. The count, the provider budget and the slot's evidence are all spent once per
+      // submission, so the same reference must not take a second slot or append a second
+      // decision. The pure judgement above runs first, so a repeat also reports the budget in
+      // force now — after a cap was tightened or the challenge ended — and the hit returns
+      // before any refusal is appended.
+      const submissionRef = deriveSubmissionRef(companyId, input.verificationId, input.submissionId);
+      if (submissionRef !== null) {
+        const existing = await tx.$queryRaw<ReservationRow[]>`
+          SELECT * FROM "VerificationAttemptReservation"
+          WHERE "companyId" = ${companyId}::uuid
+            AND "verificationId" = ${input.verificationId}::uuid
+            AND "submissionRef" = ${submissionRef}::uuid
+          FOR UPDATE
+        `;
+        const recorded = existing[0];
+        if (recorded !== undefined) {
+          return {
+            kind: 'recorded',
+            verification: locked,
+            reservation: toReservation(recorded),
+            outcome: recorded.outcome,
+            attemptsRemaining: decision.kind === 'usable' ? decision.attemptsRemaining : 0,
+          };
+        }
+      }
+
       if (decision.kind === 'block') {
         const reason = challengeBlockReason(decision.code);
         await appendRefusal(locked, reason, input.attemptedAt, Math.min(locked.attempts.limit, policy.attempts));
@@ -749,13 +840,13 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       const reservations = await tx.$queryRaw<ReservationRow[]>`
         INSERT INTO "VerificationAttemptReservation" (
           "reservationId", "companyId", "verificationId", "attemptNumber", "reservedAt",
-          "effectiveLimit", "effectiveExpiresAt", "outcome"
+          "effectiveLimit", "effectiveExpiresAt", "outcome", "submissionRef"
         )
         VALUES (
           ${randomUUID()}::uuid, ${companyId}::uuid, ${input.verificationId}::uuid,
           ${spent[0].attemptsUsed}, ${input.attemptedAt}::timestamptz,
           ${decision.attemptsRemaining + locked.attempts.used}, ${decision.expiresAt}::timestamptz,
-          'pending'
+          'pending', ${submissionRef}::uuid
         )
         RETURNING *
       `;
@@ -804,12 +895,21 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       if (row === null) return { kind: 'not_found' };
 
       const reservation = locked[0];
-      if (
-        reservation === undefined ||
-        reservation.verificationId !== input.verificationId ||
-        reservation.outcome !== 'pending'
-      ) {
-        // Already finished, or not this verification's slot: the earlier result stands.
+      if (reservation === undefined || reservation.verificationId !== input.verificationId) {
+        // No such slot, or not this verification's: nothing may be applied to it.
+        return { kind: 'stale_reservation', verification: row };
+      }
+      if (reservation.outcome !== 'pending') {
+        // This slot already carries its answer, so nothing may be applied twice and no decision is
+        // appended for it a second time. That answer stands: a replay of a slot that matched or
+        // mismatched — and of any slot written before this reference existed — is a stale
+        // reservation, whatever the challenge has done since. The one exception is a slot this
+        // store reconciled as `unknown` when the challenge succeeded: the late answer it belongs to
+        // can no longer affect the challenge, and observation of a later provider verdict is
+        // uncertain, so it is reported as superseded rather than replayed.
+        if (reservation.outcome === 'unknown' && row.status === 'succeeded') {
+          return { kind: 'superseded', reason: 'verification_not_pending', verification: row };
+        }
         return { kind: 'stale_reservation', verification: row };
       }
 
@@ -925,14 +1025,15 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       //
       // The submission that earned the success is written in the same statement, so no reader
       // can see a succeeded challenge apart from the submission it belongs to, and a concurrent
-      // finish can never attach a second one. A caller that named no usable submission — or a
-      // record that succeeded before this column existed — keeps the reference null.
+      // finish can never attach a second one. It is the submission the slot itself names: a
+      // completion that arrives with a different reference cannot reattribute a slot that already
+      // holds one. Only a slot written without a reference — a legacy row, or a caller that named
+      // no usable submission — falls back to the validated completion input, and a record that
+      // succeeded before this column existed keeps the reference null.
       const appliedExpiresAt = new Date(expiry).toISOString();
-      const successfulRef = deriveSuccessfulSubmissionRef(
-        companyId,
-        input.verificationId,
-        input.submissionId,
-      );
+      const successfulRef =
+        reservation.submissionRef ??
+        deriveSubmissionRef(companyId, input.verificationId, input.submissionId);
       const updated = await tx.$queryRaw<{ caseId: string | null; expiresAt: Date }[]>`
         UPDATE "VerificationRecord" v
         SET "status" = 'succeeded'::"VerificationStatus",
@@ -950,6 +1051,20 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         if (after === null) return { kind: 'not_found' };
         return { kind: 'superseded', reason: 'verification_not_pending', verification: after };
       }
+
+      // The challenge has just succeeded, so no sibling slot it gave out can still be applied, and
+      // the sibling can no longer affect the challenge: each one is reconciled here, in this
+      // transaction, as a proof-free `unknown` with exactly one linked settlement decision — the
+      // observation of a later provider verdict is uncertain, so nothing waits for one. The sibling
+      // keeps the slot it spent and every decision already recorded for it, and the grant itself is
+      // not touched. A settlement that fails throws, so the success, its grant and the
+      // reconciliation roll back together instead of leaving a succeeded challenge beside a slot
+      // that still reads as waiting.
+      await reconcilePendingReservations({
+        verificationId: input.verificationId,
+        caseId: updated[0].caseId,
+        at: settledAt,
+      });
 
       await syncCaseSummary(tx, companyId, input.verificationId, updated[0].caseId, 'succeeded', updated[0].expiresAt);
       if (updated[0].caseId !== null) {
@@ -1042,13 +1157,45 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       return { kind: 'recorded', reason: input.reason, replayed: false };
     },
 
+    async attemptOutcomeForSubmission(
+      input: AttemptOutcomeLookupInput,
+    ): Promise<AttemptSlotRecord | null> {
+      assertCompany(context, input.companyId);
+      // The same derived identity the slot wrote: a repeat of a submission names that submission's
+      // slot and nothing else, and a value outside the accepted shape names no slot at all.
+      const submissionRef = deriveSubmissionRef(
+        companyId,
+        input.verificationId,
+        input.submissionId,
+      );
+      if (submissionRef === null) return null;
+      // The same fence every writer of this challenge takes, in the same order: the challenge row
+      // first, then the slot. The caller holds the per-company settings fence around this read, as
+      // the reserve and the finish do, so a same-reference answer to a challenge that is already
+      // locked or terminal cannot be read from under a reserve or a settlement in progress.
+      await tx.$queryRaw`
+        SELECT "verificationId" FROM "VerificationRecord"
+        WHERE "companyId" = ${companyId}::uuid AND "verificationId" = ${input.verificationId}::uuid
+        FOR UPDATE
+      `;
+      const rows = await tx.$queryRaw<{ outcome: AttemptOutcomeState; effectiveLimit: number }[]>`
+        SELECT r."outcome", r."effectiveLimit"
+        FROM "VerificationAttemptReservation" r
+        WHERE r."companyId" = ${companyId}::uuid
+          AND r."verificationId" = ${input.verificationId}::uuid
+          AND r."submissionRef" = ${submissionRef}::uuid
+      `;
+      const row = rows[0];
+      return row === undefined ? null : { outcome: row.outcome, effectiveLimit: row.effectiveLimit };
+    },
+
     async hasSuccessfulProofSubmission(
       input: HasSuccessfulProofSubmissionInput,
     ): Promise<boolean> {
       assertCompany(context, input.companyId);
       // The comparison is against the derived opaque scope, never against anything the reader
       // sent: a submission outside the accepted shape cannot name a recorded success at all.
-      const successfulRef = deriveSuccessfulSubmissionRef(
+      const successfulRef = deriveSubmissionRef(
         companyId,
         input.verificationId,
         input.submissionId,

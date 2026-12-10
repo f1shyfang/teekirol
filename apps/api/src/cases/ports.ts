@@ -178,6 +178,13 @@ export interface ReserveAttemptInput {
    */
   readonly expectedAttemptsUsed: number;
   readonly policy: ChallengePolicyBounds;
+  /**
+   * The opaque submission reference the server accepted for this attempt, when the caller has one.
+   *
+   * It names the submission — never the offered answer — so a repeat of the same reference is
+   * answered from the slot that submission already holds instead of taking a second one.
+   */
+  readonly submissionId?: string;
 }
 
 /** Why a stored challenge may not consume another attempt. */
@@ -217,8 +224,48 @@ export type RecordTerminalSubmissionResult =
    */
   | { readonly kind: 'unavailable' };
 
+/**
+ * The state of one attempt slot: the typed result it reached, or `pending` while the provider may
+ * still answer it.
+ */
+export type AttemptSlotState = AttemptOutcome | 'pending';
+
+/** One submission's slot: its typed state and the attempt ceiling it was taken under. */
+export interface AttemptSlotRecord {
+  readonly outcome: AttemptSlotState;
+  readonly effectiveLimit: number;
+}
+
+/**
+ * One submission, asked which slot it already spent on this challenge.
+ *
+ * The identity is the tenant, the challenge and the opaque reference the server accepted for the
+ * submission — never the offered answer. A reference the server never accepted names no slot.
+ */
+export interface AttemptOutcomeLookup {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionId: string;
+}
+
 export type ReserveAttemptResult =
   | { readonly kind: 'reserved'; readonly record: VerificationRecord; readonly reservation: AttemptReservation }
+  /**
+   * This exact submission already has a slot. Nothing was reserved, nothing was appended and the
+   * provider was not asked: the slot's own state is the answer, and it is still answered when the
+   * challenge has since run out of attempts or ended.
+   *
+   * `attemptsRemaining` is the budget the pure judgement reports under the policy in force now,
+   * so a cap tightened or a challenge closed after the slot was taken still answers truthfully.
+   * The slot's own recorded effective limit is untouched.
+   */
+  | {
+      readonly kind: 'replayed';
+      readonly record: VerificationRecord;
+      readonly reservation: AttemptReservation;
+      readonly outcome: AttemptSlotState;
+      readonly attemptsRemaining: number;
+    }
   | { readonly kind: 'not_found' }
   /** Another answer already spent this slot; nothing was sent to the provider. */
   | { readonly kind: 'attempt_conflict'; readonly record: VerificationRecord }
@@ -327,6 +374,14 @@ export interface VerificationRepository {
   recordTerminalSubmission(
     input: RecordTerminalSubmissionInput,
   ): Promise<RecordTerminalSubmissionResult>;
+  /**
+   * The typed state of the slot this exact submission already has, or `null`.
+   *
+   * One scoped read that writes nothing: a submission the server never accepted, one whose slot
+   * predates the reference and one that never took a slot all answer `null`, which is how a caller
+   * tells an undecided submission from one that was already answered.
+   */
+  attemptOutcomeForSubmission(input: AttemptOutcomeLookup): Promise<AttemptSlotRecord | null>;
   /** Pending records at or past `at`, oldest expiry first, for the expiry sweeper. */
   listDueForExpiry(companyId: string, at: string, limit?: number): Promise<readonly VerificationRecord[]>;
 }

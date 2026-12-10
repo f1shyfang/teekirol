@@ -31,6 +31,7 @@ import { guardSecretFree } from './hygiene.js';
 import type {
   AttemptOutcome,
   AttemptReservation,
+  AttemptSlotRecord,
   AuditRepository,
   CaseChannelLink,
   CaseRepository,
@@ -39,6 +40,7 @@ import type {
   Clock,
   IdGenerator,
   ReservationBlockReason,
+  ReserveAttemptResult,
   ResourceDirectoryPort,
   ResourceOwnership,
   VerificationProvider,
@@ -564,6 +566,12 @@ export class CaseIdentityService {
    * thrown provider call — and a result that returns after the challenge expired or reached a
    * terminal state is linked to its reservation without reviving the verification.
    *
+   * A submission is named by the opaque reference the caller supplied, and that reference is what
+   * the slot is recorded against: a repeat of the same submission is answered from the slot it
+   * already holds — a recorded mismatch stays that mismatch, a slot that is still waiting or
+   * ended without a verdict is a bounded retry — so a repeat never takes a second slot, appends a
+   * second decision or reaches the provider again.
+   *
    * On a match the subject becomes an authenticated actor scoped to exactly the verified
    * resource, the case's confirmed step keeps its place unless the case is newly opened, and
    * the conversation's channel is linked through this verification — unless the channel is a
@@ -588,10 +596,11 @@ export class CaseIdentityService {
       );
     }
     // A decided challenge is reported as it stands: no slot is taken and the provider is not
-    // asked again. The refusal is recorded, scoped to this tenant, this challenge and this
-    // submission, before it is reported — a terminal submission is still a decision the
-    // platform took, and an equal retry must read it rather than decide it again. Every later
-    // branch below has already reserved a slot.
+    // asked again. The submission's own slot is read first, so a repeat of a submission that
+    // already took one is answered from it; only a submission with no slot of its own is
+    // refused on the record here, scoped to this tenant, this challenge and this submission, and
+    // an equal retry reads that disposition rather than deciding it again. Every later branch
+    // below has already reserved a slot.
     if (verification.status !== 'pending') {
       return this.terminalDenial(command, record);
     }
@@ -599,7 +608,10 @@ export class CaseIdentityService {
     // Signed and legacy challenge constraints, the current tenant limits and the spent slot are
     // applied inside one transaction in the store. Nothing has been sent at this point. The
     // instant is sampled here rather than reused from the read above, so the expiry comparison
-    // uses the clock the slot is actually taken under.
+    // uses the clock the slot is actually taken under. The submission's own opaque reference
+    // travels with the reservation, so the same submission presented again finds the slot it
+    // already holds instead of taking another one.
+    const submissionId = this.explicitSubmissionRef(command);
     const reserved = await this.deps.verifications.reserveAttempt({
       companyId: command.companyId,
       verificationId: verification.verificationId,
@@ -609,9 +621,13 @@ export class CaseIdentityService {
         attempts: this.deps.config.attemptLimit,
         lifetimeSeconds: this.deps.config.ttlSeconds,
       },
+      ...(submissionId === undefined ? {} : { submissionId }),
     });
     if (reserved.kind === 'not_found') {
       return this.submitDenied('verification_not_found', 'the verification disappeared');
+    }
+    if (reserved.kind === 'replayed') {
+      return this.replayedAttempt(reserved);
     }
     if (reserved.kind === 'settings_unavailable') {
       return guardSecretFree(
@@ -699,8 +715,8 @@ export class CaseIdentityService {
     }
 
     // The submission the caller named, if any: the store only attributes a match to it, and a
-    // mismatch or an unknown result leaves it unrecorded.
-    const submissionId = this.explicitSubmissionRef(command);
+    // mismatch or an unknown result leaves it unrecorded. It is the same reference this call
+    // reserved the slot under, so the success and the slot name one submission.
     const completed = await this.deps.verifications.completeAttempt({
       companyId: command.companyId,
       verificationId: verification.verificationId,
@@ -752,21 +768,9 @@ export class CaseIdentityService {
     }
 
     if (outcome.kind === 'mismatched') {
-      const remaining = Math.max(
-        0,
-        reservation.effectiveLimit - completed.record.verification.attempts.used,
-      );
-      return guardSecretFree(
-        {
-          kind: 'incorrect_response' as const,
-          verification: toView(completed.record),
-          attemptsRemaining: remaining,
-          recovery:
-            remaining === 0
-              ? ACCESS_RECOVERY.attempts_exhausted
-              : `That code did not match. You have ${remaining} ${remaining === 1 ? 'attempt' : 'attempts'} left.`,
-        },
-        'submitVerificationResult.incorrectResponse',
+      return this.incorrectResponse(
+        toView(completed.record),
+        Math.max(0, reservation.effectiveLimit - completed.record.verification.attempts.used),
       );
     }
 
@@ -1083,19 +1087,58 @@ export class CaseIdentityService {
    * Refuse a submission to a challenge that can no longer take an answer, on the record.
    *
    * The tenant and the challenge address have already been resolved above, so this is a scoped
-   * decision and it is recorded before it is reported. The evidence is proof-free: the typed
-   * reason the status selects, the count the challenge spent, and the submission's own opaque
-   * reference scoped to this tenant and this challenge. A retry that carries the same reference
-   * reads the disposition already on record and appends nothing, so it neither spends a slot
-   * that was issued before nor turns a second clock reading into a second decision, while a
-   * distinct submission in the same tick is its own record. The provider is never asked: there
-   * is no slot and no handle to check.
+   * decision and it is recorded before it is reported. The submission's own slot is read first, and
+   * every recorded state is answered from it rather than decided again: a mismatch stays the
+   * refusal it was — at lockout too — a slot still waiting or one that ended without a verdict is a
+   * bounded retry, and a match is the decided challenge itself. None of those append a disposition,
+   * take a slot or reach the provider. Only a submission with no slot of its own is refused here,
+   * and its evidence is proof-free: the typed reason the status selects, the count the challenge
+   * spent, and the submission's own opaque reference scoped to this tenant and this challenge. A
+   * retry that carries the same reference reads the disposition already on record and appends
+   * nothing, so it neither spends a slot that was issued before nor turns a second clock reading
+   * into a second decision, while a distinct submission in the same tick is its own record. The
+   * provider is never asked: there is no slot and no handle to check.
    */
   private async terminalDenial(
     command: SubmitVerificationResultCommand,
     record: VerificationRecord,
   ): Promise<SubmitVerificationOutcome> {
     const view = toView(record);
+    // The durable answer first: a submission that already took a slot on this challenge has its
+    // outcome on the record, and a repeat of it is that submission rather than a new decision. No
+    // branch below appends a disposition for such a repeat: a recorded mismatch is the refusal it
+    // already was — with nothing left to spend — a slot still waiting, or one that ended without a
+    // verdict, is a bounded retry, and a recorded success is reported as the decided challenge it
+    // is, so the gateway's own exact success resume stays the only path that finishes that turn.
+    let slot: AttemptSlotRecord | null;
+    try {
+      slot = await this.recordedAttemptOutcome(command, record);
+    } catch {
+      // The record cannot be read, so it is unknown whether this submission already has a slot.
+      // Deciding it now could append a second disposition for one submission, so the customer is
+      // asked to retry instead of being told an outcome the platform cannot show.
+      return guardSecretFree(
+        {
+          kind: 'retry' as const,
+          reason: 'decision_unavailable' as const,
+          detail: 'the submission record could not be read',
+          recovery: RETRY_RECOVERY.decision_unavailable,
+          verification: view,
+        },
+        'submitVerificationResult.refusalUnreadable',
+      );
+    }
+    if (slot !== null) {
+      if (slot.outcome === 'mismatched') {
+        // The challenge is closed, so this submission has no attempt left to spend on it.
+        return this.incorrectResponse(view, 0);
+      }
+      if (slot.outcome === 'matched') {
+        return this.matchedReplayDenial(record, view);
+      }
+      return this.slotRetry(slot.outcome, view, 'submitVerificationResult.terminalSlotRetry');
+    }
+
     // One clock reading decides both what is recorded and when. A challenge that succeeded but
     // is read at or after its stored expiry is refused as expired, so a new terminal proof keeps
     // the outcome the gateway composes after routing reaches this decision.
@@ -1132,6 +1175,127 @@ export class CaseIdentityService {
     // the challenge has moved on since: the submission was refused once, for one reason.
     const denial = TERMINAL_DENIAL[recorded.reason];
     return this.submitDenied(denial.reason, denial.detail, view);
+  }
+
+  /**
+   * The refusal a wrong answer gets, whether it was just decided or is already on the record.
+   *
+   * The remaining attempts are supplied by the caller: the budget the save leaves on the slot it
+   * just spent, the budget the pure judgement reports under the policy in force now for a replay,
+   * or none at all when the challenge it belonged to is closed. A repeat therefore reports what
+   * that submission actually has and never opens a new one.
+   */
+  private incorrectResponse(view: VerificationView, remaining: number): SubmitVerificationOutcome {
+    return guardSecretFree(
+      {
+        kind: 'incorrect_response' as const,
+        verification: view,
+        attemptsRemaining: remaining,
+        recovery:
+          remaining === 0
+            ? ACCESS_RECOVERY.attempts_exhausted
+            : `That code did not match. You have ${remaining} ${remaining === 1 ? 'attempt' : 'attempts'} left.`,
+      },
+      'submitVerificationResult.incorrectResponse',
+    );
+  }
+
+  /**
+   * The bounded retry a slot that has no verdict is answered with.
+   *
+   * A slot still waiting on the provider and one that ended without a verdict are different states
+   * and are answered differently — the first is a submission that is still in flight, the second
+   * one this challenge will never decide — but neither appends a disposition, takes another slot or
+   * reaches the provider.
+   */
+  private slotRetry(
+    outcome: 'pending' | 'unknown',
+    view: VerificationView,
+    context: string,
+  ): SubmitVerificationOutcome {
+    const reason = outcome === 'pending' ? ('attempt_conflict' as const) : ('outcome_unknown' as const);
+    return guardSecretFree(
+      {
+        kind: 'retry' as const,
+        reason,
+        detail:
+          outcome === 'pending'
+            ? 'this submission still has an answer in flight'
+            : 'this submission ended without a verdict',
+        recovery: RETRY_RECOVERY[reason],
+        verification: view,
+      },
+      context,
+    );
+  }
+
+  /**
+   * Answer a repeat of a submission this challenge already gave a slot to.
+   *
+   * Nothing was reserved, nothing was decided and the provider was not asked: the store answered
+   * from the slot the submission already holds. A recorded mismatch is the same typed refusal the
+   * first answer got, with the budget the policy in force now leaves, a recorded success is the
+   * decided challenge the terminal contract already describes, and a slot that is still waiting or
+   * ended without a verdict is a bounded retry rather than a second slot. A fresh reference is
+   * unaffected: it takes the next slot while the challenge still has budget, so a submission whose
+   * own slot settled without a verdict never pins the customer to it.
+   */
+  private replayedAttempt(
+    replay: Extract<ReserveAttemptResult, { readonly kind: 'replayed' }>,
+  ): SubmitVerificationOutcome {
+    const view = toView(replay.record);
+    if (replay.outcome === 'mismatched') {
+      return this.incorrectResponse(view, replay.attemptsRemaining);
+    }
+    if (replay.outcome === 'matched') {
+      // A second terminal success is impossible: the grant exists once and is reported by the
+      // success replay that reads it.
+      return this.matchedReplayDenial(replay.record, view);
+    }
+    return this.slotRetry(replay.outcome, view, 'submitVerificationResult.replayedAttempt');
+  }
+
+  /**
+   * The answer a replayed match gets, appended nowhere.
+   *
+   * The slot already holds this submission's verdict, so nothing is recorded here. A challenge
+   * read at or after its stored expiry keeps the `verification_expired` refusal a fresh terminal
+   * proof would get, so a replay after the deadline never reports a grant the challenge can no
+   * longer give; anything else is the decided challenge the terminal contract describes.
+   */
+  private matchedReplayDenial(
+    record: VerificationRecord,
+    view: VerificationView,
+  ): SubmitVerificationOutcome {
+    const { verification } = record;
+    const at = this.deps.clock.now();
+    if (verification.status === 'succeeded' && Date.parse(at) >= Date.parse(verification.expiresAt)) {
+      const denial = TERMINAL_DENIAL.verification_expired;
+      return this.submitDenied(denial.reason, denial.detail, view);
+    }
+    return this.recordedTerminalDenial(verification.status, view);
+  }
+
+  /**
+   * The slot this exact submission already holds, or `null` when it holds none.
+   *
+   * The read is a durable lookup scoped to the tenant, the challenge and the reference the server
+   * accepted — never the offered answer — so a repeat of a submission is recognised in every
+   * process and after a restart. A caller that named no reference names no submission here, and a
+   * read that fails is left to the caller: it must not be mistaken for "this submission has no
+   * slot", because deciding it then could append a second disposition for one submission.
+   */
+  private async recordedAttemptOutcome(
+    command: SubmitVerificationResultCommand,
+    record: VerificationRecord,
+  ): Promise<AttemptSlotRecord | null> {
+    const submissionId = this.explicitSubmissionRef(command);
+    if (submissionId === undefined) return null;
+    return this.deps.verifications.attemptOutcomeForSubmission({
+      companyId: command.companyId,
+      verificationId: record.verification.verificationId,
+      submissionId,
+    });
   }
 
   /**

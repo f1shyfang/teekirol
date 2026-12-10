@@ -273,20 +273,33 @@ test('a returning browser keeps its session and verification form without exposi
   );
 });
 
-test('an expired session starts a fresh conversation instead of looping', async () => {
+test('an expired session clears the cookie and redirects instead of rendering a replacement', async () => {
+  const url = 'http://localhost/concierge/chat';
   const freshSessionId = 'chatSession9182a0bbccddeeff0022';
   const { api, calls } = fakeApi({
     start: conversation({ session: { ...conversation().session, sessionId: freshSessionId } }),
     load: () => new WebChatApiError(401, 'unknown_session', 'That conversation has expired.'),
   });
-  const response = await chatLoader(
-    loaderArgs(get('http://localhost/concierge/chat', `teekirol_chat=${SESSION_ID}`), api),
-  );
-  const data = await readChatData(response, freshSessionId);
 
+  // The expired document may already carry action data answered for that session, so the loader
+  // never renders the replacement beside it: the cookie is cleared and the browser is sent to the
+  // same route as a fresh GET.
+  const expired = await chatLoader(loaderArgs(get(url, `teekirol_chat=${SESSION_ID}`), api));
+
+  assert.equal(expired.status, 302);
+  assert.equal(expired.headers.get('Location'), '/concierge/chat');
+  assert.equal(expired.headers.get('Cache-Control'), 'no-store');
+  assert.match(expired.headers.get('Set-Cookie') ?? '', /Max-Age=0/);
+  assert.equal(calls.started, 0, 'the expired response renders nothing, including a new session');
+
+  const followed = await chatLoader(loaderArgs(get(url), api));
+  const data = await readChatData(followed, freshSessionId);
+
+  assert.equal(followed.status, 200);
+  assert.ok(followed.headers.get('Set-Cookie')?.startsWith(`teekirol_chat=${freshSessionId};`));
   assert.equal(calls.started, 1);
   assert.ok(data.sessionFingerprint);
-  assert.ok(response.headers.get('Set-Cookie')?.startsWith(`teekirol_chat=${freshSessionId};`));
+  assert.deepEqual(data.transcript, []);
 });
 
 test('a failed conversation load retains the same session fingerprint', async () => {
@@ -755,7 +768,7 @@ test('a submission answered for another conversation is not attached to this pag
   assert.deepEqual(resolveChatPage(loaded, null), loaded);
 });
 
-test('normal customer chat availability stays defensive on conversation reads', async () => {
+test('a conversation read outage keeps the submission the customer already made', async () => {
   const url = 'http://localhost/concierge/chat';
   const cookieValue = SESSION_ID;
   const cookie = `teekirol_chat=${cookieValue}`;
@@ -773,8 +786,8 @@ test('normal customer chat availability stays defensive on conversation reads', 
     verify: failedProof,
   });
 
-  // A plain authenticated load keeps the cookie it already had, answers with the
-  // no-store notice, and withholds the known original reference.
+  // A plain authenticated load keeps the cookie it already had and answers with the no-store
+  // notice. No submission was made in this request, so there is no retry to keep.
   const loadResponse = await chatLoader(loaderArgs(get(url, cookie), api));
   assert.equal(loadResponse.status, 503);
   assert.equal(loadResponse.headers.get('cache-control'), 'no-store');
@@ -784,8 +797,9 @@ test('normal customer chat availability stays defensive on conversation reads', 
   assert.equal(retryVerification(loadData), undefined);
   assert.equal(calls.started, 0);
 
-  // A direct whitespace correction is refused without reaching the proof
-  // surface; the classified read failure still leaves by the shared 503 path.
+  // A direct whitespace correction is refused without reaching the proof surface. The refusal
+  // cannot be rendered beside the conversation, because that read is unavailable too, so the
+  // page answers with the fixed outage notice — and keeps the submission's own opaque retry.
   const correction = await chatAction(
     actionArgs(post(url, retryFields(AUTHORITATIVE_RETRY, '   '), cookie), api),
   );
@@ -793,10 +807,13 @@ test('normal customer chat availability stays defensive on conversation reads', 
   assert.equal(correction.headers.get('cache-control'), 'no-store');
   assert.equal(correction.headers.get('set-cookie'), null);
   assert.equal(calls.verified.length, 0);
-  assert.equal(retryVerification(await readChatData(correction)), undefined);
+  const correctionData = await readChatData(correction);
+  assert.equal(correctionData.loadError, 'Chat is unavailable right now. Try again shortly.');
+  assert.deepEqual(retryVerification(correctionData), AUTHORITATIVE_RETRY, 'the retry survives the refusal');
 
-  // A terminal failed verification reloads the conversation once the proof call
-  // lands; that reload 503 keeps the same defensive response.
+  // A terminal failed verification reloads the conversation once the proof call lands. That
+  // reload is unavailable for the same reason, so the answer is stated with fixed copy and the
+  // same submission reference travels back with it.
   const verifiedBefore = calls.verified.length;
   const verificationResponse = await chatAction(
     actionArgs(
@@ -810,9 +827,22 @@ test('normal customer chat availability stays defensive on conversation reads', 
   assert.equal(verificationResponse.headers.get('set-cookie'), null);
   const verificationData = await readChatData(verificationResponse);
   assert.equal(verificationData.loadError, 'Chat is unavailable right now. Try again shortly.');
-  assert.equal(retryVerification(verificationData), undefined);
+  assert.deepEqual(retryVerification(verificationData), AUTHORITATIVE_RETRY, 'the retry survives the reload');
   assert.equal(JSON.stringify(verificationData).includes('123456'), false);
   assert.deepEqual(calls.loaded, [SESSION_ID, SESSION_ID, SESSION_ID]);
+
+  // The loader's own failed read is not authoritative about this submission, so the page the
+  // browser renders keeps the retry the action supplied — for this session only.
+  const merged = resolveChatPage(loadData, verificationData);
+  assert.deepEqual(retryVerification(merged), AUTHORITATIVE_RETRY, 'the outage page keeps the retry');
+  assert.equal(merged.loadError, 'Chat is unavailable right now. Try again shortly.');
+
+  // A healthy read is authoritative: a conversation that reports no retry has nothing to offer,
+  // even though a submission for the previous page named one.
+  const healthy = await chatLoader(loaderArgs(get(url, cookie), fakeApi().api));
+  const healthyPage = await readChatData(healthy);
+  assert.equal(healthyPage.loadError, null);
+  assert.equal(retryVerification(resolveChatPage(healthyPage, verificationData)), undefined);
 });
 
 test('a verification outage keeps the proof off the page and retries the same submission', async () => {
