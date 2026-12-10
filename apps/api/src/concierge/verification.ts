@@ -111,8 +111,13 @@ function handleFor(verificationId: string): string {
   return `local-pilot-handle:${verificationId}`;
 }
 
-/** Length-independent comparison, so a mismatch does not leak the answer's length. */
-function constantTimeEquals(left: string, right: string): boolean {
+/**
+ * Length-independent comparison, so a mismatch does not leak the answer's length.
+ *
+ * The fixture proof port compares its answer with this same rule, so the local fixture has one answer
+ * behaviour and not two.
+ */
+export function constantTimeEquals(left: string, right: string): boolean {
   const length = Math.max(left.length, right.length);
   let difference = left.length ^ right.length;
   for (let index = 0; index < length; index += 1) {

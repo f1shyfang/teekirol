@@ -1,0 +1,1383 @@
+#!/usr/bin/env node
+/**
+ * Conversations fixture proof acceptance: ordinary processes, the real guarded proof service.
+ *
+ * One default run, on one migrated scratch application database and the fixture provider's own
+ * ledger, does what a deployment does:
+ *
+ *   1. the trusted application-boundary smoke admits the one conversation, with `--verify`, so its
+ *      manifest is provisioned with the proof scope (`conversations:verify`);
+ *   2. one preparation-only process drains that turn into one prepared issuance intent;
+ *   3. one lifecycle process claims the fixture issue, activates the challenge and publishes it;
+ *   4. a submit process offers a mismatching code: one counted slot, one typed verdict, no grant;
+ *   5. the bodyless exact retry of that same submission answers from its persisted verdict, at a
+ *      stable instant before the deadline: the same `200 mismatched`, and no second provider call;
+ *   6. a submit process offers the matching code and stops through the trusted after-check seam once
+ *      the provider's verdict is durable and before this process settles it;
+ *   7. a fresh bodyless retry process reconciles that slot from the provider's own record and stops
+ *      through the trusted after-settlement seam once the verdict and its outstanding completion are
+ *      durable — the exact state a crash leaves between a settlement and its answer;
+ *   8. the completer runs and stops through the trusted before-completion-commit seam once the link,
+ *      the event, the completion's move and its continuation stand inside its own transaction and
+ *      before that transaction returns, so all four roll back and the completion is still outstanding;
+ *   9. a fresh bodyless retry of the settled submission answers `200 verified` from the persisted
+ *      verdict and repairs the outstanding completion in that same call;
+ *  10. a fresh completer repeats the acknowledgement of the same completion, exactly once.
+ *
+ * Every step is a separate short-lived ordinary process, and the parent re-reads the application's
+ * own rows and the provider's own ledger on its own connections between steps: the numbered slots,
+ * the typed verdicts, the completion and the continuation are compared as bounded facts, and the
+ * provider's per-slot counts are compared exactly, so a second check or a second result lookup would
+ * be visible. Nothing here is HTTP: the compiled Nest context supplies the foundation and this driver
+ * calls the ordinary guarded service methods. Every instant is injected, no proof, credential,
+ * contact or DSN is printed, and every line is bounded status. The two PostgreSQL stores are read,
+ * never seeded: this driver runs no test SQL and writes no proof row of its own.
+ *
+ * Usage (a reviewer provisions and migrates both databases):
+ *
+ *   pnpm build
+ *   export CONVERSATIONS_OFFLINE_CONSUMER_DIR=/abs/offline-consumer
+ *   export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_proof
+ *   export CONVERSATIONS_FIXTURE_LEDGER_DSN=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_fixture_ledger
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs
+ *
+ * Against a database pair that already holds an issued, still-active challenge — the ordinary rerun
+ * an owner needs, because it admits nothing, prepares nothing, issues nothing and spends no attempt
+ * on the existing fixture, and so needs no offline SDK:
+ *
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --no-admit
+ *
+ * The half that needs its own database pair is its own flag:
+ *
+ *   export CONVERSATIONS_PROOF_EXPIRY_DATABASE_URL=postgresql://.../teekirol_proof_expiry
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --expiry
+ *
+ * The deadline half: the challenge is retired at its own immutable deadline, and both a fresh proof
+ * and its bodyless retry are refused with `409 verification_unavailable` — not with any refusal, which
+ * previously accepted a credential failure as an expiry. The internal reason is the intentionally
+ * generic one of a challenge that no longer exists, so it is not pinned to an expiry; the wire status
+ * and code are pinned, together with the one withholding, the absent held slot and the retirement's own
+ * durable instants.
+ *
+ *   export CONVERSATIONS_PROOF_PENDING_DATABASE_URL=postgresql://.../teekirol_proof_pending
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --pending
+ *
+ * The pending half: one counted slot whose provider result never existed. Before the deadline the
+ * bodyless retry answers `503 verification_pending` and settles nothing, a code-bearing request is
+ * refused without taking a second slot and without calling the provider at all, a fresh different valid
+ * submission is refused by the ordinary one-pending guard, and the provider's own ledger still holds no
+ * check and no verdict for this challenge. At the challenge's immutable deadline the exact retry
+ * settles the slot terminally — one `expired` verdict, one withholding, the held link and the turn
+ * cleared, still no provider call — and a repeated exact retry writes nothing further.
+ *
+ * The historical half: one matching submission settles through the after-settlement seam, so its
+ * verified verdict and the outstanding completion the app owes are durable while the completer that
+ * owed the history never ran. An ordinary Nest composition then takes one maintenance pass at exactly
+ * the challenge's own immutable deadline: the bounded repair writes the link, the deterministic
+ * success event derived from that exact settled submission, the completion move and the continuation,
+ * and retires that continuation because the window it belongs to has closed. Running the repair first
+ * is what the same pass's issuance stage then reads, so its terminal decision is the expiry itself
+ * instead of a deferral on work this composition still owed. The bodyless retry afterwards answers
+ * `409 verification_unavailable` and never `200 verified`: the history is durable, the grant is not
+ * live. A second maintenance pass scans nothing and writes nothing, and every fact is re-read here on
+ * this driver's own connections.
+ *
+ *   export CONVERSATIONS_PROOF_HISTORICAL_DATABASE_URL=postgresql://.../teekirol_proof_historical
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --historical
+ *
+ * Ordinary child roles, each runnable on its own against a prepared fixture:
+ *
+ *   DATABASE_URL=... WORKER_FIXTURE_LEDGER_DSN=... node <this file> --tuple
+ *   ... --submit [--mismatch]   # offers the matching code, or the synthetic mismatching one
+ *   ... --retry                 # bodyless exact retry
+ *   ... --complete
+ *   ... --repair                # one ordinary maintenance pass, with no credential and no provider
+ *
+ * and one optional trusted seam flag beside a role, which stops that dedicated process at exactly that
+ * instant of the real committed stages:
+ *
+ *   ... --submit --crash-slot            # stops after the counted slot committed, before the provider
+ *   ... --submit --crash-check           # stops after the provider's verdict is durable
+ *   ... --retry  --crash-settlement      # stops after the settlement committed, before the answer
+ *   ... --complete --crash-completion    # stops once the completion's own writes stand, before it returns
+ *
+ * `WORKER_CLOCK` (ISO instant, default the admission instant), `WORKER_PROOF_SUBMISSION_ID` and the
+ * optional explicit tuple `WORKER_PROOF_CONVERSATION_ID`/`WORKER_PROOF_CHALLENGE_ALIAS` are a child's
+ * only other inputs. Exit `0` means the role ran and answered, `1` means it did not, `2` means a
+ * precondition is missing.
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
+const API_DIR = join(ROOT, 'apps/api');
+const apiRequire = createRequire(join(API_DIR, 'package.json'));
+const SELF = fileURLToPath(import.meta.url);
+const ADMISSION_SMOKE = join(ROOT, 'tests/acceptance/conversations/application-boundary-smoke.mjs');
+const ISSUANCE_DRIVER = join(ROOT, 'tests/acceptance/conversations/fixture-issuance-acceptance.mjs');
+
+// ------------------------------------------------------------------- reporting and failures
+const results = [];
+let failed = 0;
+
+function check(name, ok, detail = '') {
+  results.push(ok);
+  if (!ok) failed += 1;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || detail === '' ? '' : `\n      ${detail}`}`);
+}
+
+const fatal = (message) => {
+  console.error(`fixture proof acceptance: ${message}`);
+  process.exit(2);
+};
+
+/**
+ * The bounded report of one guarded service answer: a verdict, a completion, or a typed refusal.
+ *
+ * A refusal keeps its status and its reason beside its code, because the deadline and pending checks
+ * have to tell the expired-challenge refusal apart from a credential or a subject one. Nothing here
+ * carries a proof, an identifier beyond the submission this process sent, or a row.
+ */
+function compact(outcome) {
+  if (outcome === null || typeof outcome !== 'object') return { ok: false, code: 'no_outcome' };
+  if (outcome.ok !== true) {
+    const report = { ok: false, code: typeof outcome.code === 'string' ? outcome.code : 'unknown_failure' };
+    if (typeof outcome.status === 'number') report.status = outcome.status;
+    if (typeof outcome.reason === 'string') report.reason = outcome.reason;
+    if (typeof outcome.retryAfterSeconds === 'number') report.retryAfterSeconds = outcome.retryAfterSeconds;
+    return report;
+  }
+  const report = { ok: true, kind: outcome.kind ?? null };
+  for (const field of ['status', 'outcome', 'reason', 'completed', 'continuationQueued']) {
+    if (outcome[field] !== undefined) report[field] = outcome[field];
+  }
+  return report;
+}
+
+// --------------------------------------------------------------------------------- fixtures
+
+/** The one synthetic tenant, identical to the admission smoke: these two processes describe one C. */
+const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
+const ENDPOINT = 'local.fixture.v1';
+const KID_ID = '7e3b5d4f-2a21-4c33-8444-a55566677788';
+const SCOPES = ['conversations:start', 'conversations:send', 'conversations:read', 'conversations:verify'];
+const SUBJECT = 'synthetic-subject-0001';
+const OPERATOR_ACTOR_ID = 'eeeeeeee-0000-4000-8000-000000000001';
+const AI_ORIGIN = 'http://127.0.0.1:18000';
+
+/** The admission's instant, and every later one derived from it: no wall clock decides anything. */
+const ADMISSION_CLOCK = '2030-01-01T00:00:00.000Z';
+const PREPARE_CLOCK = ADMISSION_CLOCK;
+const at = (offsetSeconds) => new Date(Date.parse(ADMISSION_CLOCK) + offsetSeconds * 1000).toISOString();
+const ISSUE_CLOCK = at(30);
+const MISMATCH_CLOCK = at(60);
+const MISMATCH_REPLAY_CLOCK = at(75);
+const MATCH_CLOCK = at(90);
+const RETRY_CLOCK = at(120);
+const COMPLETE_CLOCK = at(150);
+/** The pending half's two instants: the counted slot, and one retry strictly before the deadline. */
+const PENDING_SLOT_CLOCK = at(60);
+const PENDING_RETRY_CLOCK = at(75);
+
+/** Two fixed submission identities and one synthetic mismatching code. None of them is printed. */
+const SUBMISSION_MISMATCH = '33333333-3333-4333-8333-333333333333';
+const SUBMISSION_MATCH = '44444444-4444-4444-8444-444444444444';
+const MISMATCHING_PROOF = '000000';
+
+/** The fixture handle key material the two provider ports of one composition share. */
+const HANDLE_KEY = {
+  keyVersion: 'fixture-issuance-handle.v1',
+  secret: createHash('sha256')
+    .update('teekirol/synthetic/conversations/issuance-handle/v1')
+    .digest()
+    .toString('base64url'),
+};
+
+const keyMaterial = (label) =>
+  createHash('sha256').update(`teekirol/synthetic/conversations/${label}`).digest().toString('base64url');
+const secret = keyMaterial('credential-secret/v1');
+/**
+ * `tkc_<kid>.<secret>`: the published bearer token the admission smoke's provisioner installed, derived
+ * here from the same synthetic kid, secret and subject key material. Never logged.
+ */
+const TOKEN = `tkc_${KID_ID}.${secret}`;
+/**
+ * The authorization value the guarded service parses.
+ *
+ * The service reads an HTTP `Authorization` header — `parseBearerCredential` demands the literal
+ * `Bearer` scheme and refuses a bare token as `malformed_authorization` — so the token is presented
+ * with its scheme, exactly as the installed SDK sends it. The token itself never carries one.
+ */
+const AUTHORIZATION = `Bearer ${TOKEN}`;
+
+/**
+ * One explicit, local, synthetic environment for this process's own composition.
+ *
+ * Nothing of the caller's environment is carried into it: the only values taken from the process are
+ * the two checked DSNs, which are handed to the composition as its `DATABASE_URL` and to the provider
+ * ports as their ledger.
+ */
+function fixtureEnv(databaseUrl, fixtureDir) {
+  return {
+    CONCIERGE_MODE: 'fixture',
+    CONCIERGE_PILOT_COMPANY_ID: COMPANY_ID,
+    DATABASE_URL: databaseUrl,
+    CONCIERGE_AI_URL: AI_ORIGIN,
+    CONCIERGE_VERIFICATION_CODE: '246813',
+    CONCIERGE_VERIFICATION_CONTACT: '+61412345678',
+    CONCIERGE_OPERATOR_TOKEN: 'synthetic-smoke-operator-token-0001',
+    CONCIERGE_OPERATOR_ID: OPERATOR_ACTOR_ID,
+    CONCIERGE_OPERATOR_NAME: 'Synthetic smoke operator',
+    CONCIERGE_FIXTURE_DIR: fixtureDir,
+    CONVERSATIONS_FIXTURE_POSTURE: 'local_fixture',
+    CONVERSATIONS_FIXTURE_ENDPOINT: ENDPOINT,
+    CONVERSATIONS_FIXTURE_COMPANY_ID: COMPANY_ID,
+    CONVERSATIONS_FIXTURE_SCOPE_CEILING: SCOPES.join(','),
+    CONVERSATIONS_CREDENTIAL_DIGEST_KEYS: `v1=${keyMaterial('credential-keyring/v1')}`,
+    CONVERSATIONS_CREDENTIAL_DIGEST_CURRENT: 'v1',
+    CONVERSATIONS_SUBJECT_KEYS: `v1=${keyMaterial('subject-keyring/v1')}`,
+    CONVERSATIONS_SUBJECT_CURRENT: 'v1',
+    CONVERSATIONS_START_RETRY_LIMIT: '3',
+  };
+}
+
+// --------------------------------------------------------------------- preconditions and roles
+
+/** The child roles this file also serves, and the flags that select each. */
+const argv = process.argv.slice(2);
+/** The one guarded operation a child performs, or `null` for the read-only tuple role and the parent. */
+const PROOF_OPERATIONS = ['--submit', '--retry', '--complete'];
+/**
+ * The one operation a child performs, or `null` for the read-only tuple role and the parent.
+ *
+ * `--repair` is the composition's own maintenance cadence: it presents no credential, names no
+ * submission and calls no provider, so it is not a proof operation and carries no seam.
+ */
+const OPERATION =
+  [...PROOF_OPERATIONS, '--repair'].find((flag) => argv.includes(flag)) ?? null;
+/**
+ * The one trusted seam a child stops at, or `null`.
+ *
+ * It is a flag beside an operation, never an operation of its own: the seam belongs to the stage the
+ * operation reaches, so `--retry --crash-settlement` is the settlement of a recovery, and
+ * `--complete --crash-completion` is the completer that stops before its own transaction commits.
+ */
+const SEAM =
+  ['--crash-slot', '--crash-check', '--crash-settlement', '--crash-completion'].find((flag) =>
+    argv.includes(flag),
+  ) ?? null;
+const isChild = OPERATION !== null || argv.includes('--tuple');
+const MISMATCH = argv.includes('--mismatch');
+
+if (isChild && SEAM !== null && (OPERATION === null || !PROOF_OPERATIONS.includes(OPERATION))) {
+  fatal('a trusted seam flag needs one proof operation: name --submit, --retry or --complete beside it.');
+}
+
+/** The compiled artifacts this file loads in either mode: a stale tree is refused, not half-loaded. */
+for (const artifact of [
+  'concierge/composition.js',
+  'concierge/module.js',
+  'conversations/config.js',
+  'conversations/database-url.js',
+  'conversations/foundation.js',
+  'conversations/proof-service.js',
+]) {
+  if (!existsSync(join(API_DIR, 'dist', artifact))) fatal(`${artifact} is missing. Run \`pnpm build\` first.`);
+}
+
+const { checkLoopbackDatabaseUrlFor } = apiRequire('./dist/conversations/database-url.js');
+
+/** One DSN, checked with the rule the process under test applies, and never echoed. */
+function checkedDsn(variable) {
+  const checked = checkLoopbackDatabaseUrlFor(variable, process.env[variable] ?? '');
+  if (!checked.ok) fatal(checked.issue);
+  return checked;
+}
+
+/** The two stores of one pair are never the same database: the provider's rows stay separate. */
+function distinctStores(application, ledger) {
+  if (application.database === ledger.database) {
+    fatal('the application database and the fixture ledger must be two different databases.');
+  }
+}
+
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The explicit tuple a reviewer may hand a child, or `null`. */
+function explicitTuple() {
+  const conversationId = process.env.WORKER_PROOF_CONVERSATION_ID?.trim() ?? '';
+  const challengeAlias = process.env.WORKER_PROOF_CHALLENGE_ALIAS?.trim() ?? '';
+  if (conversationId === '' && challengeAlias === '') return null;
+  if (!CANONICAL_UUID.test(conversationId) || !CANONICAL_UUID.test(challengeAlias)) {
+    fatal('WORKER_PROOF_CONVERSATION_ID and WORKER_PROOF_CHALLENGE_ALIAS must both be canonical UUIDs.');
+  }
+  return { conversationId, challengeAlias };
+}
+
+/**
+ * The live challenge of this tenant, read on its own connection.
+ *
+ * This is a read of what the lifecycle already committed — the public alias `H` a later stage exposes
+ * only when the challenge is answerable — and it writes nothing. A dedicated run may also name the
+ * tuple explicitly, which is how a child is pointed at a challenge that is no longer live.
+ */
+async function readActiveChallenge(databaseUrl) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const row = await prisma.conversationIssuanceIntent.findFirst({
+      where: { companyId: COMPANY_ID, state: 'active' },
+      orderBy: { preparedAt: 'asc' },
+    });
+    if (row === null) return null;
+    return {
+      conversationId: row.conversationId,
+      challengeAlias: row.challengeAlias,
+      verificationId: row.verificationId,
+      expiresAt: new Date(row.expiresAt).toISOString(),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+// ------------------------------------------------------------------------------- child roles
+
+/**
+ * The trusted fixture-only seams of one stopping role.
+ *
+ * Each one writes one fixed marker synchronously and exits, so the parent learns which real committed
+ * stage the process stood at. `afterSettlementCommitted` fires once the verdict — and, on a match, the
+ * completion the app owes — is durable, and `beforeCompletionCommit` fires inside the completer's own
+ * transaction once its link, its event, its completion move and its continuation stand and before that
+ * transaction returns, so the exit rolls all four back and the completion stays outstanding: the exact
+ * state a completer that died mid-commit leaves behind.
+ */
+function childSeams(seam, clock) {
+  if (seam === '--crash-slot') {
+    return {
+      afterReservationCommitted: async () => {
+        writeSync(1, `SLOT_COMMITTED ${JSON.stringify({ clock })}\n`);
+        process.exit(0);
+      },
+    };
+  }
+  if (seam === '--crash-check') {
+    return {
+      afterCheckObserved: async () => {
+        writeSync(1, `CHECK_OBSERVED ${JSON.stringify({ clock })}\n`);
+        process.exit(0);
+      },
+    };
+  }
+  if (seam === '--crash-settlement') {
+    return {
+      afterSettlementCommitted: async () => {
+        writeSync(1, `SETTLEMENT_COMMITTED ${JSON.stringify({ clock })}\n`);
+        process.exit(0);
+      },
+    };
+  }
+  if (seam === '--crash-completion') {
+    return {
+      beforeCompletionCommit: async () => {
+        writeSync(1, `COMPLETION_PENDING ${JSON.stringify({ clock })}\n`);
+        process.exit(0);
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * Compose the one fixture composition this role needs, through the compiled Nest context.
+ *
+ * The issuance lifecycle and the proof seam are the same provider, so both are composed with one
+ * ledger DSN and one handle key; the guarded answer compared in constant time is the composition's own
+ * configured fixture code. No route is mounted and no listener is opened.
+ */
+async function composeProofFoundation({ databaseUrl, ledgerDsn, clock, seams, fixtureDir }) {
+  const { createConciergeComposition } = apiRequire('./dist/concierge/composition.js');
+  const { ConciergeModule } = apiRequire('./dist/concierge/module.js');
+  const { CONVERSATION_FOUNDATION } = apiRequire('./dist/conversations/foundation.js');
+  const { loadConversationFixtureConfig } = apiRequire('./dist/conversations/config.js');
+  const localConfig = apiRequire('./dist/concierge/config.js');
+  const { NestFactory } = apiRequire('@nestjs/core');
+
+  const env = fixtureEnv(databaseUrl, fixtureDir);
+  const config = { ...localConfig.loadConciergeConfig(env), recoveryIntervalMs: 0 };
+  const conversationsConfig = loadConversationFixtureConfig(env);
+  const provider = { ledgerDsn, handleKey: HANDLE_KEY };
+  const composition = await createConciergeComposition({
+    config,
+    conversations: conversationsConfig,
+    conversationsIssuance: provider,
+    conversationsProof: provider,
+    ...(seams === null ? {} : { conversationsProofSeams: seams }),
+    clock: { now: () => clock },
+    log: () => {},
+  });
+  const app = await NestFactory.createApplicationContext(ConciergeModule.register(composition), {
+    logger: false,
+  });
+  return { app, composition, config, foundation: app.get(CONVERSATION_FOUNDATION) };
+}
+
+/** One ordinary child: read its tuple, compose, call the one guarded service method, report. */
+async function runProofChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = process.env.WORKER_CLOCK?.trim() || ADMISSION_CLOCK;
+  if (Number.isNaN(Date.parse(clock))) fatal('WORKER_CLOCK must be an ISO instant.');
+
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-proof-'));
+  try {
+    const named = explicitTuple();
+    if (OPERATION === '--repair') {
+      // The ordinary cadence itself: no tuple, no credential and no provider. This is the same
+      // composition the application runs, and the pass it takes is the one compiled into it.
+      const composed = await composeProofFoundation({
+        databaseUrl: application.url,
+        ledgerDsn: ledger.url,
+        clock,
+        seams: null,
+        fixtureDir,
+      });
+      try {
+        const maintenance = await composed.composition.runMaintenance();
+        console.log(
+          `PROOF_REPORT ${JSON.stringify({
+            role: OPERATION,
+            seam: null,
+            clock,
+            submissionId: null,
+            status: 'maintenance',
+            proofRepair: maintenance.conversationsProofRepair,
+            errors: maintenance.errors,
+          })}`,
+        );
+      } finally {
+        await composed.app.close().catch(() => undefined);
+        await composed.composition.stop().catch(() => undefined);
+      }
+      return;
+    }
+    if (OPERATION === null) {
+      const challenge = named ?? (await readActiveChallenge(application.url));
+      console.log(`PROOF_TUPLE ${JSON.stringify({ clock, challenge })}`);
+      return;
+    }
+    const tuple = named ?? (await readActiveChallenge(application.url));
+    if (tuple === null) fatal('no active challenge: admit, prepare and issue first, or name the tuple.');
+
+    const submissionId = process.env.WORKER_PROOF_SUBMISSION_ID?.trim() || SUBMISSION_MATCH;
+    if (!CANONICAL_UUID.test(submissionId)) fatal('WORKER_PROOF_SUBMISSION_ID must be a canonical UUID.');
+
+    const seams = childSeams(SEAM, clock);
+    const composed = await composeProofFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      seams,
+      fixtureDir,
+    });
+    try {
+      const proof = composed.foundation?.proof ?? null;
+      if (proof === null || typeof proof.submit !== 'function') {
+        throw new Error('the guarded proof service did not resolve from DI');
+      }
+      const request = {
+        authorization: AUTHORIZATION,
+        subject: SUBJECT,
+        conversationId: tuple.conversationId,
+        challengeAlias: tuple.challengeAlias,
+        submissionId,
+      };
+      let report;
+      if (OPERATION === '--retry') report = compact(await proof.retry(request));
+      else if (OPERATION === '--complete') report = compact(await proof.complete(request));
+      else {
+        report = compact(
+          await proof.submit({ ...request, proof: MISMATCH ? MISMATCHING_PROOF : composed.config.verification.code }),
+        );
+      }
+      console.log(
+        `PROOF_REPORT ${JSON.stringify({ role: OPERATION, seam: SEAM, clock, submissionId, ...report })}`,
+      );
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
+// ------------------------------------------------------------------ parent: child processes
+
+/** A bounded, redacted excerpt of a child's output, for a failure line only. */
+function boundedOutput(output, status) {
+  let text = `${output ?? ''}`.trim();
+  if (text === '') return `status=${status}`;
+  for (const pattern of [
+    /postgres(?:ql)?:\/\/\S+/gi,
+    /\b\w*(?:password|secret|token|key|dsn)\w*=\S+/gi,
+    /\b[A-Za-z0-9+/=_-]{40,}\b/g,
+  ]) {
+    text = text.replace(pattern, '[redacted]');
+  }
+  return text.length <= 400 ? text : `…${text.slice(-400)}`;
+}
+
+/** The one explicit environment a child is given: `PATH`, an explicit `TMPDIR`, and its own inputs. */
+function childEnv(values) {
+  const env = { PATH: process.env.PATH ?? '', TMPDIR: tmpdir() };
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== null && value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+function runNode(script, args, env) {
+  const result = spawnSync(process.execPath, [script, ...args], { cwd: ROOT, encoding: 'utf8', env });
+  return {
+    status: result.status,
+    output: `${result.stdout ?? ''}${result.stderr ?? ''}`,
+    line: (prefix) =>
+      `${result.stdout ?? ''}`.split('\n').find((entry) => entry.startsWith(prefix)) ?? null,
+  };
+}
+
+/** The previous executable smoke, run as its own process to admit the conversation with `--verify`. */
+function runAdmission(databaseUrl) {
+  const consumerDir = process.env.CONVERSATIONS_OFFLINE_CONSUMER_DIR?.trim() ?? '';
+  if (consumerDir === '') {
+    fatal(
+      'CONVERSATIONS_OFFLINE_CONSUMER_DIR is required for the admission step: pass --no-admit to rerun against a fixture that is already issued.',
+    );
+  }
+  const run = runNode(
+    ADMISSION_SMOKE,
+    ['--verify'],
+    childEnv({ DATABASE_URL: databaseUrl, CONVERSATIONS_OFFLINE_CONSUMER_DIR: consumerDir }),
+  );
+  const summary = `${run.output}`.split('\n').find((line) => line.startsWith('application-boundary smoke:'));
+  const admitted = /synthetic C=([0-9a-f-]{36})/.exec(run.output);
+  return {
+    ok: run.status === 0,
+    conversationId: admitted === null ? null : admitted[1],
+    summary: summary ?? `status=${run.status}`,
+    output: boundedOutput(run.output, run.status),
+  };
+}
+
+/** One of the existing issuance driver's ordinary roles, on this pair. */
+function runIssuanceRole(role, databaseUrl, ledgerDsn, clock) {
+  const run = runNode(
+    ISSUANCE_DRIVER,
+    [role],
+    childEnv({ DATABASE_URL: databaseUrl, WORKER_FIXTURE_LEDGER_DSN: ledgerDsn, WORKER_CLOCK: clock }),
+  );
+  const line = run.line('ISSUANCE_REPORT ');
+  return {
+    ok: run.status === 0 && line !== null,
+    report: line === null ? null : JSON.parse(line.slice('ISSUANCE_REPORT '.length)),
+    output: boundedOutput(run.output, run.status),
+  };
+}
+
+/**
+ * One role of this file, on the same pair, with an optional seam, explicit tuple and submission.
+ *
+ * A stopping role exits `0` and prints one marker, so `stopped` is the fact that this process reached
+ * the real committed stage it was asked to stop at — never that it merely exited.
+ */
+function runProofRole(operation, databaseUrl, ledgerDsn, clock, extra = {}) {
+  const run = runNode(
+    SELF,
+    [
+      operation,
+      ...(extra.seam === undefined ? [] : [extra.seam]),
+      ...(extra.mismatch === true ? ['--mismatch'] : []),
+    ],
+    childEnv({
+      DATABASE_URL: databaseUrl,
+      WORKER_FIXTURE_LEDGER_DSN: ledgerDsn,
+      WORKER_CLOCK: clock,
+      WORKER_PROOF_SUBMISSION_ID: extra.submissionId ?? null,
+      WORKER_PROOF_CONVERSATION_ID: extra.tuple?.conversationId ?? null,
+      WORKER_PROOF_CHALLENGE_ALIAS: extra.tuple?.challengeAlias ?? null,
+    }),
+  );
+  const report = run.line('PROOF_REPORT ');
+  const tuple = run.line('PROOF_TUPLE ');
+  const markers = ['SLOT_COMMITTED ', 'CHECK_OBSERVED ', 'SETTLEMENT_COMMITTED ', 'COMPLETION_PENDING '];
+  return {
+    ok: run.status === 0,
+    report: report === null ? null : JSON.parse(report.slice('PROOF_REPORT '.length)),
+    tuple: tuple === null ? null : JSON.parse(tuple.slice('PROOF_TUPLE '.length)),
+    stopped: markers.some((marker) => run.line(marker) !== null),
+    output: boundedOutput(run.output, run.status),
+  };
+}
+
+// ------------------------------------------------------------------- parent: independent readback
+
+const isoOrNull = (value) => (value === null || value === undefined ? null : new Date(value).toISOString());
+
+/**
+ * This challenge's proof rows, read on this driver's own connection and reduced to bounded facts.
+ *
+ * The parent never composes the application and never reads a proof, a handle, a token, a subject or
+ * an address: what it compares is how many numbered slots exist, the typed outcome each one holds, the
+ * typed verdict each one settled with, the completion's and the continuation's states, whether the
+ * challenge's link and its held link stand, the challenge's own terminal instant, and the counts of the
+ * two audit events. Every one of those is a count, an enum member, an attempt number or a deterministic
+ * instant, so the whole readback is safe to print.
+ */
+async function readProofState(databaseUrl, challenge) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const intents = await prisma.conversationIssuanceIntent.findMany({ where: { companyId: COMPANY_ID } });
+    const intent = intents[0] ?? null;
+    const scoped =
+      challenge === null || !CANONICAL_UUID.test(challenge.verificationId ?? '')
+        ? { verification: null, slots: [], verdicts: [], completions: [], continuations: [] }
+        : {
+            verification: await prisma.verificationRecord.findUnique({
+              where: {
+                companyId_verificationId: {
+                  companyId: COMPANY_ID,
+                  verificationId: challenge.verificationId,
+                },
+              },
+            }),
+            slots: await prisma.verificationAttemptReservation.findMany({
+              where: { companyId: COMPANY_ID, verificationId: challenge.verificationId },
+              orderBy: { attemptNumber: 'asc' },
+            }),
+            verdicts: await prisma.conversationProofVerdict.findMany({
+              where: { companyId: COMPANY_ID, verificationId: challenge.verificationId },
+              orderBy: { attemptNumber: 'asc' },
+            }),
+            completions: await prisma.conversationProofCompletion.findMany({
+              where: { companyId: COMPANY_ID, conversationId: challenge.conversationId },
+            }),
+            continuations: await prisma.conversationContinuation.findMany({
+              where: { companyId: COMPANY_ID, conversationId: challenge.conversationId },
+            }),
+          };
+    return {
+      intent:
+        intent === null
+          ? null
+          : {
+              state: intent.state,
+              generation: intent.generation,
+              activatedAt: isoOrNull(intent.activatedAt),
+              promptedAt: isoOrNull(intent.promptedAt),
+              terminalAt: isoOrNull(intent.terminalAt),
+            },
+      verification:
+        scoped.verification === null
+          ? null
+          : {
+              status: scoped.verification.status,
+              failureReason: scoped.verification.failureReason ?? null,
+              attemptsUsed: scoped.verification.attemptsUsed,
+              expiresAt: isoOrNull(scoped.verification.expiresAt),
+              completedAt: isoOrNull(scoped.verification.completedAt),
+            },
+      slots: scoped.slots.map((slot) => slot.outcome),
+      verdicts: scoped.verdicts.map((verdict) => verdict.result),
+      completions: scoped.completions.map((completion) => completion.state),
+      continuations: scoped.continuations.map((continuation) => continuation.state),
+      identityVerifiedEvents: await prisma.auditEventRecord.count({
+        where: { companyId: COMPANY_ID, kind: 'identity_verified' },
+      }),
+      /**
+       * The success events themselves, reduced to the three facts that pin one to one grant: its
+       * deterministic id, the case it belongs to and the submission reference it was derived from.
+       * All three are deterministic derivations and instants, never a proof or a secret.
+       */
+      identityVerifiedAudits: (
+        await prisma.auditEventRecord.findMany({
+          where: { companyId: COMPANY_ID, kind: 'identity_verified' },
+          orderBy: { occurredAt: 'asc' },
+          select: { eventId: true, caseId: true, occurredAt: true, details: true },
+        })
+      ).map((event) => ({
+        eventId: event.eventId,
+        caseId: event.caseId,
+        occurredAt: isoOrNull(event.occurredAt),
+        submissionRef:
+          event.details !== null && typeof event.details === 'object' && 'submissionRef' in event.details
+            ? event.details.submissionRef
+            : null,
+      })),
+      withheldEvents: await prisma.auditEventRecord.count({
+        where: { companyId: COMPANY_ID, kind: 'verification_withheld' },
+      }),
+      /**
+       * The link this grant owes and the held link its challenge would carry, counted on this
+       * connection: one linked channel names this exact challenge's success, and one held delivery
+       * names the challenge a conversation's admitted message is waiting on. Both are counts.
+       */
+      linkedChannels:
+        scoped.verification === null
+          ? 0
+          : await prisma.caseLinkedChannel.count({
+              where: { companyId: COMPANY_ID, verificationId: challenge.verificationId },
+            }),
+      heldLinks:
+        scoped.verification === null
+          ? 0
+          : await prisma.inboundDelivery.count({
+              where: { companyId: COMPANY_ID, heldVerificationId: challenge.verificationId },
+            }),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The provider's own ledger, counted strictly per this challenge, on this driver's own connection.
+ *
+ * One invocation is one actual check entry and one result is one realized verdict, so a run that
+ * answered from a persisted verdict and never called the provider again is visible as two unchanged
+ * numbers. Several application fixtures may share one isolated provider ledger, so only this exact
+ * tenant's and challenge's rows are counted.
+ */
+async function readProofLedger(ledgerDsn, challenge) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
+  try {
+    if (challenge === null || !CANONICAL_UUID.test(challenge.verificationId ?? '')) {
+      return { invocations: 0, results: 0, outcomes: [] };
+    }
+    const invocations = await prisma.$queryRaw`
+      SELECT count(*)::int AS count FROM conversations_fixture.proof_check_invocation
+      WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid`;
+    const results = await prisma.$queryRaw`
+      SELECT outcome FROM conversations_fixture.proof_check_result
+      WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid`;
+    return {
+      invocations: invocations[0]?.count ?? 0,
+      results: results.length,
+      outcomes: results.map((row) => row.outcome).sort(),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+// ------------------------------------------------------------------------------------- main
+
+/** The shared setup: admit, drain into one prepared intent, activate and publish the challenge. */
+function setUpChallenge(databaseUrl, ledgerDsn) {
+  const admission = runAdmission(databaseUrl);
+  check('the trusted smoke admitted one conversation with the proof scope', admission.ok, admission.output);
+  if (!admission.ok) return null;
+
+  const preparation = runIssuanceRole('--prepare', databaseUrl, null, PREPARE_CLOCK);
+  check(
+    'a preparation-only process drained that turn into one prepared intent',
+    preparation.report?.work?.prepared === 1,
+    preparation.output,
+  );
+  if (!preparation.ok) return null;
+
+  const issued = runIssuanceRole('--issue', databaseUrl, ledgerDsn, ISSUE_CLOCK);
+  check(
+    'one lifecycle process accepted the issue and activated the challenge',
+    (issued.report?.issuance?.activated ?? 0) >= 1,
+    issued.output,
+  );
+  if (!issued.ok) return null;
+  return admission.conversationId;
+}
+
+/**
+ * The existing fixture, resumed: the challenge an earlier run already issued and activated.
+ *
+ * Nothing is admitted, prepared or issued, so the owner's already-populated fixture keeps its single
+ * conversation, its single challenge and its untouched attempt budget. This is the rerun a parent uses
+ * while the first product gate is still being worked, and it needs no offline SDK at all.
+ */
+function resumeChallenge(databaseUrl, ledgerDsn) {
+  const read = runProofRole('--tuple', databaseUrl, ledgerDsn, ADMISSION_CLOCK);
+  const challenge = read.tuple?.challenge ?? null;
+  check(
+    'the existing fixture already holds one active challenge, so nothing is admitted, prepared or issued',
+    read.ok && challenge !== null && typeof challenge.expiresAt === 'string',
+    read.output,
+  );
+  if (challenge === null) return null;
+  return { conversationId: challenge.conversationId, challenge };
+}
+
+/**
+ * The ordinary order: mismatch and its exact replay, then a match whose verdict survives a crash,
+ * the settlement that survives the next one, and one completion written exactly once.
+ */
+async function runOrdinaryOrder(databaseUrl, ledgerDsn, challenge) {
+  if (challenge === null) return;
+
+  const mismatch = runProofRole('--submit', databaseUrl, ledgerDsn, MISMATCH_CLOCK, {
+    mismatch: true,
+    submissionId: SUBMISSION_MISMATCH,
+  });
+  check(
+    'one offered mismatch is a typed verdict and grants nothing',
+    mismatch.report?.ok === true &&
+      mismatch.report.outcome === 'mismatched' &&
+      mismatch.report.status === 200,
+    mismatch.output,
+  );
+  if (mismatch.report?.outcome !== 'mismatched') return;
+
+  const replayedMismatch = runProofRole('--retry', databaseUrl, ledgerDsn, MISMATCH_REPLAY_CLOCK, {
+    submissionId: SUBMISSION_MISMATCH,
+  });
+  check(
+    'the exact retry of the mismatching submission answers the same typed verdict before the deadline, and calls nothing',
+    replayedMismatch.report?.ok === true &&
+      replayedMismatch.report.outcome === 'mismatched' &&
+      replayedMismatch.report.status === 200,
+    replayedMismatch.output,
+  );
+
+  const afterMismatch = await readProofState(databaseUrl, challenge);
+  const mismatchLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'that one mismatch and its replay left one counted slot, one mismatched verdict, no grant and exactly one provider call',
+    JSON.stringify(afterMismatch.slots) === JSON.stringify(['mismatched']) &&
+      JSON.stringify(afterMismatch.verdicts) === JSON.stringify(['mismatched']) &&
+      afterMismatch.completions.length === 0 &&
+      afterMismatch.continuations.length === 0 &&
+      afterMismatch.identityVerifiedEvents === 0 &&
+      mismatchLedger.invocations === 1 &&
+      mismatchLedger.results === 1 &&
+      JSON.stringify(mismatchLedger.outcomes) === JSON.stringify(['mismatched']),
+    JSON.stringify({ state: afterMismatch, ledger: mismatchLedger }),
+  );
+
+  const checked = runProofRole('--submit', databaseUrl, ledgerDsn, MATCH_CLOCK, {
+    seam: '--crash-check',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the matching submission stopped after the provider verdict was durable and before anything settled it',
+    checked.ok && checked.stopped,
+    checked.output,
+  );
+  if (!checked.stopped) return;
+
+  const settled = runProofRole('--retry', databaseUrl, ledgerDsn, RETRY_CLOCK, {
+    seam: '--crash-settlement',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the fresh bodyless retry recovered that slot from the provider record and stopped once the verdict and its completion were durable',
+    settled.ok && settled.stopped,
+    settled.output,
+  );
+  if (!settled.stopped) return;
+
+  const afterSettlement = await readProofState(databaseUrl, challenge);
+  const settlementLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the settlement committed the verified verdict and the outstanding completion the app owes, with one counted slot per submission and no second provider call',
+    JSON.stringify(afterSettlement.slots) === JSON.stringify(['mismatched', 'matched']) &&
+      JSON.stringify(afterSettlement.verdicts) === JSON.stringify(['mismatched', 'verified']) &&
+      JSON.stringify(afterSettlement.completions) === JSON.stringify(['outstanding']) &&
+      afterSettlement.continuations.length === 0 &&
+      settlementLedger.invocations === 2 &&
+      settlementLedger.results === 2 &&
+      JSON.stringify(settlementLedger.outcomes) === JSON.stringify(['matched', 'mismatched']),
+    JSON.stringify({ state: afterSettlement, ledger: settlementLedger }),
+  );
+
+  const pending = runProofRole('--complete', databaseUrl, ledgerDsn, RETRY_CLOCK, {
+    seam: '--crash-completion',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the completer stopped once its link, event, move and continuation stood inside its own transaction and before that transaction returned',
+    pending.ok && pending.stopped,
+    pending.output,
+  );
+  const afterCrashedCompletion = await readProofState(databaseUrl, challenge);
+  check(
+    'the exit rolled that transaction back: no link, no audit event, no completion move and no continuation stand, so the completion is still outstanding',
+    JSON.stringify(afterCrashedCompletion.completions) === JSON.stringify(['outstanding']) &&
+      afterCrashedCompletion.continuations.length === 0 &&
+      afterCrashedCompletion.identityVerifiedEvents === 0 &&
+      afterCrashedCompletion.withheldEvents === 0 &&
+      afterCrashedCompletion.linkedChannels === 0,
+    JSON.stringify(afterCrashedCompletion),
+  );
+
+  const replayedMatch = runProofRole('--retry', databaseUrl, ledgerDsn, COMPLETE_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the exact retry of the settled submission answers `200 verified` from its persisted verdict and repairs the completion in that same call',
+    replayedMatch.report?.ok === true &&
+      replayedMatch.report.outcome === 'verified' &&
+      replayedMatch.report.status === 200,
+    replayedMatch.output,
+  );
+
+  const completed = runProofRole('--complete', databaseUrl, ledgerDsn, COMPLETE_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'a fresh completer acknowledges the same completion as an exact replay and queues one continuation',
+    completed.report?.ok === true &&
+      completed.report.kind === 'completed' &&
+      completed.report.completed === false &&
+      completed.report.continuationQueued === true,
+    completed.output,
+  );
+
+  const final = await readProofState(databaseUrl, challenge);
+  const finalLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the finished challenge holds one completed completion, one linked channel, one queued continuation and one identity event, and the provider was called exactly twice in total',
+    final.verification?.status === 'succeeded' &&
+      final.verification?.attemptsUsed === 2 &&
+      JSON.stringify(final.completions) === JSON.stringify(['completed']) &&
+      JSON.stringify(final.continuations) === JSON.stringify(['queued']) &&
+      final.identityVerifiedEvents === 1 &&
+      final.withheldEvents === 0 &&
+      final.linkedChannels === 1 &&
+      final.intent?.state === 'active' &&
+      finalLedger.invocations === 2 &&
+      finalLedger.results === 2,
+    JSON.stringify({ state: final, ledger: finalLedger }),
+  );
+}
+
+/**
+ * The pending half: one counted slot the provider never answered, strictly before the deadline.
+ *
+ * The slot is counted by a process that stops at the after-reservation seam, so the provider is never
+ * asked. The bodyless retry then reads the slot, asks the provider's read-only lookup, finds no result
+ * and answers `503 verification_pending`: nothing is settled, nothing is granted, and no check is
+ * invoked. A code-bearing request for the same submission is refused without a second slot. At the
+ * challenge's own deadline the exact bodyless retry answers the same public `409
+ * verification_unavailable`, settles the one slot as unknown with one expired verdict and one
+ * withholding, clears the held link and writes no grant and no provider call; a repeated retry
+ * compares those effects and finds none extra.
+ */
+async function runPendingHalf(databaseUrl, ledgerDsn, challenge) {
+  if (challenge === null) return;
+
+  const counted = runProofRole('--submit', databaseUrl, ledgerDsn, PENDING_SLOT_CLOCK, {
+    seam: '--crash-slot',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the matching submission stopped once its counted slot was durable and before the provider was called',
+    counted.ok && counted.stopped,
+    counted.output,
+  );
+  if (!counted.stopped) return;
+
+  const countedState = await readProofState(databaseUrl, challenge);
+  const countedLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'exactly one slot is counted for this challenge, unresolved, and the provider holds no check and no verdict for it',
+    JSON.stringify(countedState.slots) === JSON.stringify(['pending']) &&
+      countedState.verdicts.length === 0 &&
+      countedState.completions.length === 0 &&
+      countedLedger.invocations === 0 &&
+      countedLedger.results === 0,
+    JSON.stringify({ state: countedState, ledger: countedLedger }),
+  );
+
+  const retried = runProofRole('--retry', databaseUrl, ledgerDsn, PENDING_RETRY_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the bodyless retry of a slot with no provider result answers `503 verification_pending` and settles nothing',
+    retried.report?.ok === false &&
+      retried.report.status === 503 &&
+      retried.report.code === 'temporarily_unavailable' &&
+      retried.report.reason === 'verification_pending',
+    retried.output,
+  );
+
+  const refused = runProofRole('--submit', databaseUrl, ledgerDsn, PENDING_RETRY_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'a code-bearing request for that same submission is refused without taking a second slot',
+    refused.report?.ok === false &&
+      refused.report.status === 409 &&
+      refused.report.code === 'verification_unavailable',
+    refused.output,
+  );
+
+  const afterRetry = await readProofState(databaseUrl, challenge);
+  const afterRetryLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the retry and the refused request left the one unresolved slot exactly as it was, with no verdict, no grant and no provider call',
+    JSON.stringify(afterRetry.slots) === JSON.stringify(['pending']) &&
+      afterRetry.verdicts.length === 0 &&
+      afterRetry.completions.length === 0 &&
+      afterRetry.continuations.length === 0 &&
+      afterRetryLedger.invocations === 0 &&
+      afterRetryLedger.results === 0,
+    JSON.stringify({ state: afterRetry, ledger: afterRetryLedger }),
+  );
+
+  if (typeof challenge.expiresAt !== 'string') {
+    check('the counted challenge carries its own deadline', false, 'the tuple carried no deadline');
+    return;
+  }
+
+  const expiredTuple = { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias };
+  const expiredRetry = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple: expiredTuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the bodyless retry at the challenge deadline answers the approved public `409 verification_unavailable`',
+    expiredRetry.report?.ok === false &&
+      expiredRetry.report.status === 409 &&
+      expiredRetry.report.code === 'verification_unavailable',
+    expiredRetry.output,
+  );
+
+  const expiredState = await readProofState(databaseUrl, challenge);
+  const expiredLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the deadline settled the one counted slot as unknown with one expired verdict and one withholding, and left no held link, no grant and no provider call',
+    JSON.stringify(expiredState.slots) === JSON.stringify(['unknown']) &&
+      JSON.stringify(expiredState.verdicts) === JSON.stringify(['expired']) &&
+      expiredState.withheldEvents === 1 &&
+      expiredState.heldLinks === 0 &&
+      expiredState.identityVerifiedEvents === 0 &&
+      expiredState.completions.length === 0 &&
+      expiredState.continuations.length === 0 &&
+      expiredState.linkedChannels === 0 &&
+      expiredLedger.invocations === 0 &&
+      expiredLedger.results === 0,
+    JSON.stringify({ state: expiredState, ledger: expiredLedger }),
+  );
+
+  const repeated = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple: expiredTuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the repeated bodyless retry at the deadline answers the same public `409 verification_unavailable`',
+    repeated.report?.ok === false &&
+      repeated.report.status === 409 &&
+      repeated.report.code === 'verification_unavailable',
+    repeated.output,
+  );
+
+  const repeatedState = await readProofState(databaseUrl, challenge);
+  const repeatedLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the repeated retry wrote nothing further: the same one unknown slot, the same one expired verdict and one withholding, and no held link, grant or provider call',
+    JSON.stringify(repeatedState.slots) === JSON.stringify(expiredState.slots) &&
+      JSON.stringify(repeatedState.verdicts) === JSON.stringify(expiredState.verdicts) &&
+      repeatedState.withheldEvents === expiredState.withheldEvents &&
+      repeatedState.heldLinks === expiredState.heldLinks &&
+      repeatedState.identityVerifiedEvents === expiredState.identityVerifiedEvents &&
+      JSON.stringify(repeatedState.completions) === JSON.stringify(expiredState.completions) &&
+      JSON.stringify(repeatedState.continuations) === JSON.stringify(expiredState.continuations) &&
+      repeatedState.linkedChannels === expiredState.linkedChannels &&
+      repeatedLedger.invocations === expiredLedger.invocations &&
+      repeatedLedger.results === expiredLedger.results,
+    JSON.stringify({ before: expiredState, after: repeatedState, ledger: repeatedLedger }),
+  );
+}
+
+/**
+ * The historical half: one settled match whose completer never ran, repaired as history.
+ *
+ * The submission stops through the after-settlement seam, so the verified verdict and the outstanding
+ * completion are durable and the link, the event, the move and the continuation are not. One ordinary
+ * Nest composition then takes a single maintenance pass at exactly the challenge's immutable deadline:
+ * the bounded repair writes the history of that exact grant and retires the continuation of its closed
+ * window, and the same pass's issuance stage then reads a challenge with no owed work, so its terminal
+ * decision is the expiry itself. This role mints no credential and opens no endpoint.
+ */
+async function runHistoricalHalf(databaseUrl, ledgerDsn, challenge) {
+  if (challenge === null) return;
+  if (typeof challenge.expiresAt !== 'string') {
+    check('the active challenge carries its own deadline', false, 'the tuple carried no deadline');
+    return;
+  }
+
+  const { identityVerifiedEventId } = apiRequire('./dist/conversations/proof-service.js');
+  const { challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
+  const settledRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MATCH);
+  const expectedEventId = identityVerifiedEventId(COMPANY_ID, challenge.verificationId, settledRef);
+
+  const settled = runProofRole('--submit', databaseUrl, ledgerDsn, MATCH_CLOCK, {
+    seam: '--crash-settlement',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the matching submission stopped once its verified verdict and the outstanding completion it owes were durable, before any completer ran',
+    settled.ok && settled.stopped,
+    settled.output,
+  );
+  if (!settled.stopped) return;
+
+  const afterSettlement = await readProofState(databaseUrl, challenge);
+  const settlementLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'that crash left exactly this grant outstanding: one matched slot, one verified verdict, no link, no event, no continuation and one provider call',
+    JSON.stringify(afterSettlement.slots) === JSON.stringify(['matched']) &&
+      JSON.stringify(afterSettlement.verdicts) === JSON.stringify(['verified']) &&
+      JSON.stringify(afterSettlement.completions) === JSON.stringify(['outstanding']) &&
+      afterSettlement.continuations.length === 0 &&
+      afterSettlement.identityVerifiedEvents === 0 &&
+      afterSettlement.identityVerifiedAudits.length === 0 &&
+      afterSettlement.linkedChannels === 0 &&
+      settlementLedger.invocations === 1 &&
+      settlementLedger.results === 1 &&
+      JSON.stringify(settlementLedger.outcomes) === JSON.stringify(['matched']),
+    JSON.stringify({ state: afterSettlement, ledger: settlementLedger }),
+  );
+
+  const expiry = challenge.expiresAt;
+  const repairedPass = runProofRole('--repair', databaseUrl, ledgerDsn, expiry);
+  const repair = repairedPass.report?.proofRepair ?? null;
+  check(
+    'one ordinary maintenance pass at the immutable expiry repaired the historical completion exactly once and retired the continuation of the closed window',
+    repairedPass.report?.status === 'maintenance' &&
+      Array.isArray(repairedPass.report?.errors) &&
+      repairedPass.report.errors.length === 0 &&
+      repair?.scanned === 1 &&
+      repair?.repaired === 1 &&
+      repair?.retired === 1 &&
+      repair?.replayed === 0 &&
+      repair?.paused === 0,
+    repairedPass.output,
+  );
+
+  const history = await readProofState(databaseUrl, challenge);
+  const historyLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the history stands exactly once — one link, one success event for this exact settled match at the instant it was earned, one completed completion and one retired continuation — and the issuance stage then expired the challenge instead of deferring',
+    history.verification?.status === 'succeeded' &&
+      history.verification?.completedAt === MATCH_CLOCK &&
+      JSON.stringify(history.completions) === JSON.stringify(['completed']) &&
+      JSON.stringify(history.continuations) === JSON.stringify(['retired']) &&
+      history.identityVerifiedEvents === 1 &&
+      history.identityVerifiedAudits.length === 1 &&
+      history.identityVerifiedAudits[0].eventId === expectedEventId &&
+      history.identityVerifiedAudits[0].submissionRef === settledRef &&
+      history.identityVerifiedAudits[0].occurredAt === MATCH_CLOCK &&
+      history.linkedChannels === 1 &&
+      history.heldLinks === 0 &&
+      history.intent?.state === 'expired' &&
+      history.withheldEvents === 1 &&
+      historyLedger.invocations === 1 &&
+      historyLedger.results === 1 &&
+      JSON.stringify(historyLedger.outcomes) === JSON.stringify(['matched']),
+    JSON.stringify({ state: history, ledger: historyLedger }),
+  );
+
+  const tuple = { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias };
+  const retried = runProofRole('--retry', databaseUrl, ledgerDsn, expiry, {
+    tuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the bodyless retry after the repair is refused with the approved public `409 verification_unavailable`, and never with `200 verified`',
+    retried.report?.ok === false &&
+      retried.report.status === 409 &&
+      retried.report.code === 'verification_unavailable',
+    retried.output,
+  );
+
+  const afterRetry = await readProofState(databaseUrl, challenge);
+  const retryLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'that refusal wrote nothing further: the history, the retirement, the expiry and the provider counts are exactly as the repair left them',
+    JSON.stringify(afterRetry) === JSON.stringify(history) &&
+      retryLedger.invocations === historyLedger.invocations &&
+      retryLedger.results === historyLedger.results &&
+      JSON.stringify(retryLedger.outcomes) === JSON.stringify(historyLedger.outcomes),
+    JSON.stringify({ before: history, after: afterRetry, ledger: retryLedger }),
+  );
+
+  const secondPass = runProofRole('--repair', databaseUrl, ledgerDsn, expiry);
+  const second = secondPass.report?.proofRepair ?? null;
+  check(
+    'a second ordinary maintenance pass at the same instant scans nothing outstanding and writes nothing',
+    secondPass.report?.status === 'maintenance' &&
+      Array.isArray(secondPass.report?.errors) &&
+      secondPass.report.errors.length === 0 &&
+      second?.scanned === 0 &&
+      second?.repaired === 0 &&
+      second?.retired === 0 &&
+      second?.replayed === 0 &&
+      second?.paused === 0,
+    secondPass.output,
+  );
+
+  const rest = await readProofState(databaseUrl, challenge);
+  const restLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the second pass changed nothing at all: no second success event, no revived continuation, no new link and no provider call',
+    JSON.stringify(rest) === JSON.stringify(afterRetry) &&
+      restLedger.invocations === retryLedger.invocations &&
+      restLedger.results === retryLedger.results &&
+      JSON.stringify(restLedger.outcomes) === JSON.stringify(retryLedger.outcomes),
+    JSON.stringify({ before: afterRetry, after: rest, ledger: restLedger }),
+  );
+}
+
+/**
+ * The deadline half: the challenge is retired at its own immutable deadline, and proof is refused.
+ *
+ * Both refusals are pinned to the approved public answer — `409 verification_unavailable` — so a
+ * credential, subject or scope failure can no longer be mistaken for the deadline. The intentionally
+ * generic internal reason is not pinned; the retirement is read independently instead: the intent
+ * stands expired, one withholding was written, no held link or grant stands, and nothing was counted,
+ * called or checked.
+ */
+async function runDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
+  if (challenge === null) return;
+  if (typeof challenge.expiresAt !== 'string') {
+    check('the active challenge carries its own deadline', false, 'the tuple carried no deadline');
+    return;
+  }
+
+  const retired = runIssuanceRole('--issue', databaseUrl, ledgerDsn, challenge.expiresAt);
+  check('one lifecycle process ran at exactly that deadline', retired.ok, retired.output);
+
+  const after = runProofRole('--tuple', databaseUrl, ledgerDsn, challenge.expiresAt);
+  check(
+    'no challenge is active after its deadline',
+    after.tuple !== null && after.tuple.challenge === null,
+    after.output,
+  );
+
+  const tuple = { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias };
+  const submitted = runProofRole('--submit', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'a proof offered at the deadline is refused with the approved public status and code, not with any refusal',
+    submitted.report?.ok === false &&
+      submitted.report.status === 409 &&
+      submitted.report.code === 'verification_unavailable',
+    submitted.output,
+  );
+
+  const retried = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the bodyless retry after the deadline is refused with the same public status and code and settles nothing',
+    retried.report?.ok === false &&
+      retried.report.status === 409 &&
+      retried.report.code === 'verification_unavailable',
+    retried.output,
+  );
+
+  const rested = await readProofState(databaseUrl, challenge);
+  const restedLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the retirement is read independently: the intent stands expired, one withholding was written, and nothing was counted, settled, granted, held, called or checked',
+    rested.intent?.state === 'expired' &&
+      rested.withheldEvents === 1 &&
+      rested.heldLinks === 0 &&
+      rested.identityVerifiedEvents === 0 &&
+      rested.slots.length === 0 &&
+      rested.verdicts.length === 0 &&
+      rested.completions.length === 0 &&
+      rested.continuations.length === 0 &&
+      rested.linkedChannels === 0 &&
+      restedLedger.invocations === 0 &&
+      restedLedger.results === 0,
+    JSON.stringify({ state: rested, ledger: restedLedger }),
+  );
+}
+
+async function main() {
+  const half = argv.includes('--expiry')
+    ? 'expiry'
+    : argv.includes('--pending')
+      ? 'pending'
+      : argv.includes('--historical')
+        ? 'historical'
+        : 'ordinary';
+  const application = checkedDsn(
+    half === 'expiry'
+      ? 'CONVERSATIONS_PROOF_EXPIRY_DATABASE_URL'
+      : half === 'pending'
+        ? 'CONVERSATIONS_PROOF_PENDING_DATABASE_URL'
+        : half === 'historical'
+          ? 'CONVERSATIONS_PROOF_HISTORICAL_DATABASE_URL'
+          : 'DATABASE_URL',
+  );
+  const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const admit = !argv.includes('--no-admit');
+
+  console.log(
+    `fixture proof acceptance: posture=local_fixture half=${half} admit=${admit} company=${COMPANY_ID} endpoint=${ENDPOINT} clock=${ADMISSION_CLOCK}`,
+  );
+
+  let conversationId = null;
+  let challenge = null;
+  if (admit) {
+    conversationId = setUpChallenge(application.url, ledger.url);
+    if (conversationId === null) return;
+    const read = runProofRole('--tuple', application.url, ledger.url, ADMISSION_CLOCK);
+    challenge = read.tuple?.challenge ?? null;
+  } else {
+    const resumed = resumeChallenge(application.url, ledger.url);
+    if (resumed === null) return;
+    conversationId = resumed.conversationId;
+    challenge = resumed.challenge;
+  }
+  console.log(`synthetic C=${conversationId}`);
+
+  if (half === 'expiry') await runDeadlineHalf(application.url, ledger.url, challenge);
+  else if (half === 'pending') await runPendingHalf(application.url, ledger.url, challenge);
+  else if (half === 'historical') await runHistoricalHalf(application.url, ledger.url, challenge);
+  else await runOrdinaryOrder(application.url, ledger.url, challenge);
+}
+
+if (isChild) {
+  try {
+    await runProofChild();
+  } catch {
+    // One fixed sentence: an exception's message can quote a row, a DSN or a proof, and this
+    // process's output is bounded status only.
+    console.error('fixture proof child: the role did not run');
+    process.exitCode = 1;
+  }
+} else {
+  try {
+    await main();
+  } catch {
+    check('the fixture proof journey completed', false, 'the driver stopped before its checks');
+  }
+  console.log(`\nfixture proof acceptance: ${results.filter((ok) => ok).length}/${results.length} checks passed`);
+  if (failed > 0) process.exitCode = 1;
+}

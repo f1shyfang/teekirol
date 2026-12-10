@@ -475,6 +475,8 @@ model VerificationRecord {
   secretsRecorded         Boolean                          @default(false)
   reservations            VerificationAttemptReservation[]
   outreachConsents        OutreachConsent[]
+  /// The API-only proof scope of this challenge, when it was issued through Conversations.
+  proofScope              ConversationProofScope?
 
   @@unique([companyId, verificationId])
   @@index([companyId, caseId, startedAt])
@@ -518,6 +520,9 @@ model VerificationAttemptReservation {
   @@unique([companyId, verificationId, submissionRef], map: "VerificationReservation_scope_submission_key")
   @@index([companyId, verificationId, outcome], map: "VerificationAttemptReservation_companyId_verificationId_outcome")
   @@index([companyId, outcome, reservedAt])
+
+  /// The immutable verdict this slot settled with, when it was settled through the API path.
+  verdict ConversationProofVerdict?
 }
 
 model ActionProposalRecord {
@@ -2941,6 +2946,10 @@ model Conversation {
   /// Prepared issuance intents of this conversation, and the same rows through the case they name.
   issuanceIntents     ConversationIssuanceIntent[]
   issuanceCaseIntents ConversationIssuanceIntent[] @relation("ConversationIssuanceCase")
+  /// The API-only proof scopes, verdicts and completions of this conversation's challenges.
+  proofScopes         ConversationProofScope[]
+  proofVerdicts       ConversationProofVerdict[]
+  proofCompletions    ConversationProofCompletion[]
 
   /// One conversation per owner and start key, kept as a tombstone across retirement.
   @@unique([companyId, ownerId, startKey], map: "Conversation_owner_start_key")
@@ -3005,6 +3014,8 @@ model ConversationReceipt {
   turns       ConversationTurn[]
   /// The one prepared issuance intent of this exact (C, M), if its first case has been bound.
   issuanceIntent ConversationIssuanceIntent?
+  /// The one API proof scope of this exact admitted (C, M), if a challenge was issued for it.
+  proofScope     ConversationProofScope?
 
   @@id([conversationId, clientMessageId], map: "ConversationReceipt_pkey")
   @@unique([companyId, messageId], map: "ConversationReceipt_company_message_key")
@@ -3177,4 +3188,190 @@ enum ConversationIssuanceState {
   active
   expired
   unavailable
+}
+
+// ---------------------------------------------------------------------------
+// Conversations API: challenge proof settlement (phase 4).
+//
+// These rows are additive and API-only. A `VerificationRecord` does not say who asked for it, so
+// the scope row below is what makes an API challenge distinguishable from a legacy one: the proof
+// store requires it before a slot is reserved or settled, and the generic legacy reservation path
+// refuses a challenge that has one — or whose case carries the proven `conversations_v1` origin, which
+// covers a challenge that activated before its scope row was written. Beside it live the immutable
+// verdict of one settled slot and
+// the matched completion and continuation that follow a success.
+//
+// Scoping is structural, as elsewhere: the scope names the conversation's own case, its own
+// receipt and its own held turn; a verdict names the exact slot it settled; a completion names the
+// verdict that granted it; a continuation names the completion that queued it. Every identity a
+// later stage claims against is part of a key, so a second row cannot be invented for one slot, one
+// success or one held turn.
+//
+// No proof, code, hash, contact, subject or request has a column here.
+// ---------------------------------------------------------------------------
+
+/// One issued Conversations challenge, as the proof store finds it.
+///
+/// Written once, and never rewritten: by the activation that bound the provider's acceptance, or —
+/// for a challenge that activated before this release — from that challenge's own active issuance
+/// intent on its first proof use, under the same deferred checks. It names the exact conversation
+/// `C`, held message `M` and public alias `H` of the challenge, the conversation's own case, the
+/// immutable provider issue key, and the attempt ceiling and deadline the issuance committed. Those
+/// two numbers are the *original* effective bounds: a settlement may tighten them (a shorter
+/// lifetime in force now) but never widen them.
+///
+/// `(conversationId, clientMessageId, caseId)` is a foreign key into the conversation's own case, so
+/// an API scope can only name the case of the conversation it belongs to, and the migration
+/// requires the origin of that case to be `conversations_v1`, the receipt to be this exact admitted
+/// `(C, M)` and the turn to be held by it. A legacy case therefore cannot be given a proof scope,
+/// and a legacy proof path cannot take a slot under one.
+model ConversationProofScope {
+  companyId       String              @db.Uuid
+  verificationId  String              @db.Uuid
+  verification    VerificationRecord  @relation(fields: [companyId, verificationId], references: [companyId, verificationId], onDelete: Restrict, map: "ConversationProofScope_verification_fkey")
+  conversationId  String              @db.Uuid
+  clientMessageId String              @db.Uuid
+  caseId          String              @db.Uuid
+  conversation    Conversation        @relation(fields: [companyId, conversationId, caseId], references: [companyId, conversationId, caseId], onDelete: Restrict, map: "ConversationProofScope_conversation_fkey")
+  receipt         ConversationReceipt @relation(fields: [conversationId, clientMessageId], references: [conversationId, clientMessageId], onDelete: Restrict, map: "ConversationProofScope_receipt_fkey")
+  /// The public alias `H` of this challenge. Unique per tenant, so an alias resolves one scope.
+  challengeAlias  String              @db.Uuid
+  /// The immutable provider issue key the accepted challenge was issued under.
+  issueKey        String              @db.Uuid
+  /// The attempt ceiling the issuance was prepared under; a settlement never exceeds it.
+  attemptLimit    Int
+  /// The issuance deadline: no settlement of this challenge may be applied at or after it.
+  expiresAt       DateTime            @db.Timestamptz(3)
+  /// When the acceptance was bound to the challenge this scope names.
+  recordedAt      DateTime            @db.Timestamptz(3)
+
+  verdicts ConversationProofVerdict[]
+
+  @@id([companyId, verificationId], map: "ConversationProofScope_pkey")
+  /// One challenge per held turn: a second scope for the same `(C, M)` is refused.
+  @@unique([companyId, conversationId, clientMessageId], map: "ConversationProofScope_turn_key")
+  /// One challenge per admitted receipt, so the receipt relation is one-to-one.
+  @@unique([conversationId, clientMessageId], map: "ConversationProofScope_receipt_key")
+  /// The exact `(C, H)` lookup the proof path and a read resolve a challenge by.
+  @@unique([companyId, challengeAlias], map: "ConversationProofScope_alias_key")
+  @@index([companyId, caseId], map: "ConversationProofScope_case_idx")
+}
+
+/// The public, immutable verdict of one settled proof slot.
+///
+/// One row per exact submission of one challenge — the identity is the tenant, the challenge and
+/// the opaque submission reference the server accepted, never the offered answer — and one row per
+/// numbered slot, so a slot and a submission can never disagree about the verdict they hold. It
+/// records the typed public outcome, the bounded original limits the verdict was decided under and
+/// the instant it was settled. A repeat of the same submission reads this row; nothing rewrites it.
+///
+/// `matched` writes `verified` and, in the same transaction, the completion below. `mismatched`
+/// writes `mismatched`, or `locked` when the fenced count showed the challenge was exhausted.
+/// `expired` is a slot that crossed the effective deadline, `unknown` one the provider never
+/// authoritatively answered; neither grants anything.
+model ConversationProofVerdict {
+  companyId          String                         @db.Uuid
+  verificationId     String                         @db.Uuid
+  /// The API-only scope this verdict belongs to; a verdict never exists without one.
+  scope              ConversationProofScope         @relation(fields: [companyId, verificationId], references: [companyId, verificationId], onDelete: Restrict, map: "ConversationProofVerdict_scope_fkey")
+  /// The opaque, tenant- and challenge-scoped identity of the submission this slot settled.
+  submissionRef      String                         @db.Uuid
+  conversationId     String                         @db.Uuid
+  conversation       Conversation                   @relation(fields: [companyId, conversationId], references: [companyId, conversationId], onDelete: Restrict, map: "ConversationProofVerdict_conversation_fkey")
+  clientMessageId    String                         @db.Uuid
+  challengeAlias     String                         @db.Uuid
+  reservationId      String                         @db.Uuid
+  attemptNumber      Int
+  reservation        VerificationAttemptReservation @relation(fields: [companyId, verificationId, attemptNumber], references: [companyId, verificationId, attemptNumber], onDelete: Restrict, map: "ConversationProofVerdict_reservation_fkey")
+  result             ConversationProofResult
+  /// The original effective ceiling and deadline this verdict was decided under.
+  effectiveLimit     Int
+  effectiveExpiresAt DateTime                       @db.Timestamptz(3)
+  settledAt          DateTime                       @db.Timestamptz(3)
+
+  completion ConversationProofCompletion?
+
+  @@id([companyId, verificationId, submissionRef], map: "ConversationProofVerdict_pkey")
+  /// One verdict per numbered slot.
+  @@unique([companyId, verificationId, attemptNumber], map: "ConversationProofVerdict_slot_key")
+  @@index([companyId, conversationId, clientMessageId], map: "ConversationProofVerdict_turn_idx")
+}
+
+/// The outstanding completion of one verified submission, and the continuation it queued.
+///
+/// A matched settlement writes this row in the same transaction as the verdict, under the same
+/// `(C, M, H)` and slot and with the grant instant the grant was applied at. The app's completer
+/// locks it, links the exact channel, inserts the deterministic `identity_verified` event, marks it
+/// `completed` exactly once and enqueues the held continuation, all in one transaction. Historical
+/// repair marks it `retired` instead and grants nothing.
+model ConversationProofCompletion {
+  companyId       String                           @db.Uuid
+  verificationId  String                           @db.Uuid
+  submissionRef   String                           @db.Uuid
+  verdict         ConversationProofVerdict         @relation(fields: [companyId, verificationId, submissionRef], references: [companyId, verificationId, submissionRef], onDelete: Restrict, map: "ConversationProofCompletion_verdict_fkey")
+  conversationId  String                           @db.Uuid
+  conversation    Conversation                     @relation(fields: [companyId, conversationId], references: [companyId, conversationId], onDelete: Restrict, map: "ConversationProofCompletion_conversation_fkey")
+  clientMessageId String                           @db.Uuid
+  challengeAlias  String                           @db.Uuid
+  caseId          String                           @db.Uuid
+  /// The exact slot that earned the grant.
+  reservationId   String                           @db.Uuid
+  attemptNumber   Int
+  /// The instant the verified result was applied. Immutable.
+  grantedAt       DateTime                         @db.Timestamptz(3)
+  state           ConversationProofCompletionState @default(outstanding)
+  /// When this completion was marked `completed`. Never cleared, never rewritten.
+  completedAt     DateTime?                        @db.Timestamptz(3)
+
+  continuation ConversationContinuation?
+
+  @@id([companyId, verificationId, submissionRef], map: "ConversationProofCompletion_pkey")
+  /// One completion per held turn and challenge: the app locks it by exactly this tuple.
+  @@unique([companyId, conversationId, clientMessageId, challengeAlias], map: "ConversationProofCompletion_turn_key")
+  /// The due scan: outstanding completions, oldest grant first.
+  @@index([companyId, state, grantedAt], map: "ConversationProofCompletion_due_idx")
+}
+
+/// The one held continuation a verified completion queues.
+///
+/// It exists at most once per `(C, M, H)`: the enqueue is one conditional insert on that identity, so
+/// a replayed acknowledgement of the same proof never queues a second turn. A completion marked
+/// `completed` queues it; the historical repair of a non-live grant retires it without running it.
+model ConversationContinuation {
+  conversationId  String                        @db.Uuid
+  clientMessageId String                        @db.Uuid
+  challengeAlias  String                        @db.Uuid
+  companyId       String                        @db.Uuid
+  completion      ConversationProofCompletion   @relation(fields: [companyId, conversationId, clientMessageId, challengeAlias], references: [companyId, conversationId, clientMessageId, challengeAlias], onDelete: Restrict, map: "ConversationContinuation_completion_fkey")
+  caseId          String                        @db.Uuid
+  state           ConversationContinuationState @default(queued)
+  queuedAt        DateTime                      @db.Timestamptz(3)
+  /// When the continuation was retired unrun. Set once.
+  retiredAt       DateTime?                     @db.Timestamptz(3)
+
+  @@id([companyId, conversationId, clientMessageId, challengeAlias], map: "ConversationContinuation_pkey")
+  @@index([companyId, state, queuedAt], map: "ConversationContinuation_due_idx")
+}
+
+/// The typed public verdict of one settled slot. There is no fifth value.
+enum ConversationProofResult {
+  verified
+  mismatched
+  locked
+  expired
+  unknown
+}
+
+/// The state of one matched completion. `outstanding` is written by the settlement; `completed` and
+/// `retired` are its two terminal outcomes and neither can be reached twice.
+enum ConversationProofCompletionState {
+  outstanding
+  completed
+  retired
+}
+
+/// The state of one queued continuation. `queued` is the only live state; `retired` is terminal.
+enum ConversationContinuationState {
+  queued
+  retired
 }

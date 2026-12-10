@@ -122,7 +122,17 @@ const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110', ENDPOINT = 'local.fix
 const PRINCIPAL_ID = '6d2a4c3e-1f10-4b22-8333-944455566677', KID_ID = '7e3b5d4f-2a21-4c33-8444-a55566677788';
 const START_KEY = '11111111-1111-4111-8111-111111111111', CLIENT_MESSAGE_ID = '22222222-2222-4222-8222-222222222222';
 const MESSAGE_TEXT = 'Synthetic smoke message: I would like to move my appointment.';
-const SCOPES = ['conversations:start', 'conversations:send', 'conversations:read'];
+/**
+ * The wire scopes this run's one kid is provisioned with, and the ceiling it is provisioned under.
+ *
+ * `conversations:verify` is the proof scope, and this smoke's own journey never uses it, so it is only
+ * ever added when the caller asks for it with the test flag `--verify`. The default manifest, the
+ * default ceiling and the default journey are exactly the three-scope ones they already were.
+ */
+const BASE_SCOPES = ['conversations:start', 'conversations:send', 'conversations:read'];
+const SCOPES = process.argv.includes('--verify')
+  ? [...BASE_SCOPES, 'conversations:verify']
+  : BASE_SCOPES;
 /** A partner pseudonym of `[A-Za-z0-9_-]`, the operator actor, and the accepted loopback origins. */
 const SUBJECT = 'synthetic-subject-0001', OPERATOR_ACTOR_ID = 'eeeeeeee-0000-4000-8000-000000000001';
 const AI_ORIGIN = 'http://127.0.0.1:18000', SDK_ORIGIN = 'http://127.0.0.1:45191';

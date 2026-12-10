@@ -109,6 +109,14 @@ export type IssuanceLifecyclePause =
    * published until the row it should have is the row it has.
    */
   | 'verification_missing'
+  /**
+   * A bound has passed while the proof path still has work of its own: a counted slot the provider may
+   * still authoritatively answer, or an outstanding completion the app still has to write. Retiring the
+   * challenge underneath that work would settle a slot the app may still answer, so this pass defers.
+   * At the immutable deadline the deferral is bounded by that slot's own typed settlement; before it,
+   * by the immutable deadline itself. Nothing is granted while it stands.
+   */
+  | 'proof_outstanding'
   | IssuanceRefusal;
 
 /** What one candidate settled. */
@@ -517,6 +525,11 @@ export class ConversationIssuanceLifecycle {
    * `verificationExpiry` is that record's deadline, and it can only ever shorten the window it was
    * written with. `expired` is settled only at or after the immutable deadline; anything earlier is a
    * definitive withdrawal under the bounds in force, which is why it is never reported as an expiry.
+   *
+   * Both branches defer to the proof path while it still owns work of this challenge. At the immutable
+   * deadline that is a counted slot the provider may still answer: its typed settlement, not the shared
+   * verification settle this withdrawal calls, is what spends it. Before it, that is either such a slot
+   * or a completion the app still owes, and the immutable deadline above bounds the deferral.
    */
   private async terminalDecision(
     tx: ConciergeTransactionScope,
@@ -526,9 +539,41 @@ export class ConversationIssuanceLifecycle {
     verificationExpiry: Date | null,
   ): Promise<ClaimDecision | null> {
     if (at.getTime() >= intent.expiresAt.getTime()) {
+      // The immutable deadline is the instant at which an unresolved counted slot ends — but it ends
+      // through the typed proof path, which spends it with its own verdict and its own withholding.
+      // The shared verification settle this withdrawal calls reconciles a waiting reservation as
+      // `unknown`, so running it first would clear the app's own recorded attempt and leave the exact
+      // retry nothing to settle. Nothing here may do that: the challenge stays owned by the proof path,
+      // its deadline has passed, nothing is granted, and the next pass retires it as expired the moment
+      // that slot has its typed outcome. This is the bounded limit of that ownership: a slot nobody
+      // ever retries keeps the intent active past its deadline rather than being settled generically.
+      if (
+        intent.state === 'active' &&
+        (await tx.proof.hasPendingAttempt({
+          companyId: intent.companyId,
+          conversationId: intent.conversationId,
+          clientMessageId: intent.clientMessageId,
+        }))
+      ) {
+        return { kind: 'paused', reason: 'proof_outstanding' };
+      }
       return this.withhold(tx, intent, 'expired', at);
     }
     if (at.getTime() >= boundedChallengeExpiry(intent, policy, verificationExpiry).getTime()) {
+      // A tighter bound than the immutable one has passed. An active challenge whose proof path
+      // still has work of its own is not withdrawn underneath it: a counted slot the provider may
+      // still answer and a completion the app still owes are both settled through the proof path,
+      // which the immutable-deadline branch above defers to on the same terms.
+      if (
+        intent.state === 'active' &&
+        (await tx.proof.hasOutstandingWork({
+          companyId: intent.companyId,
+          conversationId: intent.conversationId,
+          clientMessageId: intent.clientMessageId,
+        }))
+      ) {
+        return { kind: 'paused', reason: 'proof_outstanding' };
+      }
       return this.withhold(tx, intent, 'unavailable', at);
     }
     return null;

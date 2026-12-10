@@ -16,6 +16,7 @@ import { CONVERSATION_FIXTURE_POSTURE, type ConversationFixtureConfig } from './
 import { checkLoopbackDatabaseUrl } from './database-url.js';
 import { isCanonicalUuid } from './identifiers.js';
 import type { FixtureIssuanceConnector } from './fixture-issuance.js';
+import type { FixtureProofConnector } from './fixture-proof.js';
 import {
   ConversationIssuanceLifecycle,
   type IssuancePromptPublication,
@@ -23,6 +24,7 @@ import {
 import { ConversationSendService } from './intake-service.js';
 import { ConversationIssuanceService } from './issuance-service.js';
 import type { ConversationSessionLock } from './ports.js';
+import { ConversationProofService, type ConversationProofSeams } from './proof-service.js';
 import { ConversationReadService } from './read-service.js';
 import { ConversationStartService } from './start-service.js';
 import { PrismaConversationStore } from './store.js';
@@ -42,13 +44,18 @@ import { ConversationWorkProcessor } from './work-processor.js';
  * The option is programmatic and explicit: no environment variable turns the foundation on, and an
  * absent option leaves the baseline/pilot composition exactly as it was.
  *
- * What it deliberately does not provide, and the reason **no HTTP route is ready**: contacting a
- * verification provider, proof submission, the final reply and terminal outcome that release a turn
- * or complete a checkpoint, authorized attached-case projection, handoff and transport. The work
- * processor it composes drains an admitted occupied turn through the first-case bind into one
- * *prepared* issuance intent and stops there: nothing contacts a provider, records a challenge
- * handle or a grant, publishes a prompt or changes the case, and no model, booking or dispatch path
- * is opened. It runs only inside the composition's maintenance cadence and never starts itself.
+ * What it composes by default, and what it composes only when asked. By default the work processor
+ * drains an admitted occupied turn through the first-case bind into one *prepared* issuance intent
+ * and stops there: nothing contacts a provider, records a challenge handle or a grant, publishes a
+ * prompt or changes the case, and no model, booking or dispatch path is opened. Two separate
+ * programmatic options each add exactly one more stage — the issuance lifecycle's one issue call,
+ * activation and prompt, and the proof path's submit, exact retry and completion over that same
+ * fixture provider — and neither implies the other.
+ *
+ * What it still deliberately does not provide, and the reason **no HTTP route is ready**: authorized
+ * attached-case projection, the model input and reply that a held continuation would run, handoff and
+ * transport. The proof path's continuation pass therefore stops at a paused queue rather than at an
+ * effect, and nothing here mounts, listens or starts itself.
  */
 
 /** The Nest provider token the composed foundation is registered under: data, never a controller. */
@@ -90,6 +97,15 @@ export interface ConversationFoundation {
    * before any pool closes.
    */
   readonly lifecycle: ConversationIssuanceLifecycle | null;
+  /**
+   * The application-only proof path, or null when no explicit proof fixture was opted into.
+   *
+   * It is the three operations of the settled-code path — submit, the bodyless exact retry and the
+   * completer — plus the bounded continuation pass. Absent by default: a composition with an issuance
+   * fixture still activates and prompts challenges, and nothing can settle one. It is data and not a
+   * controller; no route is mounted for it, and its read-after-case state stays disabled.
+   */
+  readonly proof: ConversationProofService | null;
 }
 
 /** The endpoint shape the fixture loader and the authenticator both enforce. */
@@ -244,6 +260,26 @@ export interface ConversationFoundationInput {
      */
     readonly afterAcceptanceCommitted?: (intent: IssuanceIntent) => Promise<void>;
   } | null;
+  /**
+   * The explicit proof-check fixture, or absent.
+   *
+   * It is only meaningful beside the issuance fixture it belongs to — one provider owns both the
+   * accepted issue and the verdict of the slot reserved for it — and it carries the trusted local
+   * answer the fixture connector compares in constant time. The composition supplies the connector;
+   * this option supplies nothing that can widen authority.
+   */
+  readonly proofFixture?:
+    | {
+        readonly connector: FixtureProofConnector;
+        /**
+         * The trusted fixture-only seams, or absent.
+         *
+         * A fixture acceptance run supplies them to stop one dedicated process after a counted slot
+         * committed and after a provider answer exists. An ordinary composition never does.
+         */
+        readonly seams?: ConversationProofSeams;
+      }
+    | null;
 }
 
 /**
@@ -300,6 +336,23 @@ export function createConversationFoundation(
     now,
   });
 
+  // The proof path is its own opt-in, and it is composed last because it depends on the issuance
+  // service and the lifecycle's own prepared work: without the explicit fixture it does not exist.
+  const proof =
+    input.proofFixture === undefined || input.proofFixture === null
+      ? null
+      : new ConversationProofService({
+          store: input.store,
+          authenticator,
+          issuance,
+          withChatSession: input.withChatSession,
+          connector: input.proofFixture.connector,
+          companyId: input.conversations.companyId,
+          endpoint: input.conversations.endpoint,
+          now,
+          ...(input.proofFixture.seams === undefined ? {} : input.proofFixture.seams),
+        });
+
   return {
     authenticator,
     start: new ConversationStartService({
@@ -351,6 +404,9 @@ export function createConversationFoundation(
               ? {}
               : { afterAcceptanceCommitted: input.issuanceFixture.afterAcceptanceCommitted }),
           }),
+    // The proof path is the composition's own opt-in, and it is exposed as data: a composition that
+    // did not ask for the fixture holds `null` here and nothing can settle a challenge.
+    proof,
   };
 }
 

@@ -1,0 +1,2314 @@
+/**
+ * The application-only proof path of one issued Conversations challenge.
+ *
+ * This is the phase's whole surface and it mounts no route: three operations on real committed state,
+ * and the trusted seams a fixture acceptance run uses to stop a process at the instants that matter.
+ *
+ *  1. `submit` — one offered code, one counted slot, one provider check, one immutable verdict. The
+ *     order is the approved one and it is structural: a short preflight that only *reads* resolves
+ *     the authenticated tuple and the conversation's private address and releases its locks; the
+ *     composition's existing `withChatSession` is taken on that stored address, outside every row
+ *     transaction; one short transaction re-reads the binding, the case and its origin, the held `M`,
+ *     the active issuance intent and the trusted target, registers the proof scope if this challenge
+ *     predates it, and then reserves the single counted slot; the provider check runs with no row
+ *     transaction open; and a second short transaction settles the slot with its verdict and — on a
+ *     match — the outstanding completion the app owes. The offered code is compared once, in the
+ *     fixture connector, and is never stored, hashed, logged, retried or re-sent by this service.
+ *  2. `retry` — the bodyless exact retry of one submission. It presents no proof at all. It resolves
+ *     the challenge from its persisted scope and answers from the persisted verdict, rechecking the
+ *     same owner, the current verify authority, the case, the origin and the effective deadline; it
+ *     does not need the live occupied hold, so a settled verdict still answers after its slot was
+ *     released. Its only provider operation is the connector's read-only result lookup, and it is the
+ *     recovery entry for a counted slot whose own result committed but whose settlement did not: the
+ *     exact slot is read by one short transaction, reconciled from the provider's own record by its
+ *     own correlation with no row lock held, and settled by a second short transaction that re-proves
+ *     every authority. A slot with no result stays unresolved before its deadline and is retired
+ *     without a grant at it. No proof is presented and no check is invoked here.
+ *  3. `complete` — the completer. Under the same session lock, in one transaction, it re-reads the
+ *     exact grant (`grantedAt`, the success reference, the slot and the tuple), links the exact
+ *     channel the challenge was delivered on, appends the deterministic `identity_verified` event
+ *     with an exact replay comparison, marks the completion exactly once and enqueues the one durable
+ *     held continuation. It repairs history even for a grant that has already expired, and then
+ *     retires the continuation it queued instead of permitting a later effect. Current issuance,
+ *     target and guard policy decide only whether that continuation may run; they never decide
+ *     whether the history may be written.
+ *  4. `repair` — the same completion on the app's own durable facts: one bounded internal pass over
+ *     the completions still outstanding, under the same session lock and the same transaction. It
+ *     presents no credential and names no public submission identity — the completion's own tenant,
+ *     challenge, submission reference, slot and grant instant are the whole key — and it repairs the
+ *     history of a grant that is no longer live in exactly the way `complete` does.
+ *
+ *  5. `tick` — one bounded pass over the queued continuations this phase can already authorize. It
+ *     deliberately does not run them: the guarded case projection a held turn would resume through
+ *     does not exist on this checkpoint, so every candidate is left `queued` with a bounded reason.
+ *     The legacy model gateway, a booking mutation and a placeholder outcome are never reached.
+ *
+ * A terminal verdict — `locked` when the last allowed attempt mismatched, `expired` when the check
+ * crossed the deadline — withholds in the same transaction that records it: the intent is terminated
+ * at its own stage, the withheld event and the released occupied turn commit with the verdict, and no
+ * implicit renewal is left behind. Everything else leaves the turn exactly where it was.
+ *
+ * A fourth operation, `tick`, drains the queued continuations this phase can already authorize and
+ * deliberately does not run them: the guarded case projection a held turn would resume through does
+ * not exist on this checkpoint, so every candidate is left `queued` with a bounded reason. The legacy
+ * model gateway, a booking mutation and a placeholder outcome are never reached.
+ *
+ * Verify-only authority is what this path needs. A credential that holds `conversations_verify`
+ * settles and repairs its own exact proof and reads its own verdict, including after the receipt's
+ * admitting kid was revoked: no scope is ever borrowed or unioned, and no answer here grants a
+ * transcript, a model invocation or a transfer.
+ */
+import { deterministicUuid } from '@teekirol/integrations';
+import {
+  type ApiProofVerdict,
+  type ConciergeStore,
+  type ConciergeTransactionScope,
+  type ContinuationCandidate,
+  type IntakeConversation,
+  type IntakeKid,
+  type IntakePrincipal,
+  type IntakeReceipt,
+  type IssuanceIntent,
+  type OutstandingCompletionCandidate,
+  type ProofSubmissionState,
+} from '@teekirol/db';
+import { CONTRACT_VERSION } from '@teekirol/shared-types';
+
+import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
+import type {
+  FixtureProofCheckCommand,
+  FixtureProofCheckResult,
+  FixtureProofConnector,
+} from './fixture-proof.js';
+import { isCanonicalUuidV4 } from './identifiers.js';
+import type { ConversationIssuanceService } from './issuance-service.js';
+import { lockedConversationRefusal, lockedGrantRefusal } from './locked-access.js';
+import {
+  conversationFailure,
+  utcIso,
+  type ConversationFailure,
+  type ConversationFailureReason,
+} from './outcomes.js';
+import type { ConversationSessionLock } from './ports.js';
+import { isLiveReceipt } from './work-processor.js';
+
+/** The one channel this fixture composition serves: the channel a challenge is delivered on. */
+const CHANNEL = 'web_chat' as const;
+
+/** The proof credential scope. It is never the send scope and never the read scope. */
+const VERIFY_SCOPE = 'conversations_verify' as const;
+/** The two halves a held continuation needs before it may reach a model or a publication. */
+const READ_SCOPE = 'conversations_read' as const;
+const SEND_SCOPE = 'conversations_send' as const;
+
+/** The one bounded `Retry-After` every 503 of this service carries, in seconds. */
+const RETRY_AFTER_SECONDS = 1;
+
+/** The accepted proof: 1–200 UTF-16 units before trimming, and nonblank after it. */
+const PROOF_MAX_UNITS = 200;
+
+/** A bounded page of queued continuations, and the bounds of one. */
+const DEFAULT_SCAN_LIMIT = 16;
+const MAX_SCAN_LIMIT = 64;
+
+/** One whole proof submission: the credential, the subject, the tuple and the offered code. */
+export interface ConversationProofSubmitRequest {
+  readonly authorization: string | null | undefined;
+  readonly subject: string | null | undefined;
+  /** C: the public conversation id. */
+  readonly conversationId: string;
+  /** H: the public alias of the challenge this code answers. */
+  readonly challengeAlias: string;
+  /** S: the public identity of this submission, chosen by the customer. */
+  readonly submissionId: string;
+  /**
+   * The offered code. It is a plain contract field: bounded, compared once and discarded. No layer of
+   * this service stores, hashes, logs, duplicates or retries it.
+   */
+  readonly proof: string;
+}
+
+/** The bodyless exact retry of one submission: the same tuple and no proof argument at all. */
+export interface ConversationProofRetryRequest {
+  readonly authorization: string | null | undefined;
+  readonly subject: string | null | undefined;
+  readonly conversationId: string;
+  readonly challengeAlias: string;
+  readonly submissionId: string;
+}
+
+/** One settled submission's public answer, exactly as the contract states the 200 outcome. */
+export interface ConversationProofVerdictOutcome {
+  readonly ok: true;
+  readonly kind: 'verdict';
+  readonly status: 200;
+  readonly conversationId: string;
+  readonly challengeAlias: string;
+  readonly submissionId: string;
+  /**
+   * The public verdict. `expired` is only ever the answer of the request whose own check crossed the
+   * deadline; every later retry of the same submission is refused instead.
+   */
+  readonly outcome: 'verified' | 'mismatched' | 'locked' | 'expired';
+}
+
+export type ConversationProofOutcome = ConversationProofVerdictOutcome | ConversationFailure;
+
+/** Why a completion could not be written: the rows it read are not the rows that granted it. */
+export type ConversationProofPause =
+  /** This exact `(C, M, H)` has no completion at all. */
+  | 'completion_absent'
+  /** The completion was retired: it grants nothing, and no history is invented for it. */
+  | 'completion_retired'
+  /** The challenge's record, its success reference or its instant is not the one the completion names. */
+  | 'verification_mismatch'
+  /** The case's linked channel does not carry this verification, so the link is not this grant's. */
+  | 'link_mismatch'
+  /** The case this grant belongs to is not this composition's proven Conversations case. */
+  | 'case_unproven'
+  /** The deterministic `identity_verified` event id is held by a different event. */
+  | 'audit_conflict'
+  /** This composition's audit namespace cannot append exactly, so nothing is claimed. */
+  | 'audit_unavailable'
+  /** The completion moved under the lock this pass holds. */
+  | 'completion_conflict'
+  /** The binding this pass re-read is not the tuple the completion was granted for. */
+  | 'binding_changed'
+  /** No principal or kid of this tuple: nothing can be authorized at all. */
+  | 'credential_not_found';
+
+/** What one completion settled to. */
+export type ConversationProofCompletionOutcome =
+  | {
+      readonly ok: true;
+      readonly kind: 'completed';
+      readonly conversationId: string;
+      readonly challengeAlias: string;
+      readonly submissionId: string;
+      readonly caseId: string;
+      /** True when this call committed the completion, false when it already stood. */
+      readonly completed: boolean;
+      /** True when a queued continuation is waiting on the work a later phase performs. */
+      readonly continuationQueued: boolean;
+    }
+  | {
+      readonly ok: true;
+      readonly kind: 'paused';
+      readonly conversationId: string;
+      readonly challengeAlias: string;
+      readonly submissionId: string;
+      readonly reason: ConversationProofPause;
+    }
+  | ConversationFailure;
+
+/** Why a queued continuation did not run. Nothing is written on any of these. */
+export type ConversationContinuationPause =
+  | 'binding_changed'
+  | 'credential_not_found'
+  /** The receipt's current bound kid lost the read or the send half of its grant. */
+  | 'grant_not_live'
+  | 'conversation_not_live'
+  | 'receipt_not_live'
+  /** The case, its origin, the actor, the resource or the registered contact moved. */
+  | 'case_unproven'
+  | 'continuation_retired'
+  | 'completion_outstanding'
+  /**
+   * The exact hold this grant was earned on was released terminally — the challenge's intent was
+   * expired, withheld or locked. Nothing may run for a window that has closed, so the queued
+   * continuation is retired by the pass that finds it instead of being left looking executable.
+   */
+  | 'hold_released'
+  /**
+   * The guarded projection a held turn resumes through — authorized case-derived model input and its
+   * reply publication — does not exist on this checkpoint. The continuation stays queued rather than
+   * being run through the legacy gateway, a booking mutation or a placeholder outcome.
+   */
+  | 'projection_unavailable';
+
+export type ConversationContinuationOutcome =
+  | {
+      readonly ok: true;
+      readonly kind: 'paused';
+      readonly conversationId: string;
+      readonly challengeAlias: string;
+      readonly reason: ConversationContinuationPause;
+    }
+  | { readonly ok: true; readonly kind: 'absent'; readonly conversationId: string };
+
+/** The bounded result of one continuation pass. */
+export interface ConversationContinuationSummary {
+  readonly scanned: number;
+  readonly paused: number;
+  readonly absent: number;
+}
+
+/**
+ * The bounded result of one repair pass over the completions this composition still owes.
+ *
+ * Every counter names a fact about this pass and nothing about a customer or a credential: `repaired`
+ * counts the completions it moved `outstanding -> completed`, `retired` those whose queued continuation
+ * it retired because the grant they record is no longer live, `replayed` those that already stood and
+ * named no second success, and `paused` those it could not prove and left exactly as they were.
+ */
+export interface ConversationCompletionRepairSummary {
+  readonly scanned: number;
+  readonly repaired: number;
+  readonly retired: number;
+  readonly replayed: number;
+  readonly paused: number;
+}
+
+/**
+ * The trusted fixture-only seams of one submission, around the real committed stages.
+ *
+ * `afterReservationCommitted` runs once the counted slot is durable and before the provider is called;
+ * `afterCheckObserved` runs once the provider's typed answer exists and before this process settles it;
+ * `afterSettlementCommitted` runs once the settlement has committed and before the answer, and its
+ * completion, are produced; `beforeCompletionCommit` runs inside the completer's own transaction once
+ * every authority has been re-proved, every write of that completion stands and before that transaction
+ * returns. A fixture acceptance run uses them to stop one dedicated process at exactly those instants.
+ * They are programmatic only — no environment variable selects them — and none can change an answer:
+ * the observation is passed through untouched and nothing here is told what to return.
+ */
+export interface ConversationProofSeams {
+  readonly afterReservationCommitted?: (reservation: {
+    readonly reservationId: string;
+    readonly attemptNumber: number;
+    readonly verificationId: string;
+    readonly issueKey: string;
+  }) => Promise<void>;
+  readonly afterCheckObserved?: () => Promise<void>;
+  /**
+   * Runs once the settlement of a slot has committed its immutable verdict — and, on a match, the
+   * outstanding completion it owes — and before this service produces its answer or finishes that
+   * completion. A fixture acceptance run stops one dedicated process here to prove that a result
+   * committed before the enclosing application service returned is recovered by the exact retry from
+   * the persisted verdict alone, and that an outstanding completion survives a restart. It cannot
+   * change a verdict: it is handed the settled identity and receives nothing back.
+   */
+  readonly afterSettlementCommitted?: (settlement: {
+    readonly verificationId: string;
+    readonly reservationId: string;
+    readonly attemptNumber: number;
+    readonly result: ApiProofVerdict['result'];
+  }) => Promise<void>;
+  /**
+   * Runs inside the completer's transaction, on the rows it has locked and proved, once every write
+   * that completion makes — the link, the deterministic event, the completion's own move and the
+   * continuation it queues, or retires — stands, and before the transaction returns. A completion that
+   * had already moved `completed` is answered from its own rows and never reaches this instant. A
+   * fixture acceptance run stops a dedicated completer here: the exit aborts the transaction, so none
+   * of those writes is durable and the completion stays outstanding — the state a crashed completer
+   * leaves, which the exact retry repairs. It receives the settled identity and nothing else.
+   */
+  readonly beforeCompletionCommit?: (completion: {
+    readonly verificationId: string;
+    readonly reservationId: string;
+    readonly attemptNumber: number;
+  }) => Promise<void>;
+}
+
+export interface ConversationProofServiceOptions extends ConversationProofSeams {
+  /** The composition's store: every short proof transaction runs through it. */
+  readonly store: ConciergeStore;
+  /** The real authenticator: the credential, the `verify` route scope and the subject. */
+  readonly authenticator: ConversationAuthenticator;
+  /** The real prepared-issuance service, for its case, target and policy judgements. */
+  readonly issuance: ConversationIssuanceService;
+  /** The conversation's existing session lock, taken outside every row transaction. */
+  readonly withChatSession: ConversationSessionLock;
+  /** The fixture-only proof port: one check and one read-only result lookup, nothing else. */
+  readonly connector: FixtureProofConnector;
+  /** The configured company this composition serves: the scope of every transaction and scan. */
+  readonly companyId: string;
+  /** The configured endpoint part of every candidate's principal. */
+  readonly endpoint: string;
+  /** At most this many queued continuations per pass, 1–64. */
+  readonly scanLimit?: number;
+  /** The injected server clock: no instant is read from a caller. */
+  readonly now?: () => Date;
+}
+
+/** The authenticated half of one proof request. */
+interface ProofAccess {
+  readonly access: AuthenticatedConversationAccess;
+  readonly subjectBindings: readonly { readonly keyVersion: string; readonly subjectHmac: string }[];
+}
+
+/** What the preflight resolved before the session lock is asked for. */
+interface ProofPreflight {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  /** The conversation's own private address: the key of its session advisory lock. */
+  readonly address: string;
+}
+
+/** The exact binding every proof transaction re-reads under the conversation's row locks. */
+interface LockedProofBinding {
+  readonly principal: IntakePrincipal;
+  readonly kid: IntakeKid;
+  readonly conversation: IntakeConversation;
+  readonly receipt: IntakeReceipt;
+  readonly turn: { readonly clientMessageId: string } | null;
+}
+
+type LockedBindingResult =
+  | { readonly kind: 'locked'; readonly binding: LockedProofBinding }
+  | { readonly kind: 'refused'; readonly outcome: ConversationFailure };
+
+/** One counted slot, with the protected handle and the bounds the settlement needs. */
+interface ReservedSlot {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly caseId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly issueKey: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  /** The instant the slot was counted: an observation older than this is not this slot's. */
+  readonly reservedAt: Date;
+  /**
+   * The effective deadline the slot was counted under: the earlier of the lifetime in force then and
+   * the deadline the issuance committed. A result realized at or after it is never applied.
+   */
+  readonly expiresAt: Date;
+  readonly handle: string;
+}
+
+/**
+ * One counted slot a bodyless retry may still recover from the provider's own committed result.
+ *
+ * Every field is read from the committed rows of the challenge and its slot: the scope the verdict
+ * must carry, the opaque correlation of the reservation (the slot's server-generated identity, never
+ * client input) and the two instants that bound an observation of it.
+ */
+interface RecoverableSlot {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly issueKey: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  /** The instant the slot was counted: an observation older than this is not this slot's. */
+  readonly reservedAt: Date;
+  /** The deadline the slot itself was counted under, as the reservation holds it. */
+  readonly slotExpiresAt: Date;
+  /** The earlier of that deadline and the challenge's persisted one: the window that bounds it. */
+  readonly expiresAt: Date;
+}
+
+/**
+ * The exact counted slot of one challenge, as a settlement and its withholding name it.
+ *
+ * A reserved slot, a recovered slot and the tuple a settlement writes all answer these five fields, so
+ * one shape carries the identity every one of those paths has to agree on.
+ */
+interface SettledSlot {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly caseId: string;
+}
+
+/** The one trusted observation this port may reconcile a slot from: its own scope and instant. */
+interface SlotObservation {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly issueKey: string;
+  readonly correlation: string;
+  readonly observedAt: Date;
+}
+
+/**
+ * What an observation of one counted slot has to agree with.
+ *
+ * Both a freshly counted slot and a slot recovered by a bodyless retry answer these six fields, so one
+ * comparison decides whether a provider record is exactly the slot's — for the settlement that follows
+ * a check and for the reconciliation that follows a lookup alike. A result realized before the slot was
+ * counted, at or after its deadline, or in the future is no observation of it.
+ */
+interface ObservationBoundSlot {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly issueKey: string;
+  readonly reservationId: string;
+  /** The instant the slot was counted. */
+  readonly reservedAt: Date;
+  /** The effective deadline the slot may be settled before. */
+  readonly expiresAt: Date;
+}
+
+type ReservationDecision =
+  | { readonly kind: 'reserved'; readonly slot: ReservedSlot }
+  | { readonly kind: 'refused'; readonly outcome: ConversationFailure };
+
+type SettlementDecision =
+  | { readonly kind: 'settled'; readonly verdict: ApiProofVerdict }
+  | { readonly kind: 'refused'; readonly outcome: ConversationFailure };
+
+type RetryDecision =
+  | { readonly kind: 'settled'; readonly verdict: ApiProofVerdict }
+  /** This exact submission still holds a counted slot, which its own committed result may settle. */
+  | { readonly kind: 'recover'; readonly slot: RecoverableSlot }
+  | { readonly kind: 'refused'; readonly outcome: ConversationFailure };
+
+/**
+ * Who is asking for one completion, and what they name.
+ *
+ * A caller presents its verify credential and the exact public `S` it submitted, which is what proves
+ * the success it asks to acknowledge is its own. The app's own repair pass presents neither: the
+ * completion's durable tenant, challenge, submission reference, slot and grant instant are already the
+ * whole key, and no credential is minted and no `S` is guessed to reach them.
+ */
+type CompletionCaller =
+  | {
+      readonly kind: 'presented';
+      readonly access: ProofAccess;
+      readonly submissionId: string;
+    }
+  | { readonly kind: 'durable' };
+
+type CompletionDecision =
+  | {
+      readonly kind: 'completed';
+      readonly caseId: string;
+      readonly completed: boolean;
+      readonly continuationQueued: boolean;
+      /** True when this pass repaired a grant that is no longer live and retired its continuation. */
+      readonly historyOnly: boolean;
+    }
+  | { readonly kind: 'paused'; readonly reason: ConversationProofPause };
+
+export class ConversationProofService {
+  private readonly store: ConciergeStore;
+  private readonly authenticator: ConversationAuthenticator;
+  private readonly issuance: ConversationIssuanceService;
+  private readonly sessionLock: ConversationSessionLock;
+  private readonly connector: FixtureProofConnector;
+  private readonly companyIdValue: string;
+  private readonly endpointValue: string;
+  private readonly scanLimit: number;
+  private readonly now: () => Date;
+  private readonly seams: ConversationProofSeams;
+
+  constructor(options: ConversationProofServiceOptions) {
+    if (typeof options.companyId !== 'string' || options.companyId.length === 0) {
+      throw new TypeError('the proof service needs the company it serves');
+    }
+    if (typeof options.endpoint !== 'string' || options.endpoint.length === 0) {
+      throw new TypeError('the proof service needs the endpoint it serves');
+    }
+    this.store = options.store;
+    this.authenticator = options.authenticator;
+    this.issuance = options.issuance;
+    this.sessionLock = options.withChatSession;
+    this.connector = options.connector;
+    this.companyIdValue = options.companyId;
+    this.endpointValue = options.endpoint;
+    this.scanLimit = boundedScanLimit(options.scanLimit);
+    this.now = options.now ?? (() => new Date());
+    this.seams = {
+      ...(options.afterReservationCommitted === undefined
+        ? {}
+        : { afterReservationCommitted: options.afterReservationCommitted }),
+      ...(options.afterCheckObserved === undefined ? {} : { afterCheckObserved: options.afterCheckObserved }),
+      ...(options.afterSettlementCommitted === undefined
+        ? {}
+        : { afterSettlementCommitted: options.afterSettlementCommitted }),
+      ...(options.beforeCompletionCommit === undefined
+        ? {}
+        : { beforeCompletionCommit: options.beforeCompletionCommit }),
+    };
+  }
+
+  /**
+   * One offered code against one issued challenge.
+   *
+   * A code-bearing request never answers from a stored verdict: a submission that already holds a slot,
+   * in any state, is refused with `409 verification_unavailable`, and the customer repeats the bodyless
+   * retry instead. That is what keeps a proof from ever being sent twice.
+   */
+  async submit(request: ConversationProofSubmitRequest): Promise<ConversationProofOutcome> {
+    const shape = shapeFailure(request);
+    if (shape !== null) return shape;
+    const offered = offeredProof(request.proof);
+    if (offered === null) return conversationFailure('invalid_request', 'malformed_proof');
+
+    const authenticated = await this.authenticate(request);
+    if (authenticated.ok === false) return authenticated;
+    const { access, preflight } = authenticated;
+
+    try {
+      return await this.sessionLock(preflight.companyId, preflight.address, async () => {
+        const reservation = await this.store.transaction(preflight.companyId, (tx) =>
+          this.reserveInTransaction(tx, access, preflight, request),
+        );
+        if (reservation.kind === 'refused') return reservation.outcome;
+        const slot = reservation.slot;
+
+        // The counted slot is durable from here on, and the provider is called with no row
+        // transaction open. The correlation is the slot's own server-generated identity: unique to this
+        // reservation, unknown to the customer, and never derived from the offered code.
+        if (this.seams.afterReservationCommitted !== undefined) {
+          await this.seams.afterReservationCommitted({
+            reservationId: slot.reservationId,
+            attemptNumber: slot.attemptNumber,
+            verificationId: slot.verificationId,
+            issueKey: slot.issueKey,
+          });
+        }
+
+        const command: FixtureProofCheckCommand = {
+          companyId: slot.companyId,
+          verificationId: slot.verificationId,
+          issueKey: slot.issueKey,
+          expectedHandle: slot.handle,
+          correlation: slot.reservationId,
+          answer: offered,
+          slotDeadline: slot.expiresAt,
+        };
+        const observed = await this.connector.check(command);
+
+        if (observed.kind === 'unknown') {
+          // The provider could not record the call or its verdict. The slot stays counted and
+          // unresolved, so a later reconciliation may still settle it; nothing is claimed, and the
+          // proof is never resent.
+          return conversationFailure('temporarily_unavailable', 'provider_unavailable', {
+            retryAfterSeconds: RETRY_AFTER_SECONDS,
+          });
+        }
+        if (this.seams.afterCheckObserved !== undefined) {
+          await this.seams.afterCheckObserved();
+        }
+
+        // The provider's typed answer is handed on as it is: the settlement decides whether it is an
+        // observation of this exact slot, so a refusal and a foreign or out-of-date record are spent
+        // without granting anything instead of being read as an outcome the caller transformed.
+        const settlement = await this.store.transaction(preflight.companyId, (tx) =>
+          this.settleInTransaction(tx, access, preflight, slot, observed),
+        );
+        if (settlement.kind === 'refused') return settlement.outcome;
+        return this.verdictOutcome(access, preflight, request, settlement.verdict, true);
+      });
+    } catch (error) {
+      return this.proofFailure(error);
+    }
+  }
+
+  /**
+   * The bodyless exact retry: no proof argument, and at most one read-only provider lookup.
+   *
+   * Three stages, and the conversation's session lock is the only thing spanning them. A short
+   * transaction resolves the tuple and the submission's own record; when that record is a counted
+   * slot still waiting, the provider's read-only lookup is asked — with no row transaction open —
+   * whether this exact reservation already has a verdict; and a second short transaction re-reads
+   * every authority before it applies one. A slot that has no committed result stays unresolved, and
+   * nothing here presents a proof, re-sends an answer or invokes a check.
+   */
+  async retry(request: ConversationProofRetryRequest): Promise<ConversationProofOutcome> {
+    const shape = shapeFailure(request);
+    if (shape !== null) return shape;
+
+    const authenticated = await this.authenticate(request);
+    if (authenticated.ok === false) return authenticated;
+    const { access, preflight } = authenticated;
+
+    try {
+      return await this.sessionLock(preflight.companyId, preflight.address, async () => {
+        const decided = await this.store.transaction(preflight.companyId, (tx) =>
+          this.retryInTransaction(tx, access, preflight, request),
+        );
+        if (decided.kind === 'refused') return decided.outcome;
+        if (decided.kind === 'settled') {
+          return this.verdictOutcome(access, preflight, request, decided.verdict, false);
+        }
+        const recovered = await this.recover(access, preflight, request, decided.slot);
+        if (recovered === null) {
+          // The slot is still waiting and no committed result can settle it: the customer repeats
+          // this same bodyless retry. No slot is taken and no check is invoked again.
+          return conversationFailure('temporarily_unavailable', 'verification_pending', {
+            retryAfterSeconds: RETRY_AFTER_SECONDS,
+          });
+        }
+        if (recovered.kind === 'refused') return recovered.outcome;
+        return this.verdictOutcome(access, preflight, request, recovered.verdict, false);
+      });
+    } catch (error) {
+      return this.proofFailure(error);
+    }
+  }
+
+  /**
+   * The completer on its own: the recovery entry for a settlement whose completion did not commit.
+   *
+   * It takes the same verify-only credential and the same exact tuple as the retry, and it writes only
+   * history — the link, the deterministic event, the completion move and the queued continuation. It
+   * grants no read, extends no deadline and resumes no effect. A grant that has already ended is
+   * repaired just the same, and the continuation it queues is then retired.
+   */
+  async complete(request: ConversationProofRetryRequest): Promise<ConversationProofCompletionOutcome> {
+    const shape = shapeFailure(request);
+    if (shape !== null) return shape;
+
+    const authenticated = await this.authenticate(request);
+    if (authenticated.ok === false) return authenticated;
+    const { access, preflight } = authenticated;
+    const caller: CompletionCaller = {
+      kind: 'presented',
+      access,
+      submissionId: request.submissionId,
+    };
+
+    try {
+      const decided = await this.sessionLock(preflight.companyId, preflight.address, () =>
+        this.runCompletion(caller, preflight, request.challengeAlias),
+      );
+      return completionOutcome(preflight, request, decided);
+    } catch (error) {
+      return this.completionFailed(preflight, request, error);
+    }
+  }
+
+  /**
+   * One bounded pass over the completions this composition still owes its own history.
+   *
+   * The scan takes no lock and decides nothing; every candidate is then re-proved and repaired in a
+   * short transaction of its own, under its conversation's session lock, from the durable facts the
+   * settlement wrote: the tenant, the challenge, the submission reference, the slot and the grant
+   * instant. It presents no credential and derives no public identity, so a completion is only ever
+   * repaired for the conversation that earned it and never by guessing what a customer submitted.
+   *
+   * It is the same completion `complete` writes, and it is deliberately not a second implementation:
+   * a grant that is no longer live has its exact history recorded and the continuation it queues
+   * retired, so no effect runs for a window that has closed.
+   */
+  async repair(): Promise<ConversationCompletionRepairSummary> {
+    const candidates = await this.store.transaction(this.companyIdValue, (tx) =>
+      tx.proof.readOutstandingCompletions({ companyId: this.companyIdValue, limit: this.scanLimit }),
+    );
+    let repaired = 0;
+    let retired = 0;
+    let replayed = 0;
+    let paused = 0;
+    for (const candidate of candidates) {
+      // A pass never dies on one candidate: a race or a seam failure is one more paused row, which the
+      // next pass reads as it then stands.
+      const decided = await this.repairOne(candidate).catch(() => null);
+      if (decided === null || decided.kind === 'paused') {
+        paused += 1;
+        continue;
+      }
+      if (decided.completed) repaired += 1;
+      else replayed += 1;
+      if (decided.historyOnly) retired += 1;
+    }
+    return { scanned: candidates.length, repaired, retired, replayed, paused };
+  }
+
+  /** One outstanding completion, repaired under its own conversation's session lock. */
+  private async repairOne(candidate: OutstandingCompletionCandidate): Promise<CompletionDecision> {
+    const preflight: ProofPreflight = {
+      companyId: candidate.companyId,
+      principalId: candidate.principalId,
+      ownerId: candidate.ownerId,
+      conversationId: candidate.conversationId,
+      address: candidate.address,
+    };
+    return this.sessionLock(candidate.companyId, candidate.address, () =>
+      this.runCompletion({ kind: 'durable' }, preflight, candidate.challengeAlias),
+    );
+  }
+
+  /**
+   * One bounded pass over the queued continuations, with the authority each one needs re-read.
+   *
+   * The scan takes no lock and decides nothing; each candidate is then authorized in a short
+   * transaction of its own, under the conversation's session lock. Every candidate this phase can
+   * authorize is still left `queued`: the guarded projection it would resume through does not exist
+   * yet, and running it through the legacy model gateway, a booking mutation or a placeholder outcome
+   * is exactly what this checkpoint must not do.
+   */
+  async tick(): Promise<ConversationContinuationSummary> {
+    const candidates = await this.store.transaction(this.companyIdValue, (tx) =>
+      tx.proof.readDueContinuations({ companyId: this.companyIdValue, limit: this.scanLimit }),
+    );
+    let paused = 0;
+    let absent = 0;
+    for (const candidate of candidates) {
+      // A pass never dies on one candidate: a race or a seam failure is one more paused row, and the
+      // next pass reads the queue as it then stands.
+      const outcome = await this.advance(candidate).catch(() => null);
+      if (outcome === null) paused += 1;
+      else if (outcome.kind === 'absent') absent += 1;
+      else paused += 1;
+    }
+    return { scanned: candidates.length, paused, absent };
+  }
+
+  /** One queued continuation, authorized under its conversation's own session lock. */
+  private async advance(candidate: ContinuationCandidate): Promise<ConversationContinuationOutcome> {
+    return this.sessionLock(candidate.companyId, candidate.address, () =>
+      this.store.transaction(candidate.companyId, (tx) => this.advanceInTransaction(tx, candidate)),
+    );
+  }
+
+  /**
+   * The independent authorization a held continuation needs, and then the honest pause.
+   *
+   * Everything is re-read on the rows this transaction locked: the receipt's *current* bound kid — the
+   * kid an explicit retry bound, else the admitting one — has to hold live read *and* send, the
+   * conversation has to be inside its retention window, the receipt has to be a live admission, the
+   * case has to be this composition's proven Conversations case with its trusted target still in
+   * place, and the continuation has to be the one this completed grant queued. Only then is the
+   * projection's absence the reason nothing ran.
+   */
+  private async advanceInTransaction(
+    tx: ConciergeTransactionScope,
+    candidate: ContinuationCandidate,
+  ): Promise<ConversationContinuationOutcome> {
+    const paused = (reason: ConversationContinuationPause): ConversationContinuationOutcome => ({
+      ok: true,
+      kind: 'paused',
+      conversationId: candidate.conversationId,
+      challengeAlias: candidate.challengeAlias,
+      reason,
+    });
+
+    const kidId = candidate.eligibleKidId ?? candidate.admittingKidId;
+    if (kidId === null) return paused('credential_not_found');
+
+    const binding = await tx.intake.lockWorkBinding({
+      companyId: candidate.companyId,
+      endpoint: this.endpointValue,
+      principalId: candidate.principalId,
+      kidId,
+      ownerId: candidate.ownerId,
+      conversationId: candidate.conversationId,
+      clientMessageId: candidate.clientMessageId,
+      address: candidate.address,
+    });
+    if (binding.kind === 'credential_not_found') return paused('credential_not_found');
+    if (binding.kind === 'conversation_not_found') return paused('conversation_not_live');
+
+    const { principal, kid, conversation, receipt } = binding;
+    const at = this.now();
+    // A continuation belongs to the window of the receipt that earned it. When that window has closed
+    // — the conversation retired, the admission spent or withheld, the hold ended — nothing may run it
+    // later, so it is retired here, in this transaction and under its own compare-and-set, instead of
+    // being left queued behind a hold that no longer exists.
+    const conversationRefusal = lockedConversationRefusal(conversation, at);
+    if (receipt === null || conversationRefusal !== null || !isLiveReceipt(receipt, at)) {
+      await tx.proof.retireContinuation({
+        companyId: candidate.companyId,
+        conversationId: candidate.conversationId,
+        clientMessageId: candidate.clientMessageId,
+        challengeAlias: candidate.challengeAlias,
+        at,
+      });
+      return paused(conversationRefusal !== null ? 'conversation_not_live' : 'receipt_not_live');
+    }
+    if ((receipt.eligibleKidId ?? receipt.admittingKidId) !== kid.kidId) return paused('binding_changed');
+    // The two halves are demanded together, on the locked rows: a kid that lost either one pauses the
+    // receipt before any model invocation, and no other credential of the principal is borrowed.
+    if (
+      lockedGrantRefusal(principal, kid, READ_SCOPE, at) !== null ||
+      lockedGrantRefusal(principal, kid, SEND_SCOPE, at) !== null
+    ) {
+      return paused('grant_not_live');
+    }
+
+    const key = {
+      companyId: candidate.companyId,
+      conversationId: candidate.conversationId,
+      clientMessageId: candidate.clientMessageId,
+      challengeAlias: candidate.challengeAlias,
+    };
+    const continuation = await tx.proof.readContinuation(key);
+    if (continuation === null || continuation.state !== 'queued') return paused('continuation_retired');
+    const completion = await tx.proof.readCompletion(key);
+    if (completion === null || completion.state !== 'completed') return paused('completion_outstanding');
+
+    // The actor and the case authority are re-proved by the issuance service's own judgement on the
+    // stored intent: the case is still this composition's proven automation case on a proven
+    // Conversations origin, and the directory still names exactly one owner, actor and contact.
+    if (conversation.caseId === null) return paused('case_unproven');
+    const target = await tx.issuance.lockTarget({
+      companyId: candidate.companyId,
+      conversationId: candidate.conversationId,
+      clientMessageId: candidate.clientMessageId,
+      caseId: conversation.caseId,
+    });
+    if (target.intent === null) return paused('case_unproven');
+    if (target.intent.state !== 'active' || target.intent.terminalAt !== null) {
+      // The exact hold this grant was earned on has been released terminally: its challenge was
+      // expired, withheld or locked, so nothing may resume it. Retiring the continuation in this
+      // transaction is what stops a terminal expiry from leaving a queued turn that still looks
+      // executable; the stable verdict, the completion and the audit stay exactly as recorded.
+      await tx.proof.retireContinuation({ ...key, at });
+      return paused('hold_released');
+    }
+    const revalidated = await this.issuance.revalidateInTransaction(tx, target.intent);
+    if (revalidated.kind !== 'held') return paused('case_unproven');
+
+    // Authorized, and still not run: the projection does not exist on this checkpoint.
+    return paused('projection_unavailable');
+  }
+
+  /**
+   * The one authentication every proof request shares: credential, the `verify` route scope, subject.
+   *
+   * The preflight transaction it then runs only *reads*: it resolves the authenticated tuple, the owner
+   * this subject already resolves to and the conversation's private address, and its locks are
+   * released before the session lock is asked for.
+   */
+  private async authenticate(
+    request: ConversationProofRetryRequest,
+  ): Promise<
+    | { readonly ok: true; readonly access: ProofAccess; readonly preflight: ProofPreflight }
+    | Extract<ConversationFailure, { readonly ok: false }>
+  > {
+    const parsed = this.authenticator.parseAuthorization(request.authorization);
+    if (!parsed.ok) return conversationFailure('invalid_credential', parsed.reason);
+    const resolved = await this.authenticator.authenticateCredential(parsed.credential);
+    if (!resolved.ok) return resolved;
+    const scopeFailure = this.authenticator.authorizeScope(resolved.access, VERIFY_SCOPE);
+    if (scopeFailure !== null) return scopeFailure;
+    const bound = this.authenticator.bindSubject(request.subject, resolved.access);
+    if (!bound.ok) return bound;
+
+    const access: ProofAccess = { access: resolved.access, subjectBindings: bound.subjectBindings };
+    const preflight = await this.preflight(access, request.conversationId);
+    if (preflight.ok === false) return preflight;
+    return { ok: true, access, preflight: preflight.preflight };
+  }
+
+  /** The read-only preflight: the tuple, the owner and the private address, and nothing decided. */
+  private async preflight(
+    access: ProofAccess,
+    conversationId: string,
+  ): Promise<
+    | { readonly ok: true; readonly preflight: ProofPreflight }
+    | Extract<ConversationFailure, { readonly ok: false }>
+  > {
+    if (!isCanonicalUuidV4(conversationId)) {
+      return conversationFailure('invalid_request', 'malformed_conversation_id');
+    }
+    const { companyId, endpoint } = access.access;
+    try {
+      return await this.store.transaction(companyId, async (tx) => {
+        const locked = await tx.intake.lockAccess({
+          companyId,
+          principalId: access.access.principalId,
+          endpoint,
+          kidId: access.access.kidId,
+          conversationId,
+          aliases: access.subjectBindings.map(({ keyVersion, subjectHmac }) => ({
+            keyVersion,
+            subjectHmac,
+          })),
+        });
+        if (locked.kind === 'credential_not_found') {
+          return conversationFailure('invalid_credential', 'unknown_kid');
+        }
+        if (locked.kind !== 'locked') {
+          return conversationFailure('not_found', 'conversation_not_found');
+        }
+        return {
+          ok: true as const,
+          preflight: {
+            companyId,
+            principalId: locked.principal.principalId,
+            ownerId: locked.ownerId,
+            conversationId,
+            address: locked.conversation.address,
+          },
+        };
+      });
+    } catch (error) {
+      return this.proofFailure(error);
+    }
+  }
+
+  /**
+   * The one transaction that re-reads the binding, registers the scope and reserves the slot.
+   *
+   * Every read is repeated here, under the locks this transaction holds: the authenticated tuple and
+   * the owner's conversation, the receipt and the turn that holds `M`, the challenge's own binding, the
+   * active issuance intent, the case with its immutable origin and the trusted target, the challenge's
+   * record and the policy in force. Nothing is taken from the request but the three public identifiers,
+   * and the offered code never reaches this method.
+   */
+  private async reserveInTransaction(
+    tx: ConciergeTransactionScope,
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    request: ConversationProofSubmitRequest,
+  ): Promise<ReservationDecision> {
+    const companyId = preflight.companyId;
+    const challenge = await tx.proof.resolveChallenge({
+      companyId,
+      conversationId: preflight.conversationId,
+      challengeAlias: request.challengeAlias,
+    });
+    if (challenge === null) return refuse('challenge_unavailable');
+
+    const locked = await this.lockedBinding(tx, access, preflight, challenge.clientMessageId);
+    if (locked.kind === 'refused') return locked;
+    const { conversation, receipt, turn } = locked.binding;
+
+    // The deadline the challenge's own scope committed is judged first, on the authority just re-read,
+    // and before the held-turn and receipt assertions below: a challenge at or after its deadline has
+    // one answer — 409 `verification_unavailable`, reason `challenge_expired` — whatever its released
+    // hold has since become, so a closed challenge is never reported as an unknown one.
+    if (
+      !Number.isFinite(challenge.expiresAt.getTime()) ||
+      this.now().getTime() >= challenge.expiresAt.getTime()
+    ) {
+      return refuse('challenge_expired');
+    }
+
+    // A fresh proof is pinned to the live occupied hold of exactly this message.
+    if (turn === null || turn.clientMessageId !== challenge.clientMessageId) {
+      return refuse('challenge_unavailable');
+    }
+    if (conversation.caseId === null || conversation.caseId !== challenge.caseId) {
+      return refuse('challenge_unavailable');
+    }
+    if (receipt.clientMessageId !== challenge.clientMessageId || receipt.messageId === null) {
+      return refuse('challenge_unavailable');
+    }
+
+    const intent = await this.activeIntent(tx, preflight, challenge);
+    if (intent === null) return refuse('challenge_unavailable');
+
+    const verification = await tx.verifications.findById(companyId, challenge.verificationId);
+    if (
+      verification === null ||
+      verification.caseId !== challenge.caseId ||
+      verification.status !== 'pending'
+    ) {
+      return refuse('challenge_unavailable');
+    }
+
+    const policy = await this.issuance.currentPolicyInTransaction(tx, companyId);
+    if (policy.kind === 'unavailable') return refuse('guard_unavailable');
+
+    const at = this.now();
+    // The effective deadline is the earlier of the two committed ones, judged before any slot is
+    // taken: a challenge already past it answers 409 and spends nothing.
+    const effectiveExpiry = Math.min(challenge.expiresAt.getTime(), Date.parse(verification.expiresAt));
+    if (!Number.isFinite(effectiveExpiry) || at.getTime() >= effectiveExpiry) {
+      return refuse('challenge_expired');
+    }
+
+    // A submission with a slot already, in any state, is never answered by a code-bearing request.
+    const existing = await tx.proof.readSubmission({
+      companyId,
+      conversationId: preflight.conversationId,
+      clientMessageId: challenge.clientMessageId,
+      challengeAlias: challenge.challengeAlias,
+      submissionId: request.submissionId,
+    });
+    if (existing.kind !== 'absent') return refuse('challenge_settled');
+
+    if (!challenge.scoped) {
+      // This challenge activated before the proof scope existed. Its scope is written from the binding
+      // just re-read — never from a caller — in the same transaction that then reserves the slot.
+      const registered = await tx.proof.registerScope({
+        companyId,
+        verificationId: challenge.verificationId,
+        at,
+      });
+      if (registered === null) return refuse('challenge_unavailable');
+      if (
+        registered.conversationId !== challenge.conversationId ||
+        registered.clientMessageId !== challenge.clientMessageId ||
+        registered.caseId !== challenge.caseId ||
+        registered.challengeAlias !== challenge.challengeAlias ||
+        registered.issueKey !== challenge.issueKey
+      ) {
+        return refuse('challenge_unavailable');
+      }
+    }
+
+    const handle = await tx.issuance.readProtectedHandle(intent.intentId);
+    if (handle === null) return refuse('challenge_unavailable');
+
+    const reserved = await tx.verifications.reserveApiAttempt({
+      companyId,
+      verificationId: challenge.verificationId,
+      conversationId: challenge.conversationId,
+      clientMessageId: challenge.clientMessageId,
+      challengeAlias: challenge.challengeAlias,
+      attemptedAt: utcIso(at),
+      expectedAttemptsUsed: verification.attempts.used,
+      attempts: policy.policy.attempts,
+      lifetimeSeconds: policy.policy.lifetimeSeconds,
+      submissionId: request.submissionId,
+    });
+
+    switch (reserved.kind) {
+      case 'reserved':
+        return {
+          kind: 'reserved',
+          slot: {
+            companyId,
+            verificationId: challenge.verificationId,
+            caseId: challenge.caseId,
+            conversationId: challenge.conversationId,
+            clientMessageId: challenge.clientMessageId,
+            challengeAlias: challenge.challengeAlias,
+            issueKey: challenge.issueKey,
+            reservationId: reserved.reservation.reservationId,
+            attemptNumber: reserved.reservation.attemptNumber,
+            reservedAt: new Date(reserved.reservation.reservedAt),
+            expiresAt: new Date(reserved.reservation.effectiveExpiresAt),
+            handle,
+          },
+        };
+      case 'recorded':
+        // This exact submission already holds its slot: a code-bearing request repeats nothing.
+        return refuse('challenge_settled');
+      case 'pending':
+        // Another submission of this challenge is still waiting for its answer.
+        return refuse('verification_pending');
+      case 'blocked':
+        return refuse(
+          reserved.reason === 'verification_expired' ? 'challenge_expired' : 'challenge_unavailable',
+        );
+      case 'attempt_conflict':
+        return refuse('serialization_conflict');
+      case 'scope_mismatch':
+      case 'not_found':
+        return refuse('challenge_unavailable');
+    }
+  }
+
+  /**
+   * The settlement transaction: the slot's typed result, its immutable verdict and, on a match, the
+   * outstanding completion. The store owns every one of those writes and their fences, and the offered
+   * code is not an argument.
+   *
+   * The challenge's own intent is locked first, in the order every case-scoped writer uses — the case
+   * anchor, its origin, the case, then the intent — because a terminal verdict has to withhold and
+   * release the held turn in this same transaction.
+   *
+   * A fresh settlement re-proves the authority the result would be applied to, at the instant it would
+   * be applied: the verify grant and the conversation on the locked binding, the bound kid's own
+   * acceptances, the case with its immutable origin, the directory's single owner, actor and contact,
+   * the still-active intent, and the revision in force *now* rather than the one the slot was counted
+   * under. It applies the provider's answer only when that answer is an observation of exactly this
+   * slot — same scope, same correlation, realized inside the slot's own window — so a late, foreign or
+   * already-out-of-date result is recorded as `unknown` and never grants anything.
+   */
+  private async settleInTransaction(
+    tx: ConciergeTransactionScope,
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    slot: ReservedSlot,
+    observed: Exclude<FixtureProofCheckResult, { readonly kind: 'unknown' }>,
+  ): Promise<SettlementDecision> {
+    const locked = await this.lockedBinding(tx, access, preflight, slot.clientMessageId);
+    if (locked.kind === 'refused') return locked;
+
+    const challenge = {
+      caseId: slot.caseId,
+      clientMessageId: slot.clientMessageId,
+      verificationId: slot.verificationId,
+      challengeAlias: slot.challengeAlias,
+      issueKey: slot.issueKey,
+    };
+    const target = await this.lockChallengeTarget(tx, slot);
+    if (!(await this.activeIntentHeld(tx, preflight, challenge, target))) {
+      // The case, its origin, the actor or the hold moved while the provider was answering: this
+      // result was not earned under the authority that stands now, so nothing is applied to it.
+      return refuse('challenge_unavailable');
+    }
+
+    const policy = await this.issuance.currentPolicyInTransaction(tx, slot.companyId);
+    if (policy.kind === 'unavailable') return refuse('guard_unavailable');
+
+    const at = this.now();
+    const outcome: 'matched' | 'mismatched' | 'unknown' =
+      observed.kind === 'checked' && this.observationOfSlot(slot, observed, at)
+        ? observed.outcome === 'matched'
+          ? 'matched'
+          : 'mismatched'
+        : 'unknown';
+
+    const settled = await tx.verifications.settleApiAttempt({
+      companyId: slot.companyId,
+      verificationId: slot.verificationId,
+      conversationId: slot.conversationId,
+      clientMessageId: slot.clientMessageId,
+      challengeAlias: slot.challengeAlias,
+      reservationId: slot.reservationId,
+      outcome,
+      completedAt: utcIso(at),
+      fence: { lifetimeSeconds: policy.policy.lifetimeSeconds },
+    });
+
+    switch (settled.kind) {
+      case 'settled':
+      case 'recorded':
+      case 'superseded':
+        await this.withholdInTransaction(tx, target, slot, settled.verdict, at);
+        return { kind: 'settled', verdict: settled.verdict };
+      case 'stale_reservation':
+        return refuse('challenge_settled');
+      case 'scope_mismatch':
+      case 'not_found':
+        return refuse('challenge_unavailable');
+    }
+  }
+
+  /**
+   * The bodyless retry, decided under the conversation's row locks.
+   *
+   * It resolves the challenge and the submission's own record; when a verdict stands it answers from
+   * it, and when the slot is still waiting it hands that exact slot, and its own deadline, to the
+   * recovery stage. The provider is not called here: this transaction decides nothing from the
+   * provider, and the caller ends it before any lookup is asked.
+   */
+  private async retryInTransaction(
+    tx: ConciergeTransactionScope,
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    request: ConversationProofRetryRequest,
+  ): Promise<RetryDecision> {
+    const companyId = preflight.companyId;
+    const challenge = await tx.proof.resolveChallenge({
+      companyId,
+      conversationId: preflight.conversationId,
+      challengeAlias: request.challengeAlias,
+    });
+    if (challenge === null) return refuse('challenge_unavailable');
+
+    // The exact retry does not need the live occupied hold — a settled verdict stands even after its
+    // slot was released — but it does need the same owner, address, retention and verify authority.
+    const locked = await this.lockedBinding(tx, access, preflight, challenge.clientMessageId);
+    if (locked.kind === 'refused') return locked;
+    if (locked.binding.conversation.caseId !== challenge.caseId) return refuse('challenge_unavailable');
+
+    const submission = await tx.proof.readSubmission({
+      companyId,
+      conversationId: preflight.conversationId,
+      clientMessageId: challenge.clientMessageId,
+      challengeAlias: challenge.challengeAlias,
+      submissionId: request.submissionId,
+    });
+    if (submission.kind === 'pending') {
+      // The counted slot this submission still holds, with the exact scope its verdict must carry and
+      // the two instants that bound an observation of it. The earlier of the slot's counted deadline
+      // and the challenge's persisted one is the only deadline it can be settled before.
+      return {
+        kind: 'recover',
+        slot: {
+          companyId,
+          verificationId: challenge.verificationId,
+          issueKey: challenge.issueKey,
+          conversationId: challenge.conversationId,
+          clientMessageId: challenge.clientMessageId,
+          challengeAlias: challenge.challengeAlias,
+          caseId: challenge.caseId,
+          reservationId: submission.reservationId,
+          attemptNumber: submission.attemptNumber,
+          reservedAt: submission.reservedAt,
+          slotExpiresAt: submission.expiresAt,
+          expiresAt: new Date(
+            Math.min(submission.expiresAt.getTime(), challenge.expiresAt.getTime()),
+          ),
+        },
+      };
+    }
+    if (submission.kind !== 'verdict') {
+      // Nothing was ever counted for this submission, or its slot was retired without a verdict. At or
+      // after the challenge's own deadline neither is answered as anything but the closed challenge, so
+      // a spent or unknown submission of an expired challenge is never reported as a live one.
+      const at = this.now();
+      if (
+        !Number.isFinite(challenge.expiresAt.getTime()) ||
+        at.getTime() >= challenge.expiresAt.getTime()
+      ) {
+        return refuse('challenge_expired');
+      }
+    }
+    return replayedVerdict(submission, this.now(), challenge.expiresAt);
+  }
+
+  /**
+   * One waiting slot, reconciled from the provider's own committed result by its own correlation.
+   *
+   * The slot was read by a transaction that has already ended, and the settlement is a second short
+   * transaction: the session lock the caller holds is the only thing spanning them, so no row lock is
+   * held across the provider read. At most one read-only lookup is asked, and a slot that has no
+   * result — or whose result is not exactly this slot's — stays unresolved and is answered with
+   * `temporarily_unavailable`. Nothing here presents a proof or invokes a check.
+   *
+   * At or after the effective deadline no result could be applied, so the slot is retired without a
+   * lookup at all: the challenge cannot grant anything, and the retirement is the settlement the open
+   * path would have written.
+   */
+  private async recover(
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    request: ConversationProofRetryRequest,
+    slot: RecoverableSlot,
+  ): Promise<SettlementDecision | null> {
+    const at = this.now();
+    if (!Number.isFinite(slot.expiresAt.getTime()) || at.getTime() >= slot.expiresAt.getTime()) {
+      return this.recoveryInTransaction(access, preflight, request, slot, 'unknown');
+    }
+
+    const observation = await this.connector.lookupResult({
+      companyId: slot.companyId,
+      verificationId: slot.verificationId,
+      issueKey: slot.issueKey,
+      correlation: slot.reservationId,
+    });
+    if (observation.kind !== 'found') return null;
+    // The comparison instant is sampled after the lookup answered, so an observation the provider
+    // realized while this call waited is not mistaken for one dated in the future.
+    if (!this.observationOfSlot(slot, observation, this.now())) return null;
+
+    return this.recoveryInTransaction(
+      access,
+      preflight,
+      request,
+      slot,
+      observation.outcome === 'matched' ? 'matched' : 'mismatched',
+    );
+  }
+
+  /**
+   * Whether the provider's record is exactly this counted slot's.
+   *
+   * The scalar identities and the opaque correlation are compared with the slot that was reserved, and
+   * so is the instant the result was realized: a result older than the slot did not belong to it, one
+   * realized at or after its deadline is out of date, and one dated in the future is not an
+   * observation this process may settle from. Any of those is left unresolved, never applied.
+   */
+  private observationOfSlot(slot: ObservationBoundSlot, observation: SlotObservation, at: Date): boolean {
+    const observedAt = observation.observedAt;
+    if (!(observedAt instanceof Date) || !Number.isFinite(observedAt.getTime())) return false;
+    return (
+      observation.companyId === slot.companyId &&
+      observation.verificationId === slot.verificationId &&
+      observation.issueKey === slot.issueKey &&
+      observation.correlation === slot.reservationId &&
+      observedAt.getTime() >= slot.reservedAt.getTime() &&
+      observedAt.getTime() < slot.expiresAt.getTime() &&
+      observedAt.getTime() <= at.getTime()
+    );
+  }
+
+  /**
+   * The recovery settlement: one short transaction that re-reads every authority before it applies a
+   * committed result, or retires a slot that can no longer be answered.
+   *
+   * The verify grant, the conversation and its case, the challenge's own committed scope and the
+   * submission's exact still-pending reservation are re-read under this transaction's locks; while the
+   * slot's window is still open the case, its origin and the trusted target are re-proved too, so a
+   * result is only ever applied to the authority it was earned under. The settlement presents the
+   * revision in force now, and the store fences the verdict with the effective deadline. A submission
+   * another process settled in the meantime is answered from the verdict it now holds, so the one
+   * stable outcome is written once.
+   */
+  private async recoveryInTransaction(
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    request: ConversationProofRetryRequest,
+    slot: RecoverableSlot,
+    outcome: 'matched' | 'mismatched' | 'unknown',
+  ): Promise<SettlementDecision> {
+    return this.store.transaction(preflight.companyId, async (tx) => {
+      const companyId = preflight.companyId;
+      const challenge = await tx.proof.resolveChallenge({
+        companyId,
+        conversationId: preflight.conversationId,
+        challengeAlias: request.challengeAlias,
+      });
+      if (challenge === null) return refuse('challenge_unavailable');
+      if (challenge.verificationId !== slot.verificationId || challenge.issueKey !== slot.issueKey) {
+        return refuse('challenge_unavailable');
+      }
+
+      const locked = await this.lockedBinding(tx, access, preflight, challenge.clientMessageId);
+      if (locked.kind === 'refused') return locked;
+      if (locked.binding.conversation.caseId !== challenge.caseId) return refuse('challenge_unavailable');
+
+      const submission = await tx.proof.readSubmission({
+        companyId,
+        conversationId: preflight.conversationId,
+        clientMessageId: challenge.clientMessageId,
+        challengeAlias: challenge.challengeAlias,
+        submissionId: request.submissionId,
+      });
+      if (submission.kind === 'verdict') {
+        // Another pass settled this exact submission first: its verdict is the answer, and the
+        // withholding that belongs to it was applied by the transaction that wrote it.
+        return { kind: 'settled', verdict: submission.verdict };
+      }
+      if (submission.kind === 'spent') return refuse('submission_spent');
+      if (submission.kind === 'absent') return refuse('challenge_unavailable');
+      if (
+        submission.reservationId !== slot.reservationId ||
+        submission.attemptNumber !== slot.attemptNumber ||
+        submission.expiresAt.getTime() !== slot.slotExpiresAt.getTime()
+      ) {
+        return refuse('challenge_unavailable');
+      }
+
+      const at = this.now();
+      const open = Number.isFinite(slot.expiresAt.getTime()) && at.getTime() < slot.expiresAt.getTime();
+      const target = await this.lockChallengeTarget(tx, slot);
+      if (open) {
+        // Nothing is granted from a case, an origin, an actor or a contact that has moved since the
+        // slot was counted: the whole target is re-proved before a result can be applied.
+        const held = await this.activeIntentHeld(tx, preflight, challenge, target);
+        if (!held) return refuse('challenge_unavailable');
+      }
+
+      const policy = await this.issuance.currentPolicyInTransaction(tx, companyId);
+      if (policy.kind === 'unavailable') return refuse('guard_unavailable');
+
+      const settled = await tx.verifications.settleApiAttempt({
+        companyId,
+        verificationId: slot.verificationId,
+        conversationId: slot.conversationId,
+        clientMessageId: slot.clientMessageId,
+        challengeAlias: slot.challengeAlias,
+        reservationId: slot.reservationId,
+        outcome,
+        completedAt: utcIso(at),
+        fence: { lifetimeSeconds: policy.policy.lifetimeSeconds },
+      });
+
+      switch (settled.kind) {
+        case 'settled':
+        case 'recorded':
+        case 'superseded':
+          await this.withholdInTransaction(tx, target, slot, settled.verdict, at);
+          return { kind: 'settled', verdict: settled.verdict };
+        case 'stale_reservation':
+          return refuse('challenge_settled');
+        case 'scope_mismatch':
+        case 'not_found':
+          return refuse('challenge_unavailable');
+      }
+    });
+  }
+
+  /**
+   * Close the original turn of a challenge that ended without a success.
+   *
+   * A `locked` (final mismatch) or `expired` verdict ends the challenge, and the plan's rule is that
+   * the turn is then closed with audited withholding, its slot released and no implicit renewal — in
+   * the same transaction as the settlement, so neither half can commit alone. The intent is terminated
+   * at its exact live stage and generation, the withheld event is appended under an id derived from
+   * the settled submission, the held link and the occupied turn are released for exactly this `M`, and
+   * a challenge record still waiting is retired as expired at the deadline and abandoned before it.
+   * Everything else — a mismatch with attempts left, an unknown result, a verified grant — leaves the
+   * turn exactly as it stands, and an intent this transaction finds already terminal has already been
+   * withheld.
+   */
+  private async withholdInTransaction(
+    tx: ConciergeTransactionScope,
+    intent: IssuanceIntent | null,
+    slot: SettledSlot,
+    verdict: ApiProofVerdict,
+    at: Date,
+  ): Promise<void> {
+    if (verdict.result !== 'locked' && verdict.result !== 'expired') return;
+    if (intent === null) return;
+    if (intent.state !== 'prepared' && intent.state !== 'contacting' && intent.state !== 'active') {
+      // A terminal intent is the withholding another pass already committed.
+      return;
+    }
+
+    // `expired` is only honest at or after the intent's own deadline; before it, the challenge ended
+    // for another reason and the intent is retired as unavailable.
+    const terminal: 'expired' | 'unavailable' =
+      at.getTime() >= intent.expiresAt.getTime() ? 'expired' : 'unavailable';
+    const ended = await tx.issuance.terminate({
+      companyId: intent.companyId,
+      intentId: intent.intentId,
+      expectedGeneration: intent.generation,
+      expectedState: intent.state,
+      state: terminal,
+      at,
+    });
+    if (ended.kind !== 'advanced') {
+      // The row this transaction locked is no longer the stage it read: nothing may claim the
+      // settlement without its withholding.
+      throw new TerminalWithholdingRollback();
+    }
+
+    await tx.audit.append({
+      contractVersion: CONTRACT_VERSION,
+      eventId: withheldEventId(slot.companyId, slot.verificationId, verdict.submissionRef),
+      companyId: slot.companyId,
+      caseId: slot.caseId,
+      occurredAt: utcIso(at),
+      kind: 'verification_withheld',
+      details: { terminal },
+    });
+
+    if (intent.state === 'active') {
+      // The link and the record belong to an active challenge: the hold of exactly this message is
+      // cleared before the turn it occupied is released.
+      await tx.issuance.clearHeld({
+        companyId: slot.companyId,
+        conversationId: intent.conversationId,
+        clientMessageId: intent.clientMessageId,
+        caseId: intent.caseId,
+        verificationId: intent.verificationId,
+      });
+      // A challenge record this settlement already ended — a locked challenge's own locked record, a
+      // success — is left exactly as it stands; only one still waiting is retired, under its own
+      // compare-and-set, as expired at the deadline and abandoned otherwise.
+      const record = await tx.verifications.findById(slot.companyId, slot.verificationId);
+      if (record !== null && record.status === 'pending') {
+        await tx.verifications.settle({
+          companyId: slot.companyId,
+          verificationId: slot.verificationId,
+          expectedStatus: 'pending',
+          status: terminal === 'expired' ? 'expired' : 'abandoned',
+          ...(terminal === 'expired' ? { failureReason: 'expired' as const } : {}),
+          completedAt: utcIso(at),
+        });
+      }
+    }
+
+    // The occupied turn of exactly this message, released in the same commit as the withholding.
+    await tx.issuance.releaseTurn({
+      companyId: slot.companyId,
+      conversationId: intent.conversationId,
+      clientMessageId: intent.clientMessageId,
+    });
+  }
+
+  /** The challenge's own case anchor, origin, case and intent, locked in the order writers use. */
+  private async lockChallengeTarget(
+    tx: ConciergeTransactionScope,
+    slot: SettledSlot,
+  ): Promise<IssuanceIntent | null> {
+    const target = await tx.issuance.lockTarget({
+      companyId: slot.companyId,
+      conversationId: slot.conversationId,
+      clientMessageId: slot.clientMessageId,
+      caseId: slot.caseId,
+    });
+    return target.intent;
+  }
+
+  /**
+   * One completion transaction, under the session lock the caller already holds.
+   *
+   * It is idempotent by its own facts: a completion that already moved `completed` is answered as a
+   * replay only when the link and the deterministic event stand for exactly this grant, so a second
+   * completer never writes a second success.
+   *
+   * Two kinds of fact are kept apart here, and that separation is the point of this method. The
+   * *history* is proved from what the settlement wrote and never withdrawn: the completion's tuple, its
+   * slot and grant instant, the challenge's own record and success reference, the case and its
+   * immutable origin, and the stored issuance that names this challenge. The *live eligibility* of the
+   * grant — the current trusted target, the revision in force and the clock — decides one thing only:
+   * whether the continuation this completion queues may run. A grant that has ended is repaired
+   * exactly, at its own instant, and its continuation is retired instead.
+   */
+  private async completionInTransaction(
+    tx: ConciergeTransactionScope,
+    caller: CompletionCaller,
+    preflight: ProofPreflight,
+    challengeAlias: string,
+  ): Promise<CompletionDecision> {
+    const companyId = preflight.companyId;
+    const challenge = await tx.proof.resolveChallenge({
+      companyId,
+      conversationId: preflight.conversationId,
+      challengeAlias,
+    });
+    if (challenge === null) return completionPaused('completion_absent');
+
+    // The conversation this completion belongs to, locked in the module's fixed order. A presented
+    // credential re-proves its whole binding — principal, kid, `verify` scope, conversation and the
+    // receipt of the exact `M`; the app's own repair locks the same conversation row from the durable
+    // principal, owner and address its scan read, and re-proves everything below from the rows.
+    let conversation: IntakeConversation;
+    if (caller.kind === 'presented') {
+      const locked = await this.lockedBinding(tx, caller.access, preflight, challenge.clientMessageId);
+      if (locked.kind === 'refused') return completionPaused('binding_changed');
+      conversation = locked.binding.conversation;
+    } else {
+      const durable = await this.durableConversation(tx, preflight);
+      if (durable === null) return completionPaused('binding_changed');
+      conversation = durable;
+    }
+
+    const key = {
+      companyId,
+      conversationId: preflight.conversationId,
+      clientMessageId: challenge.clientMessageId,
+      challengeAlias: challenge.challengeAlias,
+    };
+    const completion = await tx.proof.lockCompletion(key);
+    if (completion === null) return completionPaused('completion_absent');
+    if (completion.state === 'retired') return completionPaused('completion_retired');
+
+    // The exact binding of the grant: the completion's own tuple, the challenge's record, the success
+    // reference the store wrote with it and the instant it was applied at.
+    if (
+      completion.verificationId !== challenge.verificationId ||
+      completion.caseId !== challenge.caseId ||
+      completion.conversationId !== challenge.conversationId ||
+      completion.clientMessageId !== challenge.clientMessageId ||
+      completion.challengeAlias !== challenge.challengeAlias
+    ) {
+      return completionPaused('verification_mismatch');
+    }
+    const verification = await tx.verifications.findById(companyId, completion.verificationId);
+    if (
+      verification === null ||
+      verification.caseId !== completion.caseId ||
+      verification.status !== 'succeeded' ||
+      verification.completedAt === undefined ||
+      Date.parse(verification.completedAt) !== completion.grantedAt.getTime()
+    ) {
+      return completionPaused('verification_mismatch');
+    }
+
+    // The persisted verdict of exactly this grant is what the acknowledgement is pinned to: a
+    // completion is only ever the history of this slot's own `verified` slot. A presented caller names
+    // its exact `S`, and the success has to belong to exactly that submission, compared against the
+    // derivation the store wrote it with. The app's own repair has no `S` and no credential to mint
+    // one from: it names the completion's own recorded reference, which is the identity the settlement
+    // wrote for that submission.
+    let verdict: ApiProofVerdict;
+    if (caller.kind === 'presented') {
+      const earnedByThisSubmission = await tx.verifications.hasSuccessfulProofSubmission({
+        companyId,
+        verificationId: completion.verificationId,
+        submissionId: caller.submissionId,
+      });
+      if (!earnedByThisSubmission) return completionPaused('verification_mismatch');
+
+      const submission = await tx.proof.readSubmission({
+        companyId,
+        conversationId: preflight.conversationId,
+        clientMessageId: challenge.clientMessageId,
+        challengeAlias: challenge.challengeAlias,
+        submissionId: caller.submissionId,
+      });
+      if (submission.kind !== 'verdict' || submission.verdict.result !== 'verified') {
+        return completionPaused('verification_mismatch');
+      }
+      verdict = submission.verdict;
+    } else {
+      const standing = await tx.proof.readVerdictForRef({
+        companyId,
+        verificationId: completion.verificationId,
+        submissionRef: completion.submissionRef,
+      });
+      if (standing === null || standing.result !== 'verified') {
+        return completionPaused('verification_mismatch');
+      }
+      verdict = standing;
+    }
+    // Any other slot, attempt, alias, reference or settled instant is a different grant, and nothing is
+    // acknowledged for it.
+    if (
+      verdict.verificationId !== completion.verificationId ||
+      verdict.submissionRef !== completion.submissionRef ||
+      verdict.reservationId !== completion.reservationId ||
+      verdict.attemptNumber !== completion.attemptNumber ||
+      verdict.challengeAlias !== completion.challengeAlias ||
+      verdict.settledAt.getTime() !== completion.grantedAt.getTime()
+    ) {
+      return completionPaused('verification_mismatch');
+    }
+
+    // The case this grant belongs to, and its immutable origin: a grant is history for the case that
+    // earned it and for no other.
+    const serviceCase = await tx.cases.findById(companyId, completion.caseId);
+    const origin = await tx.origin.read(companyId, completion.caseId);
+    if (
+      serviceCase === null ||
+      origin === null ||
+      origin.origin !== 'conversations_v1' ||
+      origin.classification !== 'proven' ||
+      origin.capability !== 'read_and_handoff'
+    ) {
+      return completionPaused('case_unproven');
+    }
+
+    // The issuance that granted this challenge: the stored intent of this exact `(C, M)` still has to
+    // name the verification that succeeded. That is an immutable fact of the issuance, required of a
+    // repair exactly as of a live acknowledgement, and it is not a current-authority judgement.
+    const target = await tx.issuance.lockTarget({
+      companyId,
+      conversationId: completion.conversationId,
+      clientMessageId: completion.clientMessageId,
+      caseId: completion.caseId,
+    });
+    if (target.intent === null || target.intent.verificationId !== completion.verificationId) {
+      return completionPaused('case_unproven');
+    }
+
+    const at = this.now();
+    // Current target, current revision and the clock decide one thing here: whether the continuation
+    // this completion queues may run. They can neither withhold the history nor turn a closed window
+    // into an open one — an unprovable or unavailable judgement is simply not live.
+    const live = await this.liveGrantInTransaction(
+      tx,
+      target.intent,
+      verification.startedAt,
+      verification.expiresAt,
+      verdict,
+      at,
+    );
+
+    // The exact channel the challenge was delivered on: the conversation's own stored address, linked
+    // as of the grant instant so a repair after the deadline still records when it was earned.
+    const channelAddress = { channel: CHANNEL, address: conversation.address } as const;
+    const linked = await tx.cases.linkChannel({
+      companyId,
+      caseId: completion.caseId,
+      channelAddress,
+      verificationId: completion.verificationId,
+      linkedAt: utcIso(completion.grantedAt),
+    });
+    const link = linked.linkedChannels.find(
+      (entry) =>
+        entry.channelAddress.channel === channelAddress.channel &&
+        entry.channelAddress.address === channelAddress.address,
+    );
+    if (link === undefined || link.verificationId !== completion.verificationId) {
+      // Another verification's link already holds this channel for this case. That is somebody else's
+      // proof, so it can never be this grant's history, and nothing this transaction wrote may stand.
+      throw new CompletionRollback('link_mismatch');
+    }
+
+    // The one deterministic success event. Its id is derived from the company, the challenge and the
+    // submission the grant was earned by, and the append compares every fact of the row it finds.
+    const appendExact = tx.audit.appendExact;
+    if (appendExact === undefined) throw new CompletionRollback('audit_unavailable');
+    const appended = await appendExact.call(tx.audit, {
+      contractVersion: CONTRACT_VERSION,
+      eventId: identityVerifiedEventId(companyId, completion.verificationId, completion.submissionRef),
+      companyId,
+      caseId: completion.caseId,
+      occurredAt: utcIso(completion.grantedAt),
+      kind: 'identity_verified',
+      actorId: verification.subjectActorId,
+      details: {
+        verificationId: completion.verificationId,
+        submissionRef: completion.submissionRef,
+        attemptNumber: completion.attemptNumber,
+        channel: CHANNEL,
+        expiresAt: verification.expiresAt,
+      },
+    });
+    if (appended.kind === 'conflict') throw new CompletionRollback('audit_conflict');
+
+    if (completion.state === 'completed') {
+      // A completed grant is a replay by its own facts: the link and the event above are its own, and
+      // the continuation it queued stands exactly once. The window decides one thing here too, and it
+      // decides it the same way as on the branch below: a replay read after that window closed is
+      // history, so no runnable continuation is disclosed and the caller is told nothing live.
+      const existing = await tx.proof.enqueueContinuation({
+        companyId,
+        conversationId: completion.conversationId,
+        clientMessageId: completion.clientMessageId,
+        challengeAlias: completion.challengeAlias,
+        caseId: completion.caseId,
+        at,
+      });
+      return {
+        kind: 'completed',
+        caseId: completion.caseId,
+        completed: false,
+        continuationQueued: live && existing.continuation.state === 'queued',
+        historyOnly: !live,
+      };
+    }
+
+    const marked = await tx.proof.markComplete({
+      companyId,
+      conversationId: completion.conversationId,
+      clientMessageId: completion.clientMessageId,
+      challengeAlias: completion.challengeAlias,
+      at,
+    });
+    if (marked === null) throw new CompletionRollback('completion_conflict');
+
+    const continuation = await tx.proof.enqueueContinuation({
+      companyId,
+      conversationId: completion.conversationId,
+      clientMessageId: completion.clientMessageId,
+      challengeAlias: completion.challengeAlias,
+      caseId: completion.caseId,
+      at,
+    });
+
+    // The grant is only live while its own applied deadline has not passed. A repair after it records
+    // the history and retires the continuation it just queued: no later effect may run for a window
+    // that has closed, and the historical audit still stands.
+    if (!live) {
+      await tx.proof.retireContinuation({
+        companyId,
+        conversationId: completion.conversationId,
+        clientMessageId: completion.clientMessageId,
+        challengeAlias: completion.challengeAlias,
+        at,
+      });
+    }
+
+    // Every write this completion owns now stands in this transaction and none of it is committed:
+    // this is the last instant before the transaction returns. A fixture acceptance run stops a
+    // dedicated completer here, and the aborted transaction leaves the completion outstanding with no
+    // link, no event, no move and no continuation — the state a completer that died mid-commit leaves,
+    // which the exact retry repairs from the persisted verdict. A completion that had already moved
+    // `completed` answered as a replay above and never reaches this point.
+    if (this.seams.beforeCompletionCommit !== undefined) {
+      await this.seams.beforeCompletionCommit({
+        verificationId: completion.verificationId,
+        reservationId: completion.reservationId,
+        attemptNumber: completion.attemptNumber,
+      });
+    }
+
+    return {
+      kind: 'completed',
+      caseId: completion.caseId,
+      completed: true,
+      continuationQueued: live && continuation.continuation.state === 'queued',
+      historyOnly: !live,
+    };
+  }
+
+  /** The completion of one grant, in a transaction of its own under the held lock. */
+  private async runCompletion(
+    caller: CompletionCaller,
+    preflight: ProofPreflight,
+    challengeAlias: string,
+  ): Promise<CompletionDecision> {
+    try {
+      return await this.store.transaction(preflight.companyId, (tx) =>
+        this.completionInTransaction(tx, caller, preflight, challengeAlias),
+      );
+    } catch (error) {
+      // The completion's own rollback is the typed pause, answered from the rows the caller holds;
+      // anything else is a failure the caller above answers as recoverable.
+      if (error instanceof CompletionRollback) return completionPaused(error.reason);
+      throw error;
+    }
+  }
+
+  /**
+   * Whether the grant one completion records is still live at this instant.
+   *
+   * Three judgements have to hold together, on the rows this transaction locked: the challenge's stored
+   * issuance is still active and carries no terminal instant, the current trusted target still
+   * re-proves it, and a readable revision in force still leaves the grant inside the earliest of its
+   * three deadlines. None of them can withhold the history this completion records, so an unprovable
+   * target, an unreadable revision and a closed window all answer `false` and nothing more.
+   */
+  private async liveGrantInTransaction(
+    tx: ConciergeTransactionScope,
+    intent: IssuanceIntent,
+    startedAt: string,
+    expiresAt: string,
+    verdict: ApiProofVerdict,
+    at: Date,
+  ): Promise<boolean> {
+    if (intent.state !== 'active' || intent.terminalAt !== null || intent.activatedAt === null) {
+      return false;
+    }
+    const revalidated = await this.issuance.revalidateInTransaction(tx, intent);
+    if (revalidated.kind !== 'held') return false;
+    const policy = await this.issuance.currentPolicyInTransaction(tx, intent.companyId);
+    if (policy.kind === 'unavailable') return false;
+    return this.grantIsLive(startedAt, expiresAt, verdict, policy.policy.lifetimeSeconds, at);
+  }
+
+  /**
+   * The conversation one durable completion belongs to, locked in the order every writer takes it.
+   *
+   * The app's repair pass has no credential to judge: the principal, the owner and the private address
+   * are the internal facts of the conversation itself, read from the row the scan joined, and the lock
+   * is taken through exactly that tuple — so a candidate whose conversation moved is answered as a
+   * binding change instead of acting on a row it cannot prove. A retired conversation is returned as it
+   * stands: its history is still history, and the caller never reads, replies or grants anything.
+   */
+  private async durableConversation(
+    tx: ConciergeTransactionScope,
+    preflight: ProofPreflight,
+  ): Promise<IntakeConversation | null> {
+    const conversation = await tx.intake.lockCaseConversation({
+      companyId: preflight.companyId,
+      principalId: preflight.principalId,
+      ownerId: preflight.ownerId,
+      conversationId: preflight.conversationId,
+      address: preflight.address,
+    });
+    if (conversation === null) return null;
+    if (
+      conversation.companyId !== preflight.companyId ||
+      conversation.conversationId !== preflight.conversationId ||
+      conversation.principalId !== preflight.principalId ||
+      conversation.ownerId !== preflight.ownerId
+    ) {
+      return null;
+    }
+    return conversation;
+  }
+
+  /**
+   * The locked binding every proof step re-reads, in the module's fixed order.
+   *
+   * The verify scope is judged on the rows this lock read, at a fresh instant: a credential that lost
+   * `conversations_verify` while the call waited is refused. The receipt's own kid is deliberately not
+   * read for authority here — a verify-only credential settles and repairs its exact proof even after
+   * that kid was revoked, and settling is not a use of its send or read scope.
+   */
+  private async lockedBinding(
+    tx: ConciergeTransactionScope,
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    clientMessageId: string,
+  ): Promise<LockedBindingResult> {
+    const binding = await tx.intake.lockWorkBinding({
+      companyId: preflight.companyId,
+      endpoint: access.access.endpoint,
+      principalId: access.access.principalId,
+      kidId: access.access.kidId,
+      ownerId: preflight.ownerId,
+      conversationId: preflight.conversationId,
+      clientMessageId,
+      address: preflight.address,
+    });
+    if (binding.kind === 'credential_not_found') {
+      return { kind: 'refused', outcome: conversationFailure('invalid_credential', 'unknown_kid') };
+    }
+    if (binding.kind === 'conversation_not_found') {
+      return { kind: 'refused', outcome: conversationFailure('not_found', 'conversation_not_found') };
+    }
+    const { principal, kid, conversation, receipt, turn } = binding;
+    const at = this.now();
+    const refusedGrant = lockedGrantRefusal(principal, kid, VERIFY_SCOPE, at);
+    if (refusedGrant !== null) return { kind: 'refused', outcome: refusedGrant };
+    const refusedConversation = lockedConversationRefusal(conversation, at);
+    if (refusedConversation !== null) return { kind: 'refused', outcome: refusedConversation };
+    if (receipt === null) return refuse('challenge_unavailable');
+    return { kind: 'locked', binding: { principal, kid, conversation, receipt, turn } };
+  }
+
+  /**
+   * The active issuance intent of this challenge, re-proved against the challenge's own binding.
+   *
+   * The case, its immutable origin and the trusted target are then re-proved by the issuance service's
+   * own judgement: a case that moved, was claimed, paused or lost its single owner, actor or contact is
+   * refused before a code is ever checked.
+   */
+  private async activeIntent(
+    tx: ConciergeTransactionScope,
+    preflight: ProofPreflight,
+    challenge: {
+      readonly caseId: string;
+      readonly clientMessageId: string;
+      readonly verificationId: string;
+      readonly challengeAlias: string;
+      readonly issueKey: string;
+    },
+  ): Promise<IssuanceIntent | null> {
+    const target = await tx.issuance.lockTarget({
+      companyId: preflight.companyId,
+      conversationId: preflight.conversationId,
+      clientMessageId: challenge.clientMessageId,
+      caseId: challenge.caseId,
+    });
+    return (await this.activeIntentHeld(tx, preflight, challenge, target.intent)) ? target.intent : null;
+  }
+
+  /**
+   * The same judgement on an intent the caller's transaction already locked.
+   *
+   * It is the one place the challenge's active binding is decided, so the reservation, the recovery
+   * settlement and anything that re-proves a challenge cannot drift apart.
+   */
+  private async activeIntentHeld(
+    tx: ConciergeTransactionScope,
+    preflight: ProofPreflight,
+    challenge: {
+      readonly caseId: string;
+      readonly clientMessageId: string;
+      readonly verificationId: string;
+      readonly challengeAlias: string;
+      readonly issueKey: string;
+    },
+    intent: IssuanceIntent | null,
+  ): Promise<boolean> {
+    if (
+      intent === null ||
+      intent.state !== 'active' ||
+      intent.activatedAt === null ||
+      intent.verificationId !== challenge.verificationId ||
+      intent.challengeAlias !== challenge.challengeAlias ||
+      intent.issueKey !== challenge.issueKey ||
+      intent.caseId !== challenge.caseId ||
+      intent.companyId !== preflight.companyId ||
+      intent.conversationId !== preflight.conversationId ||
+      intent.clientMessageId !== challenge.clientMessageId
+    ) {
+      return false;
+    }
+    const revalidated = await this.issuance.revalidateInTransaction(tx, intent);
+    return revalidated.kind === 'held';
+  }
+
+  /**
+   * The public answer of one settled verdict.
+   *
+   * `verified` is only ever returned after the completion that proves it committed: a completion that
+   * could not be written is a recoverable 503, and the exact retry repairs it from the same slot.
+   * `expired` is only the in-flight answer; `inFlight` is what tells the two requests apart.
+   */
+  private async verdictOutcome(
+    access: ProofAccess,
+    preflight: ProofPreflight,
+    request: ConversationProofRetryRequest,
+    verdict: ApiProofVerdict,
+    inFlight: boolean,
+  ): Promise<ConversationProofOutcome> {
+    // The verdict, its completion and its withholding are already committed at this instant: this is
+    // the only place a fixture run can stop a process with a result that outlived the call that wrote
+    // it, and it is handed the settled identity rather than anything a caller supplied.
+    if (this.seams.afterSettlementCommitted !== undefined) {
+      await this.seams.afterSettlementCommitted({
+        verificationId: verdict.verificationId,
+        reservationId: verdict.reservationId,
+        attemptNumber: verdict.attemptNumber,
+        result: verdict.result,
+      });
+    }
+    if (verdict.result === 'verified') {
+      // The acknowledgement is written by the same completer the dedicated entry calls, from the
+      // credential this caller presented and the exact `S` it submitted.
+      const caller: CompletionCaller = {
+        kind: 'presented',
+        access,
+        submissionId: request.submissionId,
+      };
+      const completed = await this
+        .runCompletion(caller, preflight, request.challengeAlias)
+        .catch(() => null);
+      if (completed === null || completed.kind === 'paused') {
+        return conversationFailure('temporarily_unavailable', 'completion_unavailable', {
+          retryAfterSeconds: RETRY_AFTER_SECONDS,
+        });
+      }
+      if (completed.historyOnly) {
+        // The history of this exact grant stands, but the window it belongs to has closed: an expired
+        // grant authorizes nothing, so the answer is the same refusal a closed challenge gets and never
+        // the live `verified`. The slot, the verdict and the audit event stay exactly as they are.
+        return conversationFailure('verification_unavailable', 'challenge_expired');
+      }
+      return verdictAnswer(preflight, request, 'verified');
+    }
+    if (verdict.result === 'mismatched' || verdict.result === 'locked') {
+      return verdictAnswer(preflight, request, verdict.result);
+    }
+    if (verdict.result === 'expired') {
+      // In flight it is this request's own check crossing the deadline, which is the standing verdict it
+      // is answered with. Every later bodyless retry of the same submission is refused instead, with the
+      // expired-challenge code: a closed challenge grants nothing and is never reported as unknown.
+      return inFlight
+        ? verdictAnswer(preflight, request, 'expired')
+        : conversationFailure('verification_unavailable', 'challenge_expired');
+    }
+    return conversationFailure('verification_unavailable', 'challenge_unavailable');
+  }
+
+  /**
+   * Whether a verified grant is still inside every deadline that bounds it.
+   *
+   * Three bounds are compared and the earliest wins: the instant the verdict was applied against (the
+   * store already tightened it to the record's own, the slot's and the issuance's), the record's own
+   * expiry, and the lifetime in force now measured from the challenge's own start, so a revision
+   * published after the grant closes a window it would have widened. An unreadable instant is a closed
+   * window, never an open one.
+   */
+  private grantIsLive(
+    startedAt: string,
+    expiresAt: string,
+    verdict: ApiProofVerdict,
+    lifetimeSeconds: number,
+    at: Date,
+  ): boolean {
+    const started = Date.parse(startedAt);
+    const current = Number.isFinite(started) ? started + lifetimeSeconds * 1000 : Number.NaN;
+    const deadline = Math.min(Date.parse(expiresAt), verdict.effectiveExpiresAt.getTime(), current);
+    return Number.isFinite(deadline) && at.getTime() < deadline;
+  }
+
+  /** A failure below the transaction boundary: a race is answered retryably, nothing else is. */
+  private proofFailure(error: unknown): ConversationFailure {    if (isRetryableRace(error) || error instanceof TerminalWithholdingRollback) {
+      return conversationFailure('temporarily_unavailable', 'serialization_conflict', {
+        retryAfterSeconds: RETRY_AFTER_SECONDS,
+      });
+    }
+    return conversationFailure('temporarily_unavailable', 'persistence_unavailable', {
+      retryAfterSeconds: RETRY_AFTER_SECONDS,
+    });
+  }
+
+  /**
+   * A completion that did not settle. Its own rollback is the typed pause, answered with the rows the
+   * caller holds; anything else is the recoverable unavailability the exact retry repairs from the
+   * same committed slot.
+   */
+  private completionFailed(
+    preflight: ProofPreflight,
+    request: ConversationProofRetryRequest,
+    error: unknown,
+  ): ConversationProofCompletionOutcome {
+    if (error instanceof CompletionRollback) {
+      return completionOutcome(preflight, request, completionPaused(error.reason));
+    }
+    return conversationFailure('temporarily_unavailable', 'completion_unavailable', {
+      retryAfterSeconds: RETRY_AFTER_SECONDS,
+    });
+  }
+}
+
+/**
+ * The one deterministic event id of a verified submission's success.
+ *
+ * It is derived from the facts that granted it — the company, the challenge and the submission the
+ * store recorded — so every completer of the same grant derives the same id in every process, and a
+ * different grant derives a different one.
+ */
+export function identityVerifiedEventId(
+  companyId: string,
+  verificationId: string,
+  submissionRef: string,
+): string {
+  return deterministicUuid(
+    `teekirol.conversations.identity-verified:${companyId}:${verificationId}:${submissionRef}`,
+  );
+}
+
+/**
+ * The one deterministic event id of a terminal settlement's withholding.
+ *
+ * A challenge ends once, so the withholding of its held turn is one historical fact about the
+ * submission that ended it: every process derives the same id, and a second append finds the row that
+ * stands instead of writing a second withdrawal.
+ */
+export function withheldEventId(
+  companyId: string,
+  verificationId: string,
+  submissionRef: string,
+): string {
+  return deterministicUuid(
+    `teekirol.conversations.verification-withheld:${companyId}:${verificationId}:${submissionRef}`,
+  );
+}
+
+/** The public verdict, once it is the one this submission is answered with. */
+function verdictAnswer(
+  preflight: ProofPreflight,
+  request: ConversationProofRetryRequest,
+  outcome: ConversationProofVerdictOutcome['outcome'],
+): ConversationProofVerdictOutcome {
+  return {
+    ok: true,
+    kind: 'verdict',
+    status: 200,
+    conversationId: preflight.conversationId,
+    challengeAlias: request.challengeAlias,
+    submissionId: request.submissionId,
+    outcome,
+  };
+}
+
+/**
+ * What a stored submission state answers the bodyless retry with.
+ *
+ * A stable verdict answers within its own effective deadline and is refused at or after it — an
+ * earlier `mismatched` stays `mismatched` even after another submission locks the challenge — a spent
+ * slot and a missing binding are refused, and a still-waiting slot is never answered here: it is
+ * handed to the recovery stage, which is the only one that may reconcile it. Nothing is reconstructed
+ * from a later attempt count.
+ */
+function replayedVerdict(
+  submission: Exclude<ProofSubmissionState, { readonly kind: 'pending' }>,
+  at: Date,
+  scopeExpiresAt: Date,
+): RetryDecision {
+  switch (submission.kind) {
+    case 'verdict': {
+      const verdict = submission.verdict;
+      if (verdict.result === 'verified' || verdict.result === 'mismatched' || verdict.result === 'locked') {
+        const deadline = Math.min(verdict.effectiveExpiresAt.getTime(), scopeExpiresAt.getTime());
+        return Number.isFinite(deadline) && at.getTime() < deadline
+          ? { kind: 'settled', verdict }
+          : refuse('challenge_expired');
+      }
+      return refuse(verdict.result === 'expired' ? 'challenge_expired' : 'submission_spent');
+    }
+    case 'spent':
+      return refuse('submission_spent');
+    case 'absent':
+      return refuse('challenge_unavailable');
+  }
+}
+
+/** The accepted proof, trimmed, or `null` when it is not the ordinary contract's shape. */
+function offeredProof(proof: unknown): string | null {
+  if (typeof proof !== 'string') return null;
+  // The bound is measured before trimming, on UTF-16 units, and the emptiness after it.
+  if (proof.length < 1 || proof.length > PROOF_MAX_UNITS) return null;
+  const trimmed = proof.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/** The three public identifier shapes, judged before anything is read. */
+function shapeFailure(
+  request: ConversationProofRetryRequest,
+): Extract<ConversationFailure, { readonly ok: false }> | null {
+  if (!isCanonicalUuidV4(request.conversationId)) {
+    return conversationFailure('invalid_request', 'malformed_conversation_id');
+  }
+  if (!isCanonicalUuidV4(request.challengeAlias)) {
+    return conversationFailure('invalid_request', 'malformed_challenge_alias');
+  }
+  if (!isCanonicalUuidV4(request.submissionId)) {
+    return conversationFailure('invalid_request', 'malformed_submission_id');
+  }
+  return null;
+}
+
+/**
+ * A refusal any of this module's decision shapes carries.
+ *
+ * Every short transaction answers with the same shape — `refused` and a bounded failure — so one
+ * helper keeps the wrapper and the failure together and the call sites read as the decision they make.
+ */
+function refuse(reason: ConversationFailureReason): {
+  readonly kind: 'refused';
+  readonly outcome: ConversationFailure;
+} {
+  return { kind: 'refused', outcome: refused(reason) };
+}
+
+/** A refusal of the proof path: `409 verification_unavailable` for every stale or spent answer. */
+function refused(reason: ConversationFailureReason): Extract<ConversationFailure, { readonly ok: false }> {
+  switch (reason) {
+    case 'challenge_expired':
+    case 'challenge_settled':
+    case 'submission_spent':
+      return conversationFailure('verification_unavailable', reason);
+    case 'verification_pending':
+      return conversationFailure('temporarily_unavailable', reason, {
+        retryAfterSeconds: RETRY_AFTER_SECONDS,
+      });
+    case 'guard_unavailable':
+      return conversationFailure('temporarily_unavailable', reason, {
+        retryAfterSeconds: RETRY_AFTER_SECONDS,
+      });
+    case 'serialization_conflict':
+      return conversationFailure('temporarily_unavailable', reason, {
+        retryAfterSeconds: RETRY_AFTER_SECONDS,
+      });
+    default:
+      return conversationFailure('verification_unavailable', reason);
+  }
+}
+
+function completionPaused(reason: ConversationProofPause): CompletionDecision {
+  return { kind: 'paused', reason };
+}
+
+function completionOutcome(
+  preflight: ProofPreflight,
+  request: ConversationProofRetryRequest,
+  decided: CompletionDecision,
+): ConversationProofCompletionOutcome {
+  if (decided.kind === 'paused') {
+    return {
+      ok: true,
+      kind: 'paused',
+      conversationId: preflight.conversationId,
+      challengeAlias: request.challengeAlias,
+      submissionId: request.submissionId,
+      reason: decided.reason,
+    };
+  }
+  return {
+    ok: true,
+    kind: 'completed',
+    conversationId: preflight.conversationId,
+    challengeAlias: request.challengeAlias,
+    submissionId: request.submissionId,
+    caseId: decided.caseId,
+    completed: decided.completed,
+    continuationQueued: decided.continuationQueued,
+  };
+}
+
+/** One whole integer option, or its default; anything else is a construction fault. */
+function boundedScanLimit(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_SCAN_LIMIT;
+  if (!Number.isInteger(value) || value < 1 || value > MAX_SCAN_LIMIT) {
+    throw new TypeError(`the proof continuation scan limit must be an integer between 1 and ${MAX_SCAN_LIMIT}`);
+  }
+  return value;
+}
+
+/** A genuine race: two writers of one unique row, or a transaction PostgreSQL aborted. */
+function isRetryableRace(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return code === '40001' || code === '40P01' || code === '23505' || code === 'P2002' || code === 'P2034';
+}
+
+/**
+ * The completion's own rollback: nothing it wrote may stand for a grant it could not prove.
+ *
+ * It carries the bounded reason rather than an outcome: the rows a completion names — the conversation
+ * and the challenge — are known to the caller that opened the transaction, so the answer is assembled
+ * there and this error only has to stop the commit.
+ */
+class CompletionRollback extends Error {
+  readonly reason: ConversationProofPause;
+
+  constructor(reason: ConversationProofPause) {
+    super('the proof completion was rolled back');
+    this.name = 'CompletionRollback';
+    this.reason = reason;
+  }
+}
+
+/**
+ * The terminal settlement could not write its own withholding.
+ *
+ * The withdrawal, the released turn and the verdict are one commit: a settlement that cannot close
+ * the turn it ended rolls back rather than committing half of it, and the bodyless retry repairs both
+ * halves from the same counted slot.
+ */
+class TerminalWithholdingRollback extends Error {
+  constructor() {
+    super('the terminal proof settlement could not withhold its own turn');
+    this.name = 'TerminalWithholdingRollback';
+  }
+}

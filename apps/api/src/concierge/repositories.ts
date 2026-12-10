@@ -727,8 +727,22 @@ export function createConciergeRepositories(
     },
 
     async listDueForExpiry(companyId, at, limit = 50) {
+      // A Conversations challenge has exactly one expiry path: the issuance lifecycle's own
+      // deadlined withdrawal, which settles its intent, its bounded audit and the exact turn it
+      // held, and which defers while the proof path still has a counted slot or an outstanding
+      // completion. This generic sweep must never retire one first, so both of that challenge's
+      // markers exclude it: the proof scope written on its first proof use, and the proven
+      // `conversations_v1` case origin — which covers a challenge that activated before that scope
+      // row existed. Without this, the legacy clock could settle a live challenge and the slot the
+      // app may still answer underneath it.
       const rows = await prisma.verificationRecord.findMany({
-        where: { companyId, status: 'pending', expiresAt: { lte: new Date(at) } },
+        where: {
+          companyId,
+          status: 'pending',
+          expiresAt: { lte: new Date(at) },
+          proofScope: null,
+          NOT: { serviceCase: { is: { origin: { is: { origin: 'conversations_v1' } } } } },
+        },
         orderBy: [{ expiresAt: 'asc' }, { verificationId: 'asc' }],
         take: Math.min(limit, 200),
       });

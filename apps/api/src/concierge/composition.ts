@@ -26,6 +26,17 @@ import {
   type ConversationIssuanceFixtureConfig,
 } from '../conversations/fixture-issuance-config.js';
 import { createPostgresFixtureIssuanceLedger } from '../conversations/fixture-issuance-ledger.js';
+import { createFixtureProofConnector } from '../conversations/fixture-proof.js';
+import { createPostgresFixtureProofLedger } from '../conversations/fixture-proof-ledger.js';
+import {
+  assertProofFixtureIsLocal,
+  type ConversationProofFixtureConfig,
+} from '../conversations/fixture-proof-config.js';
+import type {
+  ConversationCompletionRepairSummary,
+  ConversationContinuationSummary,
+  ConversationProofSeams,
+} from '../conversations/proof-service.js';
 import type { IssuanceLifecycleSummary } from '../conversations/fixture-issuance-lifecycle.js';
 import type { ConversationWorkSummary } from '../conversations/work-processor.js';
 import {
@@ -217,6 +228,22 @@ export interface MaintenanceReport {
    * activates the challenge and publishes its single prompt.
    */
   readonly conversationsIssuance: IssuanceLifecycleSummary | null;
+  /**
+   * The fixture-only completion repair pass.
+   *
+   * Null unless the explicit proof fixture composed it. This pass writes the history a settled grant
+   * already earned when the completer that owed it did not commit, and retires the continuation of a
+   * window that has closed. It runs before the issuance stage reads the challenge, so the deferral
+   * that stage would otherwise perform on the app's own owed work is answered by the repair itself.
+   */
+  readonly conversationsProofRepair: ConversationCompletionRepairSummary | null;
+  /**
+   * The proof continuation pass.
+   *
+   * Null unless the explicit proof fixture composed it. Every candidate it can authorize is still left
+   * queued on this checkpoint, so this count is a queue depth and never an effect count.
+   */
+  readonly conversationsProof: ConversationContinuationSummary | null;
   readonly errors: readonly string[];
 }
 
@@ -261,6 +288,25 @@ export interface ConciergeCompositionOptions {
    * composition without it issues, activates and publishes exactly as it would without this option.
    */
   readonly conversationsIssuanceAcceptanceSeam?: ((intent: IssuanceIntent) => Promise<void>) | null;
+  /**
+   * The explicit programmatic proof fixture, or absent.
+   *
+   * It opts this composition into the proof-check seam of the same fixture provider: one counted slot
+   * before the supplied code is compared, one typed verdict per submission, the bodyless exact retry
+   * and the completer. It is only meaningful together with the issuance fixture — the two are one
+   * provider — and it is refused unless it names that provider's own ledger and handle key. No
+   * environment variable of the running pilot can turn it on, and no route is mounted for it.
+   */
+  readonly conversationsProof?: ConversationProofFixtureConfig | null;
+  /**
+   * The trusted fixture-only proof seams, or absent.
+   *
+   * A local acceptance run supplies them to stop one dedicated process after a counted slot committed
+   * and after a provider answer exists. They cannot change an answer, they are never supplied by this
+   * repository's own composition, the Nest module or an environment variable, and an absent value
+   * leaves the ordinary path with no way to stop between those stages.
+   */
+  readonly conversationsProofSeams?: ConversationProofSeams | null;
 }
 
 /**
@@ -418,6 +464,19 @@ export async function createConciergeComposition(
     assertIssuanceFixtureIsLocal(config, issuanceFixtureConfig);
   }
 
+  // The proof fixture is the same provider's second seam, so it can only be opted into beside the
+  // issuance fixture and only with that fixture's own ledger and handle key.
+  const proofFixtureConfig = options.conversationsProof ?? null;
+  const proofSeams = options.conversationsProofSeams ?? null;
+  if (proofFixtureConfig !== null) {
+    if (conversationsConfig === null || issuanceFixtureConfig === null) {
+      throw new TypeError(
+        'the proof fixture needs the Conversations foundation and its issuance fixture: one provider owns the accepted issue and the verdict of the slot reserved for it',
+      );
+    }
+    assertProofFixtureIsLocal(config, proofFixtureConfig, issuanceFixtureConfig);
+  }
+
   const ownsPrisma = options.prisma === undefined;
   const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
 
@@ -539,6 +598,17 @@ export async function createConciergeComposition(
           applicationDatabase: applicationDatabaseName(config.databaseUrl),
         });
 
+  // The provider's proof ledger is a second table set in the same provider database, reached through
+  // its own module and its own lazily-created client: a composition that never checks a code never
+  // connects, and the application's rows are never visible to it.
+  const proofLedger =
+    proofFixtureConfig === null || issuanceLedger === null
+      ? null
+      : createPostgresFixtureProofLedger({
+          dsn: proofFixtureConfig.ledgerDsn,
+          applicationDatabase: applicationDatabaseName(config.databaseUrl),
+        });
+
   // The foundation's services run over the store, content gate, Guardrails key, advisory lock and
   // clock this composition already owns; nothing is forked or stubbed for it.
   let conversations: ConversationFoundation | null = null;
@@ -574,6 +644,21 @@ export async function createConciergeComposition(
               publication,
               // The trusted acceptance seam, when and only when a fixture acceptance run supplied it.
               ...(acceptanceSeam === null ? {} : { afterAcceptanceCommitted: acceptanceSeam }),
+            },
+      // The proof seam of the same provider, or nothing. The trusted answer it compares in constant
+      // time is the composition's own configured fixture code, never a second configured value.
+      proofFixture:
+        proofFixtureConfig === null || proofLedger === null || issuanceLedger === null
+          ? null
+          : {
+              connector: createFixtureProofConnector({
+                ledger: proofLedger,
+                issuance: issuanceLedger,
+                handleKey: proofFixtureConfig.handleKey,
+                answer: config.verification.code,
+                now: () => new Date(clock.now()),
+              }),
+              ...(proofSeams === null ? {} : { seams: proofSeams }),
             },
     });
     log(
@@ -930,6 +1015,26 @@ export async function createConciergeComposition(
         errors.push('conversations: the local work pass did not complete');
       }
     }
+    // The completion repair runs after the preparation pass and before the issuance stage and the
+    // continuation pass, and only when the explicit proof fixture composed it. It is the bounded
+    // historical write of a settlement whose completer died: the link, the deterministic event, the
+    // completion move and — for a window that has closed — its retired continuation. Running it first
+    // means the issuance stage no longer pauses on work this composition still owed itself.
+    let conversationsProofRepair: ConversationCompletionRepairSummary | null = null;
+    if (conversations !== null && conversations.proof !== null) {
+      try {
+        conversationsProofRepair = await conversations.proof.repair();
+        if (conversationsProofRepair.scanned > 0) {
+          log(
+            `concierge conversations: proof repair scanned ${conversationsProofRepair.scanned}, repaired ${conversationsProofRepair.repaired}, retired ${conversationsProofRepair.retired}, replayed ${conversationsProofRepair.replayed}, paused ${conversationsProofRepair.paused}`,
+          );
+        }
+      } catch {
+        // A fixed sentence, never the exception: a maintenance line is printed, and a driver or a
+        // persistence error can carry a statement, an identifier or a value this line must not.
+        errors.push('conversations: the proof repair pass did not complete');
+      }
+    }
     // The fixture-only issuance lifecycle runs after the preparation pass, only when its own explicit
     // option composed it, and only inside this cadence: it claims the one issue call, activates the
     // challenge and publishes its single prompt. A failure here changes nothing the passes above did.
@@ -948,6 +1053,25 @@ export async function createConciergeComposition(
         errors.push('conversations: the issuance lifecycle pass did not complete');
       }
     }
+    // The proof continuation pass runs last and only when its own explicit option composed it. It
+    // authorizes each queued continuation and leaves it queued: the guarded projection a held turn
+    // would resume through does not exist on this checkpoint, and no model, booking or placeholder
+    // outcome is reached in its place.
+    let conversationsProof: ConversationContinuationSummary | null = null;
+    if (conversations !== null && conversations.proof !== null) {
+      try {
+        conversationsProof = await conversations.proof.tick();
+        if (conversationsProof !== null && conversationsProof.scanned > 0) {
+          log(
+            `concierge conversations: proof continuation scanned ${conversationsProof.scanned}, paused ${conversationsProof.paused}, gone ${conversationsProof.absent}`,
+          );
+        }
+      } catch {
+        // A fixed sentence, never the exception: a maintenance line is printed, and a driver or a
+        // persistence error can carry a statement, an identifier or a value this line must not.
+        errors.push('conversations: the proof continuation pass did not complete');
+      }
+    }
     return {
       expiredVerifications,
       recoveredOperations,
@@ -955,6 +1079,8 @@ export async function createConciergeComposition(
       analytics,
       conversations: conversationsWork,
       conversationsIssuance,
+      conversationsProofRepair,
+      conversationsProof,
       errors,
     };
   }

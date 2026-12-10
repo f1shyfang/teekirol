@@ -43,6 +43,20 @@ export const auditEventSchema = z
 
 export type AuditEvent = z.infer<typeof auditEventSchema>;
 
+/**
+ * What the ledger holds for one deterministic event id after an exact append.
+ *
+ * A caller that derives an event id from the facts of an effect needs to know whether the row it
+ * finds is that effect's own. `replayed` means the standing row carries exactly the company, case,
+ * kind, actor, operation, instant and bounded details this call would have written, so the effect it
+ * records already stands; `conflict` means the id is in use by something else, which is a defect the
+ * caller must fail closed on rather than treat as its own history.
+ */
+export type AuditExactAppend =
+  | { readonly kind: 'appended' }
+  | { readonly kind: 'replayed' }
+  | { readonly kind: 'conflict' };
+
 /** Explanation text used when an operator summary is derived from audit events. */
 export const auditSummaryTextSchema = explanationSchema;
 export const auditLabelSchema = shortTextSchema;

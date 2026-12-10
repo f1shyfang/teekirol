@@ -1,0 +1,1322 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import type {
+  ApiProofContinuation,
+  ApiProofScope,
+  ApiProofVerdict,
+  ConciergeStore,
+  ConciergeTransactionScope,
+  ContinuationCandidate,
+  IntakeConversation,
+  IntakeKid,
+  IntakePrincipal,
+  IntakeReceipt,
+  IssuanceIntent,
+  OutstandingCompletionCandidate,
+} from '@teekirol/db';
+import type {
+  AuditEvent,
+  CaseOriginRecord,
+  ServiceCase,
+  Verification,
+  VerificationStatus,
+} from '@teekirol/shared-types';
+import { CONTRACT_VERSION } from '@teekirol/shared-types';
+
+import { ConversationAuthenticator } from '../authenticator.js';
+import {
+  FIXTURE_PROOF_CONNECTOR_ID,
+  type FixtureProofCheckCommand,
+  type FixtureProofCheckResult,
+  type FixtureProofConnector,
+  type FixtureProofResultLookup,
+  type FixtureProofResultQuery,
+} from '../fixture-proof.js';
+import type { ConversationIssuanceService } from '../issuance-service.js';
+import { ConversationProofService, identityVerifiedEventId } from '../proof-service.js';
+import {
+  COMPANY_A,
+  ENDPOINT,
+  KID_A,
+  PRINCIPAL_A,
+  SUBJECT_A,
+  bearerToken,
+  storedKid,
+  testKeyrings,
+} from './support.js';
+
+/**
+ * The proof path's own decisions, on a faithful in-memory model of the rows it reads and writes.
+ *
+ * The store, the session lock and the connector are the three seams this service is composed with, so
+ * they are the three things this file models — narrowly, and in the order the service uses them. A test
+ * here can therefore assert the two things a later edit silently loses: that the bodyless retry asks
+ * the provider *outside* every row transaction, under the same session lock, and that no answer, slot,
+ * completion, continuation, link or audit is ever written twice for one exact submission.
+ */
+
+// ------------------------------------------------------------------------------- fixtures
+
+const CONVERSATION_ID = 'aaaaaaaa-1111-4111-8111-111111111111';
+const CLIENT_MESSAGE_ID = 'aaaaaaaa-2222-4222-8222-222222222222';
+const CASE_ID = 'aaaaaaaa-3333-4333-8333-333333333333';
+const VERIFICATION_ID = 'aaaaaaaa-4444-4444-8444-444444444444';
+const CHALLENGE_ALIAS = 'aaaaaaaa-5555-4555-8555-555555555555';
+const ISSUE_KEY = 'aaaaaaaa-6666-4666-8666-666666666666';
+const OWNER_ID = 'aaaaaaaa-7777-4777-8777-777777777777';
+const ADDRESS = 'web_chat:fixture-address-0001';
+const MESSAGE_ID = 'aaaaaaaa-8888-4888-8888-888888888888';
+const SUBMISSION_A = 'bbbbbbbb-1111-4111-8111-111111111111';
+const SUBMISSION_B = 'bbbbbbbb-2222-4222-8222-222222222222';
+const RESERVATION_A = 'cccccccc-1111-4111-8111-111111111111';
+const RESERVATION_B = 'cccccccc-2222-4222-8222-222222222222';
+const OTHER_VERIFICATION = 'dddddddd-1111-4111-8111-111111111111';
+const HANDLE = 'fxh_synthetic_proof_handle_value_never_printed';
+const ANSWER = 'fixture-answer-246813';
+
+const START = new Date('2030-01-01T00:00:00.000Z');
+const DEADLINE = new Date('2030-01-01T00:15:00.000Z');
+
+const now = (seconds: number): Date => new Date(START.getTime() + seconds * 1000);
+
+// ------------------------------------------------------------------------------ the world
+
+/** One counted slot, as this model keeps it. */
+interface SlotRow {
+  readonly submissionId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly reservedAt: Date;
+  readonly expiresAt: Date;
+  outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
+  completedAt: Date | null;
+}
+
+interface CompletionRow {
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly submissionId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly grantedAt: Date;
+  state: 'outstanding' | 'completed' | 'retired';
+  completedAt: Date | null;
+}
+
+interface ContinuationRow {
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly queuedAt: Date;
+  state: 'queued' | 'retired';
+  retiredAt: Date | null;
+}
+
+interface LinkRow {
+  readonly channel: 'web_chat';
+  readonly address: string;
+  readonly verificationId: string;
+  readonly linkedAt: Date;
+}
+
+class World {
+  clock = START;
+  challengeScoped = false;
+  attemptLimit = 2;
+  policyAvailable = true;
+  intentState: IssuanceIntent['state'] = 'active';
+  intentTerminalAt: Date | null = null;
+  verificationStatus: VerificationStatus = 'pending';
+  attemptsUsed = 0;
+  verificationCompletedAt: Date | null = null;
+  successfulSubmissionId: string | null = null;
+  turnOpen = true;
+  receiptLive = true;
+  conversationLive = true;
+  held = false;
+  /** A link another verification already holds for this case's channel, when a test sets one. */
+  foreignLink: { readonly verificationId: string } | null = null;
+
+  readonly slots: SlotRow[] = [];
+  readonly verdicts: { readonly slot: SlotRow; readonly verdict: ApiProofVerdict }[] = [];
+  readonly completions: CompletionRow[] = [];
+  readonly continuations: ContinuationRow[] = [];
+  readonly links: LinkRow[] = [];
+  readonly audits: AuditEvent[] = [];
+  /** The provider's own typed answers, keyed by correlation. Never a proof, a hash or a handle. */
+  readonly observations = new Map<string, { readonly outcome: 'matched' | 'mismatched'; readonly observedAt: Date }>();
+  readonly log: string[] = [];
+  openTransactions = 0;
+  sessionDepth = 0;
+
+  readonly checks: FixtureProofCheckCommand[] = [];
+  readonly lookups: FixtureProofResultQuery[] = [];
+
+  constructor(readonly seam?: (world: World) => Promise<void>) {}
+
+  at(): Date {
+    return this.clock;
+  }
+
+  setClock(at: Date): void {
+    this.clock = at;
+  }
+
+  verification(): Verification {
+    return {
+      contractVersion: CONTRACT_VERSION,
+      verificationId: VERIFICATION_ID,
+      companyId: COMPANY_A,
+      caseId: CASE_ID,
+      subjectActorId: OWNER_ID,
+      workflow: 'update_booking',
+      scope: { resourceType: 'booking', resourceId: 'aaaaaaaa-9999-4999-8999-999999999999', actions: ['booking.update'] },
+      level: 'challenge',
+      status: this.verificationStatus,
+      attempts: { used: this.attemptsUsed, limit: this.attemptLimit },
+      startedAt: START.toISOString(),
+      expiresAt: DEADLINE.toISOString(),
+      ...(this.verificationCompletedAt === null
+        ? {}
+        : { completedAt: this.verificationCompletedAt.toISOString() }),
+      secretsRecorded: false,
+    } as Verification;
+  }
+
+  scope(): ApiProofScope {
+    return {
+      companyId: COMPANY_A,
+      verificationId: VERIFICATION_ID,
+      conversationId: CONVERSATION_ID,
+      clientMessageId: CLIENT_MESSAGE_ID,
+      caseId: CASE_ID,
+      challengeAlias: CHALLENGE_ALIAS,
+      issueKey: ISSUE_KEY,
+      attemptLimit: this.attemptLimit,
+      expiresAt: DEADLINE,
+      recordedAt: START,
+    };
+  }
+
+  intent(): IssuanceIntent {
+    return {
+      intentId: 'eeeeeeee-1111-4111-8111-111111111111',
+      companyId: COMPANY_A,
+      principalId: PRINCIPAL_A,
+      conversationId: CONVERSATION_ID,
+      clientMessageId: CLIENT_MESSAGE_ID,
+      caseId: CASE_ID,
+      verificationId: VERIFICATION_ID,
+      challengeAlias: CHALLENGE_ALIAS,
+      issueKey: ISSUE_KEY,
+      settingsRevision: 1,
+      attemptLimit: this.attemptLimit,
+      resourceType: 'booking',
+      resourceId: 'aaaaaaaa-9999-4999-8999-999999999999',
+      action: 'booking.update',
+      subjectActorId: OWNER_ID,
+      contactRef: 'fixture-contact-ref-0001',
+      contactKeyVersion: 'fixture.v1',
+      connectorId: FIXTURE_PROOF_CONNECTOR_ID,
+      state: this.intentState,
+      generation: 1,
+      contactingAt: START,
+      activatedAt: START,
+      terminalAt: this.intentTerminalAt,
+      promptedAt: START,
+      startedAt: START,
+      expiresAt: DEADLINE,
+      preparedAt: START,
+    } as unknown as IssuanceIntent;
+  }
+
+  principal(): IntakePrincipal {
+    return {
+      companyId: COMPANY_A,
+      principalId: PRINCIPAL_A,
+      endpoint: ENDPOINT,
+      scopeCeiling: storedKid().principal.scopeCeiling,
+      retiredAt: null,
+    };
+  }
+
+  kid(): IntakeKid {
+    return {
+      kidId: KID_A,
+      companyId: COMPANY_A,
+      principalId: PRINCIPAL_A,
+      endpoint: ENDPOINT,
+      scopes: storedKid().scopes,
+      expiresAt: null,
+      revokedAt: null,
+    };
+  }
+
+  conversation(): IntakeConversation {
+    return {
+      conversationId: CONVERSATION_ID,
+      companyId: COMPANY_A,
+      principalId: PRINCIPAL_A,
+      ownerId: OWNER_ID,
+      sessionId: 'fixture-session-0001',
+      address: ADDRESS,
+      caseId: CASE_ID,
+      admissionCounter: 1n,
+      createdAt: START,
+      retireAt: new Date(START.getTime() + 30 * 24 * 60 * 60 * 1000),
+      retiredAt: this.conversationLive ? null : START,
+    };
+  }
+
+  receipt(): IntakeReceipt {
+    return {
+      conversationId: CONVERSATION_ID,
+      clientMessageId: CLIENT_MESSAGE_ID,
+      companyId: COMPANY_A,
+      principalId: PRINCIPAL_A,
+      messageId: MESSAGE_ID,
+      inboundRef: 'fixture-inbound-ref-0001',
+      acceptedAt: START,
+      admissionOrdinal: 1n,
+      admittingKidId: KID_A,
+      eligibleKidId: KID_A,
+      witnessDigest: 'fixture-witness-digest',
+      witnessKeyVersion: 'v1',
+      witnessExpiresAt: new Date(START.getTime() + 60_000),
+      checkpointId: 'fixture-checkpoint-0001',
+      decisionId: 'fixture-decision-0001',
+      state: this.receiptLive ? 'accepted' : 'spent',
+      replayExpiresAt: new Date(START.getTime() + 24 * 60 * 60 * 1000),
+      disposedAt: null,
+    };
+  }
+
+  serviceCase(): ServiceCase {
+    return {
+      caseId: CASE_ID,
+      companyId: COMPANY_A,
+      status: 'open',
+      workflow: 'update_booking',
+      owner: { kind: 'automation' },
+      request: { details: {} },
+      participants: [],
+      linkedChannels: [],
+    } as unknown as ServiceCase;
+  }
+
+  origin(): CaseOriginRecord {
+    return {
+      companyId: COMPANY_A,
+      caseId: CASE_ID,
+      origin: 'conversations_v1',
+      capability: 'read_and_handoff',
+      classification: 'proven',
+      writerGeneration: 1,
+      classifiedAt: START,
+      updatedAt: START,
+    } as unknown as CaseOriginRecord;
+  }
+
+  slotOf(submissionId: string): SlotRow | undefined {
+    return this.slots.find((slot) => slot.submissionId === submissionId);
+  }
+
+  verdictOf(submissionId: string): ApiProofVerdict | null {
+    return this.verdicts.find((entry) => entry.slot.submissionId === submissionId)?.verdict ?? null;
+  }
+
+  completionOf(submissionId: string): CompletionRow | undefined {
+    return this.completions.find((row) => row.submissionId === submissionId);
+  }
+
+  /** Every write this model performs, so a test can prove a rollback left nothing behind. */
+  snapshot(): string {
+    return JSON.stringify({
+      slots: this.slots,
+      verdicts: this.verdicts,
+      completions: this.completions,
+      continuations: this.continuations,
+      links: this.links,
+      audits: this.audits,
+      status: this.verificationStatus,
+      used: this.attemptsUsed,
+      completedAt: this.verificationCompletedAt,
+      success: this.successfulSubmissionId,
+      intent: this.intentState,
+      terminalAt: this.intentTerminalAt,
+      turn: this.turnOpen,
+      held: this.held,
+      observations: [...this.observations.entries()],
+    });
+  }
+
+  /**
+   * Put the world back to `serialized`, with every instant still an instant.
+   *
+   * The snapshot is JSON, so each `Date` came back as a string. The columns this model stands in for
+   * are the store's own typed rows — a slot's two deadlines, a verdict's settled instant, a
+   * completion's grant instant — and the product reads them as `Date`s, so a rollback has to restore
+   * the types it serialized instead of handing the next real read a shape no store ever writes.
+   */
+  restore(serialized: string): void {
+    const state = JSON.parse(serialized) as Record<string, any>;
+    const instant = (value: Date | string): Date =>
+      value instanceof Date ? new Date(value.getTime()) : new Date(value);
+    const optionalInstant = (value: Date | string | null | undefined): Date | null =>
+      value === null || value === undefined ? null : instant(value);
+
+    this.slots.length = 0;
+    this.slots.push(
+      ...((state.slots ?? []) as SlotRow[]).map((row) => ({
+        ...row,
+        reservedAt: instant(row.reservedAt),
+        expiresAt: instant(row.expiresAt),
+        completedAt: optionalInstant(row.completedAt),
+      })),
+    );
+    // One verdict is the verdict of its slot: the rollback re-joins it to the slot row it settled.
+    const slots = new Map(this.slots.map((row) => [row.submissionId, row]));
+    this.verdicts.length = 0;
+    this.verdicts.push(
+      ...((state.verdicts ?? []) as { readonly slot: SlotRow; readonly verdict: ApiProofVerdict }[]).map(
+        (entry) => ({
+          slot: slots.get(entry.slot.submissionId) ?? entry.slot,
+          verdict: {
+            ...entry.verdict,
+            effectiveExpiresAt: instant(entry.verdict.effectiveExpiresAt),
+            settledAt: instant(entry.verdict.settledAt),
+          },
+        }),
+      ),
+    );
+    this.completions.length = 0;
+    this.completions.push(
+      ...((state.completions ?? []) as CompletionRow[]).map((row) => ({
+        ...row,
+        grantedAt: instant(row.grantedAt),
+        completedAt: optionalInstant(row.completedAt),
+      })),
+    );
+    this.continuations.length = 0;
+    this.continuations.push(
+      ...((state.continuations ?? []) as ContinuationRow[]).map((row) => ({
+        ...row,
+        queuedAt: instant(row.queuedAt),
+        retiredAt: optionalInstant(row.retiredAt),
+      })),
+    );
+    this.links.length = 0;
+    this.links.push(
+      ...((state.links ?? []) as LinkRow[]).map((row) => ({ ...row, linkedAt: instant(row.linkedAt) })),
+    );
+    this.audits.length = 0;
+    this.audits.push(...((state.audits ?? []) as AuditEvent[]));
+    this.verificationStatus = state.status;
+    this.attemptsUsed = state.used;
+    this.verificationCompletedAt = optionalInstant(state.completedAt);
+    this.successfulSubmissionId = state.success;
+    this.intentState = state.intent;
+    this.intentTerminalAt = optionalInstant(state.terminalAt);
+    this.turnOpen = state.turn;
+    this.held = state.held;
+    this.observations.clear();
+    for (const [key, value] of (state.observations ?? []) as [
+      string,
+      { readonly outcome: 'matched' | 'mismatched'; readonly observedAt: Date | string },
+    ][]) {
+      this.observations.set(key, { outcome: value.outcome, observedAt: instant(value.observedAt) });
+    }
+  }
+}
+
+// ---------------------------------------------------------------- store, transaction, lock
+
+function transactionScope(world: World): ConciergeTransactionScope {
+  const scope = {
+    intake: {
+      async lockAccess() {
+        world.log.push('intake:lockAccess');
+        return {
+          kind: 'locked' as const,
+          principal: world.principal(),
+          kid: world.kid(),
+          ownerId: OWNER_ID,
+          conversation: world.conversation(),
+        };
+      },
+      async lockWorkBinding() {
+        world.log.push('intake:lockWorkBinding');
+        return {
+          kind: 'locked' as const,
+          principal: world.principal(),
+          kid: world.kid(),
+          conversation: world.conversation(),
+          receipt: world.receipt(),
+          turn: world.turnOpen
+            ? { conversationId: CONVERSATION_ID, clientMessageId: CLIENT_MESSAGE_ID, reservedAt: START }
+            : null,
+        };
+      },
+      async lockCaseConversation() {
+        world.log.push('intake:lockCaseConversation');
+        return world.conversation();
+      },
+    },
+    verifications: {
+      async findById() {
+        return world.verification();
+      },
+      async reserveApiAttempt(input: {
+        readonly verificationId: string;
+        readonly conversationId: string;
+        readonly clientMessageId: string;
+        readonly challengeAlias: string;
+        readonly submissionId: string;
+        readonly attemptedAt: string;
+        readonly expectedAttemptsUsed: number;
+      }) {
+        world.log.push('verifications:reserveApiAttempt');
+        if (input.verificationId !== VERIFICATION_ID) return { kind: 'not_found' as const };
+        if (
+          input.conversationId !== CONVERSATION_ID ||
+          input.clientMessageId !== CLIENT_MESSAGE_ID ||
+          input.challengeAlias !== CHALLENGE_ALIAS
+        ) {
+          return { kind: 'scope_mismatch' as const };
+        }
+        const recorded = world.slotOf(input.submissionId);
+        if (recorded !== undefined) {
+          return {
+            kind: 'recorded' as const,
+            verification: world.verification(),
+            reservation: reservationOf(recorded),
+            outcome: recorded.outcome,
+            attemptsRemaining: 0,
+          };
+        }
+        if (world.verificationStatus !== 'pending') {
+          return { kind: 'blocked' as const, reason: 'verification_not_pending' as const, verification: world.verification() };
+        }
+        if (world.slots.some((slot) => slot.outcome === 'pending')) {
+          return { kind: 'pending' as const, verification: world.verification() };
+        }
+        if (world.attemptsUsed !== input.expectedAttemptsUsed) {
+          return { kind: 'attempt_conflict' as const, verification: world.verification() };
+        }
+        world.attemptsUsed += 1;
+        const slot: SlotRow = {
+          submissionId: input.submissionId,
+          reservationId: world.slots.length === 0 ? RESERVATION_A : RESERVATION_B,
+          attemptNumber: world.attemptsUsed,
+          reservedAt: new Date(input.attemptedAt),
+          expiresAt: DEADLINE,
+          outcome: 'pending',
+          completedAt: null,
+        };
+        world.slots.push(slot);
+        return {
+          kind: 'reserved' as const,
+          verification: world.verification(),
+          reservation: reservationOf(slot),
+          scope: world.scope(),
+        };
+      },
+      async settleApiAttempt(input: {
+        readonly verificationId: string;
+        readonly conversationId: string;
+        readonly clientMessageId: string;
+        readonly challengeAlias: string;
+        readonly reservationId: string;
+        readonly outcome: 'matched' | 'mismatched' | 'unknown';
+        readonly completedAt: string;
+      }) {
+        world.log.push('verifications:settleApiAttempt');
+        const slot = world.slots.find((entry) => entry.reservationId === input.reservationId);
+        if (slot === undefined) return { kind: 'stale_reservation' as const, verification: world.verification() };
+        const standing = world.verdictOf(slot.submissionId);
+        if (standing !== null) {
+          return { kind: 'recorded' as const, verification: world.verification(), verdict: standing, completion: null };
+        }
+        if (slot.outcome !== 'pending') {
+          return { kind: 'stale_reservation' as const, verification: world.verification() };
+        }
+        const at = new Date(input.completedAt);
+        const live = world.verificationStatus === 'pending' && at.getTime() < DEADLINE.getTime();
+        slot.outcome = live ? input.outcome : 'unknown';
+        slot.completedAt = at;
+        const verdict = (result: ApiProofVerdict['result']): ApiProofVerdict => {
+          const row: ApiProofVerdict = {
+            companyId: COMPANY_A,
+            verificationId: VERIFICATION_ID,
+            submissionRef: slot.submissionId,
+            conversationId: CONVERSATION_ID,
+            clientMessageId: CLIENT_MESSAGE_ID,
+            challengeAlias: CHALLENGE_ALIAS,
+            reservationId: slot.reservationId,
+            attemptNumber: slot.attemptNumber,
+            result,
+            effectiveLimit: world.attemptLimit,
+            effectiveExpiresAt: DEADLINE,
+            settledAt: at,
+          };
+          world.verdicts.push({ slot, verdict: row });
+          return row;
+        };
+        if (!live) {
+          return {
+            kind: 'superseded' as const,
+            reason: world.verificationStatus !== 'pending' ? ('verification_not_pending' as const) : ('verification_expired' as const),
+            verification: world.verification(),
+            verdict: verdict(world.verificationStatus === 'pending' ? 'expired' : 'unknown'),
+          };
+        }
+        if (input.outcome === 'unknown') {
+          return { kind: 'settled' as const, verification: world.verification(), verdict: verdict('unknown'), completion: null };
+        }
+        if (input.outcome === 'mismatched') {
+          const exhausted = world.attemptsUsed >= world.attemptLimit && !world.slots.some((entry) => entry.outcome === 'pending');
+          if (exhausted) {
+            world.verificationStatus = 'locked';
+            world.verificationCompletedAt = at;
+          }
+          return {
+            kind: 'settled' as const,
+            verification: world.verification(),
+            verdict: verdict(exhausted ? 'locked' : 'mismatched'),
+            completion: null,
+          };
+        }
+        world.verificationStatus = 'succeeded';
+        world.verificationCompletedAt = at;
+        world.successfulSubmissionId = slot.submissionId;
+        const completion: CompletionRow = {
+          verificationId: VERIFICATION_ID,
+          submissionRef: slot.submissionId,
+          submissionId: slot.submissionId,
+          conversationId: CONVERSATION_ID,
+          clientMessageId: CLIENT_MESSAGE_ID,
+          challengeAlias: CHALLENGE_ALIAS,
+          caseId: CASE_ID,
+          reservationId: slot.reservationId,
+          attemptNumber: slot.attemptNumber,
+          grantedAt: at,
+          state: 'outstanding',
+          completedAt: null,
+        };
+        world.completions.push(completion);
+        return {
+          kind: 'settled' as const,
+          verification: world.verification(),
+          verdict: verdict('verified'),
+          completion: completionOf(world, completion),
+        };
+      },
+      async settle(input: {
+        readonly verificationId: string;
+        readonly expectedStatus: VerificationStatus;
+        readonly status: VerificationStatus;
+        readonly completedAt?: string;
+      }) {
+        world.log.push('verifications:settle');
+        if (input.verificationId !== VERIFICATION_ID) throw new Error('another challenge');
+        if (world.verificationStatus === input.expectedStatus) {
+          world.verificationStatus = input.status;
+          world.verificationCompletedAt = input.completedAt === undefined ? null : new Date(input.completedAt);
+        }
+        return world.verification();
+      },
+      async hasSuccessfulProofSubmission(input: { readonly submissionId: string }) {
+        world.log.push('verifications:hasSuccessfulProofSubmission');
+        return world.verificationStatus === 'succeeded' && world.successfulSubmissionId === input.submissionId;
+      },
+    },
+    issuance: {
+      async lockTarget() {
+        world.log.push('issuance:lockTarget');
+        return {
+          case: { serviceCase: world.serviceCase(), origin: world.origin() },
+          intent: world.intent(),
+        };
+      },
+      async terminate(input: {
+        readonly expectedState: IssuanceIntent['state'];
+        readonly state: 'expired' | 'unavailable';
+      }) {
+        world.log.push(`issuance:terminate:${input.state}`);
+        if (world.intentState !== input.expectedState) return { kind: 'unchanged' as const, intent: world.intent() };
+        world.intentState = input.state;
+        world.intentTerminalAt = world.clock;
+        return { kind: 'advanced' as const, intent: world.intent() };
+      },
+      async clearHeld() {
+        world.log.push('issuance:clearHeld');
+        world.held = false;
+        return true;
+      },
+      async releaseTurn() {
+        world.log.push('issuance:releaseTurn');
+        world.turnOpen = false;
+        return true;
+      },
+      async readProtectedHandle() {
+        world.log.push('issuance:readProtectedHandle');
+        return HANDLE;
+      },
+    },
+    proof: {
+      async resolveChallenge(input: { readonly conversationId: string; readonly challengeAlias: string }) {
+        if (input.conversationId !== CONVERSATION_ID || input.challengeAlias !== CHALLENGE_ALIAS) return null;
+        return { ...world.scope(), scoped: world.challengeScoped };
+      },
+      async registerScope() {
+        world.log.push('proof:registerScope');
+        world.challengeScoped = true;
+        return world.scope();
+      },
+      async readSubmission(input: { readonly submissionId: string }) {
+        world.log.push('proof:readSubmission');
+        const slot = world.slotOf(input.submissionId);
+        if (slot === undefined) return { kind: 'absent' as const };
+        const verdict = world.verdictOf(input.submissionId);
+        if (verdict !== null) {
+          const completion = world.completionOf(input.submissionId);
+          return {
+            kind: 'verdict' as const,
+            verdict,
+            completion: completion === undefined ? null : completionOf(world, completion),
+          };
+        }
+        if (slot.outcome === 'pending') {
+          return {
+            kind: 'pending' as const,
+            reservationId: slot.reservationId,
+            attemptNumber: slot.attemptNumber,
+            reservedAt: slot.reservedAt,
+            expiresAt: slot.expiresAt,
+          };
+        }
+        return { kind: 'spent' as const, outcome: slot.outcome };
+      },
+      async readDueContinuations() {
+        world.log.push('proof:readDueContinuations');
+        return world.continuations
+          .filter((row) => row.state === 'queued')
+          .map((row) => continuationCandidate(world, row));
+      },
+      async readCompletion() {
+        const completion = world.completions[0];
+        return completion === undefined ? null : completionOf(world, completion);
+      },
+      async lockCompletion() {
+        world.log.push('proof:lockCompletion');
+        const completion = world.completions[0];
+        return completion === undefined ? null : completionOf(world, completion);
+      },
+      async markComplete(input: { readonly at: Date }) {
+        world.log.push('proof:markComplete');
+        const completion = world.completions[0];
+        if (completion === undefined || completion.state !== 'outstanding') return null;
+        completion.state = 'completed';
+        completion.completedAt = input.at;
+        return completionOf(world, completion);
+      },
+      async retireCompletion(input: { readonly at: Date }) {
+        world.log.push('proof:retireCompletion');
+        const completion = world.completions[0];
+        if (completion === undefined || completion.state !== 'outstanding') return null;
+        completion.state = 'retired';
+        completion.completedAt = input.at;
+        return completionOf(world, completion);
+      },
+      async readContinuation() {
+        const row = world.continuations[0];
+        return row === undefined ? null : continuationOf(row);
+      },
+      async enqueueContinuation(input: { readonly caseId: string; readonly at: Date }) {
+        world.log.push('proof:enqueueContinuation');
+        const existing = world.continuations[0];
+        if (existing !== undefined) return { kind: 'existing' as const, continuation: continuationOf(existing) };
+        const row: ContinuationRow = {
+          conversationId: CONVERSATION_ID,
+          clientMessageId: CLIENT_MESSAGE_ID,
+          challengeAlias: CHALLENGE_ALIAS,
+          caseId: input.caseId,
+          queuedAt: input.at,
+          state: 'queued',
+          retiredAt: null,
+        };
+        world.continuations.push(row);
+        return { kind: 'queued' as const, continuation: continuationOf(row) };
+      },
+      async retireContinuation(input: { readonly at: Date }) {
+        world.log.push('proof:retireContinuation');
+        const row = world.continuations[0];
+        if (row === undefined || row.state !== 'queued') return null;
+        row.state = 'retired';
+        row.retiredAt = input.at;
+        return continuationOf(row);
+      },
+      async hasOutstandingWork() {
+        world.log.push('proof:hasOutstandingWork');
+        return (
+          world.slots.some((slot) => slot.outcome === 'pending') ||
+          world.completions.some((completion) => completion.state === 'outstanding')
+        );
+      },
+      async hasPendingAttempt() {
+        world.log.push('proof:hasPendingAttempt');
+        return world.slots.some((slot) => slot.outcome === 'pending');
+      },
+      async readOutstandingCompletions() {
+        world.log.push('proof:readOutstandingCompletions');
+        return world.completions
+          .filter((row) => row.state === 'outstanding')
+          .map((row) => outstandingCandidate(row));
+      },
+      async readVerdictForRef(input: { readonly submissionRef: string }) {
+        world.log.push('proof:readVerdictForRef');
+        return world.verdicts.find((entry) => entry.verdict.submissionRef === input.submissionRef)?.verdict ?? null;
+      },
+    },
+    cases: {
+      async findById() {
+        return world.serviceCase();
+      },
+      async linkChannel(input: {
+        readonly verificationId: string;
+        readonly channelAddress: { readonly channel: 'web_chat'; readonly address: string };
+        readonly linkedAt: string;
+      }) {
+        world.log.push('cases:linkChannel');
+        const taken = world.foreignLink?.verificationId ?? null;
+        if (taken === null) {
+          // The store's insert is `ON CONFLICT ("caseId", "channel", "address") DO NOTHING`: a replay
+          // of the same grant finds the link the first completion wrote instead of a second row.
+          const standing = world.links.find(
+            (link) =>
+              link.channel === input.channelAddress.channel && link.address === input.channelAddress.address,
+          );
+          if (standing === undefined) {
+            world.links.push({
+              channel: input.channelAddress.channel,
+              address: input.channelAddress.address,
+              verificationId: input.verificationId,
+              linkedAt: new Date(input.linkedAt),
+            });
+          }
+        }
+        return {
+          ...world.serviceCase(),
+          linkedChannels: [
+            {
+              channelAddress: input.channelAddress,
+              linkedAt: input.linkedAt,
+              verificationId: taken ?? input.verificationId,
+            },
+          ],
+        } as unknown as ServiceCase;
+      },
+    },
+    origin: {
+      async read() {
+        return world.origin();
+      },
+    },
+    audit: {
+      async append(event: AuditEvent) {
+        world.log.push('audit:append');
+        world.audits.push(event);
+        return event;
+      },
+      async appendExact(event: AuditEvent) {
+        world.log.push('audit:appendExact');
+        const standing = world.audits.find((entry) => entry.eventId === event.eventId);
+        if (standing !== undefined) {
+          return JSON.stringify(standing) === JSON.stringify(event)
+            ? { kind: 'replayed' as const }
+            : { kind: 'conflict' as const };
+        }
+        world.audits.push(event);
+        return { kind: 'appended' as const };
+      },
+    },
+  };
+  return scope as unknown as ConciergeTransactionScope;
+}
+
+function reservationOf(slot: SlotRow) {
+  return {
+    reservationId: slot.reservationId,
+    companyId: COMPANY_A,
+    verificationId: VERIFICATION_ID,
+    attemptNumber: slot.attemptNumber,
+    reservedAt: slot.reservedAt.toISOString(),
+    effectiveLimit: 2,
+    effectiveExpiresAt: slot.expiresAt.toISOString(),
+    outcome: slot.outcome,
+    ...(slot.completedAt === null ? {} : { completedAt: slot.completedAt.toISOString() }),
+  };
+}
+
+function completionOf(world: World, row: CompletionRow) {
+  void world;
+  return {
+    companyId: COMPANY_A,
+    verificationId: row.verificationId,
+    submissionRef: row.submissionRef,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    caseId: row.caseId,
+    reservationId: row.reservationId,
+    attemptNumber: row.attemptNumber,
+    grantedAt: row.grantedAt,
+    state: row.state,
+    completedAt: row.completedAt,
+  };
+}
+
+function continuationOf(row: ContinuationRow): ApiProofContinuation {
+  return {
+    companyId: COMPANY_A,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    caseId: row.caseId,
+    state: row.state,
+    queuedAt: row.queuedAt,
+    retiredAt: row.retiredAt,
+  };
+}
+
+function continuationCandidate(world: World, row: ContinuationRow): ContinuationCandidate {
+  void world;
+  return {
+    companyId: COMPANY_A,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    caseId: row.caseId,
+    principalId: PRINCIPAL_A,
+    ownerId: OWNER_ID,
+    address: ADDRESS,
+    admittingKidId: KID_A,
+    eligibleKidId: KID_A,
+    queuedAt: row.queuedAt,
+  };
+}
+
+/** One outstanding completion as the internal scan reads it: durable facts and the conversation. */
+function outstandingCandidate(row: CompletionRow): OutstandingCompletionCandidate {
+  return {
+    companyId: COMPANY_A,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    caseId: row.caseId,
+    verificationId: row.verificationId,
+    submissionRef: row.submissionRef,
+    reservationId: row.reservationId,
+    attemptNumber: row.attemptNumber,
+    grantedAt: row.grantedAt,
+    principalId: PRINCIPAL_A,
+    ownerId: OWNER_ID,
+    address: ADDRESS,
+  };
+}
+
+/** The store, its transaction boundary and the conversation's session lock. */
+function buildStore(world: World) {
+  const store = {
+    async transaction<T>(_companyId: string, work: (tx: ConciergeTransactionScope) => Promise<T>): Promise<T> {
+      const before = world.snapshot();
+      world.openTransactions += 1;
+      world.log.push('tx:begin');
+      try {
+        const result = await work(transactionScope(world));
+        world.log.push('tx:commit');
+        return result;
+      } catch (error) {
+        world.restore(before);
+        world.log.push('tx:rollback');
+        throw error;
+      } finally {
+        world.openTransactions -= 1;
+      }
+    },
+  };
+  const sessionLock = async <T>(_companyId: string, _address: string, work: () => Promise<T>): Promise<T> => {
+    world.sessionDepth += 1;
+    world.log.push('session:enter');
+    try {
+      return await work();
+    } finally {
+      world.sessionDepth -= 1;
+      world.log.push('session:exit');
+    }
+  };
+  return { store: store as unknown as ConciergeStore, sessionLock };
+}
+
+/** The fixture connector, answering from the world's own typed observations. */
+function buildConnector(world: World): FixtureProofConnector {
+  return {
+    connectorId: FIXTURE_PROOF_CONNECTOR_ID,
+    adapter: 'fixture',
+    async check(command: FixtureProofCheckCommand): Promise<FixtureProofCheckResult> {
+      world.log.push('connector:check');
+      world.checks.push(command);
+      // A check is a provider entry and never runs inside a row transaction.
+      if (world.openTransactions !== 0) throw new Error('the connector was called with a transaction open');
+      if (world.sessionDepth !== 1) throw new Error('the connector was called without the session lock');
+      const standing = world.observations.get(command.correlation);
+      if (standing !== undefined) {
+        return {
+          kind: 'checked',
+          companyId: command.companyId,
+          verificationId: command.verificationId,
+          issueKey: command.issueKey,
+          correlation: command.correlation,
+          outcome: standing.outcome,
+          observedAt: standing.observedAt,
+          realized: false,
+        };
+      }
+      const outcome = command.answer === ANSWER ? ('matched' as const) : ('mismatched' as const);
+      world.observations.set(command.correlation, { outcome, observedAt: world.at() });
+      return {
+        kind: 'checked',
+        companyId: command.companyId,
+        verificationId: command.verificationId,
+        issueKey: command.issueKey,
+        correlation: command.correlation,
+        outcome,
+        observedAt: world.at(),
+        realized: true,
+      };
+    },
+    async lookupResult(query: FixtureProofResultQuery): Promise<FixtureProofResultLookup> {
+      world.log.push('connector:lookupResult');
+      world.lookups.push(query);
+      if (world.openTransactions !== 0) throw new Error('the result lookup ran with a row transaction open');
+      if (world.sessionDepth !== 1) throw new Error('the result lookup ran without the session lock');
+      const standing = world.observations.get(query.correlation);
+      if (standing === undefined) return { kind: 'unknown', reason: 'absent' };
+      return {
+        kind: 'found',
+        companyId: query.companyId,
+        verificationId: query.verificationId,
+        issueKey: query.issueKey,
+        correlation: query.correlation,
+        outcome: standing.outcome,
+        observedAt: standing.observedAt,
+      };
+    },
+  };
+}
+
+/** The issuance service's two judgements this path needs, on the world's committed rows. */
+function buildIssuance(world: World): ConversationIssuanceService {
+  return {
+    async currentPolicyInTransaction() {
+      return world.policyAvailable
+        ? { kind: 'available' as const, policy: { attempts: world.attemptLimit, lifetimeSeconds: 900 } }
+        : { kind: 'unavailable' as const };
+    },
+    async revalidateInTransaction() {
+      return world.intentState === 'active' ? { kind: 'held' as const } : { kind: 'refused' as const, reason: 'case_unproven' as const };
+    },
+  } as unknown as ConversationIssuanceService;
+}
+
+interface Harness {
+  readonly world: World;
+  readonly service: ConversationProofService;
+  readonly authorization: string;
+  readonly subject: string;
+}
+
+function harness(overrides: { readonly world?: World; readonly seams?: Record<string, unknown> } = {}): Harness {
+  const world = overrides.world ?? new World();
+  const authenticator = new ConversationAuthenticator({
+    store: {
+      async readCredential(kidId: string) {
+        return kidId === KID_A ? storedKid() : null;
+      },
+    },
+    credentialKeys: testKeyrings().credentialKeys,
+    subjectKeys: testKeyrings().subjectKeys,
+    companyId: COMPANY_A,
+    endpoint: ENDPOINT,
+    now: () => world.at(),
+  });
+  const { store, sessionLock } = buildStore(world);
+  const service = new ConversationProofService({
+    store,
+    authenticator,
+    issuance: buildIssuance(world),
+    withChatSession: sessionLock,
+    connector: buildConnector(world),
+    companyId: COMPANY_A,
+    endpoint: ENDPOINT,
+    now: () => world.at(),
+    ...(overrides.seams ?? {}),
+  });
+  return {
+    world,
+    service,
+    authorization: bearerToken(KID_A, 'fixture-kid-secret'),
+    subject: SUBJECT_A,
+  };
+}
+
+const submitRequest = (overrides: Record<string, string> = {}) => ({
+  authorization: '',
+  subject: SUBJECT_A,
+  conversationId: CONVERSATION_ID,
+  challengeAlias: CHALLENGE_ALIAS,
+  submissionId: SUBMISSION_A,
+  proof: ANSWER,
+  ...overrides,
+});
+
+const retryRequest = (overrides: Record<string, string> = {}) => ({
+  authorization: '',
+  subject: SUBJECT_A,
+  conversationId: CONVERSATION_ID,
+  challengeAlias: CHALLENGE_ALIAS,
+  submissionId: SUBMISSION_A,
+  ...overrides,
+});
+
+// --------------------------------------------------------------------------------- the tests
+
+test('one fresh correct submission reserves one slot, checks once, grants once and answers verified', async () => {
+  const { world, service, authorization, subject } = harness();
+  world.setClock(now(60));
+
+  const outcome = await service.submit({ ...submitRequest(), authorization, subject });
+
+  assert.equal(outcome.ok, true, 'the submission is answered');
+  assert.equal(outcome.ok === true && outcome.kind === 'verdict' ? outcome.outcome : null, 'verified');
+  // One counted slot, one provider check with this slot's own correlation and handle.
+  assert.equal(world.slots.length, 1);
+  assert.equal(world.checks.length, 1);
+  assert.equal(world.checks[0]?.correlation, RESERVATION_A);
+  assert.equal(world.checks[0]?.expectedHandle, HANDLE);
+  assert.equal(world.checks[0]?.slotDeadline?.getTime(), DEADLINE.getTime());
+  assert.equal(world.lookups.length, 0, 'a fresh submission reads no result');
+  // One verdict, one completion marked complete, one continuation, one success event and one link.
+  assert.equal(world.verdicts.length, 1);
+  assert.equal(world.verdicts[0]?.verdict.result, 'verified');
+  assert.equal(world.completions.length, 1);
+  assert.equal(world.completions[0]?.state, 'completed');
+  assert.equal(world.continuations.length, 1);
+  assert.equal(world.continuations[0]?.state, 'queued');
+  assert.equal(world.links.length, 1);
+  assert.equal(world.links[0]?.verificationId, VERIFICATION_ID);
+  assert.equal(world.audits.length, 1);
+  assert.equal(world.audits[0]?.kind, 'identity_verified');
+  assert.equal(
+    world.audits[0]?.eventId,
+    identityVerifiedEventId(COMPANY_A, VERIFICATION_ID, SUBMISSION_A),
+    'the success event id is the deterministic derivation of the grant',
+  );
+  assert.equal(world.audits[0]?.occurredAt, now(60).toISOString());
+  // The turn is not released by a success: only a final reply, withholding or retirement releases it.
+  assert.equal(world.turnOpen, true);
+  // Every row transaction closed before the provider was asked, and the session lock was held.
+  const checkAt = world.log.indexOf('connector:check');
+  assert.ok(world.log.indexOf('tx:commit') < checkAt);
+  assert.ok(world.log.indexOf('session:enter') < checkAt);
+});
+
+test('the final allowed mismatch locks the challenge and withholds the turn in the settling transaction', async () => {
+  const { world, service, authorization, subject } = harness();
+  world.attemptLimit = 1;
+  world.setClock(now(60));
+
+  const outcome = await service.submit({ ...submitRequest({ proof: 'not-the-answer' }), authorization, subject });
+
+  assert.equal(outcome.ok === true && outcome.kind === 'verdict' ? outcome.outcome : null, 'locked');
+  assert.equal(world.verdicts[0]?.verdict.result, 'locked');
+  // The intent ends at its own stage, one withheld event is appended, the record is retired and the
+  // exact occupied turn is released in the same transaction as the settlement. A lock reached before
+  // the immutable deadline is a definitive withdrawal, never an expiry.
+  assert.equal(world.intentState, 'unavailable');
+  assert.equal(world.audits.length, 1);
+  assert.equal(world.audits[0]?.kind, 'verification_withheld');
+  assert.equal(world.audits[0]?.details?.terminal, 'unavailable');
+  // The settlement already ended the record itself: the withholding leaves it exactly as it stands.
+  assert.equal(world.verificationStatus, 'locked');
+  assert.equal(world.held, false);
+  assert.equal(world.turnOpen, false);
+  assert.deepEqual(
+    world.log.filter((entry) => entry === 'tx:commit').length,
+    3,
+    'the read-only preflight, the reservation and the settlement each committed once',
+  );
+});
+
+/**
+ * One matched settlement whose completer never committed: the verdict, its completion and the success
+ * are durable, and the process that owed the link, the event and the continuation died.
+ *
+ * The seam throws inside the completer's own transaction, so every write it made rolls back and the
+ * completion is left outstanding — exactly the state a process killed mid-commit leaves behind.
+ */
+async function interruptedMatch(): Promise<{
+  readonly world: World;
+  readonly authorization: string;
+  readonly subject: string;
+}> {
+  const world = new World();
+  world.setClock(now(60));
+  const stopped = harness({
+    world,
+    seams: {
+      beforeCompletionCommit: async () => {
+        throw new Error('the completer stopped before its transaction returned');
+      },
+    },
+  });
+  const interrupted = await stopped.service.submit({
+    ...submitRequest(),
+    authorization: stopped.authorization,
+    subject: stopped.subject,
+  });
+  assert.equal(interrupted.ok, false, 'the answer of an interrupted completion is recoverable');
+  assert.equal(world.completions[0]?.state, 'outstanding');
+  assert.equal(world.links.length, 0, 'the aborted transaction linked nothing');
+  assert.equal(world.audits.length, 0, 'the aborted transaction appended nothing');
+  assert.equal(world.continuations.length, 0, 'the aborted transaction queued nothing');
+  return { world, authorization: stopped.authorization, subject: stopped.subject };
+}
+
+test('a completion whose grant has ended is still repaired as history, with a retired continuation', async () => {
+  const { world } = await interruptedMatch();
+
+  // The grant's own deadline passes, the challenge ends and the trusted target is no longer provable:
+  // none of that may withhold the history the settlement already earned.
+  world.setClock(new Date(DEADLINE.getTime() + 60_000));
+  world.intentState = 'expired';
+  world.intentTerminalAt = world.at();
+  world.policyAvailable = false;
+
+  const second = harness({ world });
+  const repaired = await second.service.complete({
+    ...retryRequest(),
+    authorization: second.authorization,
+    subject: second.subject,
+  });
+
+  assert.equal(repaired.ok, true);
+  assert.equal(repaired.ok === true && repaired.kind === 'completed' ? repaired.completed : null, true);
+  assert.equal(
+    repaired.ok === true && repaired.kind === 'completed' ? repaired.continuationQueued : null,
+    false,
+    'a closed window queues no runnable continuation',
+  );
+  // The secure history stands at the instant it was earned, not at the instant it was repaired.
+  assert.equal(world.links.length, 1);
+  assert.equal(world.links[0]?.verificationId, VERIFICATION_ID);
+  assert.equal(world.links[0]?.linkedAt.toISOString(), now(60).toISOString());
+  assert.equal(world.audits.length, 1);
+  assert.equal(world.audits[0]?.kind, 'identity_verified');
+  assert.equal(
+    world.audits[0]?.eventId,
+    identityVerifiedEventId(COMPANY_A, VERIFICATION_ID, SUBMISSION_A),
+    'the success event is the deterministic derivation of the durable grant',
+  );
+  assert.equal(world.audits[0]?.occurredAt, now(60).toISOString());
+  assert.equal(world.completions[0]?.state, 'completed');
+  assert.equal(world.continuations[0]?.state, 'retired', 'the continuation is retired instead of run');
+  // No access was granted and no effect resumed: no second provider call, one success, a held turn.
+  assert.equal(world.checks.length, 1);
+  assert.equal(world.lookups.length, 0);
+  assert.equal(world.verificationStatus, 'succeeded');
+  assert.equal(world.turnOpen, true);
+});
+
+test('the internal repair pass writes the same history from durable facts and mints nothing', async () => {
+  const { world } = await interruptedMatch();
+  world.setClock(new Date(DEADLINE.getTime() + 60_000));
+  world.intentState = 'expired';
+  world.intentTerminalAt = world.at();
+
+  // No credential and no public submission identity is composed into this service at all: the scan
+  // reads the completion's own tenant, challenge, reference, slot and grant instant.
+  const { service } = harness({ world });
+  const summary = await service.repair();
+
+  assert.deepEqual(summary, { scanned: 1, repaired: 1, retired: 1, replayed: 0, paused: 0 });
+  assert.equal(world.links.length, 1);
+  assert.equal(world.links[0]?.linkedAt.toISOString(), now(60).toISOString());
+  assert.equal(world.audits.length, 1);
+  assert.equal(
+    world.audits[0]?.eventId,
+    identityVerifiedEventId(COMPANY_A, VERIFICATION_ID, SUBMISSION_A),
+    'the reference the settlement wrote derives the same event as the exact submission',
+  );
+  assert.equal(world.audits[0]?.occurredAt, now(60).toISOString());
+  assert.equal(world.completions[0]?.state, 'completed');
+  assert.equal(world.continuations[0]?.state, 'retired');
+  assert.equal(world.checks.length, 1, 'a repair never asks the provider');
+  // The scan decided nothing; the repair ran under the conversation's own session lock, in its own
+  // transaction, on the rows it re-read.
+  const scanAt = world.log.indexOf('proof:readOutstandingCompletions');
+  const lockAt = world.log.indexOf('session:enter', scanAt);
+  assert.ok(scanAt >= 0 && lockAt > scanAt);
+  assert.ok(world.log.indexOf('proof:lockCompletion', lockAt) > lockAt);
+  // A second pass finds nothing outstanding: the repair is idempotent by its own durable facts.
+  assert.deepEqual(await service.repair(), { scanned: 0, repaired: 0, retired: 0, replayed: 0, paused: 0 });
+  assert.equal(world.audits.length, 1, 'no second success event was ever appended');
+});
+test('a verified retry of a grant whose window has closed answers the closed challenge, never verified', async () => {
+  const { world, service, authorization, subject } = harness();
+  world.setClock(now(60));
+
+  const granted = await service.submit({ ...submitRequest(), authorization, subject });
+  assert.equal(granted.ok === true && granted.kind === 'verdict' ? granted.outcome : null, 'verified');
+  assert.equal(world.completions[0]?.state, 'completed');
+
+  // The clock is still inside the grant's own recorded deadline, so nothing here is the deadline's
+  // own answer: what closed the window is the challenge's stored issuance, which this app no longer
+  // holds — the ordinary expiry/resources judgement the history must survive and never be answered as
+  // a live grant. The verdict, the completion and the event already stand.
+  world.setClock(now(120));
+  world.intentState = 'expired';
+  world.intentTerminalAt = world.at();
+
+  const second = harness({ world });
+  const retried = await second.service.retry({
+    ...retryRequest(),
+    authorization: second.authorization,
+    subject: second.subject,
+  });
+
+  assert.equal(retried.ok, false, 'a closed grant is refused, not acknowledged');
+  assert.equal(retried.ok === false ? retried.status : null, 409);
+  assert.equal(retried.ok === false ? retried.code : null, 'verification_unavailable');
+  // The retry did re-prove the completion of its own grant: the one success event it names was found
+  // standing, so the second exact append replayed instead of writing a second event.
+  assert.equal(world.log.filter((entry) => entry === 'audit:appendExact').length, 2);
+  // The durable history stands exactly as the settlement and its completion wrote it, including the
+  // continuation that was queued while the window was open: a closed window discloses nothing live
+  // and withdraws nothing from the record.
+  assert.equal(world.links.length, 1);
+  assert.equal(world.audits.length, 1);
+  assert.equal(world.completions[0]?.state, 'completed');
+  assert.equal(world.continuations[0]?.state, 'queued');
+  // No provider call, no result lookup, no second slot and no released turn: a refusal is a refusal.
+  assert.equal(world.checks.length, 1);
+  assert.equal(world.lookups.length, 0);
+  assert.equal(world.slots.length, 1);
+  assert.equal(world.turnOpen, true);
+});

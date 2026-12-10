@@ -44,6 +44,10 @@ import {
   createConversationIssuanceRepository,
   type ConversationIssuanceRepository,
 } from './repositories/conversation-issuance.js';
+import {
+  createConversationProofRepository,
+  type ConversationProofRepository,
+} from './repositories/conversation-proof.js';
 import { createGuardRepository } from './repositories/guardrails.js';
 import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
 import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
@@ -83,6 +87,13 @@ export interface ConciergeTransactionScope extends TransactionScope {
    * provider, writes a verification record or records proof.
    */
   readonly issuance: ConversationIssuanceRepository;
+  /**
+   * The API-only proof scope, immutable verdict, outstanding completion and queued continuation of
+   * one issued conversation challenge. It resolves a challenge by the authorized `(C, H)` pair,
+   * locks and completes that completion exactly once and queues its continuation once; it contacts no
+   * provider, records no proof and grants no access.
+   */
+  readonly proof: ConversationProofRepository;
   /**
    * Team of Agents coordination. The namespace is the shared `CoordinationScope`
    * contract, which the workflow-engine coordinator dispatches against.
@@ -133,6 +144,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     guard: createGuardRepository(context),
     intake: createConversationIntakeRepository(context),
     issuance: createConversationIssuanceRepository(context, { cases, origin }),
+    proof: createConversationProofRepository(context),
     coordination: createCoordinationRepositories(context),
     analytics: createAnalyticsRepositories(context),
   };

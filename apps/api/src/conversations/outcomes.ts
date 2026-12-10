@@ -58,6 +58,9 @@ export type ConversationFailureReason =
   | 'malformed_start_key'
   | 'malformed_conversation_id'
   | 'malformed_client_message_id'
+  | 'malformed_challenge_alias'
+  | 'malformed_submission_id'
+  | 'malformed_proof'
   | 'retired_start_key'
   | 'subject_alias_conflict'
   | 'conversation_binding_mismatch'
@@ -69,6 +72,13 @@ export type ConversationFailureReason =
   | 'intake_not_committed'
   | 'content_refused'
   | 'guard_unavailable'
+  | 'challenge_unavailable'
+  | 'challenge_expired'
+  | 'challenge_settled'
+  | 'submission_spent'
+  | 'verification_pending'
+  | 'provider_unavailable'
+  | 'completion_unavailable'
   | 'serialization_conflict'
   | 'persistence_unavailable';
 

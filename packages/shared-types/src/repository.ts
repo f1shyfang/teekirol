@@ -1,5 +1,5 @@
 import type { AuthenticatedActor } from './actor.js';
-import type { AuditEvent } from './audit.js';
+import type { AuditEvent, AuditExactAppend } from './audit.js';
 import type { ActionProposal, Confirmation } from './action.js';
 import type { AnalyticsCaptureScope } from './analytics.js';
 import type { CaseOwner, CaseStatus, ServiceCase } from './case.js';
@@ -209,6 +209,19 @@ export interface CaseRepository {
 
 export interface AuditRepository {
   append(event: AuditEvent): Promise<void>;
+  /**
+   * Append one event whose id is derived from the effect it records, and say what the ledger holds.
+   *
+   * `append` treats a repeated id as a no-op, which is right for a retried step but tells a caller
+   * nothing about *which* row it collided with. An effect that must be proved exactly once — an
+   * identity completion derived from one settlement, say — needs the difference between its own
+   * history and somebody else's, so this answers `appended`, `replayed` or `conflict` by comparing
+   * the standing row's every fact with the one this call would have written.
+   *
+   * Optional so an implementation that only ever appends keeps compiling; a caller that needs the
+   * exactness must treat an absent method as an unavailable seam and write nothing.
+   */
+  appendExact?(event: AuditEvent): Promise<AuditExactAppend>;
   listForCase(companyId: string, caseId: string): Promise<AuditEvent[]>;
 }
 

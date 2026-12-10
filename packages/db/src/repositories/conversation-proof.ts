@@ -1,0 +1,1319 @@
+/**
+ * Owner- and challenge-scoped proof settlement rows of the Conversations API.
+ *
+ * A `VerificationRecord` does not say who asked for it, and the generic verification store is shared
+ * with the browser path. This module owns the four additive relations that make an API challenge
+ * distinguishable and its proof settlement durable, and it is the only place that writes them:
+ *
+ * - `ConversationProofScope` — the exact `(C, M, H)` tuple, the conversation's own case, the
+ *   provider's issue key and the *original* effective attempt ceiling and deadline of one issued
+ *   challenge. It is written once, by the activation that bound the provider's acceptance, and the
+ *   migration refuses a scope on a case whose origin is not `conversations_v1`, a scope whose turn is
+ *   not held, and any later rewrite. The reserve and settle paths in `verifications.ts` require it,
+ *   which is what keeps the generic legacy reservation path off an API challenge;
+ * - `ConversationProofVerdict` — the typed, immutable public verdict of one settled slot, keyed by
+ *   the tenant, the challenge and the submission the server accepted, and once per numbered slot;
+ * - `ConversationProofCompletion` — the outstanding completion a `verified` verdict writes in its own
+ *   settlement transaction, carrying the same `(C, M, H)`, the slot and the grant instant. It moves
+ *   `outstanding -> completed` exactly once (or `retired` for historical repair) and is never
+ *   deleted;
+ * - `ConversationContinuation` — the one held continuation a completed proof queues, unique by
+ *   `(C, M, H)`, so a replayed acknowledgement of the same proof never queues a second turn.
+ *
+ * Nothing here calls a provider, publishes a prompt, records proof, writes a case, a link or an audit
+ * event, or grants access. The app composes those with the transaction-scoped APIs it already has:
+ * `tx.cases`, `tx.messages`, `tx.audit`, and the issuance repository's exact `clearHeld`/`releaseTurn`
+ * for the terminal release of the held turn.
+ *
+ * No proof, code, hash, contact, subject or request is written by this module.
+ */
+import { Prisma } from '@prisma/client';
+import { challengeSubmissionRequestId } from '@teekirol/guardrails';
+
+import { assertCompany, type RepositoryContext, type TransactionClient } from '../context.js';
+import { conflict, contractViolation } from '../errors.js';
+
+/** The typed public verdict of one settled slot. There is no other value. */
+export type ProofVerdictResult = 'verified' | 'mismatched' | 'locked' | 'expired' | 'unknown';
+
+/** The state of one matched completion: written `outstanding`, then one terminal state. */
+export type ProofCompletionState = 'outstanding' | 'completed' | 'retired';
+
+/** The state of one queued continuation: `queued`, then terminal `retired`. */
+export type ContinuationState = 'queued' | 'retired';
+
+const VERDICT_RESULTS: ReadonlySet<string> = new Set<ProofVerdictResult>([
+  'verified',
+  'mismatched',
+  'locked',
+  'expired',
+  'unknown',
+]);
+
+const COMPLETION_STATES: ReadonlySet<string> = new Set<ProofCompletionState>([
+  'outstanding',
+  'completed',
+  'retired',
+]);
+
+const CONTINUATION_STATES: ReadonlySet<string> = new Set<ContinuationState>(['queued', 'retired']);
+
+/** A canonical server UUID, as every identity column of these tables is stored. */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The accepted shape of an opaque submission reference, exactly as the verification store takes it.
+ *
+ * The value only selects which record a submission is, so it is bounded and opaque, and the same
+ * gate is applied here as inside the slot store: a value this module derives a reference from is one
+ * the slot could have written.
+ */
+const SUBMISSION_REF = /^[A-Za-z0-9._:-]{1,120}$/;
+
+/** One issued challenge, as the proof store finds it. */
+export interface ApiProofScope {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly caseId: string;
+  readonly challengeAlias: string;
+  readonly issueKey: string;
+  /** The attempt ceiling the issuance committed. A settlement never exceeds it. */
+  readonly attemptLimit: number;
+  /** The issuance deadline. No settlement is applied at or after it. */
+  readonly expiresAt: Date;
+  readonly recordedAt: Date;
+}
+
+/** The exact authorized lookup of one already-issued challenge: the tenant, `C` and `H`. */
+export interface ProofScopeLookupInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  /** The public alias `H` of the challenge. No caller case, address or session is accepted. */
+  readonly challengeAlias: string;
+}
+
+/**
+ * One issued challenge, whether or not its proof scope has been written yet.
+ *
+ * Every fact is derived from the committed rows — the active issuance intent of this conversation and
+ * alias, and its own pending verification — never from a caller. `scoped` says whether the proof
+ * scope row already exists: a challenge that activated before this release has none, and its scope is
+ * written from exactly these facts on first use, so a populated pre-release challenge stays usable.
+ * The deadline is the earlier of the issuance's and the verification's, so a registered scope can only
+ * tighten what the activation committed.
+ */
+export interface ApiChallengeBinding {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly caseId: string;
+  readonly challengeAlias: string;
+  readonly issueKey: string;
+  readonly attemptLimit: number;
+  readonly expiresAt: Date;
+  /** True when this challenge already has its persisted proof scope. */
+  readonly scoped: boolean;
+}
+
+/** The trusted derivation of one challenge's scope: the tenant, the challenge and the instant. */
+export interface RegisterProofScopeInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The server instant the scope was recorded at; it is also the registration's own deadline fence. */
+  readonly at: Date;
+}
+
+/** The exact submission whose own record is asked for: the tenant, `C`, `M`, `H` and the public `S`. */
+export interface ProofSubmissionLookupInput extends ProofCompletionLookupInput {
+  /** The public submission identity `S` the caller presents. The scoped reference is derived from it. */
+  readonly submissionId: string;
+}
+
+/**
+ * One queued continuation, as a bounded non-locking scan reads it.
+ *
+ * Every field is a candidate and none is an authority: the scan takes no lock, and the dispatch
+ * re-reads the binding, the receipt, the current credential and the case under the conversation's row
+ * locks before it decides anything. `address` is the conversation's own stored private address — the
+ * key of its session advisory lock — and `eligibleKidId` is the kid an explicit retry bound, which is
+ * a hint the locked re-read confirms rather than trusts.
+ */
+export interface ContinuationCandidate {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+  readonly admittingKidId: string | null;
+  readonly eligibleKidId: string | null;
+  readonly queuedAt: Date;
+}
+
+export interface ReadDueContinuationsInput {
+  readonly companyId: string;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/**
+ * What one submission of one issued challenge already has on record.
+ *
+ * The four states are kept apart because they answer differently: a settled submission answers from
+ * its immutable verdict, an unresolved one may still settle, a spent one was retired without a
+ * verdict, and an absent one never took a slot. Nothing here decides a status, calls a provider or
+ * writes a row.
+ */
+export type ProofSubmissionState =
+  | {
+      readonly kind: 'verdict';
+      readonly verdict: ApiProofVerdict;
+      /** The completion of a `verified` verdict, which the completer repairs. */
+      readonly completion: ApiProofCompletion | null;
+    }
+  /**
+   * This submission holds a numbered slot the provider may still answer.
+   *
+   * `reservationId` is the opaque correlation the counted slot was committed under, and the two
+   * instants bound the only observations that may ever settle it: one realized before `reservedAt` did
+   * not belong to this slot, and one realized at or after `expiresAt` is out of date.
+   */
+  | {
+      readonly kind: 'pending';
+      readonly reservationId: string;
+      readonly attemptNumber: number;
+      /** The instant the slot was counted at. */
+      readonly reservedAt: Date;
+      /** The deadline the slot was counted under. */
+      readonly expiresAt: Date;
+    }
+  /** This submission's slot was finished without a verdict: retired at the deadline, or otherwise. */
+  | { readonly kind: 'spent'; readonly outcome: 'unknown' | 'matched' | 'mismatched' }
+  /** No slot of this challenge belongs to this submission. */
+  | { readonly kind: 'absent' };
+
+/** The immutable verdict of one settled slot. */
+export interface ApiProofVerdict {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The opaque submission identity the server derived for this slot. */
+  readonly submissionRef: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly result: ProofVerdictResult;
+  /** The bounded original ceiling this verdict was decided under. */
+  readonly effectiveLimit: number;
+  /** The bounded original deadline it was applied against. */
+  readonly effectiveExpiresAt: Date;
+  readonly settledAt: Date;
+}
+
+export interface InsertProofVerdictInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly result: ProofVerdictResult;
+  readonly effectiveLimit: number;
+  readonly effectiveExpiresAt: Date;
+  readonly settledAt: Date;
+}
+
+/** The outstanding completion of one verified submission. */
+export interface ApiProofCompletion {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  /** The instant the verified grant was applied. Immutable. */
+  readonly grantedAt: Date;
+  readonly state: ProofCompletionState;
+  readonly completedAt: Date | null;
+}
+
+export interface InsertProofCompletionInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly grantedAt: Date;
+}
+
+/** The one held continuation a completed proof queues. */
+export interface ApiProofContinuation {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly state: ContinuationState;
+  readonly queuedAt: Date;
+  readonly retiredAt: Date | null;
+}
+
+/** The exact `(C, M, H)` of one completion, its continuation or its outstanding proof work. */
+export interface ProofCompletionLookupInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+}
+
+/** One guarded completion move: the exact tuple it was read at and the server instant it happened. */
+export interface ProofCompletionMoveInput extends ProofCompletionLookupInput {
+  readonly at: Date;
+}
+
+export interface EnqueueContinuationInput extends ProofCompletionLookupInput {
+  readonly caseId: string;
+  readonly at: Date;
+}
+
+/**
+ * The enqueue answer: `queued` means this call queued it, `existing` that this exact `(C, M, H)` was
+ * already queued and nothing was written.
+ */
+export type EnqueueContinuationResult =
+  | { readonly kind: 'queued'; readonly continuation: ApiProofContinuation }
+  | { readonly kind: 'existing'; readonly continuation: ApiProofContinuation };
+
+/**
+ * One outstanding completion, as a bounded internal scan reads it.
+ *
+ * Every field is a candidate and none is an authority: the scan takes no lock, presents no credential
+ * and names no public submission identity. `address` is the conversation's own stored private address —
+ * the key of its session advisory lock — and the repair re-reads the challenge, the completion, the
+ * verdict, the case, its origin and the issuance under that lock before it writes anything.
+ */
+export interface OutstandingCompletionCandidate {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly verificationId: string;
+  /** The opaque submission reference the settlement recorded. Never the customer's `S`. */
+  readonly submissionRef: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly grantedAt: Date;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+}
+
+export interface ReadOutstandingCompletionsInput {
+  readonly companyId: string;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/** The one completion outstanding work probe: the exact `(C, M)` of a challenge, without its alias. */
+export interface ProofAttemptWorkInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+}
+
+/** The immutable verdict of one completion's own submission reference. */
+export interface ProofVerdictRefLookupInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+}
+
+export interface ConversationProofRepository {
+  /**
+   * The exact scope of an already-issued challenge, resolved by authorized `C` and `H` only.
+   *
+   * The tuple is the caller's own conversation and the public alias it presents: no case, address,
+   * session or subject is accepted, so a caller cannot adopt another conversation's case or address
+   * by naming it. `null` means this tenant has no issued challenge under that pair.
+   */
+  readScope(input: ProofScopeLookupInput): Promise<ApiProofScope | null>;
+  /**
+   * The issued challenge of this authorized `(C, H)`, with or without its proof scope.
+   *
+   * It answers from the committed rows only: the persisted scope when one exists, and otherwise the
+   * active issuance intent of this conversation and alias joined with its own pending verification.
+   * A challenge whose intent is not active, whose alias names nothing, or whose verification does not
+   * carry this case answers `null` — the caller refuses it without inventing a binding. `scoped` tells
+   * the caller whether the write in `registerScope` still has to happen.
+   */
+  resolveChallenge(input: ProofScopeLookupInput): Promise<ApiChallengeBinding | null>;
+  /**
+   * Write the proof scope of one active challenge from its own committed binding, or read the one
+   * that stands.
+   *
+   * The values are never the caller's: they are selected from the active issuance intent joined with
+   * its own verification, and the scope's deadline is the earlier of the two. The insert is a
+   * conditional one on the challenge's own key, so a concurrent registration writes nothing and the
+   * first row stands; the migration refuses anything that is not this exact binding, and refuses any
+   * later rewrite. `null` means this tenant has no active challenge under that verification whose
+   * window is still open, so nothing was written.
+   */
+  registerScope(input: RegisterProofScopeInput): Promise<ApiProofScope | null>;
+  /**
+   * What this exact submission already has on this challenge: its verdict, its waiting slot, a spent
+   * slot or nothing.
+   *
+   * The identity is the tenant, the challenge and the reference the shared derivation makes of `S`,
+   * and every row is read through the challenge's own scope, so a submission of another conversation
+   * or another challenge is absent. Nothing is written, no status is decided and no provider is asked.
+   */
+  readSubmission(input: ProofSubmissionLookupInput): Promise<ProofSubmissionState>;
+  /**
+   * A bounded, non-locking page of this company's queued continuations.
+   *
+   * It reads only work a later dispatch could progress: a queued continuation of a completed grant, in
+   * a live conversation inside its retention window, whose receipt is still an accepted admission and
+   * whose case is still the conversation's own. The page is ordered by the instant it was queued, so a
+   * persistent row cannot starve the work behind it. Nothing is locked and nothing is decided here.
+   */
+  readDueContinuations(input: ReadDueContinuationsInput): Promise<ContinuationCandidate[]>;
+  /** The completion of this exact `(C, M, H)`, read without locking it. */
+  readCompletion(input: ProofCompletionLookupInput): Promise<ApiProofCompletion | null>;
+  /**
+   * Lock the completion of this exact `(C, M, H)` for the completer transaction.
+   *
+   * The row is the completer's fence: two completers of the same success serialize here, and the one
+   * that loses reads the state the winner committed instead of repeating its effects.
+   */
+  lockCompletion(input: ProofCompletionLookupInput): Promise<ApiProofCompletion | null>;
+  /**
+   * Mark `outstanding -> completed` exactly once, with the instant the completion committed.
+   *
+   * `null` means the completion was not outstanding — already completed, retired, or absent — so the
+   * caller has nothing to do; the terminal state on record stands.
+   */
+  markComplete(input: ProofCompletionMoveInput): Promise<ApiProofCompletion | null>;
+  /**
+   * Mark `outstanding -> retired` exactly once, for the historical repair of a grant that is no longer
+   * live. `null` means it had already moved, and nothing was granted.
+   */
+  retireCompletion(input: ProofCompletionMoveInput): Promise<ApiProofCompletion | null>;
+  /** The continuation of this exact `(C, M, H)`, read without locking it. */
+  readContinuation(input: ProofCompletionLookupInput): Promise<ApiProofContinuation | null>;
+  /**
+   * Queue the held continuation of this exact `(C, M, H)` once.
+   *
+   * The identity is the conditional insert's conflict target, so a replayed acknowledgement of the
+   * same proof finds the continuation this `(C, M, H)` already has and writes nothing. The completion
+   * it belongs to has to exist; the migration's foreign key is what refuses anything else.
+   */
+  enqueueContinuation(input: EnqueueContinuationInput): Promise<EnqueueContinuationResult>;
+  /**
+   * Retire a queued continuation exactly once, for a grant that will not run. `null` when it had
+   * already been retired.
+   */
+  retireContinuation(input: ProofCompletionMoveInput): Promise<ApiProofContinuation | null>;
+  /**
+   * Whether this challenge still has proof work or a completion outstanding.
+   *
+   * The next composition phase uses this to defer the issuance expiry that today calls the legacy
+   * verification settle: a challenge with a pending check or an outstanding completion is still
+   * doing work, and retiring it underneath that work would settle a slot the app may still answer.
+   * One bounded read: a pending slot of the challenge's scope, or an outstanding completion of this
+   * exact `(C, M)`.
+   */
+  hasOutstandingWork(input: ProofAttemptWorkInput): Promise<boolean>;
+  /**
+   * Whether this challenge's scope still holds a counted slot the provider may answer.
+   *
+   * It is the narrow probe the issuance deadline needs: the shared verification settle reconciles a
+   * waiting reservation as `unknown`, and only the typed proof path at the deadline may end one, with
+   * its own verdict and withholding. Nothing else is read and nothing is written.
+   */
+  hasPendingAttempt(input: ProofAttemptWorkInput): Promise<boolean>;
+  /**
+   * A bounded, non-locking page of this company's outstanding completions.
+   *
+   * One row is one success the app still owes its own history: a matched settlement wrote it, and it
+   * stays an owed repair — including after the grant it records can no longer be used. The page is
+   * ordered by the instant each grant was applied, so a row that cannot be repaired cannot starve the
+   * work behind it, and every row is only a candidate: the repair re-reads all of it under the
+   * conversation's own session lock and the rows that decision holds. Nothing is locked or decided
+   * here.
+   */
+  readOutstandingCompletions(input: ReadOutstandingCompletionsInput): Promise<OutstandingCompletionCandidate[]>;
+  /**
+   * The immutable verdict of one completion's own recorded submission reference, or `null`.
+   *
+   * The repair of a historical grant has no caller and therefore no public `S`: it names the exact
+   * reference the settlement wrote, and this read is how it proves the verdict it repairs is that
+   * slot's own.
+   */
+  readVerdictForRef(input: ProofVerdictRefLookupInput): Promise<ApiProofVerdict | null>;
+}
+
+interface ScopeRow {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly caseId: string;
+  readonly challengeAlias: string;
+  readonly issueKey: string;
+  readonly attemptLimit: number;
+  readonly expiresAt: Date;
+  readonly recordedAt: Date;
+}
+
+interface VerdictRow {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly result: string;
+  readonly effectiveLimit: number;
+  readonly effectiveExpiresAt: Date;
+  readonly settledAt: Date;
+}
+
+interface CompletionRow {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly grantedAt: Date;
+  readonly state: string;
+  readonly completedAt: Date | null;
+}
+
+interface ContinuationRow {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly state: string;
+  readonly queuedAt: Date;
+  readonly retiredAt: Date | null;
+}
+
+/** One challenge's binding as the active intent and its own verification committed it. */
+interface DerivedBindingRow {
+  readonly verificationId: string;
+  readonly clientMessageId: string;
+  readonly caseId: string;
+  readonly challengeAlias: string;
+  readonly issueKey: string;
+  readonly attemptLimit: number;
+  readonly expiresAt: Date;
+}
+
+/** The state of one submission's slot, as the submission lookup reads it. */
+interface ReservationRow {
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly reservedAt: Date;
+  readonly effectiveExpiresAt: Date;
+  readonly outcome: 'pending' | 'matched' | 'mismatched' | 'unknown';
+}
+
+/** One queued continuation as the bounded scan reads it, joined to the rows its dispatch re-reads. */
+interface ContinuationCandidateRow {
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+  readonly admittingKidId: string | null;
+  readonly eligibleKidId: string | null;
+  readonly queuedAt: Date;
+}
+
+/** One outstanding completion as the bounded internal scan reads it, joined to its conversation. */
+interface OutstandingCompletionRow {
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly verificationId: string;
+  readonly submissionRef: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly grantedAt: Date;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+}
+
+/** At most this many queued continuations per scan, and the default page. */
+const DEFAULT_CONTINUATION_SCAN = 16;
+const MAX_CONTINUATION_SCAN = 64;
+
+/** At most this many outstanding completions per repair scan, and the default page. */
+const DEFAULT_COMPLETION_SCAN = 16;
+const MAX_COMPLETION_SCAN = 64;
+
+const SCOPE_COLUMNS = Prisma.sql`
+  "companyId", "verificationId", "conversationId", "clientMessageId", "caseId", "challengeAlias",
+  "issueKey", "attemptLimit", "expiresAt", "recordedAt"`;
+
+const VERDICT_COLUMNS = Prisma.sql`
+  "companyId", "verificationId", "submissionRef", "conversationId", "clientMessageId",
+  "challengeAlias", "reservationId", "attemptNumber", "result", "effectiveLimit",
+  "effectiveExpiresAt", "settledAt"`;
+
+const COMPLETION_COLUMNS = Prisma.sql`
+  "companyId", "verificationId", "submissionRef", "conversationId", "clientMessageId",
+  "challengeAlias", "caseId", "reservationId", "attemptNumber", "grantedAt", "state", "completedAt"`;
+
+const CONTINUATION_COLUMNS = Prisma.sql`
+  "companyId", "conversationId", "clientMessageId", "challengeAlias", "caseId", "state", "queuedAt",
+  "retiredAt"`;
+
+function toScope(row: ScopeRow): ApiProofScope {
+  return {
+    companyId: row.companyId,
+    verificationId: row.verificationId,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    caseId: row.caseId,
+    challengeAlias: row.challengeAlias,
+    issueKey: row.issueKey,
+    attemptLimit: row.attemptLimit,
+    expiresAt: row.expiresAt,
+    recordedAt: row.recordedAt,
+  };
+}
+
+function toVerdict(row: VerdictRow): ApiProofVerdict {
+  if (!VERDICT_RESULTS.has(row.result)) {
+    throw contractViolation('a stored proof verdict is not a result this release knows', {
+      verificationId: row.verificationId,
+      result: row.result,
+    });
+  }
+  return {
+    companyId: row.companyId,
+    verificationId: row.verificationId,
+    submissionRef: row.submissionRef,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    reservationId: row.reservationId,
+    attemptNumber: row.attemptNumber,
+    result: row.result as ProofVerdictResult,
+    effectiveLimit: row.effectiveLimit,
+    effectiveExpiresAt: row.effectiveExpiresAt,
+    settledAt: row.settledAt,
+  };
+}
+
+function toCompletion(row: CompletionRow): ApiProofCompletion {
+  if (!COMPLETION_STATES.has(row.state)) {
+    throw contractViolation('a stored proof completion is in a state this release does not know', {
+      verificationId: row.verificationId,
+      state: row.state,
+    });
+  }
+  return {
+    companyId: row.companyId,
+    verificationId: row.verificationId,
+    submissionRef: row.submissionRef,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    caseId: row.caseId,
+    reservationId: row.reservationId,
+    attemptNumber: row.attemptNumber,
+    grantedAt: row.grantedAt,
+    state: row.state as ProofCompletionState,
+    completedAt: row.completedAt,
+  };
+}
+
+function toContinuation(row: ContinuationRow): ApiProofContinuation {
+  if (!CONTINUATION_STATES.has(row.state)) {
+    throw contractViolation('a stored continuation is in a state this release does not know', {
+      conversationId: row.conversationId,
+      state: row.state,
+    });
+  }
+  return {
+    companyId: row.companyId,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    challengeAlias: row.challengeAlias,
+    caseId: row.caseId,
+    state: row.state as ContinuationState,
+    queuedAt: row.queuedAt,
+    retiredAt: row.retiredAt,
+  };
+}
+
+function assertCanonicalUuid(value: string, message: string): void {
+  if (typeof value !== 'string' || !CANONICAL_UUID.test(value)) {
+    throw contractViolation(message, {});
+  }
+}
+
+function assertInstant(value: Date, message: string): Date {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw contractViolation(message, {});
+  }
+  return value;
+}
+
+/**
+ * The exact scope of one challenge by its own tenant and verification id.
+ *
+ * The reserve and settle paths in `verifications.ts` compare this row with the tuple their caller
+ * presented, so they settle only the challenge they were given. It is not part of the public
+ * repository surface: a caller outside this package reaches a scope by authorized `(C, H)`.
+ */
+export async function readProofScopeForVerification(
+  tx: TransactionClient,
+  companyId: string,
+  verificationId: string,
+): Promise<ApiProofScope | null> {
+  const rows = await tx.$queryRaw<ScopeRow[]>(Prisma.sql`
+    SELECT ${SCOPE_COLUMNS}
+    FROM "ConversationProofScope"
+    WHERE "companyId" = ${companyId}::uuid AND "verificationId" = ${verificationId}::uuid`);
+  const row = rows[0];
+  return row === undefined ? null : toScope(row);
+}
+
+/**
+ * The immutable verdict one submission already has on one challenge, or `null`.
+ *
+ * It is the scoped read the finish and an exact retry answer from: a submission with a verdict is
+ * never re-decided, and one without is the only thing a slot may still settle.
+ */
+export async function readProofVerdictForSubmission(
+  tx: TransactionClient,
+  companyId: string,
+  verificationId: string,
+  submissionRef: string,
+): Promise<ApiProofVerdict | null> {
+  const rows = await tx.$queryRaw<VerdictRow[]>(Prisma.sql`
+    SELECT ${VERDICT_COLUMNS}
+    FROM "ConversationProofVerdict"
+    WHERE "companyId" = ${companyId}::uuid
+      AND "verificationId" = ${verificationId}::uuid
+      AND "submissionRef" = ${submissionRef}::uuid`);
+  const row = rows[0];
+  return row === undefined ? null : toVerdict(row);
+}
+
+/**
+ * The outstanding completion one verified submission has, or `null`.
+ *
+ * A `verified` verdict always has one, written in its own settlement transaction, so an exact retry
+ * reads the completion it must repair rather than inventing a second grant.
+ */
+export async function readProofCompletionForSubmission(
+  tx: TransactionClient,
+  companyId: string,
+  verificationId: string,
+  submissionRef: string,
+): Promise<ApiProofCompletion | null> {
+  const rows = await tx.$queryRaw<CompletionRow[]>(Prisma.sql`
+    SELECT ${COMPLETION_COLUMNS}
+    FROM "ConversationProofCompletion"
+    WHERE "companyId" = ${companyId}::uuid
+      AND "verificationId" = ${verificationId}::uuid
+      AND "submissionRef" = ${submissionRef}::uuid`);
+  const row = rows[0];
+  return row === undefined ? null : toCompletion(row);
+}
+
+/**
+ * Append the verdict of one settled slot, or read the one that already stands for it.
+ *
+ * A conflict on either key is a replay only when every fact of the standing row is the fact this
+ * call would have written; anything else is a slot or a submission being re-decided, which fails
+ * closed instead of overwriting a settled verdict.
+ */
+export async function insertProofVerdict(
+  tx: TransactionClient,
+  input: InsertProofVerdictInput,
+): Promise<ApiProofVerdict> {
+  const inserted = await tx.$queryRaw<VerdictRow[]>(Prisma.sql`
+    INSERT INTO "ConversationProofVerdict" (
+      "companyId", "verificationId", "submissionRef", "conversationId", "clientMessageId",
+      "challengeAlias", "reservationId", "attemptNumber", "result", "effectiveLimit",
+      "effectiveExpiresAt", "settledAt")
+    VALUES (
+      ${input.companyId}::uuid, ${input.verificationId}::uuid, ${input.submissionRef}::uuid,
+      ${input.conversationId}::uuid, ${input.clientMessageId}::uuid, ${input.challengeAlias}::uuid,
+      ${input.reservationId}::uuid, ${input.attemptNumber}, ${input.result}::"ConversationProofResult",
+      ${input.effectiveLimit}, ${input.effectiveExpiresAt}::timestamptz, ${input.settledAt}::timestamptz)
+    ON CONFLICT ("companyId", "verificationId", "submissionRef") DO NOTHING
+    RETURNING ${VERDICT_COLUMNS}`);
+  const created = inserted[0];
+  if (created !== undefined) return toVerdict(created);
+
+  const standing = await tx.$queryRaw<VerdictRow[]>(Prisma.sql`
+    SELECT ${VERDICT_COLUMNS}
+    FROM "ConversationProofVerdict"
+    WHERE "companyId" = ${input.companyId}::uuid
+      AND "verificationId" = ${input.verificationId}::uuid
+      AND "submissionRef" = ${input.submissionRef}::uuid`);
+  const row = standing[0];
+  if (row === undefined) {
+    throw conflict('the proof verdict conflicted with a row that is no longer visible', {
+      verificationId: input.verificationId,
+    });
+  }
+  const verdict = toVerdict(row);
+  if (
+    verdict.reservationId !== input.reservationId ||
+    verdict.attemptNumber !== input.attemptNumber ||
+    verdict.result !== input.result ||
+    verdict.settledAt.getTime() !== input.settledAt.getTime()
+  ) {
+    throw conflict('the recorded proof verdict differs from this settlement', {
+      verificationId: input.verificationId,
+      submissionRef: input.submissionRef,
+      recorded: verdict.result,
+      received: input.result,
+    });
+  }
+  return verdict;
+}
+
+/**
+ * Write the outstanding completion of one verified verdict, or read the one already recorded.
+ *
+ * It is written in the settlement transaction, under the same `(C, M, H)`, slot and grant instant, so
+ * a success can never exist without the completion that records it or be granted twice.
+ */
+export async function insertProofCompletion(
+  tx: TransactionClient,
+  input: InsertProofCompletionInput,
+): Promise<ApiProofCompletion> {
+  const inserted = await tx.$queryRaw<CompletionRow[]>(Prisma.sql`
+    INSERT INTO "ConversationProofCompletion" (
+      "companyId", "verificationId", "submissionRef", "conversationId", "clientMessageId",
+      "challengeAlias", "caseId", "reservationId", "attemptNumber", "grantedAt", "state")
+    VALUES (
+      ${input.companyId}::uuid, ${input.verificationId}::uuid, ${input.submissionRef}::uuid,
+      ${input.conversationId}::uuid, ${input.clientMessageId}::uuid, ${input.challengeAlias}::uuid,
+      ${input.caseId}::uuid, ${input.reservationId}::uuid, ${input.attemptNumber},
+      ${input.grantedAt}::timestamptz, 'outstanding')
+    ON CONFLICT ("companyId", "verificationId", "submissionRef") DO NOTHING
+    RETURNING ${COMPLETION_COLUMNS}`);
+  const created = inserted[0];
+  if (created !== undefined) return toCompletion(created);
+
+  const standing = await tx.$queryRaw<CompletionRow[]>(Prisma.sql`
+    SELECT ${COMPLETION_COLUMNS}
+    FROM "ConversationProofCompletion"
+    WHERE "companyId" = ${input.companyId}::uuid
+      AND "verificationId" = ${input.verificationId}::uuid
+      AND "submissionRef" = ${input.submissionRef}::uuid`);
+  const row = standing[0];
+  if (row === undefined) {
+    throw conflict('the proof completion conflicted with a row that is no longer visible', {
+      verificationId: input.verificationId,
+    });
+  }
+  const completion = toCompletion(row);
+  if (
+    completion.reservationId !== input.reservationId ||
+    completion.conversationId !== input.conversationId ||
+    completion.clientMessageId !== input.clientMessageId ||
+    completion.challengeAlias !== input.challengeAlias
+  ) {
+    throw conflict('the recorded proof completion differs from this grant', {
+      verificationId: input.verificationId,
+      submissionRef: input.submissionRef,
+    });
+  }
+  return completion;
+}
+
+/**
+ * The tenant- and challenge-scoped identity of one submission, or `null` for an unusable one.
+ *
+ * It is the shared server derivation the slot store uses, applied to the tenant, the challenge and
+ * the opaque reference the caller presented — never to the offered answer. The same reference is
+ * therefore computed here as was written with the slot, in every process and after a restart.
+ */
+function submissionRefOf(
+  companyId: string,
+  verificationId: string,
+  submissionId: string,
+): string | null {
+  if (typeof submissionId !== 'string' || !SUBMISSION_REF.test(submissionId)) return null;
+  return challengeSubmissionRequestId(companyId, verificationId, submissionId);
+}
+
+export function createConversationProofRepository(
+  context: RepositoryContext,
+): ConversationProofRepository {
+  const { tx, companyId } = context;
+
+  /** The completion of one exact `(C, M, H)`, optionally locked. */
+  async function completionOf(
+    input: ProofCompletionLookupInput,
+    lock: boolean,
+  ): Promise<ApiProofCompletion | null> {
+    const rows = await tx.$queryRaw<CompletionRow[]>(Prisma.sql`
+      SELECT ${COMPLETION_COLUMNS}
+      FROM "ConversationProofCompletion"
+      WHERE "companyId" = ${companyId}::uuid
+        AND "conversationId" = ${input.conversationId}::uuid
+        AND "clientMessageId" = ${input.clientMessageId}::uuid
+        AND "challengeAlias" = ${input.challengeAlias}::uuid
+      ${lock ? Prisma.sql`FOR UPDATE` : Prisma.empty}`);
+    const row = rows[0];
+    return row === undefined ? null : toCompletion(row);
+  }
+
+  /**
+   * Whether this challenge's own scope holds a counted slot the provider may still answer.
+   *
+   * One existence probe over the exact `(C, M)`: a pending reservation of a scope the challenge wrote.
+   * It appends nothing and decides nothing, and it is the read the deadline needs before it lets the
+   * shared verification settle reconcile that slot.
+   */
+  async function pendingSlotOf(input: ProofAttemptWorkInput): Promise<boolean> {
+    const rows = await tx.$queryRaw<{ present: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1
+        FROM "ConversationProofScope" s
+        JOIN "VerificationAttemptReservation" r
+          ON r."companyId" = s."companyId"
+         AND r."verificationId" = s."verificationId"
+         AND r."outcome" = 'pending'::"VerificationAttemptOutcome"
+        WHERE s."companyId" = ${companyId}::uuid
+          AND s."conversationId" = ${input.conversationId}::uuid
+          AND s."clientMessageId" = ${input.clientMessageId}::uuid
+      ) AS "present"`;
+    return rows[0]?.present === true;
+  }
+
+  /** The continuation of one exact `(C, M, H)`. */
+  async function continuationOf(
+    input: ProofCompletionLookupInput,
+  ): Promise<ApiProofContinuation | null> {
+    const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
+      SELECT ${CONTINUATION_COLUMNS}
+      FROM "ConversationContinuation"
+      WHERE "companyId" = ${companyId}::uuid
+        AND "conversationId" = ${input.conversationId}::uuid
+        AND "clientMessageId" = ${input.clientMessageId}::uuid
+        AND "challengeAlias" = ${input.challengeAlias}::uuid`);
+    const row = rows[0];
+    return row === undefined ? null : toContinuation(row);
+  }
+
+  return {
+    async readScope(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.conversationId, 'a scope lookup names an exact conversation');
+      assertCanonicalUuid(input.challengeAlias, 'a scope lookup names an exact challenge alias');
+      const rows = await tx.$queryRaw<ScopeRow[]>(Prisma.sql`
+        SELECT ${SCOPE_COLUMNS}
+        FROM "ConversationProofScope"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid`);
+      const row = rows[0];
+      return row === undefined ? null : toScope(row);
+    },
+
+    async resolveChallenge(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.conversationId, 'a challenge lookup names an exact conversation');
+      assertCanonicalUuid(input.challengeAlias, 'a challenge lookup names an exact challenge alias');
+
+      const scoped = await tx.$queryRaw<ScopeRow[]>(Prisma.sql`
+        SELECT ${SCOPE_COLUMNS}
+        FROM "ConversationProofScope"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid`);
+      const row = scoped[0];
+      if (row !== undefined) {
+        const stored = toScope(row);
+        return {
+          companyId: stored.companyId,
+          verificationId: stored.verificationId,
+          conversationId: stored.conversationId,
+          clientMessageId: stored.clientMessageId,
+          caseId: stored.caseId,
+          challengeAlias: stored.challengeAlias,
+          issueKey: stored.issueKey,
+          attemptLimit: stored.attemptLimit,
+          expiresAt: stored.expiresAt,
+          scoped: true,
+        };
+      }
+
+      // No scope yet: this challenge activated before the proof scope existed. The binding is taken
+      // from the rows that committed it — the active intent of this conversation and alias, joined
+      // with its own verification of the same case — so the caller learns `M` from the database and
+      // never from a request field.
+      const derived = await tx.$queryRaw<DerivedBindingRow[]>(Prisma.sql`
+        SELECT i."verificationId", i."clientMessageId", i."caseId", i."challengeAlias",
+               i."issueKey", i."attemptLimit",
+               LEAST(i."expiresAt", v."expiresAt") AS "expiresAt"
+        FROM "ConversationIssuanceIntent" i
+        JOIN "VerificationRecord" v
+          ON v."companyId" = i."companyId"
+         AND v."verificationId" = i."verificationId"
+         AND v."caseId" = i."caseId"
+        WHERE i."companyId" = ${companyId}::uuid
+          AND i."conversationId" = ${input.conversationId}::uuid
+          AND i."challengeAlias" = ${input.challengeAlias}::uuid
+          AND i."state" = 'active'::"ConversationIssuanceState"
+          AND i."activatedAt" IS NOT NULL
+        LIMIT 1`);
+      const binding = derived[0];
+      if (binding === undefined) return null;
+      return {
+        companyId,
+        verificationId: binding.verificationId,
+        conversationId: input.conversationId,
+        clientMessageId: binding.clientMessageId,
+        caseId: binding.caseId,
+        challengeAlias: binding.challengeAlias,
+        issueKey: binding.issueKey,
+        attemptLimit: binding.attemptLimit,
+        expiresAt: binding.expiresAt,
+        scoped: false,
+      };
+    },
+
+    async registerScope(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.verificationId, 'a scope registration names an exact challenge');
+      const at = assertInstant(input.at, 'a scope registration needs the instant it happened at');
+
+      // Every value is selected, never passed: the active intent of this challenge and its own
+      // verification of the same case are the only source of the tuple, and the deadline is the
+      // earlier of the two windows. A challenge whose window has already closed writes nothing, so
+      // the bounded deadline check can never fail.
+      const inserted = await tx.$queryRaw<ScopeRow[]>(Prisma.sql`
+        INSERT INTO "ConversationProofScope" (
+          "companyId", "verificationId", "conversationId", "clientMessageId", "caseId",
+          "challengeAlias", "issueKey", "attemptLimit", "expiresAt", "recordedAt")
+        SELECT i."companyId", i."verificationId", i."conversationId", i."clientMessageId", i."caseId",
+               i."challengeAlias", i."issueKey", i."attemptLimit",
+               LEAST(i."expiresAt", v."expiresAt"), ${at}::timestamptz
+        FROM "ConversationIssuanceIntent" i
+        JOIN "VerificationRecord" v
+          ON v."companyId" = i."companyId"
+         AND v."verificationId" = i."verificationId"
+         AND v."caseId" = i."caseId"
+        WHERE i."companyId" = ${companyId}::uuid
+          AND i."verificationId" = ${input.verificationId}::uuid
+          AND i."state" = 'active'::"ConversationIssuanceState"
+          AND i."activatedAt" IS NOT NULL
+          AND LEAST(i."expiresAt", v."expiresAt") > ${at}::timestamptz
+        ON CONFLICT ("companyId", "verificationId") DO NOTHING
+        RETURNING ${SCOPE_COLUMNS}`);
+      const created = inserted[0];
+      if (created !== undefined) return toScope(created);
+
+      // A concurrent registration won, or the challenge is no longer active or open: the standing
+      // row is the answer either way, and an absent one is nothing this call may invent.
+      return readProofScopeForVerification(tx, companyId, input.verificationId);
+    },
+
+    async readSubmission(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.conversationId, 'a submission lookup names an exact conversation');
+      assertCanonicalUuid(input.challengeAlias, 'a submission lookup names an exact challenge alias');
+
+      const scopes = await tx.$queryRaw<ScopeRow[]>(Prisma.sql`
+        SELECT ${SCOPE_COLUMNS}
+        FROM "ConversationProofScope"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid`);
+      const scopeRow = scopes[0];
+      if (scopeRow === undefined) return { kind: 'absent' };
+      const scope = toScope(scopeRow);
+      if (scope.clientMessageId !== input.clientMessageId) return { kind: 'absent' };
+
+      const submissionRef = submissionRefOf(companyId, scope.verificationId, input.submissionId);
+      if (submissionRef === null) return { kind: 'absent' };
+
+      // One settled submission is answered from its own immutable verdict, and a `verified` one
+      // carries the completion the app must finish. Nothing here re-decides either.
+      const verdict = await readProofVerdictForSubmission(
+        tx,
+        companyId,
+        scope.verificationId,
+        submissionRef,
+      );
+      if (verdict !== null) {
+        return {
+          kind: 'verdict',
+          verdict,
+          completion:
+            verdict.result === 'verified'
+              ? await readProofCompletionForSubmission(tx, companyId, scope.verificationId, submissionRef)
+              : null,
+        };
+      }
+
+      const slots = await tx.$queryRaw<ReservationRow[]>(Prisma.sql`
+        SELECT "reservationId", "attemptNumber", "reservedAt", "effectiveExpiresAt", "outcome"
+        FROM "VerificationAttemptReservation"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "verificationId" = ${scope.verificationId}::uuid
+          AND "submissionRef" = ${submissionRef}::uuid`);
+      const slot = slots[0];
+      if (slot === undefined) return { kind: 'absent' };
+      if (slot.outcome === 'pending') {
+        return {
+          kind: 'pending',
+          reservationId: slot.reservationId,
+          attemptNumber: slot.attemptNumber,
+          reservedAt: slot.reservedAt,
+          expiresAt: slot.effectiveExpiresAt,
+        };
+      }
+      return { kind: 'spent', outcome: slot.outcome };
+    },
+
+    async readDueContinuations(input) {
+      assertCompany(context, input.companyId);
+      const limit = Number.isInteger(input.limit)
+        ? Math.min(Math.max(input.limit as number, 1), MAX_CONTINUATION_SCAN)
+        : DEFAULT_CONTINUATION_SCAN;
+      const rows = await tx.$queryRaw<ContinuationCandidateRow[]>(Prisma.sql`
+        SELECT c."conversationId", c."clientMessageId", c."challengeAlias", c."caseId",
+               v."principalId", v."ownerId", v."address",
+               r."admittingKidId", r."eligibleKidId", c."queuedAt"
+        FROM "ConversationContinuation" c
+        JOIN "ConversationProofCompletion" p
+          ON p."companyId" = c."companyId"
+         AND p."conversationId" = c."conversationId"
+         AND p."clientMessageId" = c."clientMessageId"
+         AND p."challengeAlias" = c."challengeAlias"
+         AND p."state" = 'completed'::"ConversationProofCompletionState"
+        JOIN "Conversation" v
+          ON v."companyId" = c."companyId"
+         AND v."conversationId" = c."conversationId"
+         AND v."caseId" = c."caseId"
+        JOIN "ConversationReceipt" r
+          ON r."conversationId" = c."conversationId"
+         AND r."clientMessageId" = c."clientMessageId"
+        WHERE c."companyId" = ${companyId}::uuid
+          AND c."state" = 'queued'::"ConversationContinuationState"
+          AND v."retiredAt" IS NULL
+          AND v."retireAt" > CURRENT_TIMESTAMP
+          AND r."state" = 'accepted'::"ConversationReceiptState"
+        ORDER BY c."queuedAt" ASC, c."conversationId" ASC
+        LIMIT ${limit}`);
+      return rows.map((row) => ({
+        companyId,
+        conversationId: row.conversationId,
+        clientMessageId: row.clientMessageId,
+        challengeAlias: row.challengeAlias,
+        caseId: row.caseId,
+        principalId: row.principalId,
+        ownerId: row.ownerId,
+        address: row.address,
+        admittingKidId: row.admittingKidId,
+        eligibleKidId: row.eligibleKidId,
+        queuedAt: row.queuedAt,
+      }));
+    },
+
+    async readCompletion(input) {
+      assertCompany(context, input.companyId);
+      return completionOf(input, false);
+    },
+
+    async lockCompletion(input) {
+      assertCompany(context, input.companyId);
+      return completionOf(input, true);
+    },
+
+    async markComplete(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a completion move needs the instant it happened at');
+      // One conditional statement: only an `outstanding` row of this exact tuple moves, so the second
+      // completer of the same success changes nothing and reads the state the first one committed.
+      const rows = await tx.$queryRaw<CompletionRow[]>(Prisma.sql`
+        UPDATE "ConversationProofCompletion"
+        SET "state" = 'completed', "completedAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid
+          AND "state" = 'outstanding'
+        RETURNING ${COMPLETION_COLUMNS}`);
+      const row = rows[0];
+      return row === undefined ? null : toCompletion(row);
+    },
+
+    async retireCompletion(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a completion move needs the instant it happened at');
+      // A retired completion records no completion instant: nothing ran, and nothing may later claim
+      // it did.
+      const rows = await tx.$queryRaw<CompletionRow[]>(Prisma.sql`
+        UPDATE "ConversationProofCompletion"
+        SET "state" = 'retired', "completedAt" = NULL
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid
+          AND "state" = 'outstanding'
+        RETURNING ${COMPLETION_COLUMNS}`);
+      const row = rows[0];
+      if (row === undefined) return null;
+      // The moved row keeps the grant instant it was written with; `retired` states no completion
+      // instant, and the bounded audit of the repair is the caller's own event.
+      return toCompletion(row);
+    },
+
+    async readContinuation(input) {
+      assertCompany(context, input.companyId);
+      return continuationOf(input);
+    },
+
+    async enqueueContinuation(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a continuation enqueue needs the instant it happened at');
+      // The conflict target is the held continuation's own identity, so a replayed acknowledgement of
+      // the same proof queues nothing a second time and the first row stands.
+      const inserted = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
+        INSERT INTO "ConversationContinuation" (
+          "companyId", "conversationId", "clientMessageId", "challengeAlias", "caseId", "state",
+          "queuedAt")
+        VALUES (
+          ${companyId}::uuid, ${input.conversationId}::uuid, ${input.clientMessageId}::uuid,
+          ${input.challengeAlias}::uuid, ${input.caseId}::uuid, 'queued', ${at}::timestamptz)
+        ON CONFLICT ("companyId", "conversationId", "clientMessageId", "challengeAlias") DO NOTHING
+        RETURNING ${CONTINUATION_COLUMNS}`);
+      const created = inserted[0];
+      if (created !== undefined) return { kind: 'queued', continuation: toContinuation(created) };
+
+      const existing = await continuationOf(input);
+      if (existing === null) {
+        throw conflict('the continuation conflicted with a row that is no longer visible', {
+          conversationId: input.conversationId,
+        });
+      }
+      return { kind: 'existing', continuation: existing };
+    },
+
+    async retireContinuation(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a continuation move needs the instant it happened at');
+      const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
+        UPDATE "ConversationContinuation"
+        SET "state" = 'retired', "retiredAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid
+          AND "state" = 'queued'
+        RETURNING ${CONTINUATION_COLUMNS}`);
+      const row = rows[0];
+      return row === undefined ? null : toContinuation(row);
+    },
+
+    async hasPendingAttempt(input) {
+      assertCompany(context, input.companyId);
+      return pendingSlotOf(input);
+    },
+
+    async hasOutstandingWork(input) {
+      assertCompany(context, input.companyId);
+      // One existence probe over this exact `(C, M)`: a slot of its challenge that the provider may
+      // still answer, or a verified completion the app has not repaired or completed yet.
+      if (await pendingSlotOf(input)) return true;
+      const rows = await tx.$queryRaw<{ present: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM "ConversationProofCompletion" c
+          WHERE c."companyId" = ${companyId}::uuid
+            AND c."conversationId" = ${input.conversationId}::uuid
+            AND c."clientMessageId" = ${input.clientMessageId}::uuid
+            AND c."state" = 'outstanding'
+        ) AS "present"`;
+      return rows[0]?.present === true;
+    },
+
+    async readOutstandingCompletions(input) {
+      assertCompany(context, input.companyId);
+      const limit = Number.isInteger(input.limit)
+        ? Math.min(Math.max(input.limit as number, 1), MAX_COMPLETION_SCAN)
+        : DEFAULT_COMPLETION_SCAN;
+      // The conversation is joined on its own case so the session lock this row is repaired under is
+      // the one its challenge belongs to; a conversation that moved to another case names no candidate
+      // here and stays for the authorized completer instead.
+      const rows = await tx.$queryRaw<OutstandingCompletionRow[]>(Prisma.sql`
+        SELECT p."conversationId", p."clientMessageId", p."challengeAlias", p."caseId",
+               p."verificationId", p."submissionRef", p."reservationId", p."attemptNumber",
+               p."grantedAt", v."principalId", v."ownerId", v."address"
+        FROM "ConversationProofCompletion" p
+        JOIN "Conversation" v
+          ON v."companyId" = p."companyId"
+         AND v."conversationId" = p."conversationId"
+         AND v."caseId" = p."caseId"
+        WHERE p."companyId" = ${companyId}::uuid
+          AND p."state" = 'outstanding'::"ConversationProofCompletionState"
+        ORDER BY p."grantedAt" ASC, p."conversationId" ASC
+        LIMIT ${limit}`);
+      return rows.map((row) => ({
+        companyId,
+        conversationId: row.conversationId,
+        clientMessageId: row.clientMessageId,
+        challengeAlias: row.challengeAlias,
+        caseId: row.caseId,
+        verificationId: row.verificationId,
+        submissionRef: row.submissionRef,
+        reservationId: row.reservationId,
+        attemptNumber: row.attemptNumber,
+        grantedAt: row.grantedAt,
+        principalId: row.principalId,
+        ownerId: row.ownerId,
+        address: row.address,
+      }));
+    },
+
+    async readVerdictForRef(input) {
+      assertCompany(context, input.companyId);
+      if (!CANONICAL_UUID.test(input.verificationId)) return null;
+      if (!CANONICAL_UUID.test(input.submissionRef)) return null;
+      return readProofVerdictForSubmission(tx, companyId, input.verificationId, input.submissionRef);
+    },
+  };
+}
