@@ -22,6 +22,7 @@ export const auditEventKindSchema = z.enum([
   'operation_reconciled',
   'handoff_started',
   'handoff_completed',
+  'verification_withheld',
 ]);
 
 export type AuditEventKind = z.infer<typeof auditEventKindSchema>;

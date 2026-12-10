@@ -95,6 +95,11 @@ function intent(expiresAt: Date, overrides: Partial<PreparedIssuanceIntent> = {}
     contactKeyVersion: CONTACT_KEY.keyVersion,
     connectorId: CONNECTOR_ID,
     state: 'prepared',
+    generation: 0,
+    contactingAt: null,
+    activatedAt: null,
+    terminalAt: null,
+    promptedAt: null,
     startedAt: NOW,
     expiresAt,
     preparedAt: NOW,
@@ -110,6 +115,8 @@ interface FakeScopeOptions {
   readonly ownershipOwners?: readonly string[];
   readonly ownershipContacts?: readonly { readonly channel: 'sms'; readonly address: string }[];
   readonly contactHolders?: readonly string[];
+  /** The conversation's own challenge that already ended terminally, if the fake has one. */
+  readonly retired?: { readonly intentId: string; readonly state: 'expired' | 'unavailable' } | null;
 }
 
 /** The transaction namespaces this stage reaches, with the answers one locked read would give. */
@@ -127,6 +134,18 @@ function scope(options: FakeScopeOptions = {}) {
           case: origin === null || held === null ? null : { serviceCase: held, origin },
           intent: stored,
         };
+      },
+      async findRetiredIntent() {
+        calls.push('findRetiredIntent');
+        const retired = options.retired ?? null;
+        return retired === null
+          ? null
+          : {
+              intentId: retired.intentId,
+              conversationId: CONVERSATION_ID,
+              clientMessageId: CLIENT_MESSAGE_ID,
+              state: retired.state,
+            };
       },
       async insertPrepared(input: { startedAt: Date; expiresAt: Date; attemptLimit: number }) {
         calls.push('insertPrepared');
@@ -338,4 +357,29 @@ test('a deadline that has already closed prepares nothing', async () => {
 
   assert.deepEqual(answer, { kind: 'refused', reason: 'deadline_closed' });
   assert.deepEqual(fake.inserts, []);
+});
+
+test('a conversation whose challenge already ended terminally prepares no replacement', async () => {
+  // The earlier challenge of this conversation expired (or was withheld): its turn was released, so a
+  // later pass would otherwise read the next message as fresh work and prepare a second challenge.
+  for (const state of ['expired', 'unavailable'] as const) {
+    const fake = scope({ retired: { intentId: 'dddddddd-9999-4999-8999-999999999999', state } });
+    const answer = await service().prepareInTransaction(
+      fake.tx,
+      turn(new Date('2030-01-02T00:00:00.000Z')),
+    );
+
+    assert.deepEqual(answer, { kind: 'refused', reason: 'prior_challenge_retired' }, state);
+    assert.deepEqual(fake.inserts, [], 'no replacement challenge is written');
+    assert.equal(fake.calls.includes('insertPrepared'), false);
+    // The refusal is decided before the guard revision is read and before any stored row is answered.
+    assert.equal(fake.calls.includes('readActive'), false);
+  }
+
+  // The same conversation's own still-prepared intent is answered as before while nothing retired.
+  const open = scope({ intent: intent(new Date('2030-01-01T00:10:00.000Z')) });
+  assert.equal(
+    (await service().prepareInTransaction(open.tx, turn(new Date('2030-01-02T00:00:00.000Z')))).kind,
+    'already_prepared',
+  );
 });

@@ -77,8 +77,10 @@ export interface ConciergeTransactionScope extends TransactionScope {
    */
   readonly intake: ConversationIntakeRepository;
   /**
-   * Prepared challenge issuance of one admitted conversation turn. It locks the conversation's case
-   * and origin and writes the one immutable intent per (C, M); it never contacts a provider.
+   * Challenge issuance of one admitted conversation turn: the one prepared intent per (C, M), the
+   * bounded due page, the exact locked reload, the compare-and-set transitions of the
+   * `prepared → contacting → active` lifecycle and the exact held-link helpers. It never contacts a
+   * provider, writes a verification record or records proof.
    */
   readonly issuance: ConversationIssuanceRepository;
   /**

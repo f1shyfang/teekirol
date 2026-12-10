@@ -10,7 +10,7 @@ import {
   type BookingProvider,
   type HttpFetchLike,
 } from '@teekirol/integrations';
-import { PrismaClient, createConciergeStore, type ConciergeStore } from '@teekirol/db';
+import { PrismaClient, createConciergeStore, type ConciergeStore, type IssuanceIntent } from '@teekirol/db';
 import { GuardDecisionService, type GuardFingerprintKey, type GuardIdSource } from '@teekirol/guardrails';
 import {
   createChannelContentGuard,
@@ -19,6 +19,14 @@ import {
 
 import { createCaseIdentityService } from '../cases/identity-service.js';
 import type { ConversationFixtureConfig } from '../conversations/config.js';
+import { DATABASE_VARIABLE, checkLoopbackDatabaseUrlFor } from '../conversations/database-url.js';
+import { createFixtureIssuanceConnector } from '../conversations/fixture-issuance.js';
+import {
+  assertIssuanceFixtureIsLocal,
+  type ConversationIssuanceFixtureConfig,
+} from '../conversations/fixture-issuance-config.js';
+import { createPostgresFixtureIssuanceLedger } from '../conversations/fixture-issuance-ledger.js';
+import type { IssuanceLifecycleSummary } from '../conversations/fixture-issuance-lifecycle.js';
 import type { ConversationWorkSummary } from '../conversations/work-processor.js';
 import {
   assertConversationsFoundationIsLocal,
@@ -202,6 +210,13 @@ export interface MaintenanceReport {
    * turns through the first-case bind into one prepared issuance intent and contacts nothing.
    */
   readonly conversations: ConversationWorkSummary | null;
+  /**
+   * The fixture-only issuance lifecycle pass.
+   *
+   * Null unless the explicit lifecycle fixture composed it: this pass claims the one issue call,
+   * activates the challenge and publishes its single prompt.
+   */
+  readonly conversationsIssuance: IssuanceLifecycleSummary | null;
   readonly errors: readonly string[];
 }
 
@@ -226,6 +241,38 @@ export interface ConciergeCompositionOptions {
    * determine the connection.
    */
   readonly conversations?: ConversationFixtureConfig | null;
+  /**
+   * The explicit programmatic lifecycle fixture, or absent.
+   *
+   * It opts this composition into the one fixture issue call, its own ledger database and the one
+   * verification prompt. It is only meaningful together with `conversations`, and an absent option
+   * leaves the preparation-only fixture exactly as it was. No environment variable of the running
+   * pilot can turn it on.
+   */
+  readonly conversationsIssuance?: ConversationIssuanceFixtureConfig | null;
+  /**
+   * The trusted fixture-only acceptance seam, or absent.
+   *
+   * A local fixture acceptance run supplies it to stop one dedicated process at the only instant that
+   * matters for the accepted-restart case: after the provider's acceptance is durable in its own ledger
+   * and before anything activates it. It is called once per accepted issue, it cannot fail the call or
+   * change the provider's answer, and it is never supplied by this repository's own composition, by the
+   * Nest module or by any environment variable — so no production path has a fault hook, and a
+   * composition without it issues, activates and publishes exactly as it would without this option.
+   */
+  readonly conversationsIssuanceAcceptanceSeam?: ((intent: IssuanceIntent) => Promise<void>) | null;
+}
+
+/**
+ * The database the application URL names, checked exactly as the connection rule checks it.
+ *
+ * It is used to prove the fixture provider's ledger is a different database, so it is never derived
+ * from a name this process could not compare.
+ */
+function applicationDatabaseName(databaseUrl: string): string {
+  const checked = checkLoopbackDatabaseUrlFor(DATABASE_VARIABLE, databaseUrl);
+  if (!checked.ok) throw new TypeError(checked.issue);
+  return checked.database;
 }
 
 /** A stable UUID for one guard logical request, derived from its own scope. */
@@ -360,6 +407,17 @@ export async function createConciergeComposition(
     });
   }
 
+  const issuanceFixtureConfig = options.conversationsIssuance ?? null;
+  const acceptanceSeam = options.conversationsIssuanceAcceptanceSeam ?? null;
+  if (issuanceFixtureConfig !== null) {
+    if (conversationsConfig === null) {
+      throw new TypeError(
+        'the issuance lifecycle fixture needs the Conversations foundation: a provider cannot be composed without its issuance intents',
+      );
+    }
+    assertIssuanceFixtureIsLocal(config, issuanceFixtureConfig);
+  }
+
   const ownsPrisma = options.prisma === undefined;
   const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
 
@@ -466,6 +524,21 @@ export async function createConciergeComposition(
     sessions,
   });
 
+  // The guarded transcript publication is the composition's own writer: the prompt a challenge
+  // publishes is decided and stored inside the transaction that stores its row, exactly as a reply is.
+  const publication = createTranscriptPublication({ gate: contentGate });
+
+  // The fixture provider owns its ledger, in a database of its own. It is constructed only when the
+  // explicit lifecycle option named one, it connects on its first statement, and its DSN was proved to
+  // be a separate loopback database before this point.
+  const issuanceLedger =
+    issuanceFixtureConfig === null
+      ? null
+      : createPostgresFixtureIssuanceLedger({
+          dsn: issuanceFixtureConfig.ledgerDsn,
+          applicationDatabase: applicationDatabaseName(config.databaseUrl),
+        });
+
   // The foundation's services run over the store, content gate, Guardrails key, advisory lock and
   // clock this composition already owns; nothing is forked or stubbed for it.
   let conversations: ConversationFoundation | null = null;
@@ -484,9 +557,29 @@ export async function createConciergeComposition(
       // The real configured directory: the one fixture booking, its owner and its contact.
       resources: repositories.resources,
       clock,
+      // The lifecycle fixture, or nothing: the fixture provider port, its own ledger and the
+      // composition's guarded publication, composed only when the explicit option asked for them.
+      issuanceFixture:
+        issuanceFixtureConfig === null || issuanceLedger === null
+          ? null
+          : {
+              connector: createFixtureIssuanceConnector({
+                ledger: issuanceLedger,
+                // The dedicated configured fixture material, in its own domain: a handle is never
+                // derived from the composition's Guardrails key, so a restart that only has the
+                // configured fixture configuration derives the same handle.
+                handleKey: issuanceFixtureConfig.handleKey,
+                now: () => new Date(clock.now()),
+              }),
+              publication,
+              // The trusted acceptance seam, when and only when a fixture acceptance run supplied it.
+              ...(acceptanceSeam === null ? {} : { afterAcceptanceCommitted: acceptanceSeam }),
+            },
     });
     log(
-      `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}); the maintenance cadence drains admitted turns through the first-case bind into one prepared issuance intent, and no /v1/conversations route, provider contact, proof, attached-case projection, handoff or transport exists on this checkpoint`,
+      issuanceFixtureConfig === null
+        ? `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}); the maintenance cadence drains admitted turns through the first-case bind into one prepared issuance intent and contacts no provider, and no /v1/conversations route, proof, attached-case projection, handoff or transport exists on this checkpoint`
+        : `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}) with the explicit fixture issuance lifecycle; the maintenance cadence claims one fixture issue call under the committed issue key, activates the pending verification and publishes one fixed verification prompt through Guardrails, and no /v1/conversations route, proof submission, attached-case projection, handoff or external transport exists on this checkpoint`,
     );
   }
 
@@ -837,7 +930,33 @@ export async function createConciergeComposition(
         errors.push('conversations: the local work pass did not complete');
       }
     }
-    return { expiredVerifications, recoveredOperations, coordination, analytics, conversations: conversationsWork, errors };
+    // The fixture-only issuance lifecycle runs after the preparation pass, only when its own explicit
+    // option composed it, and only inside this cadence: it claims the one issue call, activates the
+    // challenge and publishes its single prompt. A failure here changes nothing the passes above did.
+    let conversationsIssuance: IssuanceLifecycleSummary | null = null;
+    if (conversations !== null && conversations.lifecycle !== null) {
+      try {
+        conversationsIssuance = await conversations.lifecycle.tick();
+        if (conversationsIssuance !== null && conversationsIssuance.scanned > 0) {
+          log(
+            `concierge conversations: issuance scanned ${conversationsIssuance.scanned}, activated ${conversationsIssuance.activated}, prompted ${conversationsIssuance.prompted}, awaiting acceptance ${conversationsIssuance.awaitingAcceptance}, withheld ${conversationsIssuance.withheld}, paused ${conversationsIssuance.paused}, retried ${conversationsIssuance.retried}`,
+          );
+        }
+      } catch {
+        // A fixed sentence, never the exception: a maintenance line is printed, and a driver or a
+        // persistence error can carry a statement, an identifier or a value this line must not.
+        errors.push('conversations: the issuance lifecycle pass did not complete');
+      }
+    }
+    return {
+      expiredVerifications,
+      recoveredOperations,
+      coordination,
+      analytics,
+      conversations: conversationsWork,
+      conversationsIssuance,
+      errors,
+    };
   }
 
   const chat = {
@@ -919,7 +1038,13 @@ export async function createConciergeComposition(
       if (analyticsWiring !== null) await analyticsWiring.stop();
       // A local Conversations pass that is already draining is fenced and awaited before any pool
       // closes: a case and its prepared intent are never cut in half by process exit.
-      if (conversations !== null) await conversations.work.stop();
+      if (conversations !== null) {
+        await conversations.work.stop();
+        // The lifecycle is fenced and awaited in the same way, and the fixture provider's own ledger
+        // connection is closed only after its last pass has finished.
+        if (conversations.lifecycle !== null) await conversations.lifecycle.stop();
+      }
+      if (issuanceLedger !== null) await issuanceLedger.close().catch(() => undefined);
       await Promise.all([store.disconnect(), chatLockClient.$disconnect()]);
     },
   };

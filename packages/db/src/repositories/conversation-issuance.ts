@@ -1,37 +1,74 @@
 /**
- * Owner-scoped prepared issuance intents.
+ * Owner-scoped Conversations issuance intents and their lifecycle.
  *
- * One row per admitted `(conversation, message id)` is the first committed stage of the issuance
- * lifecycle the approved specification describes: the intent binds the held turn, the conversation's
- * exact case, the independently generated verification id, public alias and issue key, the limits the
- * current guard revision implies, the resource and action the challenge is about, the trusted subject
- * actor, a keyed reference to that actor's registered contact and the fixed local connector. No
- * provider is contacted, no handle exists and no prompt is published here.
+ * One row per admitted `(conversation, message id)` is the durable issuance the approved
+ * specification describes: the intent binds the held turn, the conversation's exact case, the
+ * independently generated verification id, public alias and issue key, the limits the current guard
+ * revision implies, the resource and action the challenge is about, the trusted subject actor, a
+ * keyed reference to that actor's registered contact and the fixed local connector. The row is then
+ * claimed forward — `prepared → contacting → active`, or terminally `expired | unavailable` — and
+ * never back: there is no return to `prepared` and no renewal, because the deadline and every
+ * identity are part of the tuple the migration refuses to let move.
  *
- * Three properties are structural:
+ * Four properties are structural:
  *
- * - The locked rows are the authority. `lockTarget` takes the case anchor and its immutable origin in
- *   the order every case-scoped writer takes them, then reads the case as it now stands, then locks
- *   the intent of this exact `(C, M)`. The case is the caller's own locked conversation's case: the
- *   conversation's `(companyId, caseId)` is unique, so a case read for a conversation's case id is
- *   that conversation's case, and the intent's composite foreign keys refuse anything else.
+ * - The locked rows are the authority. `lockTarget` and `lockClaim` take the case anchor and its
+ *   immutable origin in the order every case-scoped writer takes them, read the case as it now
+ *   stands, and then lock the exact intent. A caller that resolved a candidate outside the
+ *   transaction compares what comes back; nothing is re-pointed and nothing is adopted.
+ * - Every stage change is one compare-and-set: the caller passes the exact state and generation it
+ *   read, and a row that moved is answered as it now stands instead of being overwritten.
  * - A prepared intent is never replaced. `insertPrepared` inserts with `ON CONFLICT DO NOTHING` on
  *   the receipt's own identity, so a repeat or a restarted pass finds the first row and answers with
- *   it; no method of this module updates an intent.
- * - Nothing here contacts anything. The module takes row locks and writes rows; the later
- *   `contacting` and `active` stages are separate seams with their own reviewed migration.
+ *   it.
+ * - Nothing here contacts a provider, writes a `VerificationRecord`, publishes a prompt or records
+ *   proof. The provider's actual handle is written once by the activation statement into its own
+ *   restricted relation and is read back only through `readProtectedHandle`; no general projection of
+ *   an intent carries it.
  */
 import { Prisma } from '@prisma/client';
 import { actionKindSchema, resourceTypeSchema } from '@teekirol/shared-types';
-import type { ActionKind, CaseOriginRecord, ResourceType, ServiceCase } from '@teekirol/shared-types';
+import type {
+  ActionKind,
+  CaseOriginRecord,
+  Channel,
+  ResourceType,
+  ServiceCase,
+} from '@teekirol/shared-types';
 
 import { assertCompany, type RepositoryContext } from '../context.js';
 import { conflict, contractViolation } from '../errors.js';
 import type { ConciergeCaseRepository } from './cases.js';
 import type { ConciergeCaseOriginRepository } from './origin.js';
 
-/** The prepared stage of one challenge issuance for exactly one admitted (C, M). */
-export interface PreparedIssuanceIntent {
+/** The stage of one issuance. The three live ones move forward; the two others are terminal. */
+export type IssuanceIntentState = 'prepared' | 'contacting' | 'active' | 'expired' | 'unavailable';
+
+const INTENT_STATES: ReadonlySet<string> = new Set<IssuanceIntentState>([
+  'prepared',
+  'contacting',
+  'active',
+  'expired',
+  'unavailable',
+]);
+
+/** The stages an intent can be terminated from, and the terminal stages it can reach. */
+export type LiveIssuanceState = 'prepared' | 'contacting' | 'active';
+export type TerminalIssuanceState = 'expired' | 'unavailable';
+
+/**
+ * The one handle spelling the protected relation accepts: a bounded fixture handle.
+ *
+ * A handle is a fixed prefix and 32 bytes of base64url, so anything else — a code, an address, a
+ * proof, a longer provider string — is refused before it reaches the restricted table.
+ */
+const HANDLE_FORM = /^fxh_[A-Za-z0-9_-]{43}$/;
+
+/** A canonical server UUID, as every identity column of this table is stored. */
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** One stored intent, in whatever stage it has reached. */
+export interface IssuanceIntent {
   readonly intentId: string;
   readonly companyId: string;
   readonly principalId: string;
@@ -41,7 +78,7 @@ export interface PreparedIssuanceIntent {
   readonly verificationId: string;
   /** The public alias `H` of the challenge this intent prepares. */
   readonly challengeAlias: string;
-  /** The immutable key the single provider issue call would be made under. */
+  /** The immutable key the single provider issue call is made under. */
   readonly issueKey: string;
   readonly settingsRevision: number;
   readonly attemptLimit: number;
@@ -53,11 +90,29 @@ export interface PreparedIssuanceIntent {
   readonly contactRef: string;
   readonly contactKeyVersion: string;
   readonly connectorId: string;
-  readonly state: 'prepared';
+  readonly state: IssuanceIntentState;
+  /** How often the provider call has been claimed: 0 while prepared. */
+  readonly generation: number;
+  /** When the provider call was claimed, so it may have been called from that instant on. */
+  readonly contactingAt: Date | null;
+  /** When the provider's acceptance was bound to this intent. */
+  readonly activatedAt: Date | null;
+  /** When the intent became terminal. Never cleared. */
+  readonly terminalAt: Date | null;
+  /** When the one prompt was published. Set at most once. */
+  readonly promptedAt: Date | null;
   readonly startedAt: Date;
   readonly expiresAt: Date;
   readonly preparedAt: Date;
 }
+
+/**
+ * The intent of one `(C, M)` that is still prepared.
+ *
+ * The earlier stage of this module answers with this narrower type: the identities it was prepared
+ * with, and the stage an already-prepared turn is reported in.
+ */
+export type PreparedIssuanceIntent = IssuanceIntent & { readonly state: 'prepared' };
 
 /** The case a prepared intent is issued for, together with its immutable origin. */
 export interface LockedIssuanceCase {
@@ -76,8 +131,8 @@ export interface LockIssuanceTargetInput {
 export interface LockIssuanceTargetResult {
   /** The case and its origin, or null when either is absent. */
   readonly case: LockedIssuanceCase | null;
-  /** The prepared intent of this exact (C, M), or null when nothing has been prepared yet. */
-  readonly intent: PreparedIssuanceIntent | null;
+  /** The intent of this exact (C, M), or null when nothing has been prepared yet. */
+  readonly intent: IssuanceIntent | null;
 }
 
 export interface InsertPreparedIssuanceInput {
@@ -104,12 +159,159 @@ export interface InsertPreparedIssuanceInput {
 }
 
 export type InsertPreparedIssuanceResult =
-  | { readonly kind: 'inserted'; readonly intent: PreparedIssuanceIntent }
+  | { readonly kind: 'inserted'; readonly intent: IssuanceIntent }
   /** This exact (C, M) already had a prepared intent: the first identities stand and are returned. */
-  | { readonly kind: 'existing'; readonly intent: PreparedIssuanceIntent };
+  | { readonly kind: 'existing'; readonly intent: IssuanceIntent };
+
+/** Why one intent is in a bounded due page. */
+export type IssuanceDue =
+  /** `prepared` or `contacting`: the provider work is unresolved and must be claimed or looked up. */
+  | 'issuance_open'
+  /** `active` without a prompt: the one prompt is still to be published. */
+  | 'prompt_pending'
+  /** `active` at or past its deadline: the pending challenge is to be expired. */
+  | 'deadline_passed';
+
+/** One bounded, non-locking due row. Nothing is locked and nothing is decided by reading it. */
+export interface IssuanceCandidate {
+  readonly intentId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  /** The conversation's owner, so the locked re-read can name the exact owner tuple. */
+  readonly ownerId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  /** The conversation's private address: the key of the session lock this work runs under. */
+  readonly address: string;
+  /**
+   * The receipt's current credential, as the due scan read it: a hint for the locked re-read and
+   * never an authority. A bound kid that has since expired pauses the turn instead of borrowing the
+   * admitting one.
+   */
+  readonly eligibleKidId: string | null;
+  readonly admittingKidId: string | null;
+  readonly caseId: string;
+  readonly verificationId: string;
+  readonly issueKey: string;
+  readonly state: IssuanceIntentState;
+  readonly generation: number;
+  readonly expiresAt: Date;
+  readonly due: IssuanceDue;
+}
+
+export interface ReadIssuanceCandidatesInput {
+  readonly companyId: string;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/** The exact intent a claim was taken for, with the case and origin it names locked first. */
+export interface LockIssuanceClaimInput {
+  readonly companyId: string;
+  readonly intentId: string;
+  /** The `(C, M)` the caller read as a candidate; a disagreement is the caller's to refuse. */
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+}
+
+export type LockIssuanceClaimResult =
+  | {
+      readonly kind: 'locked';
+      readonly case: LockedIssuanceCase | null;
+      readonly intent: IssuanceIntent;
+    }
+  /** No intent of this company and id exists. Nothing was locked. */
+  | { readonly kind: 'intent_not_found' };
+
+/** One compare-and-set against the stage a caller read. */
+export interface IssuanceCasInput {
+  readonly companyId: string;
+  readonly intentId: string;
+  /** The generation the caller read. Any other value means the row moved under it. */
+  readonly expectedGeneration: number;
+  /** The injected server instant the transition happened at. */
+  readonly at: Date;
+}
+
+export interface ActivateIssuanceInput extends IssuanceCasInput {
+  /** The immutable provider issue key this activation must name exactly. */
+  readonly issueKey: string;
+  /** The channel the challenge is delivered on, as the intent's case records it. */
+  readonly channel: Channel;
+  /**
+   * The provider's actual bounded handle.
+   *
+   * It is written once, into the protected relation rather than a column of the intent, in the same
+   * statement that activates the intent. Nothing in a general intent projection can reach it, and
+   * only `readProtectedHandle` reads it back.
+   */
+  readonly protectedHandle: string;
+}
+
+export interface TerminateIssuanceInput extends IssuanceCasInput {
+  /** The exact live stage the caller read. */
+  readonly expectedState: LiveIssuanceState;
+  readonly state: TerminalIssuanceState;
+}
+
+export type IssuanceTransition =
+  | { readonly kind: 'advanced'; readonly intent: IssuanceIntent }
+  /** Nothing matched the exact stage and generation; the row is answered as it now stands. */
+  | { readonly kind: 'unchanged'; readonly intent: IssuanceIntent | null };
+
+/** The exact held link of one admitted `(C, M)`: tenant, private address, message, case, challenge. */
+export interface IssuanceHeldLinkInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly caseId: string;
+  readonly verificationId: string;
+}
+
+export interface SyncCaseVerificationInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly verificationId: string;
+  /**
+   * The summary the locked case carried when the caller read it, or `null` when it read none.
+   *
+   * This is the *only* other summary the write may replace, and only while that row still carries
+   * exactly this id, is still `pending` and has no `VerificationRecord` of this company behind it.
+   * An opened case document's placeholder is such an id: it summarizes a challenge that was never
+   * recorded, so a real one taking its place is the intended handover. A challenge that does have a
+   * record — pending, succeeded or otherwise — is never the predecessor this names, and a summary
+   * this caller did not lock is never replaced either.
+   */
+  readonly expectedPriorVerificationId: string | null;
+  /** The challenge's own deadline: the summary never states a later one. */
+  readonly expiresAt: Date;
+  /** The instant the summary was written. */
+  readonly at: Date;
+}
+
+/** The conversation whose already-ended challenge is looked up. */
+export interface RetiredIssuanceLookupInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+}
+
+/** The conversation's own terminal challenge, if it has one. */
+export interface RetiredIssuance {
+  readonly intentId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly state: TerminalIssuanceState;
+}
+
+/** The exact occupied turn slot to release: one company, one conversation, one message. */
+export interface IssuanceTurnReleaseInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+}
 
 export interface ConversationIssuanceRepository {
-  /** Lock the case with its origin, then this (C, M)'s prepared intent, in the module's order. */
+  /** Lock the case with its origin, then this (C, M)'s intent, in the module's order. */
   lockTarget(input: LockIssuanceTargetInput): Promise<LockIssuanceTargetResult>;
   /**
    * Write the one prepared intent of this exact (C, M), or report the one already there.
@@ -120,6 +322,129 @@ export interface ConversationIssuanceRepository {
    * identity the intent was prepared with.
    */
   insertPrepared(input: InsertPreparedIssuanceInput): Promise<InsertPreparedIssuanceResult>;
+  /**
+   * A bounded, non-locking page of this company's due intents.
+   *
+   * Two kinds are due: the provider work that is unresolved (`prepared`, `contacting`) and the live
+   * challenge whose one prompt is still unpublished or whose window has passed. That window is the
+   * earlier of the intent's own immutable deadline and the deadline its exact persisted pending
+   * verification carries — the record of this tenant, this case and this challenge — so a challenge
+   * that ended early is due at that earlier instant and one that is still live is not. Terminal rows
+   * are never returned. The page is ordered by that same window, so a persistent row cannot starve the
+   * work behind it, and nothing here locks, claims or decides anything: the locked re-read is the
+   * authority and every field may have moved by the time it runs.
+   */
+  readCandidates(input: ReadIssuanceCandidatesInput): Promise<IssuanceCandidate[]>;
+  /**
+   * Lock the case and its origin that an exact intent names, then reload the intent itself.
+   *
+   * The intent's own tuple is read first only to learn what to lock; nothing is decided from it. The
+   * case anchor and origin are locked in this module's order, and the locked intent returned is the
+   * authority the caller compares against the candidate it took.
+   */
+  lockClaim(input: LockIssuanceClaimInput): Promise<LockIssuanceClaimResult>;
+  /**
+   * Claim the one provider call: `prepared -> contacting`, generation 0 -> 1.
+   *
+   * It only matches a prepared intent at the caller's exact generation, and only while the claim
+   * instant is inside the intent's own deadline, so no caller can start provider work that is
+   * already out of date.
+   */
+  beginContacting(input: IssuanceCasInput): Promise<IssuanceTransition>;
+  /**
+   * Claim a read-only lookup of an already contacting intent, generation n -> n + 1.
+   *
+   * The claim is the fence two reconcilers meet on: one of them moves the generation and looks the
+   * original issue key up, the other is answered with the row as it now stands.
+   */
+  claimLookup(input: IssuanceCasInput): Promise<IssuanceTransition>;
+  /**
+   * Bind the provider's acceptance and activate: `contacting -> active`, exact issue key and
+   * generation.
+   *
+   * The activation instant has to be strictly before the deadline, and the same transaction writes
+   * the provider's actual handle into the protected relation — a deferred constraint refuses a
+   * commit that leaves an active intent without it. Nothing about a `VerificationRecord` is written
+   * here: the caller commits that record, the case summary and the hold with this transition.
+   */
+  activate(input: ActivateIssuanceInput): Promise<IssuanceTransition>;
+  /**
+   * Mark the one prompt of an active challenge as published.
+   *
+   * Only an active intent at the caller's exact generation, and only once, takes the marker.
+   */
+  markPrompted(input: IssuanceCasInput): Promise<IssuanceTransition>;
+  /**
+   * End an intent: `expired` or `unavailable`, from the exact live stage and generation the caller
+   * read.
+   *
+   * `expired` additionally requires the terminal instant to be at or after the intent's own
+   * deadline, so a stale terminal transition cannot retire a challenge that is still answerable. The
+   * transition only writes this row: it never writes, changes or represents the verification record,
+   * so a challenge that already succeeded is left exactly as it stands. This support exists for the
+   * pending case — expiring a live challenge whose proof has not succeeded — and a successful proof
+   * is not a terminal issuance outcome.
+   */
+  terminate(input: TerminateIssuanceInput): Promise<IssuanceTransition>;
+  /**
+   * Read one active intent's protected handle, for the proof phase and nothing else.
+   *
+   * This is the only read path to the handle: it is a separate statement against the restricted
+   * relation, never a column of a general intent projection, and it answers nothing for an intent
+   * that never activated.
+   */
+  readProtectedHandle(intentId: string): Promise<string | null>;
+  /**
+   * Update the case's verification summary to the challenge this intent activated.
+   *
+   * It only touches this company's case row and writes the new verification id, `pending` and the
+   * bounded expiry together, so the case can never summarize a challenge with a different id or a
+   * different deadline. The answer is whether exactly one row changed.
+   *
+   * A summary that names another id is replaced only in the one case where nothing would be
+   * overwritten: it is exactly the predecessor the caller locked, it is still `pending`, and this
+   * company has no `VerificationRecord` for it. That predecessor is the placeholder an opened case
+   * document carries; a challenge with a record behind it, whatever its status, is left as it stands.
+   */
+  syncCaseVerification(input: SyncCaseVerificationInput): Promise<boolean>;
+  /**
+   * Hold this exact admitted inbound message for this exact challenge.
+   *
+   * The delivery row must be this tenant's, at the conversation's own private address, recorded for
+   * this admission's own delivery reference, for this conversation's receipt of this `(C, M)` and in
+   * this case, and it must not already be held for another challenge: siblings and legacy links are
+   * never cleared or adopted by this call. It reports whether the link was taken.
+   */
+  holdExact(input: IssuanceHeldLinkInput): Promise<boolean>;
+  /**
+   * Clear the held link of this exact admitted message, and nothing else.
+   *
+   * It only matches the delivery that is held for this challenge, at this tenant, address, delivery
+   * reference, receipt and case: no sibling link and no legacy link is touched, and it reports
+   * whether it cleared one.
+   */
+  clearHeld(input: IssuanceHeldLinkInput): Promise<boolean>;
+  /**
+   * The conversation's own challenge that already ended terminally, if it has one.
+   *
+   * A conversation's first challenge is the only one this checkpoint starts: once one ended `expired`
+   * or `unavailable`, a replacement would be a second attempt at an answer the authority already
+   * withheld, and a repaired target would silently manufacture a new prompt under it. The read is one
+   * scoped, non-locking SELECT by conversation, and it is internal to the issuance service and store:
+   * no public error is added for it, so a later admission surface stays gated.
+   */
+  findRetiredIntent(input: RetiredIssuanceLookupInput): Promise<RetiredIssuance | null>;
+  /**
+   * Release this conversation's occupied turn slot, for this exact message only.
+   *
+   * It is the existing conditional removal of the `ConversationTurn` row: exactly this company and
+   * conversation, occupied by exactly this `M`, and nothing else. It does not depend on a verification
+   * or a held link — a `prepared` or `contacting` intent that ended terminally has neither — so the
+   * caller can write its bounded audit and this release in one commit. The caller clears an active
+   * challenge's held link separately with `clearHeld`. The receipt, the checkpoint and the rest of the
+   * admission are left for the later scope that cleans a terminal case up.
+   */
+  releaseTurn(input: IssuanceTurnReleaseInput): Promise<boolean>;
 }
 
 interface IntentRow {
@@ -142,16 +467,45 @@ interface IntentRow {
   readonly contactKeyVersion: string;
   readonly connectorId: string;
   readonly state: string;
+  readonly generation: number;
+  readonly contactingAt: Date | null;
+  readonly activatedAt: Date | null;
+  readonly terminalAt: Date | null;
+  readonly promptedAt: Date | null;
   readonly startedAt: Date;
   readonly expiresAt: Date;
   readonly preparedAt: Date;
 }
 
+interface CandidateRow {
+  readonly intentId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly address: string;
+  readonly eligibleKidId: string | null;
+  readonly admittingKidId: string | null;
+  readonly caseId: string;
+  readonly verificationId: string;
+  readonly issueKey: string;
+  readonly state: string;
+  readonly generation: number;
+  readonly expiresAt: Date;
+  readonly due: string;
+}
+
+/** The prepared tuple, then the lifecycle. The protected handle is never part of it. */
 const INTENT_COLUMNS = Prisma.sql`
   "intentId", "companyId", "principalId", "conversationId", "clientMessageId", "caseId",
   "verificationId", "challengeAlias", "issueKey", "settingsRevision", "attemptLimit",
   "resourceType", "resourceId", "action", "subjectActorId", "contactRef", "contactKeyVersion",
-  "connectorId", "state", "startedAt", "expiresAt", "preparedAt"`;
+  "connectorId", "state", "generation", "contactingAt", "activatedAt", "terminalAt", "promptedAt",
+  "startedAt", "expiresAt", "preparedAt"`;
+
+const DEFAULT_CANDIDATE_SCAN = 16;
+const MAX_CANDIDATE_SCAN = 64;
 
 /**
  * The namespaces this one reads through, so the case anchor, its origin row and the case document
@@ -169,18 +523,12 @@ export function createConversationIssuanceRepository(
   const { tx, companyId } = context;
   const { cases, origin } = repositories;
 
-  /**
-   * Read the intent of one exact (C, M).
-   *
-   * `FOR UPDATE` is the issuance step of this module's lock order: it is taken after the case and its
-   * origin and before any receipt-derived record, so two attempts at one turn serialise on the row
-   * that decides whether an intent exists at all.
-   */
+  /** Read the intent of one exact (C, M). `FOR UPDATE` is this module's issuance lock step. */
   async function readIntent(input: {
     readonly conversationId: string;
     readonly clientMessageId: string;
     readonly lock: boolean;
-  }): Promise<PreparedIssuanceIntent | null> {
+  }): Promise<IssuanceIntent | null> {
     const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
       SELECT ${INTENT_COLUMNS}
       FROM "ConversationIssuanceIntent"
@@ -192,6 +540,109 @@ export function createConversationIssuanceRepository(
     return row === undefined ? null : toIntent(row);
   }
 
+  /** Read one exact intent by its own identity, under this company. */
+  async function readById(intentId: string, lock: boolean): Promise<IssuanceIntent | null> {
+    const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
+      SELECT ${INTENT_COLUMNS}
+      FROM "ConversationIssuanceIntent"
+      WHERE "companyId" = ${companyId}::uuid
+        AND "intentId" = ${intentId}::uuid
+      ${lock ? Prisma.sql`FOR UPDATE` : Prisma.empty}`);
+    const row = rows[0];
+    return row === undefined ? null : toIntent(row);
+  }
+
+  /** The case anchor and its immutable origin, locked in this module's order. */
+  async function lockCase(callCompanyId: string, caseId: string): Promise<LockedIssuanceCase | null> {
+    const originRow = await origin.lock(callCompanyId, caseId);
+    const serviceCase = originRow === null ? null : await cases.findById(callCompanyId, caseId);
+    return originRow === null || serviceCase === null
+      ? null
+      : { serviceCase, origin: originRow };
+  }
+
+  /**
+   * Answer a compare-and-set with the row as it now stands.
+   *
+   * A transition that changed nothing is not a fault: the caller read a stage that has moved, and the
+   * row it now holds is what it has to decide against.
+   */
+  async function answer(intentId: string, advanced: IntentRow | undefined): Promise<IssuanceTransition> {
+    if (advanced !== undefined) return { kind: 'advanced', intent: toIntent(advanced) };
+    return { kind: 'unchanged', intent: await readById(intentId, false) };
+  }
+
+  /**
+   * Set or clear the held link of exactly this admitted delivery.
+   *
+   * The predicate is the precise logical delivery the unmodified scoped writer created for this
+   * admission: this tenant, the conversation's own private address, the empty endpoint scope that
+   * writer records, the admission's own delivery reference (`M`) as text, the message id the receipt
+   * admitted, this case, and the message's own channel. A sibling delivery, a link recorded by the
+   * legacy writer under another scope, and another challenge's hold are all left exactly as they are.
+   * The caller has already proved the receipt and its exact turn under the session lock.
+   */
+  async function holdOrClear(
+    input: IssuanceHeldLinkInput,
+    verificationId: string,
+    move: 'hold' | 'clear',
+  ): Promise<number> {
+    if (move === 'hold') {
+      return tx.$executeRaw`
+        UPDATE "InboundDelivery" d
+        SET "heldVerificationId" = ${verificationId}::uuid
+        FROM "ConversationReceipt" r
+        JOIN "Conversation" c
+          ON c."companyId" = r."companyId"
+         AND c."principalId" = r."principalId"
+         AND c."conversationId" = r."conversationId"
+        JOIN "CaseMessage" m
+          ON m."companyId" = r."companyId"
+         AND m."messageId" = r."messageId"
+        WHERE r."companyId" = ${companyId}::uuid
+          AND r."conversationId" = ${input.conversationId}::uuid
+          AND r."clientMessageId" = ${input.clientMessageId}::uuid
+          AND r."state" = 'accepted'
+          AND r."messageId" IS NOT NULL
+          AND c."caseId" = ${input.caseId}::uuid
+          AND m."caseId" = ${input.caseId}::uuid
+          AND m."direction" = 'inbound'
+          AND d."companyId" = r."companyId"
+          AND d."endpointRef" = ''
+          AND d."deliveryId" = r."clientMessageId"::text
+          AND d."messageId" = r."messageId"
+          AND d."address" = c."address"
+          AND d."channel" = m."channel"
+          AND d."heldVerificationId" IS NULL`;
+    }
+    return tx.$executeRaw`
+      UPDATE "InboundDelivery" d
+      SET "heldVerificationId" = NULL
+      FROM "ConversationReceipt" r
+      JOIN "Conversation" c
+        ON c."companyId" = r."companyId"
+       AND c."principalId" = r."principalId"
+       AND c."conversationId" = r."conversationId"
+      JOIN "CaseMessage" m
+        ON m."companyId" = r."companyId"
+       AND m."messageId" = r."messageId"
+      WHERE r."companyId" = ${companyId}::uuid
+        AND r."conversationId" = ${input.conversationId}::uuid
+        AND r."clientMessageId" = ${input.clientMessageId}::uuid
+        AND r."state" = 'accepted'
+        AND r."messageId" IS NOT NULL
+        AND c."caseId" = ${input.caseId}::uuid
+        AND m."caseId" = ${input.caseId}::uuid
+        AND m."direction" = 'inbound'
+        AND d."companyId" = r."companyId"
+        AND d."endpointRef" = ''
+        AND d."deliveryId" = r."clientMessageId"::text
+        AND d."messageId" = r."messageId"
+        AND d."address" = c."address"
+        AND d."channel" = m."channel"
+        AND d."heldVerificationId" = ${verificationId}::uuid`;
+  }
+
   return {
     async lockTarget(input) {
       assertCompany(context, input.companyId);
@@ -199,14 +650,8 @@ export function createConversationIssuanceRepository(
       // The case anchor, then its immutable origin, then the case as it now stands: the same order
       // every case-scoped writer of this transaction takes, and the order the first-case bind used
       // to write them.
-      const originRow = await origin.lock(input.companyId, input.caseId);
-      const serviceCase =
-        originRow === null ? null : await cases.findById(input.companyId, input.caseId);
-      const proven =
-        originRow === null || serviceCase === null ? null : { serviceCase, origin: originRow };
-
       return {
-        case: proven,
+        case: await lockCase(input.companyId, input.caseId),
         intent: await readIntent({
           conversationId: input.conversationId,
           clientMessageId: input.clientMessageId,
@@ -222,7 +667,7 @@ export function createConversationIssuanceRepository(
           "intentId", "companyId", "principalId", "conversationId", "clientMessageId", "caseId",
           "verificationId", "challengeAlias", "issueKey", "settingsRevision", "attemptLimit",
           "resourceType", "resourceId", "action", "subjectActorId", "contactRef", "contactKeyVersion",
-          "connectorId", "state", "startedAt", "expiresAt", "preparedAt")
+          "connectorId", "state", "generation", "startedAt", "expiresAt", "preparedAt")
         VALUES (
           ${input.intentId}::uuid, ${input.companyId}::uuid, ${input.principalId}::uuid,
           ${input.conversationId}::uuid, ${input.clientMessageId}::uuid, ${input.caseId}::uuid,
@@ -230,7 +675,7 @@ export function createConversationIssuanceRepository(
           ${input.settingsRevision}, ${input.attemptLimit},
           ${input.resourceType}, ${input.resourceId}, ${input.action}, ${input.subjectActorId},
           ${input.contactRef}, ${input.contactKeyVersion}, ${input.connectorId},
-          'prepared', ${input.startedAt}::timestamptz, ${input.expiresAt}::timestamptz,
+          'prepared', 0, ${input.startedAt}::timestamptz, ${input.expiresAt}::timestamptz,
           ${input.startedAt}::timestamptz)
         ON CONFLICT ("conversationId", "clientMessageId") DO NOTHING
         RETURNING ${INTENT_COLUMNS}`);
@@ -251,15 +696,337 @@ export function createConversationIssuanceRepository(
       }
       return { kind: 'existing', intent: existing };
     },
+
+    async readCandidates(input) {
+      assertCompany(context, input.companyId);
+      const limit = candidateScanLimit(input.limit);
+      const now = context.clock().toISOString();
+
+      // Two kinds of work, one page, and no lock of any kind. An unresolved issuance is due at any
+      // age, so it can be claimed or looked up. A live challenge is due while its one prompt has not
+      // been published, or once the window it was published under has passed and it has to be ended.
+      // That window is the earlier of its own immutable deadline and the deadline its exact persisted
+      // pending verification carries — the record this tenant, this case and this challenge own — so a
+      // challenge that was written shorter is reached on its own shorter deadline, whether or not its
+      // prompt went out. A challenge with no pending record is judged on its immutable deadline alone.
+      const rows = await tx.$queryRaw<CandidateRow[]>`
+        SELECT i."intentId", i."companyId", i."principalId", c."ownerId", i."conversationId",
+               i."clientMessageId", c."address", r."eligibleKidId", r."admittingKidId", i."caseId",
+               i."verificationId", i."issueKey", i."state", i."generation", i."expiresAt",
+               CASE
+                 WHEN i."state" IN ('prepared', 'contacting') THEN 'issuance_open'
+                 WHEN LEAST(i."expiresAt", COALESCE(v."expiresAt", i."expiresAt")) <= ${now}::timestamptz
+                   THEN 'deadline_passed'
+                 ELSE 'prompt_pending'
+               END AS "due"
+        FROM "ConversationIssuanceIntent" i
+        JOIN "Conversation" c
+          ON c."companyId" = i."companyId"
+         AND c."principalId" = i."principalId"
+         AND c."conversationId" = i."conversationId"
+        JOIN "ConversationReceipt" r
+          ON r."conversationId" = i."conversationId"
+         AND r."clientMessageId" = i."clientMessageId"
+        -- The challenge's own pending verification, by its exact tenant, case and challenge: at most
+        -- one row, and nothing is read for a challenge that has none or whose record already ended.
+        LEFT JOIN "VerificationRecord" v
+          ON v."companyId" = i."companyId"
+         AND v."caseId" = i."caseId"
+         AND v."verificationId" = i."verificationId"
+         AND v."status" = 'pending'
+        WHERE i."companyId" = ${companyId}::uuid
+          AND (
+            i."state" IN ('prepared', 'contacting')
+            OR (
+              i."state" = 'active'
+              AND (
+                i."promptedAt" IS NULL
+                OR LEAST(i."expiresAt", COALESCE(v."expiresAt", i."expiresAt")) <= ${now}::timestamptz
+              )
+            )
+          )
+        ORDER BY LEAST(i."expiresAt", COALESCE(v."expiresAt", i."expiresAt")), i."intentId"
+        LIMIT ${limit}`;
+      return rows.map(toCandidate);
+    },
+
+    async lockClaim(input) {
+      assertCompany(context, input.companyId);
+
+      // The tuple to lock, read inside this transaction's snapshot and decided by nobody: the locked
+      // re-read below is what the caller compares against its candidate. The lookup names the whole
+      // exact `(C, M)` the caller claims, so an intent id that now names another conversation or
+      // another message is not this caller's work and answers nothing.
+      const probe = await tx.$queryRaw<{ caseId: string }[]>`
+        SELECT "caseId"
+        FROM "ConversationIssuanceIntent"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "intentId" = ${input.intentId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid`;
+      const probeRow = probe[0];
+      if (probeRow === undefined) return { kind: 'intent_not_found' };
+
+      const lockedCase = await lockCase(input.companyId, probeRow.caseId);
+      const intent = await readById(input.intentId, true);
+      // The locked row has to be the same exact `(C, M)` the probe named: anything else is a
+      // disagreement this caller refuses instead of acting on.
+      if (
+        intent === null ||
+        intent.conversationId !== input.conversationId ||
+        intent.clientMessageId !== input.clientMessageId
+      ) {
+        return { kind: 'intent_not_found' };
+      }
+      return { kind: 'locked', case: lockedCase, intent };
+    },
+
+    async beginContacting(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at);
+      assertGeneration(input.expectedGeneration);
+      const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
+        UPDATE "ConversationIssuanceIntent"
+        SET "state" = 'contacting',
+            "generation" = "generation" + 1,
+            "contactingAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "intentId" = ${input.intentId}::uuid
+          AND "state" = 'prepared'
+          AND "generation" = ${input.expectedGeneration}
+          AND ${at}::timestamptz >= "startedAt"
+          AND ${at}::timestamptz < "expiresAt"
+        RETURNING ${INTENT_COLUMNS}`);
+      return answer(input.intentId, rows[0]);
+    },
+
+    async claimLookup(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at);
+      assertGeneration(input.expectedGeneration);
+      const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
+        UPDATE "ConversationIssuanceIntent"
+        SET "generation" = "generation" + 1
+        WHERE "companyId" = ${companyId}::uuid
+          AND "intentId" = ${input.intentId}::uuid
+          AND "state" = 'contacting'
+          AND "generation" = ${input.expectedGeneration}
+          AND ${at}::timestamptz < "expiresAt"
+        RETURNING ${INTENT_COLUMNS}`);
+      return answer(input.intentId, rows[0]);
+    },
+
+    async activate(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at);
+      assertGeneration(input.expectedGeneration);
+      assertCanonicalUuid(input.issueKey, 'an activation needs the exact provider issue key');
+      if (typeof input.protectedHandle !== 'string' || !HANDLE_FORM.test(input.protectedHandle)) {
+        throw contractViolation('an activation needs the provider handle it was issued with', {
+          intentId: input.intentId,
+        });
+      }
+      if (typeof input.channel !== 'string' || input.channel.length === 0) {
+        throw contractViolation('an activation names the channel the handle belongs to', {
+          intentId: input.intentId,
+        });
+      }
+      const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
+        UPDATE "ConversationIssuanceIntent"
+        SET "state" = 'active',
+            "activatedAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "intentId" = ${input.intentId}::uuid
+          AND "state" = 'contacting'
+          AND "generation" = ${input.expectedGeneration}
+          AND "issueKey" = ${input.issueKey}::uuid
+          AND "activatedAt" IS NULL
+          AND ${at}::timestamptz >= "contactingAt"
+          AND ${at}::timestamptz < "expiresAt"
+        RETURNING ${INTENT_COLUMNS}`);
+      const activated = rows[0];
+      // The handle is written in this same transaction and only for the intent this statement just
+      // activated: a compare-and-set that matched nothing stores nothing, and the deferred constraint
+      // in the migration refuses any path that activates without it.
+      if (activated !== undefined) {
+        await tx.$executeRaw(Prisma.sql`
+          INSERT INTO "ConversationIssuanceHandle"
+            ("intentId", "channel", "connectorId", "protectedHandle", "boundAt")
+          VALUES (
+            ${input.intentId}::uuid,
+            ${input.channel},
+            ${activated.connectorId},
+            ${input.protectedHandle},
+            ${at}::timestamptz
+          )`);
+      }
+      return answer(input.intentId, activated);
+    },
+
+    async readProtectedHandle(intentId) {
+      assertCompany(context, companyId);
+      assertCanonicalUuid(intentId, 'a protected handle read names the exact intent');
+      // The one read path to the handle: its own statement against the restricted relation, joined to
+      // an active intent of this company so a handle can never be presented for a stage that has not
+      // bound it.
+      const rows = await tx.$queryRaw<{ protectedHandle: string }[]>(Prisma.sql`
+        SELECT h."protectedHandle"
+        FROM "ConversationIssuanceHandle" h
+        JOIN "ConversationIssuanceIntent" i ON i."intentId" = h."intentId"
+        WHERE h."intentId" = ${intentId}::uuid
+          AND i."companyId" = ${companyId}::uuid
+          AND i."state" = 'active'`);
+      const row = rows[0];
+      return row === undefined ? null : row.protectedHandle;
+    },
+
+    async syncCaseVerification(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.verificationId, 'a case summary names the exact challenge');
+      const at = assertInstant(input.at);
+      const expiresAt = assertInstant(input.expiresAt);
+      const predecessor = input.expectedPriorVerificationId;
+      if (predecessor !== null) {
+        assertCanonicalUuid(predecessor, 'a replaced case summary names its exact predecessor');
+      }
+      // The one summary this write may replace besides its own: exactly the predecessor the caller
+      // locked, still pending, and with no verification record of this company behind it. A row that
+      // names any other id — including a challenge that already succeeded — is left as it stands.
+      const replaceablePredecessor =
+        predecessor === null
+          ? Prisma.sql`FALSE`
+          : Prisma.sql`
+              "verificationId" = ${predecessor}::uuid
+              AND "verificationStatus" = 'pending'::"VerificationStatus"
+              AND NOT EXISTS (
+                SELECT 1
+                FROM "VerificationRecord" r
+                WHERE r."companyId" = ${companyId}::uuid
+                  AND r."verificationId" = ${predecessor}::uuid
+              )`;
+      const changed = await tx.$executeRaw(Prisma.sql`
+        UPDATE "ServiceCase"
+        SET "verificationId" = ${input.verificationId}::uuid,
+            "verificationStatus" = 'pending'::"VerificationStatus",
+            "verificationExpiresAt" = ${expiresAt}::timestamptz,
+            "updatedAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "caseId" = ${input.caseId}::uuid
+          -- Only the case that already summarizes this challenge, or none yet, or the exact
+          -- predecessor placeholder this pass locked: another challenge's summary — including one
+          -- that already succeeded — is never rewritten.
+          AND ("verificationId" IS NULL OR "verificationId" = ${input.verificationId}::uuid
+               OR (${replaceablePredecessor}))`);
+      return changed === 1;
+    },
+
+    async markPrompted(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at);
+      assertGeneration(input.expectedGeneration);
+      const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
+        UPDATE "ConversationIssuanceIntent"
+        SET "promptedAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "intentId" = ${input.intentId}::uuid
+          AND "state" = 'active'
+          AND "generation" = ${input.expectedGeneration}
+          AND "promptedAt" IS NULL
+          AND ${at}::timestamptz >= "activatedAt"
+        RETURNING ${INTENT_COLUMNS}`);
+      return answer(input.intentId, rows[0]);
+    },
+
+    async terminate(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at);
+      assertGeneration(input.expectedGeneration);
+      if (input.state !== 'expired' && input.state !== 'unavailable') {
+        throw contractViolation('an issuance is only terminated as expired or unavailable', {
+          intentId: input.intentId,
+        });
+      }
+      // `expired` is only honest at or after the deadline: before it, the challenge is still
+      // answerable and terminating it would retire a live one.
+      const rows = await tx.$queryRaw<IntentRow[]>(Prisma.sql`
+        UPDATE "ConversationIssuanceIntent"
+        SET "state" = ${input.state}::"ConversationIssuanceState",
+            "terminalAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "intentId" = ${input.intentId}::uuid
+          AND "state" = ${input.expectedState}::"ConversationIssuanceState"
+          AND "generation" = ${input.expectedGeneration}
+          AND "terminalAt" IS NULL
+          AND ${at}::timestamptz >= "startedAt"
+          AND (${input.state} <> 'expired' OR ${at}::timestamptz >= "expiresAt")
+        RETURNING ${INTENT_COLUMNS}`);
+      return answer(input.intentId, rows[0]);
+    },
+
+    async holdExact(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.verificationId, 'a held link names the exact challenge');
+      const linked = await holdOrClear(input, input.verificationId, 'hold');
+      return oneRow(linked, 'hold', input.verificationId);
+    },
+
+    async clearHeld(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.verificationId, 'a cleared link names the exact challenge');
+      const cleared = await holdOrClear(input, input.verificationId, 'clear');
+      return oneRow(cleared, 'clear', input.verificationId);
+    },
+
+    async findRetiredIntent(input) {
+      assertCompany(context, input.companyId);
+      // One row at most: a conversation cannot have two terminal challenges through this lifecycle
+      // because the first one releases its turn and preparation then refuses a replacement.
+      const rows = await tx.$queryRaw<{ intentId: string; conversationId: string; clientMessageId: string; state: TerminalIssuanceState }[]>`
+        SELECT "intentId", "conversationId", "clientMessageId", "state"
+        FROM "ConversationIssuanceIntent"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "state" IN ('expired', 'unavailable')
+        ORDER BY "terminalAt", "intentId"
+        LIMIT 1`;
+      const row = rows[0];
+      return row === undefined
+        ? null
+        : {
+            intentId: row.intentId,
+            conversationId: row.conversationId,
+            clientMessageId: row.clientMessageId,
+            state: row.state,
+          };
+    },
+
+    async releaseTurn(input) {
+      assertCompany(context, input.companyId);
+      // The existing conditional removal of the occupied turn: exactly this company's conversation,
+      // occupied by exactly this message. A `prepared` or `contacting` intent that ended terminally has
+      // no held link, so the release depends on the slot alone; an active challenge clears its own held
+      // link with `clearHeld` in the same transaction. Anything but one row changed rolls the caller's
+      // transaction back.
+      const released = await tx.$executeRaw`
+        DELETE FROM "ConversationTurn"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid`;
+      return oneRow(released, 'release', input.clientMessageId);
+    },
   };
 }
 
-function toIntent(row: IntentRow): PreparedIssuanceIntent {
-  if (row.state !== 'prepared') {
-    throw contractViolation('a stored issuance intent is not in the prepared stage', {
+/** A stored intent, with the shape this release can reason about. */
+function toIntent(row: IntentRow): IssuanceIntent {
+  if (!INTENT_STATES.has(row.state)) {
+    throw contractViolation('a stored issuance intent is in a stage this release does not know', {
       intentId: row.intentId,
+      state: row.state,
     });
   }
+  const state = row.state as IssuanceIntentState;
+  assertStageShape(row, state);
   return {
     intentId: row.intentId,
     companyId: row.companyId,
@@ -279,9 +1046,131 @@ function toIntent(row: IntentRow): PreparedIssuanceIntent {
     contactRef: row.contactRef,
     contactKeyVersion: row.contactKeyVersion,
     connectorId: row.connectorId,
-    state: 'prepared',
+    state,
+    generation: row.generation,
+    contactingAt: row.contactingAt,
+    activatedAt: row.activatedAt,
+    terminalAt: row.terminalAt,
+    promptedAt: row.promptedAt,
     startedAt: row.startedAt,
     expiresAt: row.expiresAt,
     preparedAt: row.preparedAt,
   };
+}
+
+/**
+ * The explicit shape each stage carries.
+ *
+ * The migration is the authority and its checks are what a writer cannot skip; this restates the same
+ * shape so a row read back into this process is either the stage it claims or a contract violation,
+ * never a half-advanced row a caller would have to guess about.
+ */
+function assertStageShape(row: IntentRow, state: IssuanceIntentState): void {
+  const fail = (reason: string): never => {
+    throw contractViolation(`a stored issuance intent is not a valid ${state} stage: ${reason}`, {
+      intentId: row.intentId,
+      state,
+      generation: row.generation,
+    });
+  };
+
+  // The generation is monotone and unbounded above: the deadline bounds the work, never a count.
+  if (row.generation < 0) fail('its generation is out of bounds');
+  if (state === 'prepared') {
+    if (row.generation !== 0) fail('a prepared intent has claimed nothing');
+    if (row.contactingAt !== null || row.activatedAt !== null || row.terminalAt !== null || row.promptedAt !== null) {
+      fail('a prepared intent has reached no later stage');
+    }
+    return;
+  }
+  if (row.contactingAt === null) fail('a claimed intent records when it was claimed');
+  if (state === 'contacting') {
+    if (row.generation < 1) fail('a contacting intent has been claimed at least once');
+    if (row.activatedAt !== null) fail('a contacting intent is not activated');
+    return;
+  }
+  if (state === 'active') {
+    if (row.activatedAt === null) fail('an active intent carries the provider acceptance');
+    if (row.terminalAt !== null) fail('an active intent is not terminal');
+    return;
+  }
+  if (row.terminalAt === null) fail('a terminal intent records when it ended');
+  if (state === 'expired' && row.terminalAt !== null && row.terminalAt.getTime() < row.expiresAt.getTime()) {
+    fail('an expiry is at or after the deadline it expires');
+  }
+}
+
+function toCandidate(row: CandidateRow): IssuanceCandidate {
+  if (!INTENT_STATES.has(row.state)) {
+    throw contractViolation('a due issuance candidate is in a stage this release does not know', {
+      intentId: row.intentId,
+      state: row.state,
+    });
+  }
+  if (row.due !== 'issuance_open' && row.due !== 'prompt_pending' && row.due !== 'deadline_passed') {
+    throw contractViolation('a due issuance candidate has no reason this release knows', {
+      intentId: row.intentId,
+      due: row.due,
+    });
+  }
+  return {
+    intentId: row.intentId,
+    companyId: row.companyId,
+    principalId: row.principalId,
+    ownerId: row.ownerId,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    address: row.address,
+    eligibleKidId: row.eligibleKidId,
+    admittingKidId: row.admittingKidId,
+    caseId: row.caseId,
+    verificationId: row.verificationId,
+    issueKey: row.issueKey,
+    state: row.state as IssuanceIntentState,
+    generation: row.generation,
+    expiresAt: row.expiresAt,
+    due: row.due,
+  };
+}
+
+/**
+ * Exactly one changed row, or a refusal.
+ *
+ * A hold, a clear and a release each name one exact delivery or slot, so more than one changed row
+ * means the predicate was ambiguous. Throwing rolls the caller's encompassing transaction back
+ * instead of changing a row nobody named.
+ */
+function oneRow(changed: number, move: string, id: string): boolean {
+  if (changed > 1) {
+    throw conflict('an exact delivery move matched more than one row', { move, id });
+  }
+  return changed === 1;
+}
+
+function candidateScanLimit(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_CANDIDATE_SCAN;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw contractViolation('a due scan needs a positive whole page size', { limit });
+  }
+  return Math.min(limit, MAX_CANDIDATE_SCAN);
+}
+
+function assertInstant(value: Date): Date {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw contractViolation('an issuance transition needs the instant it happened at', {});
+  }
+  return value;
+}
+
+function assertGeneration(value: number): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw contractViolation('an issuance transition needs the generation it read', { generation: value });
+  }
+  return value;
+}
+
+function assertCanonicalUuid(value: string, message: string): void {
+  if (typeof value !== 'string' || !CANONICAL_UUID.test(value)) {
+    throw contractViolation(message, {});
+  }
 }

@@ -1,14 +1,16 @@
 /**
  * The public-bootstrap readiness gate for the Conversations API.
  *
- * This checkpoint composes the Conversations application services (see `foundation.ts`), and the
- * composition's maintenance cadence drives the local work pass, but the surface is still short of
- * what a public operation needs and no route is mounted. A request to enable the API is refused
- * here, before a listener is opened, with one bounded diagnostic and a nonzero exit.
+ * This checkpoint composes the Conversations application services (see `foundation.ts`) and, when a
+ * composition opts into it explicitly, the fixture-only issuance lifecycle that claims one provider
+ * call, activates the challenge and publishes its single verification prompt. The surface is still
+ * short of what a public operation needs and no route is mounted, so a request to enable the API is
+ * refused here, before a listener is opened, with one bounded diagnostic and a nonzero exit.
  *
- * The diagnostic is precise about how far the worker goes and what is still missing: it says the
- * pass exists and what it prepares, and names the prerequisites no operation could be answered
- * without. Nothing here reads a credential, a path or a database URL, and nothing it prints can
+ * The diagnostic is precise about what exists and what does not: it names the prepared intent, the
+ * fixture-only issuance, activation and prompt, and then the operations no public endpoint could be
+ * answered without — proof submission, settlement, authorized attached-case projection, handoff and
+ * transport. Nothing here reads a credential, a path or a database URL, and nothing it prints can
  * carry one.
  */
 
@@ -18,11 +20,14 @@ export const CONVERSATIONS_API_FLAG = 'CONCIERGE_CONVERSATIONS_API_ENABLED';
 /** One bounded diagnostic naming exactly what exists and which services are still missing. */
 const READINESS_DIAGNOSTIC = [
   `${CONVERSATIONS_API_FLAG} requests the Conversations API, which this checkpoint cannot serve:`,
-  'no /v1/conversations route is mounted. The local work pass is present only through preparation',
-  '— it drains an admitted turn through the first-case bind and commits one prepared issuance',
-  'intent — and it stops there, because contacting a verification provider with independent',
-  'durable acceptance and read-only lookup by its issue key is not available. Proof submission,',
-  'authorized attached-case reads, handoff and transport are missing as well.',
+  'no /v1/conversations route is mounted. The local work pass drains an admitted turn through the',
+  'first-case bind and commits one prepared issuance intent. When a composition explicitly opts',
+  'into the local fixture issuance, the lifecycle pass then claims that intent, makes the one',
+  'fixture provider call under its committed issue key, activates the pending verification, stores',
+  'the protected handle and holds this exact inbound message, and publishes one fixed verification',
+  'prompt through Guardrails — fixture only, with no external transport. Proof submission and',
+  'settlement, authorized attached-case reads, handoff and transport are missing, so no request can',
+  'be answered yet.',
   `Unset ${CONVERSATIONS_API_FLAG} (or set it to false) to run the baseline or the fixture pilot unchanged.`,
 ].join(' ');
 

@@ -298,6 +298,9 @@ enum AuditEventKind {
   operation_reconciled
   handoff_started
   handoff_completed
+  /// A turn whose challenge issuance ended terminally: the prompt is withheld and the hold is
+  /// released in the same commit. No reason, binding or content is recorded with it.
+  verification_withheld
 }
 
 enum MessageDirection {
@@ -3059,13 +3062,11 @@ model ConversationTurn {
   @@id([conversationId], map: "ConversationTurn_pkey")
 }
 
-/// The prepared stage of one Conversations challenge issuance (issuance phase 3).
+/// One Conversations challenge issuance and its lifecycle (issuance phase 3).
 ///
-/// This is the first, committed stage of the lifecycle the [approved specification] describes as
-/// `prepared → contacting → active`: one immutable intent per exact admitted `(C, M)`, written once
-/// the conversation's first case is bound and before anything is delivered. Nothing here contacts a
-/// provider, holds a provider handle, an answer, a prompt or a live challenge: the enum has exactly
-/// one member, so no row can claim a later stage this release cannot perform.
+/// One immutable intent per exact admitted `(C, M)`, written once the conversation's first case is
+/// bound and before anything is delivered, and then claimed forward through the lifecycle the
+/// [approved specification] describes as `prepared → contacting → active`.
 ///
 /// What the row binds, and why each binding is structural:
 ///  * the admitted `(C, M)` and its receipt, so the target is the held turn's own delivery and the
@@ -3080,8 +3081,10 @@ model ConversationTurn {
 ///    local connector id. The contact itself, the subject, the raw text and any proof are never
 ///    stored.
 ///
-/// Rows are insert-only: the migration refuses an update or a delete, so a later stage can only add
-/// its own columns and transitions in its own reviewed migration.
+/// Rows are written once and then only advanced: the migration refuses a delete, refuses any change
+/// to the prepared tuple — including the deadline, so there is no renewal — and permits only the five
+/// forward moves, each with its own shape. The provider's actual handle is not a column here: it is
+/// kept in [ConversationIssuanceHandle] so no general intent lookup can project it.
 model ConversationIssuanceIntent {
   intentId          String                    @id @db.Uuid
   companyId         String                    @db.Uuid
@@ -3112,8 +3115,23 @@ model ConversationIssuanceIntent {
   contactKeyVersion String                    @db.VarChar(32)
   /// The fixed local connector this release would contact; nothing has contacted it.
   connectorId       String                    @db.VarChar(120)
-  /// Only ever `prepared` in this release; the migration refuses any other value.
+  /// The stage of the approved `prepared -> contacting -> active` lifecycle. It only moves forward;
+  /// `expired` and `unavailable` are terminal, and there is no transition back to `prepared`.
   state             ConversationIssuanceState @default(prepared)
+  /// How often the provider call has been claimed: 0 while prepared, 1 after the one
+  /// `prepared -> contacting` claim, one more per fenced lookup claim. A caller's expected generation
+  /// is the fence on the stage it read, and the migration refuses any other change to it. It is
+  /// monotone and unbounded above: the deadline, not a count of lookups, decides when work retires.
+  generation        Int                       @default(0)
+  /// When the provider call was claimed. From this instant on the provider may have been called.
+  contactingAt      DateTime?                 @db.Timestamptz(3)
+  /// When the provider's acceptance was bound to this intent. Always before `expiresAt`.
+  activatedAt       DateTime?                 @db.Timestamptz(3)
+  /// When the intent became `expired` or `unavailable`. Never cleared.
+  terminalAt        DateTime?                 @db.Timestamptz(3)
+  /// When the one prompt for this challenge was published. Set once, and always before `expiresAt`,
+  /// so "active but not yet published" is a discoverable state rather than a guess.
+  promptedAt        DateTime?                 @db.Timestamptz(3)
   startedAt         DateTime                  @db.Timestamptz(3)
   expiresAt         DateTime                  @db.Timestamptz(3)
   preparedAt        DateTime                  @db.Timestamptz(3)
@@ -3123,9 +3141,40 @@ model ConversationIssuanceIntent {
   @@unique([companyId, challengeAlias], map: "ConversationIssuance_alias_key")
   @@unique([companyId, verificationId], map: "ConversationIssuance_verification_key")
   @@unique([companyId, issueKey], map: "ConversationIssuance_issue_key")
+  /// The due scan: a company's intents by the stage and the deadline that decides what is left to do.
+  @@index([companyId, state, expiresAt], map: "ConversationIssuance_due_idx")
 }
 
-/// The stage of one issuance intent. `prepared` is the only member this release can write.
+/// The protected metadata of one activated challenge: the actual fixture provider handle.
+///
+/// It is its own relation on purpose. The handle is the value the next phase submits the customer's
+/// proof against, so it has to be kept; but a general intent lookup, a DTO or a diagnostic must never
+/// be able to project it. The store therefore reaches this table only through the one insert of the
+/// activation statement and the one explicit `readProtectedHandle` read, the row is write-once, and
+/// the migration refuses a handle whose form is not a bounded fixture handle. Nothing here holds a
+/// code, a proof, a contact, a subject or any legacy file metadata.
+model ConversationIssuanceHandle {
+  /// The one intent this handle was activated for; never a second.
+  intentId        String   @id @db.Uuid
+  /// The channel the challenge is delivered on, as the intent's case records it.
+  channel         String   @db.VarChar(32)
+  /// The fixed local connector that issued the handle.
+  connectorId     String   @db.VarChar(120)
+  /// The provider's bounded handle, stored once and never rewritten.
+  protectedHandle String   @db.VarChar(120)
+  /// When the acceptance carrying this handle was bound to the intent.
+  boundAt         DateTime @db.Timestamptz(3)
+
+  @@map("ConversationIssuanceHandle")
+}
+
+/// The stage of one issuance intent. `prepared`, `contacting` and `active` are live stages;
+/// `expired` and `unavailable` are terminal. Every move is one way, and the migration enforces both
+/// the sequence and the shape of the instants each stage carries.
 enum ConversationIssuanceState {
   prepared
+  contacting
+  active
+  expired
+  unavailable
 }

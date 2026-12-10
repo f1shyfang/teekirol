@@ -704,8 +704,13 @@ function earliest(left: Date, right: Date): Date {
   return left.getTime() <= right.getTime() ? left : right;
 }
 
-/** Whether a receipt is the live, unspent admission of a message that can still be drained. */
-function isLiveReceipt(receipt: IntakeReceipt, at: Date): boolean {
+/**
+ * Whether a receipt is the live, unspent admission of a message that can still be drained.
+ *
+ * It is exported so the issuance lifecycle answers the same question about the same row with the same
+ * rule, instead of restating it.
+ */
+export function isLiveReceipt(receipt: IntakeReceipt, at: Date): boolean {
   return (
     receipt.state === 'accepted' &&
     receipt.messageId !== null &&

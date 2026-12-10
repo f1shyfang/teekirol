@@ -1,4 +1,4 @@
-import type { ConciergeStore, PrismaClient } from '@teekirol/db';
+import type { ConciergeStore, IssuanceIntent, PrismaClient } from '@teekirol/db';
 import type { GuardFingerprintKey } from '@teekirol/guardrails';
 
 import {
@@ -15,6 +15,11 @@ import { ConversationCaseBindService } from './case-bind-service.js';
 import { CONVERSATION_FIXTURE_POSTURE, type ConversationFixtureConfig } from './config.js';
 import { checkLoopbackDatabaseUrl } from './database-url.js';
 import { isCanonicalUuid } from './identifiers.js';
+import type { FixtureIssuanceConnector } from './fixture-issuance.js';
+import {
+  ConversationIssuanceLifecycle,
+  type IssuancePromptPublication,
+} from './fixture-issuance-lifecycle.js';
 import { ConversationSendService } from './intake-service.js';
 import { ConversationIssuanceService } from './issuance-service.js';
 import type { ConversationSessionLock } from './ports.js';
@@ -77,6 +82,14 @@ export interface ConversationFoundation {
    * starts it.
    */
   readonly work: ConversationWorkProcessor;
+  /**
+   * The fixture-only issuance lifecycle, or null when no explicit lifecycle fixture was opted into.
+   *
+   * Absent by default: a preparation-only composition prepares an intent and stops, exactly as it did
+   * before this phase. When it is present it is driven by the same maintenance cadence and fenced
+   * before any pool closes.
+   */
+  readonly lifecycle: ConversationIssuanceLifecycle | null;
 }
 
 /** The endpoint shape the fixture loader and the authenticator both enforce. */
@@ -212,6 +225,25 @@ export interface ConversationFoundationInput {
   readonly withChatSession: ConversationSessionLock;
   /** The composition's injected clock: no service below reads an instant from a caller. */
   readonly clock: { now(): string };
+  /**
+   * The explicit lifecycle fixture, or absent.
+   *
+   * It carries the fixture-only provider port and the composition's own guarded publication. Without
+   * it this foundation is exactly the preparation-only one, and nothing contacts a provider.
+   */
+  readonly issuanceFixture?: {
+    readonly connector: FixtureIssuanceConnector;
+    readonly publication: IssuancePromptPublication;
+    /**
+     * The trusted fixture-only acceptance seam, or absent.
+     *
+     * A local fixture acceptance run supplies it to stop one dedicated process between the provider's
+     * durable acceptance and the transaction that would activate it. It is passed straight through to
+     * the lifecycle, the composition supplies it only from its own explicit option, and an absent one
+     * leaves the pass exactly as it was.
+     */
+    readonly afterAcceptanceCommitted?: (intent: IssuanceIntent) => Promise<void>;
+  } | null;
 }
 
 /**
@@ -261,6 +293,9 @@ export function createConversationFoundation(
     attemptLimit: input.config.verification.attemptLimit,
     lifetimeSeconds: input.config.verification.ttlSeconds,
     contactKey: input.witnessKey,
+    // One logical provider identity, whatever transport is behind it in this composition: the durable
+    // fixture port advertises exactly the id a prepared intent already records, so the stored metadata
+    // of an earlier preparation stands and the lifecycle fences its claim against that stored value.
     connectorId: LOCAL_VERIFICATION_CONNECTOR_ID,
     now,
   });
@@ -296,6 +331,26 @@ export function createConversationFoundation(
       endpoint: input.conversations.endpoint,
       now,
     }),
+    // The lifecycle is its own opt-in: the provider port and the guarded publication come from the
+    // composition, and an absent option composes nothing that could contact a provider.
+    lifecycle:
+      input.issuanceFixture === undefined || input.issuanceFixture === null
+        ? null
+        : new ConversationIssuanceLifecycle({
+            store: input.store,
+            issuance,
+            connector: input.issuanceFixture.connector,
+            publication: input.issuanceFixture.publication,
+            withChatSession: input.withChatSession,
+            companyId: input.conversations.companyId,
+            endpoint: input.conversations.endpoint,
+            now,
+            // The trusted acceptance seam, when a fixture acceptance run supplied one: the composition
+            // never does, so an ordinary composition issues and activates with no way to stop between.
+            ...(input.issuanceFixture.afterAcceptanceCommitted === undefined
+              ? {}
+              : { afterAcceptanceCommitted: input.issuanceFixture.afterAcceptanceCommitted }),
+          }),
   };
 }
 

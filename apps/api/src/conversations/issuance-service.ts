@@ -20,7 +20,7 @@
  */
 import { createHmac, randomUUID } from 'node:crypto';
 
-import type { ConciergeTransactionScope, PreparedIssuanceIntent } from '@teekirol/db';
+import type { ConciergeTransactionScope, IssuanceIntent, IssuanceIntentState } from '@teekirol/db';
 import {
   challengeExpiry,
   effectiveChallengePolicy,
@@ -59,7 +59,14 @@ export type IssuanceRefusal =
   /** No guard revision is in force: no limit and no deadline can be trusted, so nothing is prepared. */
   | 'settings_unavailable'
   /** The deadline the current revision implies has already passed: no intent starts after it. */
-  | 'deadline_closed';
+  | 'deadline_closed'
+  /**
+   * This conversation already ended a challenge terminally: no replacement is prepared for it.
+   *
+   * The reason is internal to the service, the store and the work pass that reports it as a pause. It
+   * adds no public admission error, so a later surface that maps admission refusals stays gated.
+   */
+  | 'prior_challenge_retired';
 
 /**
  * The narrow, internal answer of one preparation.
@@ -72,11 +79,28 @@ export interface PreparedIssuance {
   readonly conversationId: string;
   readonly caseId: string;
   readonly verificationId: string;
-  readonly state: 'prepared';
+  /**
+   * The stage the committed row has reached. A preparation writes `prepared`; a row an earlier run
+   * committed is answered in whatever stage it has advanced to since, because the lifecycle is
+   * forward-only and nothing here rewinds it.
+   */
+  readonly state: IssuanceIntentState;
   readonly attemptLimit: number;
   readonly startedAt: Date;
   readonly expiresAt: Date;
 }
+
+/**
+ * What a locked re-read of a stored intent proved.
+ *
+ * `held` means the case, the resource, the action, the actor, the connector and the contact
+ * reference of the stored row are exactly what this transaction can prove right now: the case is
+ * still this composition's own automation case for the fixture booking, the directory still names
+ * one owner and that owner's one registered contact, and nothing about the stored tuple moved.
+ */
+export type IssuanceRevalidation =
+  | { readonly kind: 'held' }
+  | { readonly kind: 'refused'; readonly reason: IssuanceRefusal };
 
 export type IssuancePreparation =
   /** This call wrote the one prepared intent of this (C, M). */
@@ -170,6 +194,16 @@ export class ConversationIssuanceService {
     const resolved = await this.resolveTarget(serviceCase);
     if (resolved === null) return refused('target_unproven');
 
+    // A conversation whose challenge already ended terminally gets no replacement. The turn that began
+    // it was released with its audit, and preparing a second challenge would be a new attempt at an
+    // answer the authority already withheld — so this is decided before any earlier preparation is
+    // answered and before the insert is reached. The reason stays inside this service and the store.
+    const retired = await tx.issuance.findRetiredIntent({
+      companyId: turn.companyId,
+      conversationId: turn.conversationId,
+    });
+    if (retired !== null) return refused('prior_challenge_retired');
+
     // A prepared intent is never replaced: the identities an earlier run committed are the answer,
     // and this call writes nothing. It is answered only while the stored row still names exactly the
     // target this transaction just proved, so an earlier preparation is never projected as awaiting
@@ -236,6 +270,75 @@ export class ConversationIssuanceService {
   }
 
   /**
+   * Re-prove a stored intent's case and target under the caller's locks.
+   *
+   * A contacting, active or terminal intent was prepared by an earlier run, so the work that claims,
+   * activates or retires it has to answer the same question the preparation did, on the rows this
+   * transaction now holds: the case is still the fixture booking's own automation case on a proven
+   * `conversations_v1` origin, the directory still names exactly one owner and that owner's one
+   * registered contact, and the stored tuple is exactly that. Nothing is written.
+   */
+  async revalidateInTransaction(
+    tx: ConciergeTransactionScope,
+    intent: IssuanceIntent,
+  ): Promise<IssuanceRevalidation> {
+    const target = await tx.issuance.lockTarget({
+      companyId: intent.companyId,
+      conversationId: intent.conversationId,
+      clientMessageId: intent.clientMessageId,
+      caseId: intent.caseId,
+    });
+    if (target.intent === null || target.intent.intentId !== intent.intentId) {
+      return { kind: 'refused', reason: 'case_unproven' };
+    }
+
+    const serviceCase = this.proveCase(target.case?.serviceCase ?? null, target.case?.origin ?? null);
+    if (serviceCase === null) return { kind: 'refused', reason: 'case_unproven' };
+
+    const resolved = await this.resolveTarget(serviceCase);
+    if (resolved === null) return { kind: 'refused', reason: 'target_unproven' };
+
+    return this.storedTargetHolds(
+      target.intent,
+      {
+        companyId: intent.companyId,
+        principalId: intent.principalId,
+        conversationId: intent.conversationId,
+        clientMessageId: intent.clientMessageId,
+        caseId: intent.caseId,
+        expiresBy: intent.expiresAt,
+      },
+      resolved,
+    )
+      ? { kind: 'held' }
+      : { kind: 'refused', reason: 'target_changed' };
+  }
+
+  /**
+   * The challenge policy in force inside this transaction, read under the same per-company lock a
+   * publication takes.
+   *
+   * An absent or unreadable revision is `unavailable`, never a default: no attempt count and no
+   * deadline is derived from a revision the transaction could not see.
+   */
+  async currentPolicyInTransaction(
+    tx: ConciergeTransactionScope,
+    companyId: string,
+  ): Promise<{ readonly kind: 'available'; readonly policy: ResolvedChallengePolicy } | { readonly kind: 'unavailable' }> {
+    await tx.guard.settings.fence(companyId);
+    const active = await tx.guard.settings.readActive(companyId);
+    if (active === null) return { kind: 'unavailable' };
+    const settings = resolveGuardSettings(active);
+    return {
+      kind: 'available',
+      policy: effectiveChallengePolicy(this.baseline, {
+        attempts: settings.limits.challengeAttempts,
+        lifetimeSeconds: settings.limits.challengeLifetimeSeconds,
+      }),
+    };
+  }
+
+  /**
    * Whether a stored intent still names exactly the target this transaction proved.
    *
    * Every field compared is immutable on the row, and nothing of it is rewritten to match a moved
@@ -244,7 +347,7 @@ export class ConversationIssuanceService {
    * difference anywhere means the trusted target changed under the preparation, so it stays paused.
    */
   private storedTargetHolds(
-    intent: PreparedIssuanceIntent,
+    intent: IssuanceIntent,
     turn: PreparedTurnContext,
     target: ResolvedTarget,
   ): boolean {
@@ -355,12 +458,12 @@ function refused(reason: IssuanceRefusal): IssuancePreparation {
   return { kind: 'refused', reason };
 }
 
-function alreadyPrepared(intent: PreparedIssuanceIntent): IssuancePreparation {
+function alreadyPrepared(intent: IssuanceIntent): IssuancePreparation {
   return { kind: 'already_prepared', prepared: view(intent) };
 }
 
 /** The committed row, narrowed to what a caller may know at this stage. */
-function view(intent: PreparedIssuanceIntent): PreparedIssuance {
+function view(intent: IssuanceIntent): PreparedIssuance {
   return {
     intentId: intent.intentId,
     conversationId: intent.conversationId,
