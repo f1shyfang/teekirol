@@ -20,10 +20,22 @@ import type { MerchantCallbackHandler } from '../coordination/callback-handler.j
 import type { CoordinationCustomerPort } from '../coordination/ports.js';
 import type { CoordinationService } from '../coordination/service.js';
 import { createCoordinationWiring } from '../coordination/wiring.js';
-import type { CoordinationOperatorPort } from '../handoffs/domain/ports.js';
+import type { CoordinationOperatorPort, OperatorAuthenticator } from '../handoffs/domain/ports.js';
 import type { MaintenanceReport as CoordinationMaintenanceReport } from '@teekirol/workflow-engine/coordination';
 import type { IdGenerator } from '../cases/ports.js';
-import { createLocalBookingFixtureStore } from './booking-fixture-store.js';
+import type { AnalyticsOperatorPort } from '../analytics/http/ports.js';
+import type { AnalyticsFixtureLedger } from '../analytics/worker.js';
+import {
+  FIXTURE_AGREEMENT,
+  FIXTURE_RUBRIC,
+  FIXTURE_TAXONOMY,
+  createAnalyticsWiring,
+  type AnalyticsTickSummary,
+} from '../analytics/wiring.js';
+import {
+  createLocalBookingFixtureStore,
+  type LocalBookingFixtureStore,
+} from './booking-fixture-store.js';
 import { ConciergeChatGateway } from './chat-gateway.js';
 import { DurableChatSessionStore } from './chat-session-store.js';
 import { loadConciergeConfig, type ConciergeConfig } from './config.js';
@@ -121,6 +133,25 @@ export interface ConciergeComposition {
     /** Present only when both callback proofs are configured. */
     readonly callback: MerchantCallbackHandler | null;
   } | null;
+  /**
+   * The Coach analytics surface, or null when the fixture option is off.
+   *
+   * It carries the concrete port the routes need: the Nest module registers the analytics
+   * controller only when this is present, so an unchanged pilot has no analytics route at
+   * all rather than an empty one.
+   */
+  readonly analytics: {
+    readonly port: AnalyticsOperatorPort;
+    /**
+     * The operator authenticator, extended with the two configured local actor sessions.
+     *
+     * It is the same authenticator the operator console uses, so one guard answers for both:
+     * an ordinary bearer keeps exactly the session it had, and a configured session becomes
+     * its own actor with only the cases and grants it was given.
+     */
+    readonly authenticator: OperatorAuthenticator;
+    readonly workerId: string;
+  } | null;
   /** One pass of the expiry and recovery sweeps; also run at startup. */
   runMaintenance(): Promise<MaintenanceReport>;
   stop(): Promise<void>;
@@ -135,8 +166,23 @@ export interface MaintenanceReport {
    * Null when no fixture merchant is configured.
    */
   readonly coordination: CoordinationMaintenanceReport | null;
+  /**
+   * The Coach pass: the fixture seed, the inventory catch-up and the evaluator's own tick.
+   *
+   * Null unless the fixture analytics option is enabled: capture runs regardless, but
+   * nothing is scanned, projected, evaluated or exposed by default.
+   */
+  readonly analytics: AnalyticsMaintenanceReport | null;
   readonly errors: readonly string[];
 }
+
+/**
+ * One analytics maintenance pass, as the wiring reported it.
+ *
+ * A `fenced` pass claimed nothing, which is what shutdown looks like: the queued generations
+ * stay queued for the next process instead of being read by a dying one.
+ */
+export type AnalyticsMaintenanceReport = AnalyticsTickSummary;
 
 export interface ConciergeCompositionOptions {
   readonly config?: ConciergeConfig;
@@ -151,15 +197,31 @@ function stableGuardId(seed: string, scope: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
+/**
+ * The one capability the evaluator holds over the booking simulator: read the last snapshot.
+ *
+ * It is `load` and nothing else — no `save`, no connector, no reconciliation handle — so a
+ * finding can be corroborated by the independent ledger without any path that could write to
+ * it, charge a fee or dispatch a change.
+ */
+function bookingLedger(store: LocalBookingFixtureStore): AnalyticsFixtureLedger {
+  return { load: () => store.load() };
+}
+
 function bookingSimulator(
   config: ConciergeConfig,
   log: (line: string) => void,
+  store: LocalBookingFixtureStore,
+  clock: { now(): string },
 ): BookingConnector {
   const seed = pilotBookingSeed();
   const provider: InMemoryBookingProvider = new InMemoryBookingProviderClass({
     ...seed,
     providerId: 'booking-local-pilot',
-    store: createLocalBookingFixtureStore({ filePath: config.files.bookingFixture }),
+    store,
+    // The simulator and the evaluator read the same injected UTC clock, so the applied time,
+    // the charge and the synthetic observation deadline are decided against one "now".
+    clock: () => new Date(clock.now()),
     services: (seed.services ?? []).map((service) => ({
       ...service,
       companyId: config.companyId,
@@ -179,7 +241,7 @@ function bookingSimulator(
       serviceId: config.booking.serviceId,
     })),
   });
-  const connector = createBookingConnector(provider);
+  const connector = createBookingConnector(provider, { clock: () => new Date(clock.now()) });
   log(
     `concierge booking: local fixture simulator (${connector.connectorId}, environment=${provider.environment}); state ${config.files.bookingFixture}. No external booking backend is selected.`,
   );
@@ -194,6 +256,9 @@ export async function createConciergeComposition(
   const clock = options.clock ?? systemClock;
   const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
 
+  // The store's clock is the composition's: the claim lease, the Analytics association time and
+  // the guard decisions all read one instant, so a transaction that records all three records
+  // them against the same "now".
   const store = createConciergeStore({
     prisma,
     claimLeaseMs: config.claimLeaseMs,
@@ -283,7 +348,10 @@ export async function createConciergeComposition(
     sessions,
   });
 
-  const connector = bookingSimulator(config, log);
+  // One durable ledger for both readers: the simulator writes it, and the evaluator holds
+  // only `load` over the same file.
+  const bookingFixture = createLocalBookingFixtureStore({ filePath: config.files.bookingFixture });
+  const connector = bookingSimulator(config, log, bookingFixture, clock);
 
   const ids: IdGenerator = {
     next(kind) {
@@ -473,6 +541,19 @@ export async function createConciergeComposition(
     },
   });
 
+  // Coach analytics: nothing below exists unless the fixture option is enabled. The wiring
+  // shares the simulator's ledger (read-only), hands the evaluator the coordinator's own
+  // merchant-effect check, and extends the operator authenticator with the two configured
+  // actor sessions. Nothing here can send, charge, approve or change a customer's case.
+  const analyticsWiring = createAnalyticsWiring({
+    config,
+    store,
+    clock,
+    ledger: bookingLedger(bookingFixture),
+    next: operator.authenticator,
+    log,
+  });
+
   // The panel reuses the chat gateway's own resume/authorise path, so the case, actor and
   // verification behind every customer action are the ones a chat turn would use.
   const coordinationCustomer: CoordinationCustomerPort = {
@@ -492,6 +573,15 @@ export async function createConciergeComposition(
     // and the policy version are enough to say which deployment started.
     log(
       `concierge team: ${config.team.enabled ? 'enabled' : 'disabled'} (directory ${config.team.fixture?.directoryVersion ?? 'none'}, policy ${config.team.policyVersion}, callback ${coordinationCallback === null ? 'not registered' : 'registered'}${coordinationWiring?.failpoint.point === null || coordinationWiring?.failpoint.point === undefined ? '' : `, PAUSED at ${coordinationWiring.failpoint.point} (test only)`})`,
+    );
+  }
+  if (analyticsWiring === null) {
+    log(
+      'concierge analytics: off (capture is installed by the migration; the inventory, the evaluator, the reviews and the routes stay dark until CONCIERGE_ANALYTICS_ENABLED is set)',
+    );
+  } else {
+    log(
+      `concierge analytics: enabled for ${config.analytics.sessions.length} local actor session(s), evaluator ${analyticsWiring.workerId}, lease ${config.analytics.worker.leaseMs}ms; the fixture seed publishes ${FIXTURE_RUBRIC.rubricId}@${FIXTURE_RUBRIC.version}, ${FIXTURE_TAXONOMY.taxonomyId}@${FIXTURE_TAXONOMY.version} and ${FIXTURE_AGREEMENT.agreementId}@${FIXTURE_AGREEMENT.version}`,
     );
   }
 
@@ -551,7 +641,38 @@ export async function createConciergeComposition(
         errors.push(`coordination: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return { expiredVerifications, recoveredOperations, coordination, errors };
+
+    // The Coach pass is off unless the fixture option is enabled, and it is independent of
+    // every sweep above: it reads customer records and writes analytics rows only. A failure
+    // here is recorded and changes nothing a customer, an operator or the recovery sweep does.
+    let analytics: AnalyticsMaintenanceReport | null = null;
+    if (analyticsWiring !== null) {
+      try {
+        analytics = await analyticsWiring.maintenance();
+        for (const error of analytics.errors) errors.push(`analytics ${error}`);
+        for (const definition of analytics.definitions) {
+          log(`concierge analytics: seeded ${definition}`);
+        }
+        if (analytics.state === 'fenced') {
+          log('concierge analytics: paused for shutdown before this pass claimed anything');
+        } else {
+          if (analytics.backfill !== null && analytics.counts !== null) {
+            log(
+              `concierge analytics: inventory ${analytics.backfill.state} (${analytics.backfill.casesScanned} cases, ${analytics.backfill.provisionalScanned} provisional), ${analytics.counts.caseSubjects} case ticket(s), ${analytics.counts.provisionalSubjects} provisional, ${analytics.counts.pendingWork} pending, ${analytics.counts.unconsumedChanges} change(s) queued`,
+            );
+          }
+          if (analytics.passes.length > 0) {
+            const outcomes = analytics.passes.map((pass) => `${pass.component}:${pass.outcome}`).join(', ');
+            log(
+              `concierge analytics: worker ${outcomes}; leases retrying ${analytics.leases.retrying} exhausted ${analytics.leases.exhausted}, deadlines requeued ${analytics.deadlines.requeued}`,
+            );
+          }
+        }
+      } catch (error) {
+        errors.push(`analytics: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return { expiredVerifications, recoveredOperations, coordination, analytics, errors };
   }
 
   const chat = {
@@ -611,6 +732,14 @@ export async function createConciergeComposition(
             operator: coordinationOperator,
             callback: coordinationCallback,
           },
+    analytics:
+      analyticsWiring === null
+        ? null
+        : {
+            port: analyticsWiring.port,
+            authenticator: analyticsWiring.authenticator,
+            workerId: analyticsWiring.workerId,
+          },
     clock,
     contentGate,
     channelGuard,
@@ -619,6 +748,9 @@ export async function createConciergeComposition(
     async stop(): Promise<void> {
       if (stopped) return;
       stopped = true;
+      // Fence the evaluator before any pool closes: no claim starts after this, and a pass
+      // already running is awaited, so a publication is never cut in half by process exit.
+      if (analyticsWiring !== null) await analyticsWiring.stop();
       await Promise.all([store.disconnect(), chatLockClient.$disconnect()]);
     },
   };

@@ -450,7 +450,8 @@ export function requestTransfer(
   });
 }
 
-async function request<T>(token: string, path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
+/** Send one authenticated request and read the shared `{ data }` / `{ error }` envelope. */
+export async function request<T>(token: string, path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {

@@ -29,6 +29,7 @@ import {
   type CreateConciergeStoreOptions,
   type RepositoryContext,
 } from './context.js';
+import { createAnalyticsRepositories, type AnalyticsRepositories } from './analytics/scope.js';
 import { createCoordinationRepositories, type CoordinationRepositories } from './coordination/scope.js';
 import { companyScope } from './errors.js';
 import type { CaseListFilter } from './filters.js';
@@ -63,6 +64,11 @@ export interface ConciergeTransactionScope extends TransactionScope {
    * contract, which the workflow-engine coordinator dispatches against.
    */
   readonly coordination: CoordinationRepositories;
+  /**
+   * Analytics observation of this transaction's records. It is the shared capture surface
+   * plus the inventory, journal, retention and case-scoped reads the analytics paths use.
+   */
+  readonly analytics: AnalyticsRepositories;
 }
 
 export interface ConciergeStore extends TransactionalRepository {
@@ -97,6 +103,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     proposals: createProposalRepository(context),
     guard: createGuardRepository(context),
     coordination: createCoordinationRepositories(context),
+    analytics: createAnalyticsRepositories(context),
   };
 }
 

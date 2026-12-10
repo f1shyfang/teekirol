@@ -394,6 +394,19 @@ export default function CaseDetailRoute() {
         <p className="operator-next-step">{detail.nextStep}</p>
       </Panel>
 
+      <Panel
+        id="coach"
+        title="Coach analytics"
+        description="The conversation review for this case: its QA result, its driver and its shadow eligibility."
+      >
+        <p>
+          <Link className="operator-table-link" to={`/operator/coach/cases/${caseView.caseId}`}>
+            Open the conversation review
+          </Link>
+          . That view has its own grants, so it can be unavailable to a session that may read this case.
+        </p>
+      </Panel>
+
       {detail.coordination !== null ? (
         <Panel
           id="coordination"

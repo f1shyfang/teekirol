@@ -121,6 +121,9 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
           deliveries: scope.deliveries,
           ownership: scope.ownership,
           audit: scope.audit,
+          // The dispatch binding is written through the shared capture surface, in this
+          // transaction, so it records the instant the claim was won.
+          analytics: scope.analytics,
           policy: {
             async current(input) {
               const rows = await scope.policies.listEffective(input.companyId, clock.now(), input.action);

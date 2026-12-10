@@ -14,6 +14,49 @@ views; they do not query a database, evaluate policy or dispatch anything themse
 | `app/operator/components.tsx` | – | Local `StatusBadge`, `Panel`, `Alert`, `DataList`, state panels |
 | `app/operator/operator.css` | – | Console styles built from `styles/tokens.css` |
 
+## Coach analytics routes
+
+Coach is a second surface inside the same console, with its own API grants. It reads
+`apps/api/src/analytics/http` and never computes a count, a score or a decision itself.
+
+| File | Path | Purpose |
+|---|---|---|
+| `app/routes/operator.coach._index.tsx` | `/operator/coach` | Coverage, both trend windows, flagged drivers with proof, drafts, shadow ledger, versions |
+| `app/routes/operator.coach.cases.$caseId.tsx` | `/operator/coach/cases/:caseId` | One case: QA criteria with evidence, driver, holds, shadow history, and the three review commands |
+| `app/routes/operator.coach.provisional.$messageId.tsx` | `/operator/coach/provisional/:messageId` | One unclaimed message, read-only, behind the separate provisional grant |
+| `app/routes/operator.coach.proposals.$proposalId.tsx` | `/operator/coach/proposals/:proposalId` | One draft revision, its evidence and the review decision |
+| `app/operator/analytics-api.ts` | – | Server-side client for the `/analytics` routes |
+| `app/operator/analytics-format.ts` | – | Coach labels, thresholds and the wording the panels render |
+| `app/operator/analytics-components.tsx` | – | Coverage, trend, driver, shadow and assessment panels |
+| `app/operator/analytics-format.test.ts` | – | The wording rules, tested without a renderer |
+
+### What the Coach surface decides on the server
+
+- **Every form carries its binding.** Each review form posts the exact `revision`, the
+  `evidenceGeneration` it was rendered from and a `requestKey` the loader minted for that
+  render. The API compares and swaps the revision, refuses a moved generation, and returns
+  the recorded decision for a repeated key. A refusal renders as "Nothing was recorded".
+- **Roles and company never come from the form.** The API reads the actor and the company
+  from the operator session and the grant map; the browser cannot name either.
+- **Evidence is not attachable.** A reviewer binds a decision to the citations the API
+  already holds for that revision, so no request can add a citation the reviewer never read.
+- **Withheld means withheld.** When an example, a ledger row or a whole draft cites a case
+  outside this session's case access, the API removes it (or the indivisible text with it)
+  and reports the count. The templates render that count and never a case id.
+- **The shadow ledger is labelled, not folded in.** It is a separate panel with its own
+  vocabulary and a "shadow record" marker; nothing in the console calls it billed or paid.
+
+### Integration still to wire
+
+- The API routes are mounted by the fixture composition, off by default; until that option
+  exists the Coach pages answer 403/404 through the shared error states.
+- `apps/api/src/analytics/http/ports.ts` names the single port the composition must bind
+  (`ANALYTICS_OPERATOR_PORT`) and the grant lookup it must supply. Nothing in the console
+  needs to change when it is bound.
+- Rubric and taxonomy publication have API routes and separate grants but no page here yet:
+  a publication form needs the definition store's current drafts, which arrives with the
+  read store. They are not stubbed with a free-text version field.
+
 ## Session and environment
 
 - The API issues the session. The routes forward it as `Authorization: Bearer <token>` read
