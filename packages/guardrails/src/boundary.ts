@@ -38,7 +38,7 @@ export const SERVICE_BOUNDARY_HEADERS = Object.freeze({
  * The logical stage a call performs, signed beside the request id.
  *
  * A signature obtained for one stage cannot be presented as another, even on a route that
- * would accept the same body. `apps/ai-service/app/boundary.py` derives the same four names
+ * would accept the same body. `apps/ai-service/app/boundary.py` derives the same five names
  * from the authenticated method and path.
  */
 export const SERVICE_BOUNDARY_STAGES = Object.freeze({
@@ -46,6 +46,14 @@ export const SERVICE_BOUNDARY_STAGES = Object.freeze({
   turnRead: 'turn_read',
   results: 'results',
   resultsRead: 'results_read',
+  /**
+   * The read-only held-reply handler: one closed held-turn view in, one typed draft out.
+   *
+   * It is its own stage because its body is not a turn: it names no actor, case, proposal,
+   * operation, handoff or booking fact, and a draft it returns records nothing. A signature
+   * obtained for a turn cannot compose a held reply, and a held-reply signature cannot open a turn.
+   */
+  heldReply: 'held_reply',
 });
 
 export type ServiceBoundaryStage =
@@ -57,6 +65,7 @@ export function serviceBoundaryStage(method: string, path: string): ServiceBound
   if (verb === 'POST') {
     if (path === '/v1/turns') return SERVICE_BOUNDARY_STAGES.turn;
     if (/^\/v1\/turns\/[^/]+\/results$/.test(path)) return SERVICE_BOUNDARY_STAGES.results;
+    if (path === '/v1/held-replies') return SERVICE_BOUNDARY_STAGES.heldReply;
     return null;
   }
   if (verb === 'GET') {

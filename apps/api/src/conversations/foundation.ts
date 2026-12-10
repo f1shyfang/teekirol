@@ -17,6 +17,7 @@ import { checkLoopbackDatabaseUrl } from './database-url.js';
 import { isCanonicalUuid } from './identifiers.js';
 import type { FixtureIssuanceConnector } from './fixture-issuance.js';
 import type { FixtureProofConnector } from './fixture-proof.js';
+import { ConversationHandoffService } from './handoff-service.js';
 import {
   ConversationIssuanceLifecycle,
   type IssuancePromptPublication,
@@ -61,9 +62,10 @@ import { ConversationWorkProcessor } from './work-processor.js';
  * without their own option: absent them, a case-attached conversation stops at `requires_case_authorization`
  * and the continuation pass leaves every candidate queued rather than at an effect.
  *
- * What it still deliberately does not provide, and the reason **no HTTP route is ready**: handoff and
- * transport, any booking write, and a model served over a network. Nothing here mounts, listens or starts
- * itself.
+ * What it still deliberately does not provide, and the reason **no HTTP route is ready**: any route
+ * over these services — the handoff request is shared programmatically beside the attached read and is
+ * served by nothing here — transport, any booking write, and a model served over a network. Nothing
+ * here mounts, listens or starts itself.
  */
 
 /** The Nest provider token the composed foundation is registered under: data, never a controller. */
@@ -89,6 +91,17 @@ export interface ConversationFoundation {
    */
   readonly read: ConversationReadService;
   /**
+   * The programmatic handoff request of one conversation, or null when no attached read was composed.
+   *
+   * It shares this foundation's authenticator, store, clock and trusted directory, and it answers in
+   * the same transaction that proves them: the locked read-and-send grant, the conversation's lifetime,
+   * the case's current proof, the guard fence and the ordinary handoff intake's one queue item commit
+   * together, or nothing does. Absent the attached-read option there is no directory to prove a case
+   * against, so no handoff service exists here at all — a case-attached conversation keeps the
+   * `requires_case_authorization` stop. No route is mounted for it.
+   */
+  readonly handoff: ConversationHandoffService | null;
+  /**
    * The prepared stage of challenge issuance, for the turn the work processor has just bound.
    *
    * It is an internal seam: it takes the caller's transaction and locked turn, reads the guard
@@ -108,8 +121,8 @@ export interface ConversationFoundation {
    * The fixture-only issuance lifecycle, or null when no explicit lifecycle fixture was opted into.
    *
    * Absent by default: a preparation-only composition prepares an intent and stops, exactly as it did
-   * before this phase. When it is present it is driven by the same maintenance cadence and fenced
-   * before any pool closes.
+   * before this option existed. When it is present it is driven by the same maintenance cadence and
+   * fenced before any pool closes.
    */
   readonly lifecycle: ConversationIssuanceLifecycle | null;
   /**
@@ -443,6 +456,17 @@ export function createConversationFoundation(
               projection: input.attachedRead.projection,
             },
     }),
+    // The handoff request shares the read's opt-in and its directory: absent them there is no case
+    // authority to prove a request against, so the composition holds `null` and nothing can queue one.
+    handoff:
+      input.attachedRead === undefined || input.attachedRead === null
+        ? null
+        : new ConversationHandoffService({
+            store: input.store,
+            authenticator,
+            directory: input.resources,
+            now,
+          }),
     issuance,
     work: new ConversationWorkProcessor({
       store: input.store,

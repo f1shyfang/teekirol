@@ -33,6 +33,7 @@ import {
   WORKFLOW_ACTION,
   WORKFLOW_RESOURCE_TYPE,
   type ActionKind,
+  type CaseStatus,
   type ChannelAddress,
   type ResourceType,
   type ServiceCase,
@@ -44,6 +45,30 @@ import { FIRST_CASE_WORKFLOW } from './case-bind-service.js';
 /** The domain the contact reference is derived under; it shares no input with any other digest. */
 const CONTACT_REFERENCE_DOMAIN = 'teekirol.conversations.issuance-contact.v1';
 const SEPARATOR = '\u0000';
+
+/**
+ * The one status this composition's own automation case is in while an intent is prepared, claimed,
+ * activated, settled or repaired.
+ *
+ * Every one of those stages judges the case as the intake left it, so a case that moved — to an
+ * operator, to another status, to a terminal end — is not the case that stage may act on.
+ */
+const INTAKE_CASE_STATUSES: ReadonlySet<CaseStatus> = new Set<CaseStatus>(['open']);
+
+/**
+ * The statuses the one *active held continuation* of a demonstration may verify under.
+ *
+ * The only difference from the intake is the status the composition's own authorized answer moves its
+ * case to: a `request_handoff` draft writes the queue item, its audit event and `awaiting_operator`
+ * inside the transaction that then publishes the fixed sentence for that row, so the written transfer
+ * is verified as the same case rather than as a case that moved. Nothing else is added — an operator
+ * case, a paused automation, a closed or otherwise moved case stays refused — and the widened set is
+ * only reachable through the active-intent continuation seam, never through the intake stages.
+ */
+const CONTINUATION_CASE_STATUSES: ReadonlySet<CaseStatus> = new Set<CaseStatus>([
+  'open',
+  'awaiting_operator',
+]);
 
 /** Why no intent was prepared. Nothing was written and the turn stays exactly as the intake left it. */
 export type IssuanceRefusal =
@@ -188,7 +213,11 @@ export class ConversationIssuanceService {
       caseId: turn.caseId,
     });
 
-    const serviceCase = this.proveCase(target.case?.serviceCase ?? null, target.case?.origin ?? null);
+    const serviceCase = this.proveCase(
+      target.case?.serviceCase ?? null,
+      target.case?.origin ?? null,
+      INTAKE_CASE_STATUSES,
+    );
     if (serviceCase === null) return refused('case_unproven');
 
     const resolved = await this.resolveTarget(serviceCase);
@@ -277,10 +306,51 @@ export class ConversationIssuanceService {
    * transaction now holds: the case is still the fixture booking's own automation case on a proven
    * `conversations_v1` origin, the directory still names exactly one owner and that owner's one
    * registered contact, and the stored tuple is exactly that. Nothing is written.
+   *
+   * The case is judged as the intake left it, so this is the rule every claiming, activating, settling,
+   * expiring and repairing stage takes. The one exception is the answer to a held turn, which verifies
+   * through `revalidateHeldContinuationInTransaction` instead, on the same tuple.
    */
   async revalidateInTransaction(
     tx: ConciergeTransactionScope,
     intent: IssuanceIntent,
+  ): Promise<IssuanceRevalidation> {
+    return this.revalidateIntentInTransaction(tx, intent, INTAKE_CASE_STATUSES);
+  }
+
+  /**
+   * The continuation-specific verification of the one active held intent a held answer is built for.
+   *
+   * The tuple judged is exactly the one the preparation, the settlement and the repair judge: the same
+   * stored intent of this `(C, M)`, the same immutable `conversations_v1` origin, and the same case,
+   * booking, workflow, actor, resource, action, connector and keyed contact reference the locked rows
+   * and the trusted directory describe *now*. Nothing is written and nothing is moved.
+   *
+   * The single added allowance is the status a customer-requested handoff writes: the queue item, its
+   * audit event and `awaiting_operator` are written without pausing automation, by this transaction's
+   * own answer or by an earlier authorized request, so the case is still the same automation case owned
+   * exactly as it was and the held answer to it still stands. Every other refusal of
+   * `revalidateInTransaction` is unchanged, and the allowance is reached only for the `active` intent
+   * this transaction already holds — a prepared, contacting, terminal, expired or withheld intent is
+   * refused exactly as an intake stage would refuse it.
+   */
+  async revalidateHeldContinuationInTransaction(
+    tx: ConciergeTransactionScope,
+    intent: IssuanceIntent,
+  ): Promise<IssuanceRevalidation> {
+    // The widened status is only ever the status of a hold that is already active: any other stage is
+    // judged by the intake rule, so this seam cannot carry an unanswered or retired intent forward.
+    if (intent.state !== 'active' || intent.terminalAt !== null) {
+      return { kind: 'refused', reason: 'case_unproven' };
+    }
+    return this.revalidateIntentInTransaction(tx, intent, CONTINUATION_CASE_STATUSES);
+  }
+
+  /** The one locked re-proof both revalidations share, differing only in the statuses they permit. */
+  private async revalidateIntentInTransaction(
+    tx: ConciergeTransactionScope,
+    intent: IssuanceIntent,
+    permittedStatuses: ReadonlySet<CaseStatus>,
   ): Promise<IssuanceRevalidation> {
     const target = await tx.issuance.lockTarget({
       companyId: intent.companyId,
@@ -292,7 +362,11 @@ export class ConversationIssuanceService {
       return { kind: 'refused', reason: 'case_unproven' };
     }
 
-    const serviceCase = this.proveCase(target.case?.serviceCase ?? null, target.case?.origin ?? null);
+    const serviceCase = this.proveCase(
+      target.case?.serviceCase ?? null,
+      target.case?.origin ?? null,
+      permittedStatuses,
+    );
     if (serviceCase === null) return { kind: 'refused', reason: 'case_unproven' };
 
     const resolved = await this.resolveTarget(serviceCase);
@@ -370,10 +444,16 @@ export class ConversationIssuanceService {
    * workflow the first case opens under, the booking this composition serves, and an automation
    * owner that is not paused. A case an operator claimed, paused, resolved or opened for something
    * else fails every one of them: this stage never overwrites an operator's case.
+   *
+   * `permittedStatuses` is the caller's own status rule and nothing more: the intake stages pass the
+   * single `open` status, and the held continuation seam passes exactly one added status — the
+   * `awaiting_operator` its own authorized request writes — for the active intent it holds. Ownership,
+   * the pause, the origin, the workflow and the booking are judged identically either way.
    */
   private proveCase(
     serviceCase: ServiceCase | null,
     origin: { readonly origin: string; readonly classification: string; readonly capability: string } | null,
+    permittedStatuses: ReadonlySet<CaseStatus>,
   ): ServiceCase | null {
     if (serviceCase === null || origin === null) return null;
     if (
@@ -383,7 +463,7 @@ export class ConversationIssuanceService {
     ) {
       return null;
     }
-    if (serviceCase.status !== 'open') return null;
+    if (!permittedStatuses.has(serviceCase.status)) return null;
     if (serviceCase.owner.kind !== 'automation') return null;
     if (serviceCase.owner.ownerId !== undefined) return null;
     if (serviceCase.owner.automationPaused) return null;

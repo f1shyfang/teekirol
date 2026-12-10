@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import {
   HELD_REPLY_CHANNEL,
+  HELD_REPLY_DRAFT_KINDS,
   HELD_REPLY_MAX_UNITS,
   HELD_TURN_MAX_SUMMARY_UNITS,
   heldReplyMessage,
@@ -137,6 +138,15 @@ test('the reply id is stable per held turn and distinct across turns', () => {
   assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
 });
 
+test('the kinds a draft may carry are one closed list', () => {
+  assert.deepEqual([...HELD_REPLY_DRAFT_KINDS], [
+    'reply',
+    'clarification',
+    'declined_change',
+    'request_handoff',
+  ]);
+});
+
 test('a draft that is not publishable is refused rather than padded', () => {
   assert.equal(heldReplyText({ kind: 'reply', text: '' }), null);
   assert.equal(heldReplyText({ kind: 'reply', text: '   ' }), null);
@@ -145,6 +155,11 @@ test('a draft that is not publishable is refused rather than padded', () => {
     null,
   );
   assert.equal(heldReplyText({ kind: 'clarification', text: REPLY }), REPLY);
+  // A decline of a booking change is an ordinary body: it publishes as the sentence it is.
+  assert.equal(heldReplyText({ kind: 'declined_change', text: REPLY }), REPLY);
+  // A request for a person is an outcome, not a body: nothing is published under it in this phase.
+  assert.equal(heldReplyText({ kind: 'request_handoff', text: REPLY }), null);
+  assert.equal(messageFor({ kind: 'request_handoff', text: REPLY }), null);
 
   // The message builder is total: a refused draft produces no message at all, never a placeholder body.
   assert.equal(messageFor({ kind: 'reply', text: '' }), null);

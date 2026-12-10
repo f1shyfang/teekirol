@@ -2,15 +2,13 @@
  * The typed outcome vocabulary the Conversations services and their HTTP surface share.
  *
  * The status table below is the spec's error contract in one place: a service returns a named
- * code, and the HTTP layer that mounts v1 in a later phase renders `{error:{code,requestId}}`
- * from the code and the table without deciding statuses of its own. Only bounded, non-sensitive
- * reasons travel with a failure; no submitted value, no foreign identifier and no credential
- * material is ever carried on one.
+ * code, and the HTTP layer that mounts v1 renders `{error:{code,requestId}}` from the code and the
+ * table without deciding statuses of its own. Only bounded, non-sensitive reasons travel with a
+ * failure; no submitted value, no foreign identifier and no credential material is ever carried on
+ * one.
  *
- * The whole documented set is declared here so later phases reuse these names instead of
- * inventing near-duplicates. This phase's services only produce `invalid_request`,
- * `invalid_credential`, `insufficient_scope`, `replay_unavailable` and
- * `temporarily_unavailable`.
+ * The whole documented set is declared here so every service reuses these names instead of
+ * inventing near-duplicates.
  */
 
 export const CONVERSATION_ERROR_STATUS = {
@@ -88,7 +86,9 @@ export type ConversationFailureReason =
   | 'case_unproven'
   | 'case_read_unauthorized'
   | 'transcript_unavailable'
-  | 'revision_drift';
+  | 'revision_drift'
+  /* The handoff request vocabulary: the case's one transfer already ended. */
+  | 'handoff_closed';
 
 export interface ConversationFailure {
   readonly ok: false;

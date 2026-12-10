@@ -44,6 +44,8 @@ import type { ConversationAttachedReadFixtureConfig } from '../conversations/fix
 import { assertAttachedReadFixtureIsLocal } from '../conversations/fixture-attached-read-config.js';
 import type { ConversationHeldReplyFixtureConfig } from '../conversations/fixture-held-reply-config.js';
 import { assertHeldReplyFixtureIsLocal } from '../conversations/fixture-held-reply-config.js';
+import { createAssistantHeldReplyModel } from '../conversations/assistant-held-reply-model.js';
+import type { HeldReplyModelPort } from '../conversations/held-reply.js';
 import {
   assertConversationsFoundationIsLocal,
   createConversationFoundation,
@@ -751,6 +753,45 @@ export async function createConciergeComposition(
           applicationDatabase: applicationDatabaseName(config.databaseUrl),
         });
 
+  /**
+   * The one signed client this deployment reaches the AI service with.
+   *
+   * It is constructed before the Conversations foundation because the held-turn reply may be drafted
+   * through it: the legacy gateway and the read-only held-reply handler present the same tenant binding
+   * over the same loopback origin, so there is one client, one key and one timeout.
+   */
+  const assistant = new AssistantClient({
+    baseUrl: config.ai.baseUrl,
+    token: config.ai.token,
+    timeoutMs: config.ai.timeoutMs,
+    // The service derives the same key from the same fixture secret, so every turn and result
+    // carries a tenant binding that no body field can choose.
+    signingSecret: config.ai.signingSecret,
+  });
+  if (config.ai.token === null) {
+    log(
+      `concierge ai: ${config.ai.baseUrl} is loopback and no service token is configured; the AI service must stay bound to 127.0.0.1`,
+    );
+  }
+
+  /**
+   * The model this composition drafts a held turn's final reply with, or nothing.
+   *
+   * An explicitly injected port is used exactly as it stands. When the option names the real local
+   * assistant instead, the adapter is built here over the signed client above and the private company
+   * scope the option carries — a scope that is never part of the view, and that the fixture gate has
+   * already validated against this composition's own company.
+   */
+  const heldReplyModel: HeldReplyModelPort | null =
+    heldReplyFixtureConfig === null
+      ? null
+      : heldReplyFixtureConfig.model != null
+        ? heldReplyFixtureConfig.model
+        : createAssistantHeldReplyModel({
+            assistant,
+            companyId: heldReplyFixtureConfig.assistant?.companyId,
+          });
+
   // The foundation's services run over the store, content gate, Guardrails key, advisory lock and
   // clock this composition already owns; nothing is forked or stubbed for it.
   let conversations: ConversationFoundation | null = null;
@@ -816,10 +857,10 @@ export async function createConciergeComposition(
       // text and the case summary separately under the revision in force. Absent, the continuation pass
       // leaves every candidate queued.
       heldReply:
-        heldReplyFixtureConfig === null
+        heldReplyFixtureConfig === null || heldReplyModel === null
           ? null
           : {
-              model: heldReplyFixtureConfig.model,
+              model: heldReplyModel,
               publication,
               projection: transcriptProjection,
             },
@@ -901,20 +942,6 @@ export async function createConciergeComposition(
     // filled slot, a changed fee or a new revision blocks the write instead of applying it.
     freshness: createBookingFreshnessReader({ repositories, connector }),
   });
-
-  const assistant = new AssistantClient({
-    baseUrl: config.ai.baseUrl,
-    token: config.ai.token,
-    timeoutMs: config.ai.timeoutMs,
-    // The service derives the same key from the same fixture secret, so every turn and result
-    // carries a tenant binding that no body field can choose.
-    signingSecret: config.ai.signingSecret,
-  });
-  if (config.ai.token === null) {
-    log(
-      `concierge ai: ${config.ai.baseUrl} is loopback and no service token is configured; the AI service must stay bound to 127.0.0.1`,
-    );
-  }
 
   // The team inquiry: one coordinator over the PostgreSQL coordination repositories, one
   // fixture directory release, one synthetic transport over the durable merchant ledger.

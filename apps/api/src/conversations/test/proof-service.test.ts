@@ -1036,7 +1036,7 @@ function buildConnector(world: World): FixtureProofConnector {
   };
 }
 
-/** The issuance service's two judgements this path needs, on the world's committed rows. */
+/** The issuance service's three judgements this path needs, on the world's committed rows. */
 function buildIssuance(world: World): ConversationIssuanceService {
   return {
     async currentPolicyInTransaction() {
@@ -1045,6 +1045,9 @@ function buildIssuance(world: World): ConversationIssuanceService {
         : { kind: 'unavailable' as const };
     },
     async revalidateInTransaction() {
+      return world.intentState === 'active' ? { kind: 'held' as const } : { kind: 'refused' as const, reason: 'case_unproven' as const };
+    },
+    async revalidateHeldContinuationInTransaction() {
       return world.intentState === 'active' ? { kind: 'held' as const } : { kind: 'refused' as const, reason: 'case_unproven' as const };
     },
   } as unknown as ConversationIssuanceService;

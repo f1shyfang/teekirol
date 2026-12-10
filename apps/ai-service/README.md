@@ -82,6 +82,13 @@ Settings (all optional, all environment): `TEEKIROL_SHARED_TYPES_DIR`,
 | `GET /v1/turns/{turnId}` | the result stored for that turn | `200`, `404` |
 | `POST /v1/turns/{turnId}/results` | verified results for a turn → customer reply | `200`, `404`, `422` |
 | `GET /v1/turns/{turnId}/results` | outcomes and replies recorded for a turn | `200`, `404` |
+| `POST /v1/held-replies` | one closed held-turn view → one typed reply draft (read-only, fixture-only) | `200`, `401`, `404` when not opted in, `422`, `400` |
+
+`POST /v1/held-replies` is not a turn: it accepts no actor, case, proposal, operation, handoff or
+booking fact, stores nothing and drafts nothing but a `reply`, a `clarification`, a
+`declined_change` or the discrete `request_handoff` outcome. It is answered by the local
+deterministic provider only and exists only when `TEEKIROL_AI_HELD_REPLY_FIXTURE` opted the process
+in; a normal start answers as if it did not exist.
 
 ### `POST /v1/turns`
 
@@ -266,6 +273,7 @@ records; losing the process loses only that cache, never a confirmed write.
 | `tests/test_authority.py` | the identity/authority predicates pinned to the shared fixtures |
 | `tests/test_endpoints.py` | `/health` unchanged, contract status, `422`/`404`/`400`/`503` shapes, result listing, injected runtime |
 | `tests/test_fake_booking.py` | fake idempotency, timeout → lookup, rejection, lost slot, fee change |
+| `tests/test_held_reply.py` | the read-only held reply: its own signed stage, closed request shape, tenant binding, the four typed outcomes, dark without the fixture opt-in, deterministic provider only |
 
 These are fixture and contract tests. They are not provider-sandbox evidence: a real
 booking backend (G) and the release gate in issue #1 still need a live run.

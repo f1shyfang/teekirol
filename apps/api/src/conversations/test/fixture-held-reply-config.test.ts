@@ -83,3 +83,110 @@ test('the option cannot be composed outside fixture mode', () => {
       error instanceof TypeError && error.message.includes('cannot be composed outside fixture mode'),
   );
 });
+
+/**
+ * The real local assistant, named instead of a port.
+ *
+ * It is the same option with one alternative: the composition builds the adapter over its own signed
+ * loopback client, so the only thing the option may name is the private company scope it signs. These
+ * checks are configuration-only — no row is read, no client is created and no model is called.
+ */
+
+const SCOPE = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+const OTHER_SCOPE = '99999999-9999-4999-8999-999999999998';
+
+function assistantConfig(ai: Record<string, unknown> = {}): ConciergeConfig {
+  return {
+    mode: 'fixture',
+    ai: {
+      baseUrl: 'http://127.0.0.1:8000',
+      token: 'fixture-service-token-2f7c1d9a4b',
+      signingSecret: 'fixture-service-token-2f7c1d9a4b',
+      timeoutMs: 10_000,
+      ...ai,
+    },
+  } as unknown as ConciergeConfig;
+}
+
+function boundConversations(): Parameters<typeof assertHeldReplyFixtureIsLocal>[0]['conversations'] {
+  return { companyId: SCOPE } as unknown as Parameters<
+    typeof assertHeldReplyFixtureIsLocal
+  >[0]['conversations'];
+}
+
+test('the local assistant adapter is accepted when it signs the composition’s own loopback scope', () => {
+  assert.doesNotThrow(() =>
+    assertHeldReplyFixtureIsLocal({
+      config: assistantConfig(),
+      conversations: boundConversations(),
+      attachedRead: ATTACHED_READ,
+      proof: PROOF,
+      heldReply: { assistant: { companyId: SCOPE } },
+    }),
+  );
+});
+
+test('the local assistant adapter is refused unless its scope is the bound one', () => {
+  const refused = (config: ConciergeConfig, companyId: string) =>
+    assert.throws(
+      () =>
+        assertHeldReplyFixtureIsLocal({
+          config,
+          conversations: boundConversations(),
+          attachedRead: ATTACHED_READ,
+          proof: PROOF,
+          heldReply: { assistant: { companyId } },
+        }),
+      (error: unknown) =>
+        error instanceof TypeError &&
+        error.message.includes('the Conversations held-reply fixture configuration is refused'),
+    );
+
+  // Another tenant, a value that is not a company id at all, and the upper-case spelling of the right one.
+  refused(assistantConfig(), OTHER_SCOPE);
+  refused(assistantConfig(), 'company');
+  refused(assistantConfig(), SCOPE.toUpperCase());
+});
+
+test('the local assistant adapter is a loopback, signed fixture and nothing else', () => {
+  assert.throws(
+    () =>
+      assertHeldReplyFixtureIsLocal({
+        config: assistantConfig({ baseUrl: 'https://ai.example.com' }),
+        conversations: boundConversations(),
+        attachedRead: ATTACHED_READ,
+        proof: PROOF,
+        heldReply: { assistant: { companyId: SCOPE } },
+      }),
+    (error: unknown) =>
+      error instanceof TypeError && error.message.includes('loopback fixture only'),
+  );
+
+  assert.throws(
+    () =>
+      assertHeldReplyFixtureIsLocal({
+        config: assistantConfig({ signingSecret: null }),
+        conversations: boundConversations(),
+        attachedRead: ATTACHED_READ,
+        proof: PROOF,
+        heldReply: { assistant: { companyId: SCOPE } },
+      }),
+    (error: unknown) =>
+      error instanceof TypeError && error.message.includes('needs the request-binding secret'),
+  );
+});
+
+test('the option names one model, never two', () => {
+  assert.throws(
+    () =>
+      assertHeldReplyFixtureIsLocal({
+        config: assistantConfig(),
+        conversations: boundConversations(),
+        attachedRead: ATTACHED_READ,
+        proof: PROOF,
+        heldReply: { model: MODEL, assistant: { companyId: SCOPE } },
+      }),
+    (error: unknown) =>
+      error instanceof TypeError && error.message.includes('names two models'),
+  );
+});

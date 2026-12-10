@@ -46,7 +46,11 @@
  *     transaction open, and the reply is published — guarded, stamped as this conversation's model turn,
  *     its continuation finished and its held link and turn released — in one later transaction that proves
  *     the same authority, the same proof and the same revision again at a fresh instant. The legacy model
- *     gateway, a booking mutation, a proposal, a handoff and a placeholder outcome are never reached.
+ *     gateway, a booking mutation, a proposal and a placeholder outcome are never reached. The one transfer
+ *     this path can make is the customer's own request for an adviser: a `request_handoff` draft is written
+ *     by the ordinary handoff intake in that same fenced transaction and answered with the app's fixed
+ *     sentence about the queue item it left — never with the model's own text, and never unless the queue
+ *     item and its answer commit together.
  *
  * A terminal verdict — `locked` when the last allowed attempt mismatched, `expired` when the check
  * crossed the deadline — withholds in the same transaction that records it: the intent is terminated
@@ -86,6 +90,10 @@ import {
   storedProducer,
   type TranscriptPublication,
 } from '../guardrails/transcript-writer.js';
+import {
+  HandoffIntakeService,
+  type ConversationHandoffOutcome,
+} from '../handoffs/handoff-intake.service.js';
 import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
 import { readConversationCaseAuthority } from './case-read-authority.js';
 import type {
@@ -126,6 +134,18 @@ const SEND_SCOPE = 'conversations_send' as const;
 
 /** The one bounded `Retry-After` every 503 of this service carries, in seconds. */
 const RETRY_AFTER_SECONDS = 1;
+
+/**
+ * The app's own fixed answers to a request for a person.
+ *
+ * A `request_handoff` draft is a typed outcome, not copy: the model's text is never an acknowledgement of
+ * a transfer, so the one sentence a customer reads is this module's own and is chosen by the queue row the
+ * request actually left. None of them names the item, its status, an operator, a case or an instant.
+ */
+const HANDOFF_REQUESTED_REPLY = 'Your request for an adviser is in the queue.';
+const HANDOFF_ACCEPTED_REPLY = 'An adviser has your request.';
+const HANDOFF_IN_PROGRESS_REPLY = 'An adviser is reviewing your request.';
+const HANDOFF_ENDED_REPLY = 'This adviser request has ended.';
 
 /** The accepted proof: 1–200 UTF-16 units before trimming, and nonblank after it. */
 const PROOF_MAX_UNITS = 200;
@@ -1397,7 +1417,7 @@ export class ConversationProofService {
     if (seam === null) return this.settledPaused(candidate, 'projection_unavailable');
     if (conversation.caseId === null) return this.settledPaused(candidate, 'case_unproven');
 
-    const revalidated = await this.issuance.revalidateInTransaction(tx, intent);
+    const revalidated = await this.issuance.revalidateHeldContinuationInTransaction(tx, intent);
     if (revalidated.kind !== 'held') return this.settledPaused(candidate, 'case_unproven');
 
     // The checked attached-case read authority of exactly this conversation: the same shared decision the
@@ -1484,6 +1504,11 @@ export class ConversationProofService {
    * commit. A part of that commit which does not take throws, so the caller's transaction rolls back and
    * the next pass reads the queue as it then stands: a stored reply nobody may read, or a released turn
    * whose reply did not commit, is never left behind.
+   *
+   * A `request_handoff` draft is the one outcome that writes before its copy exists, because the fixed
+   * sentence depends on the queue row the intake left. Everything the same transaction wrote is therefore
+   * part of the same unit: a refusal, an omission or a lapsed authority after that row rolls the whole
+   * transaction back, so a committed request never outlives the answer that belongs to it.
    */
   private async publishInTransaction(
     tx: ConciergeTransactionScope,
@@ -1512,7 +1537,7 @@ export class ConversationProofService {
     if (intent.verificationId !== held.verificationId || conversation.caseId === null) {
       return this.pausedContinuation(candidate, 'case_unproven');
     }
-    const revalidated = await this.issuance.revalidateInTransaction(tx, intent);
+    const revalidated = await this.issuance.revalidateHeldContinuationInTransaction(tx, intent);
     if (revalidated.kind !== 'held') return this.pausedContinuation(candidate, 'case_unproven');
 
     const seam = this.heldReply;
@@ -1529,11 +1554,41 @@ export class ConversationProofService {
       return this.pausedContinuation(candidate, 'revision_drift');
     }
 
+    // A request for a person is a discrete outcome, not a reply body: the model's own text is never the
+    // acknowledgement. The queue item, its audit event and the case's `awaiting_operator` status are written
+    // here — in this transaction, under the fence, by the ordinary intake the direct request path uses — and
+    // the app's fixed sentence about the row this transaction holds is what answers the customer.
+    //
+    // The hold this row ends was verified above, in this same transaction and before this write: the queue
+    // item is written only under that proof, and the fixed sentence below is published under the
+    // continuation's own verification of the same tuple, so the transfer this transaction wrote is judged as
+    // the same case rather than as a case that moved.
+    let handoff: ConversationHandoffOutcome | null = null;
+    if (draft !== null && draft.kind === 'request_handoff') {
+      handoff = await HandoffIntakeService.requestConversationHandoff(tx, {
+        companyId: candidate.companyId,
+        caseId: conversation.caseId,
+        actorId: authority.subjectActorId,
+        at,
+      });
+    }
+
+    // Every check below runs with the request already written, so a returned pause would commit the queue
+    // item, its audit event and the case status behind a copy nobody published. A written request answers a
+    // refusal with the rollback instead, and the continuation stays queued for a pass that can do both.
+    const stop = (reason: ConversationContinuationPause): ConversationContinuationOutcome => {
+      if (handoff !== null) throw new HeldReplyRollback();
+      return this.pausedContinuation(candidate, reason);
+    };
+
+    const copy = handoff === null ? null : handoffReplyCopy(handoff);
     // A draft that could not be built into a publishable message — none was returned, or its body was blank,
     // not text, or past the bound — omits the turn: this seam never types a dummy body, a fixed substitute or
     // a canned adviser claim into a transcript to fill the gap.
+    const answer: HeldReplyDraft | null =
+      copy !== null ? { kind: 'reply', text: copy } : handoff === null ? draft : null;
     const message =
-      draft === null
+      answer === null
         ? null
         : heldReplyMessage({
             companyId: candidate.companyId,
@@ -1547,9 +1602,10 @@ export class ConversationProofService {
               challengeAlias: candidate.challengeAlias,
             }),
             createdAt: utcIso(at),
-            draft,
+            draft: answer,
           });
     if (message === null) {
+      if (handoff !== null) throw new HeldReplyRollback();
       return this.omitHeldReply(tx, candidate, intent, at, 'reply_omitted');
     }
 
@@ -1559,29 +1615,41 @@ export class ConversationProofService {
     // are judged again after it: a receipt or a grant that lapsed while the decision was taken stores no
     // reply, and the pass leaves the continuation queued instead of publishing under an ended hold.
     const writtenAt = this.now();
-    if (!isLiveReceipt(receipt, writtenAt)) return this.pausedContinuation(candidate, 'receipt_not_live');
+    if (!isLiveReceipt(receipt, writtenAt)) return stop('receipt_not_live');
     if (lockedConversationRefusal(conversation, writtenAt) !== null) {
-      return this.pausedContinuation(candidate, 'conversation_not_live');
+      return stop('conversation_not_live');
     }
     if (
       lockedGrantRefusal(lock.principal, kid, READ_SCOPE, writtenAt) !== null ||
       lockedGrantRefusal(lock.principal, kid, SEND_SCOPE, writtenAt) !== null
     ) {
-      return this.pausedContinuation(candidate, 'grant_not_live');
+      return stop('grant_not_live');
     }
 
     // Both scopes being live says nothing about the proof the turn was earned on or the hold it resumed:
     // those are re-read here, at this same fresh instant and after the guard's slow decision, so the last
     // effect of this pass is written only under a proof, a hold and a completion that still stand. A proof
     // whose policy-limited window has closed is not a refusal of the reply — nothing is written at all and
-    // the continuation is left queued for a window that is still open.
-    const stillHeld = await this.issuance.revalidateInTransaction(tx, intent);
-    if (stillHeld.kind !== 'held') return this.pausedContinuation(candidate, 'case_unproven');
+    // the continuation is left queued for a window that is still open. The same exact check is taken after a
+    // request this transaction wrote: its own `awaiting_operator` status is the verified continuation's
+    // allowance, not a moved case, and every other tuple it names is compared unchanged.
+    const stillHeld = await this.issuance.revalidateHeldContinuationInTransaction(tx, intent);
+    if (stillHeld.kind !== 'held') return stop('case_unproven');
     // The shared case read authority the projection was admitted under, decided again on the same locked
     // conversation at this fresh instant: the actor who may be shown a case is not implied by the case still
     // being this composition's, and it is the authority the reply is written under.
     const authorityAt = await readConversationCaseAuthority(tx, seam.directory, { conversation, at: writtenAt });
-    if (!authorityAt.ok) return this.pausedContinuation(candidate, 'case_unproven');
+    if (!authorityAt.ok) return stop('case_unproven');
+    // The queue item was written under one actor, one case and one verification, and the authority that
+    // closes this turn has to be the same three: anything else is a request this reply does not answer.
+    if (
+      handoff !== null &&
+      (authorityAt.caseId !== authority.caseId ||
+        authorityAt.subjectActorId !== authority.subjectActorId ||
+        authorityAt.verificationId !== authority.verificationId)
+    ) {
+      throw new HeldReplyRollback();
+    }
     const scope = await tx.proof.readScope({
       companyId: candidate.companyId,
       conversationId: candidate.conversationId,
@@ -1592,7 +1660,7 @@ export class ConversationProofService {
       scope.verificationId !== held.verificationId ||
       scope.expiresAt.getTime() <= writtenAt.getTime()
     ) {
-      return this.pausedContinuation(candidate, 'proof_not_live');
+      return stop('proof_not_live');
     }
     const completionNow = await tx.proof.readCompletion({
       companyId: candidate.companyId,
@@ -1601,7 +1669,7 @@ export class ConversationProofService {
       challengeAlias: candidate.challengeAlias,
     });
     if (completionNow === null || completionNow.state !== 'completed') {
-      return this.pausedContinuation(candidate, 'completion_outstanding');
+      return stop('completion_outstanding');
     }
     const continuationNow = await tx.proof.readContinuation({
       companyId: candidate.companyId,
@@ -1610,7 +1678,7 @@ export class ConversationProofService {
       challengeAlias: candidate.challengeAlias,
     });
     if (continuationNow === null || continuationNow.state !== 'queued') {
-      return this.pausedContinuation(candidate, 'continuation_retired');
+      return stop('continuation_retired');
     }
 
     if (published.kind === 'omitted' || published.origin === 'fallback') {
@@ -1618,7 +1686,10 @@ export class ConversationProofService {
       // conversation's model copy, and the transcript's `model_reply` provenance would mislabel a system
       // fallback as a model turn — so neither the refused body nor the substitution is stored or stamped.
       // The held turn is withheld terminally instead, in this same transaction, and its continuation is
-      // retired: a guard refusal is a definite omission and never becomes customer copy.
+      // retired: a guard refusal is a definite omission and never becomes customer copy. A request written
+      // in this transaction is not withheld for it: the queue item, its audit event and the case status roll
+      // back with the copy the guard declined to publish.
+      if (handoff !== null) throw new HeldReplyRollback();
       return this.omitHeldReply(tx, candidate, intent, writtenAt, 'reply_omitted');
     }
 
@@ -3043,6 +3114,28 @@ function verdictAnswer(
     submissionId: request.submissionId,
     outcome,
   };
+}
+
+/**
+ * The fixed sentence that answers the queue item this transaction holds, or null for a queue state this
+ * path does not write.
+ *
+ * The row decides the copy and the copy states only what the row is: a request that is still waiting, one an
+ * operator has taken up, or the case's one transfer already over. Nothing here reports a status, an
+ * operator, a handoff identity or an instant, and no model text is ever substituted for it.
+ */
+function handoffReplyCopy(handoff: ConversationHandoffOutcome): string | null {
+  if (handoff.kind === 'closed') return HANDOFF_ENDED_REPLY;
+  switch (handoff.status) {
+    case 'requested':
+      return HANDOFF_REQUESTED_REPLY;
+    case 'accepted':
+      return HANDOFF_ACCEPTED_REPLY;
+    case 'in_progress':
+      return HANDOFF_IN_PROGRESS_REPLY;
+    default:
+      return null;
+  }
 }
 
 /**

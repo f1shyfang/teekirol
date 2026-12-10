@@ -20,12 +20,13 @@
  *    stored string copied across: each is materialized by its own current-revision guard review, under
  *    its own stable field key, and an omitted or withheld field is `null` rather than carried raw. One
  *    field being allowed says nothing about its sibling, so neither may be passed unchecked.
- *  * **The draft is a body, not a decision.** A model returns text and the fact that it is either a
- *    reply to the request or a clarification of it. It cannot name a claim, a proposal, a confirmation,
- *    an operation or an action outcome: the message built from a draft always carries one fixed
- *    `next_step` claim, so no model output can assert that a booking changed or that an adviser was
- *    asked for. The guard still decides the text at publication, and a refusal is the caller's omission,
- *    never a rewritten claim.
+ *  * **The draft is a body, not a decision.** A model returns text and one of four kinds: a `reply` to
+ *    the request, a `clarification` of it, a `declined_change` when the request is a booking change this
+ *    channel cannot make, or the discrete `request_handoff` outcome when the customer asked for a person.
+ *    None of them names a claim, a proposal, a confirmation, an operation or an action outcome: the
+ *    message built from a publishable draft always carries one fixed `next_step` claim, so no model
+ *    output can assert that a booking changed or that an adviser was asked for. The guard still decides
+ *    the text at publication, and a refusal is the caller's omission, never a rewritten claim.
  *  * **Nothing here decides authority.** The port is handed a view the caller has already proved, and
  *    returns a draft. The caller re-proves authority and the revision before publication, so a slow model
  *    cannot publish under an authority that lapsed while it ran.
@@ -33,7 +34,9 @@
  * A model served by a real provider, or by the existing local assistant, can be injected through this
  * same port once its allowlisted request contract can be satisfied from exactly these fields; nothing in
  * this module would change, because the port takes the view and returns a draft and holds no transport,
- * no gateway and no credential of its own.
+ * no gateway and no credential of its own. `assistant-held-reply-model.ts` is that adapter for the
+ * local assistant: it names the private company scope it signs as its own argument, so the view stays
+ * exactly these fields and never carries a tenant.
  */
 import { CONTRACT_VERSION, type OutboundMessage } from '@teekirol/shared-types';
 import { deterministicUuid } from '@teekirol/integrations';
@@ -87,15 +90,34 @@ export interface HeldTurnView {
 }
 
 /**
- * What a model may answer with.
+ * The kinds of draft a held turn may carry, as the one closed list this seam, the wire schema and the
+ * local adapter all read.
  *
- * `reply` is the answer to the request the held turn made; `clarification` is the real answer when the
- * view carries no usable request to answer. Neither names a claim, a proposal, a confirmation or an
- * operation, so a draft cannot assert that anything was changed or is going to be.
+ * `reply` is the answer to the request the held turn made, `clarification` is the real answer when the
+ * view carries no usable request, `declined_change` declines a booking change this channel cannot make,
+ * and `request_handoff` records that the customer asked for a person. None of them names a claim, a
+ * proposal, a confirmation or an operation, so a draft cannot assert that anything was changed, looked
+ * up or transferred.
+ *
+ * `request_handoff` is a *typed outcome*, not a publication: its text is refused by `heldReplyText`, so a
+ * draft of that kind never becomes a message. The caller writes the request itself, in the transaction that
+ * publishes its own fixed sentence about the queue item, and the model's words are no part of that copy.
  */
-export type HeldReplyDraft =
-  | { readonly kind: 'reply'; readonly text: string }
-  | { readonly kind: 'clarification'; readonly text: string };
+export const HELD_REPLY_DRAFT_KINDS = [
+  'reply',
+  'clarification',
+  'declined_change',
+  'request_handoff',
+] as const;
+
+/** One kind of draft: a member of the closed list above and nothing else. */
+export type HeldReplyDraftKind = (typeof HELD_REPLY_DRAFT_KINDS)[number];
+
+/** What a model may answer with: one closed kind and the bounded body it carries. */
+export interface HeldReplyDraft {
+  readonly kind: HeldReplyDraftKind;
+  readonly text: string;
+}
 
 /**
  * The programmatic model port: one proved view in, one bounded draft out.
@@ -133,14 +155,18 @@ export function heldTurnSummaryCandidate(value: unknown): string | null {
  *
  * A blank, non-textual or over-long body is not silently trimmed: the caller treats it as a definite
  * omission, so a model that answers with nothing usable cannot have its answer padded into the
- * transcript by this module.
+ * transcript by this module. A `request_handoff` draft is not a body at all — the caller's own fixed copy
+ * answers the queue item it writes — so it never becomes a message, whatever text it carries.
  */
 export function heldReplyText(draft: HeldReplyDraft): string | null {
+  if (draft.kind === 'request_handoff') return null;
   const text = draft.text;
   if (typeof text !== 'string') return null;
   if (text.trim().length === 0) return null;
   if (text.length > HELD_REPLY_MAX_UNITS) return null;
-  return draft.kind === 'reply' || draft.kind === 'clarification' ? text : null;
+  return draft.kind === 'reply' || draft.kind === 'clarification' || draft.kind === 'declined_change'
+    ? text
+    : null;
 }
 
 /** The one stable message id of one held turn's reply, so a replay names the same row. */
