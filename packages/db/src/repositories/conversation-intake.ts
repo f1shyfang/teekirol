@@ -165,10 +165,31 @@ export type LockConversationAccessResult =
     }
   /** No principal of this exact company and endpoint, or no such kid of that principal. */
   | { readonly kind: 'credential_not_found' }
-  /** The subject was authenticated but this tuple retains no owner for it. Nothing was created. */
-  | { readonly kind: 'owner_not_found' }
-  /** The conversation is absent, retired, or not this owner's. Nothing was created. */
-  | { readonly kind: 'conversation_not_found' };
+  /**
+   * The subject was authenticated but this tuple retains no owner for it. Nothing was created.
+   *
+   * The locked principal and kid travel with the answer so the caller can still decide the grant
+   * on the rows the lock actually read: a credential that expired, was revoked or lost a scope
+   * while this call waited for the lock keeps its own precedence over this `404`. They are
+   * internal evidence of the lock and are never part of a public answer.
+   */
+  | {
+      readonly kind: 'owner_not_found';
+      readonly principal: IntakePrincipal;
+      readonly kid: IntakeKid;
+    }
+  /**
+   * The conversation is absent, retired, or not this owner's. Nothing was created.
+   *
+   * The locked grant and the owner the retained aliases resolved to travel with the answer for
+   * the same reason: `404` is decided after the credential, never instead of it.
+   */
+  | {
+      readonly kind: 'conversation_not_found';
+      readonly principal: IntakePrincipal;
+      readonly kid: IntakeKid;
+      readonly ownerId: string;
+    };
 
 export interface ReadIntakeReceiptInput {
   readonly companyId: string;
@@ -309,6 +330,10 @@ export interface ConversationIntakeRepository {
    * no alias is missed because it is not the current key version. The conversation is locked through
    * that owner, unretired. A caller that resolved a candidate owner outside the transaction passes
    * it as `expectedOwnerId` and a disagreement is refused instead of silently re-pointed.
+   *
+   * The principal and kid the lock read travel with every outcome that read them — the `404`s
+   * included — so the caller decides the grant (expiry, revocation, scope) on the locked rows
+   * before it answers for a resource. They are internal evidence and never a public field.
    */
   lockAccess(input: LockConversationAccessInput): Promise<LockConversationAccessResult>;
   /** Read the receipt of exactly `(company, principal, conversation, M)`. Call it under the lock. */
@@ -697,7 +722,11 @@ export function createConversationIntakeRepository(
         endpoint: input.endpoint,
         aliases,
       });
-      if (alias === null) return { kind: 'owner_not_found' };
+      if (alias === null) {
+        // Nothing was created for an unresolved subject, but the grant the lock read is handed
+        // back, so the caller answers an expired or revoked credential before it answers `404`.
+        return { kind: 'owner_not_found', principal: toPrincipal(principalRow), kid: toKid(kidRow) };
+      }
       if (input.expectedOwnerId !== undefined && input.expectedOwnerId !== alias.ownerId) {
         throw conflict('the conversation is not owned by the authenticated subject', {
           conversationId: input.conversationId,
@@ -713,7 +742,12 @@ export function createConversationIntakeRepository(
         conversationId: input.conversationId,
       });
       if (conversationRow === null || conversationRow.retiredAt !== null) {
-        return { kind: 'conversation_not_found' };
+        return {
+          kind: 'conversation_not_found',
+          principal: toPrincipal(principalRow),
+          kid: toKid(kidRow),
+          ownerId: alias.ownerId,
+        };
       }
 
       return {
