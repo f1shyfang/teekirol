@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 import { isConciergePersistenceError } from '@teekirol/db';
 import {
   buildConciergeReply,
@@ -74,6 +72,7 @@ import type { DurableChatSessionStore, PendingProofRetry } from './chat-session-
 import type { ConciergeConfig } from './config.js';
 import { allowsLegacyBooking, currentProposalForCase, type ConciergeRepositories } from './repositories.js';
 import type { ExecutionWiring } from './execution.js';
+import { openCaseDocument } from './open-case.js';
 
 /**
  * The real case gateway behind the customer web chat channel.
@@ -2179,45 +2178,18 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     session: ChatSession,
   ): Promise<ServiceCase> {
     const now = message.delivery.receivedAt;
-    const caseId = randomUUID();
-    const bookingId = this.config.booking.bookingId;
-    const serviceCase: ServiceCase = {
-      contractVersion: '1.0',
-      caseId,
+    // The document itself is the shape both opening paths use; this one says where it came from
+    // below, in the same transaction as the case.
+    const { serviceCase } = openCaseDocument({
       companyId: this.config.companyId,
-      status: 'open',
-      createdAt: now,
-      updatedAt: now,
+      now,
       workflow: WORKFLOW,
-      request: {
-        summary: message.text.slice(0, 200),
-        details: { bookingId },
-      },
-      primaryChannel: 'web_chat',
-      owner: { kind: 'automation', claimVersion: 1, automationPaused: false },
-      participants: [
-        {
-          participantId: randomUUID(),
-          role: 'customer',
-          channelAddress: this.address(session),
-        },
-      ],
-      linkedChannels: [],
-      verification: {
-        // The case record needs a summary before a verification exists; `verifications.insert`
-        // replaces it with the real verification id and status in the same step.
-        verificationId: randomUUID(),
-        status: 'pending',
-        expiresAt: new Date(Date.parse(now) + this.config.verification.ttlSeconds * 1000).toISOString(),
-      },
-      decisions: [],
-      pendingActions: [],
-      lastConfirmedStep: {
-        stepId: 'case-opened',
-        step: 'request_opened',
-        recordedAt: now,
-      },
-    };
+      summary: message.text.slice(0, 200),
+      details: { bookingId: this.config.booking.bookingId },
+      channelAddress: this.address(session),
+      verificationTtlSeconds: this.config.verification.ttlSeconds,
+    });
+    const caseId = serviceCase.caseId;
 
     // This is the legacy web-chat booking path, and it says so at creation. The origin is recorded
     // in the same transaction as the case, so nothing downstream has to infer the ceiling from the

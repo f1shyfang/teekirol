@@ -34,6 +34,9 @@ export type { HandoffRepository, UpdateHandoffStatusInput } from './repositories
 export type { ProposalRepository } from './repositories/proposals.js';
 export { createGuardRepository } from './repositories/guardrails.js';
 export type {
+  BindCaseInput,
+  BindCaseResult,
+  ConversationCaseBindingScope,
   ConversationIntakeRepository,
   IntakeConversation,
   IntakeKid,

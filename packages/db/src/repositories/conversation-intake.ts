@@ -205,6 +205,41 @@ export interface ReadOccupiedTurnInput {
 }
 
 /**
+ * The tenant tuple of one conversation a first case is bound to.
+ *
+ * The owner and the private address are part of the identity, not of the answer: a binding is
+ * proven for exactly one owner's conversation, at the address that conversation was created with,
+ * and the outer session advisory lock was taken on that address. A row of another company,
+ * principal, owner or address is therefore indistinguishable from an absent one.
+ */
+export interface ConversationCaseBindingScope {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  /** The conversation's own private address: internal, never returned to a partner. */
+  readonly address: string;
+}
+
+/** One case one conversation is being bound to. */
+export interface BindCaseInput extends ConversationCaseBindingScope {
+  readonly caseId: string;
+}
+
+/**
+ * The outcome of writing the link.
+ *
+ * `bound` is the only answer that changed a row. `already_bound` is a conversation that names a
+ * case already: the caller compares that case's own origin and customer binding before it reports
+ * it as the same answer. `not_bindable` is a conversation that is absent, retired, past its
+ * retention deadline or no longer at the named address. The last two wrote nothing.
+ */
+export type BindCaseResult =
+  | { readonly kind: 'bound'; readonly caseId: string }
+  | { readonly kind: 'already_bound'; readonly caseId: string }
+  | { readonly kind: 'not_bindable' };
+
+/**
  * One admission the caller has already decided.
  *
  * The caller supplies the genuine evidence of the decision it committed in this same transaction —
@@ -354,6 +389,24 @@ export interface ConversationIntakeRepository {
    * live send under the shared session lock; this method only binds the retry to the receipt.
    */
   reauthorize(input: ReauthorizeIntakeInput): Promise<ReauthorizeIntakeResult>;
+  /**
+   * Lock C through its whole tenant tuple, including the private address, for a case binding.
+   *
+   * It is taken before the case exists, so the conversation a bind is decided for is the row this
+   * transaction holds for the rest of the work: the case, its origin, its evidence, the message
+   * attachment and the guard's decision. A retired conversation is returned as it stands.
+   */
+  lockCaseConversation(scope: ConversationCaseBindingScope): Promise<IntakeConversation | null>;
+  /**
+   * Write the conversation's case link once, as a compare-and-set.
+   *
+   * Only an unretired conversation inside its retention window, still at the named address and
+   * still naming no case takes the link, so the deferred origin check at commit is decided about a
+   * case this transaction bound, never about a row another writer moved. A conversation that
+   * already names a case is reported with that case and is not rewritten: the caller proves that
+   * case's origin and customer binding before it answers with it.
+   */
+  bindCase(input: BindCaseInput): Promise<BindCaseResult>;
 }
 
 interface PrincipalRow {
@@ -682,6 +735,30 @@ export function createConversationIntakeRepository(
         AND p."retiredAt" IS NULL`;
     const row = rows[0];
     return row === undefined ? null : row.kidId;
+  }
+
+  /**
+   * Lock C through its whole tenant tuple, address included.
+   *
+   * The row named by another company, principal, owner or address is absent here, so a caller can
+   * neither bind nor read a conversation it did not already hold, and a conversation that changed
+   * address under it — which no writer may do — is not silently adopted either.
+   */
+  async function lockCaseTarget(
+    input: ConversationCaseBindingScope,
+  ): Promise<IntakeConversation | null> {
+    const rows = await tx.$queryRaw<ConversationRow[]>`
+      SELECT "conversationId", "companyId", "principalId", "ownerId", "sessionId", "address", "caseId",
+             "admissionCounter", "createdAt", "retireAt", "retiredAt"
+      FROM "Conversation"
+      WHERE "companyId" = ${input.companyId}::uuid
+        AND "principalId" = ${input.principalId}::uuid
+        AND "ownerId" = ${input.ownerId}::uuid
+        AND "conversationId" = ${input.conversationId}::uuid
+        AND "address" = ${input.address}
+      FOR UPDATE`;
+    const row = rows[0];
+    return row === undefined ? null : toConversation(row);
   }
 
   return {
@@ -1059,6 +1136,42 @@ export function createConversationIntakeRepository(
         boundAt: now,
         eligibleKidId: input.kidId,
       };
+    },
+
+    async lockCaseConversation(input) {
+      assertCompany(context, input.companyId);
+      return lockCaseTarget(input);
+    },
+
+    async bindCase(input) {
+      assertCompany(context, input.companyId);
+      const now = context.clock();
+
+      // The link is written once, by the transaction that proved the case, its origin, its
+      // evidence and this conversation's own address, so the predicate is the whole proof and not
+      // just the row id: a conversation that took a case meanwhile, retired, passed its retention
+      // deadline or is not at this address changes nothing.
+      const bound = await tx.$queryRaw<{ caseId: string }[]>`
+        UPDATE "Conversation"
+        SET "caseId" = ${input.caseId}::uuid,
+            "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "companyId" = ${input.companyId}::uuid
+          AND "principalId" = ${input.principalId}::uuid
+          AND "ownerId" = ${input.ownerId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "address" = ${input.address}
+          AND "caseId" IS NULL
+          AND "retiredAt" IS NULL
+          AND "retireAt" > ${now.toISOString()}::timestamptz
+        RETURNING "caseId"`;
+      const written = bound[0];
+      if (written !== undefined) return { kind: 'bound', caseId: written.caseId };
+
+      // Nothing was written, so the answer is read back through the same tuple: a conversation
+      // that already names a case is reported with it, and one that does not is not bindable.
+      const current = await lockCaseTarget(input);
+      if (current === null || current.caseId === null) return { kind: 'not_bindable' };
+      return { kind: 'already_bound', caseId: current.caseId };
     },
   };
 }
