@@ -13,6 +13,11 @@ record. The exact bytes of the same tree are covered by the site-packages tree d
 A tree digest also cannot be satisfied by the wrong owner: `protection_facts` reports who
 owns the release and whether the running operator could still write it, which is what
 separates a genuinely read-only installation from one whose mode bits the owner removed.
+That decision is not advisory and it does not depend on what an approval record claims:
+every ordinary run, including `--verify-only`, requires an administrator-owned release whose
+ancestors, entries and approved external runtime paths the operator cannot write. It is also
+the first thing `verify_runtime` decides, before a single approved binary is executed - a
+version query is already execution.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +35,15 @@ from .fsx import HarnessError, digest_of_manifest, sha256_file, tree_manifest
 
 MAX_VERSION_OUTPUT = 512
 WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+
+#: A metadata reader and an effective-access oracle. Production reads the live inode and asks
+#: the kernel; the focused tests pass inert doubles so an ownership boundary is decided from
+#: fabricated metadata instead of from a real transfer.
+StatOf = Callable[[Path], os.stat_result]
+WritableOf = Callable[[Path], bool]
+
+#: The approval's pins for the external paths the worker executes, one pin per field.
+PINNED_PATH_FIELDS = ("node", "bwrap", "git", "prlimit", "loader")
 
 
 @dataclass
@@ -161,45 +176,184 @@ def verify_libraries(pins: dict[str, str]) -> None:
             raise HarnessError("a pinned system library does not match the approval")
 
 
-def protection_facts(release_root: Path) -> dict[str, Any]:
-    """Who owns the release and whether this operator could still change it."""
-    operator = os.geteuid()
-    owners: list[int] = []
-    writable = False
-    current = release_root.resolve()
-    for candidate in [current, *current.parents]:
-        info = candidate.stat()
-        owners.append(info.st_uid)
-        writable = writable or _operator_can_write(info, operator)
-        if str(candidate) == "/":
-            break
+def _observed(path: Path) -> os.stat_result:
+    """The path's own inode, never the inode a symlink points at."""
+    return path.lstat()
+
+
+def _operator_can_write(path: Path) -> bool:
+    """Effective write access as the running operator, POSIX ACLs included.
+
+    `os.access` asks the kernel with the effective ids, so ownership, group membership, an
+    ACL entry, a capability or a read-only mount are all part of the answer. Decoding mode
+    bits here could only approximate that, and approximating it is what lets an operator
+    write a tree whose bits say they cannot.
+    """
+    return os.access(path, os.W_OK, effective_ids=True)
+
+
+def _chain(path: Path) -> list[Path]:
+    """A path and every ancestor, both as written and as resolved, ending at the root once.
+
+    An approved external runtime path may be reached through a symlinked directory, so the
+    lexical path and the canonical one are both part of the boundary: replacing either would
+    replace the binary the worker executes.
+    """
+    chain: list[Path] = []
+    for start in (path, Path(path).resolve()):
+        for step in (start, *start.parents):
+            if step not in chain:
+                chain.append(step)
+            if str(step) == "/":
+                break
+    return chain
+
+
+def _controlled(path: Path, stat_of: StatOf, operator: int, writable_of: WritableOf) -> bool:
+    """Whether the operator could still change this path.
+
+    Two questions, and either is enough to refuse: they own the inode, so they can restore
+    the write bits they removed, or the kernel says they can write it now - which is what
+    covers a POSIX ACL entry the mode bits do not show.
+    """
+    try:
+        if stat_of(path).st_uid == operator:
+            return True
+        return writable_of(path)
+    except OSError:
+        # A path that cannot be inspected at all is named by the byte verification that
+        # follows; it is not silently counted as outside the operator's reach either.
+        return False
+
+
+def _entries(root: Path) -> list[Path]:
+    """Every entry under the release, refusing an enumeration that could not be completed.
+
+    `os.walk` drops a directory it cannot read unless an error handler raises, and a release
+    the operator can hide part of is not a boundary. There is deliberately no caller here
+    that tolerates the error: an incomplete answer is a refusal.
+    """
+
+    def failed(error: OSError) -> None:
+        raise HarnessError("the release tree could not be enumerated") from error
+
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=failed):
+        found.extend(Path(dirpath) / name for name in dirnames + filenames)
+    return found
+
+
+def protection_facts(
+    release_root: Path,
+    runtime: dict[str, Any] | None = None,
+    *,
+    operator: int | None = None,
+    stat_of: StatOf | None = None,
+    writable_of: WritableOf | None = None,
+) -> dict[str, Any]:
+    """Who owns the release and whether this operator could still change it.
+
+    The six fields are the closed set the verify and provenance schemas allow, so the whole
+    boundary decision has to fit in `enforced`. Mode bits alone are not that decision: the
+    owner of a file can restore them, an operator-writable ancestor can replace the release
+    directory, a symlink or another non-regular entry can point the load path somewhere else
+    and a pinned runtime path the operator can write can be swapped under an unchanged
+    release. `enforced` therefore holds only when the release is a directory somebody else
+    owns, no ancestor or entry is owned or effectively writable by the operator, neither the
+    release root nor any entry carries a write bit, no entry is irregular, the enumeration
+    completed and every approved external runtime path is outside anything the operator can
+    write. Ancestors are judged by ownership and effective write access alone: an ordinary
+    administrator parent keeps its group bits and is still not the operator's.
+
+    `stat_of` and `writable_of` exist so the focused tests can decide the boundary from inert
+    metadata and a fabricated access oracle; production always reads the live inodes and asks
+    the kernel as the running operator.
+    """
+    running = os.geteuid() if operator is None else operator
+    stat_one = stat_of or _observed
+    can_write = writable_of or _operator_can_write
+    root = release_root.resolve()
+    chain = _chain(release_root)
+    release_info = stat_one(release_root)
+    ancestors = [stat_one(step).st_uid for step in chain[1:]]
+    controlled = any(_controlled(step, stat_one, running, can_write) for step in chain)
+    controlled_entries = 0
+    write_bits = 0
+    irregular = 0
+    for entry in _entries(root):
+        info = stat_one(entry)
+        if info.st_mode & WRITE_BITS:
+            write_bits += 1
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            irregular += 1
+        if _controlled(entry, stat_one, running, can_write):
+            controlled_entries += 1
+    runtime_controlled = any(
+        _controlled(step, stat_one, running, can_write)
+        for recorded in pinned_runtime_paths(runtime)
+        for step in _chain(Path(recorded))
+    )
     return {
-        "operatorUid": operator,
-        "releaseOwnerUid": owners[0],
-        "ancestorOwnerUids": owners[1:],
-        "ownedByOperator": owners[0] == operator,
-        "writableByOperator": writable,
-        "enforced": owners[0] != operator and not writable,
+        "operatorUid": running,
+        "releaseOwnerUid": release_info.st_uid,
+        "ancestorOwnerUids": ancestors,
+        "ownedByOperator": release_info.st_uid == running,
+        "writableByOperator": controlled or controlled_entries > 0 or runtime_controlled,
+        "enforced": (
+            stat.S_ISDIR(release_info.st_mode)
+            and not release_info.st_mode & WRITE_BITS
+            and not controlled
+            and controlled_entries == 0
+            and write_bits == 0
+            and irregular == 0
+            and not runtime_controlled
+        ),
     }
 
 
-def _operator_can_write(info: os.stat_result, operator: int) -> bool:
-    if operator == 0:
-        return True
-    if info.st_uid == operator:
-        return bool(info.st_mode & stat.S_IWUSR)
-    if info.st_gid in os.getgroups() or info.st_gid == os.getegid():
-        return bool(info.st_mode & stat.S_IWGRP)
-    return bool(info.st_mode & stat.S_IWOTH)
+def pinned_runtime_paths(runtime: dict[str, Any] | None) -> list[str]:
+    """Every approved external path the worker executes, from the approval's own pins."""
+    runtime = runtime if isinstance(runtime, dict) else {}
+    paths: list[str] = []
+    for name in PINNED_PATH_FIELDS:
+        pin = runtime.get(name)
+        if isinstance(pin, dict) and str(pin.get("path", "")):
+            paths.append(str(pin["path"]))
+    libraries = runtime.get("libraries")
+    if isinstance(libraries, dict):
+        paths.extend(str(path) for path in libraries)
+    return sorted(set(paths))
 
 
-def verify_runtime(release_root: Path, approval: dict[str, Any]) -> RuntimeFacts:
+def verify_runtime(
+    release_root: Path,
+    approval: dict[str, Any],
+    *,
+    require_protection: bool = True,
+) -> RuntimeFacts:
+    """Verify the administrator boundary, then every loadable byte, then identity.
+
+    The boundary is decided first because everything below it can execute: hashing the
+    pinned trees is harmless, but asking the interpreter, Node, bubblewrap, Git or prlimit
+    for its version starts an approved binary, and starting one inside a closure the operator
+    could still write would execute bytes nobody approved.
+
+    `require_protection` is True for every ordinary invocation and for `--verify-only`: an
+    approval that omits the protection record, records it as optional or records it as false
+    changes nothing. Only the separately installed, explicitly approved feasibility entry
+    passes False, and even then the facts are reported rather than assumed.
+    """
     runtime = approval["runtime"]
     python_root = release_root / "runtime" / "python"
     venv_root = release_root / "runtime" / "venv"
     facts = RuntimeFacts()
 
-    # -- bytes first: nothing below runs until this closure matches ------------------
+    # -- the administrator boundary first: nothing below may execute inside it ------
+    facts.protection = protection_facts(release_root, runtime)
+    if require_protection and not facts.protection["enforced"]:
+        raise HarnessError("the release is not protected from the running operator")
+
+    # -- bytes next: nothing below runs until this closure matches -------------------
     facts.python_tree_digest = verify_python_tree(python_root, runtime["python"])
     facts.venv_tree_digest = _verify_tree(venv_root, runtime["venv"], "site-packages")
     verify_libraries(runtime["libraries"])
@@ -232,10 +386,6 @@ def verify_runtime(release_root: Path, approval: dict[str, Any]) -> RuntimeFacts
     if not prlimit_version.startswith(str(runtime["prlimit"]["version"])):
         raise HarnessError("the pinned prlimit reports an unexpected version")
 
-    facts.protection = protection_facts(release_root)
-    required = bool((approval.get("protection") or {}).get("required"))
-    if required and not facts.protection["enforced"]:
-        raise HarnessError("the release is not protected from the running operator")
     return facts
 
 

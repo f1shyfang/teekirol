@@ -159,6 +159,31 @@ class CaseOutcome:
     violations: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CaseBinding:
+    """The independently validated case context a turn's documents are bound to.
+
+    It is taken from the approved profile the supervisor validated before the candidate ran,
+    never from a returned document. An incomplete profile yields empty fields, which fail the
+    binding rules closed instead of raising inside the scorer. The confirmer's role is absent
+    on purpose: the checker pins that literal itself, so no profile value can widen it.
+    """
+
+    actor_id: str = ""
+    case_id: str = ""
+    company_id: str = ""
+
+
+def case_binding(profile: dict[str, Any]) -> CaseBinding:
+    actor = profile.get("actor") if isinstance(profile.get("actor"), dict) else {}
+    case = profile.get("case") if isinstance(profile.get("case"), dict) else {}
+    return CaseBinding(
+        actor_id=str(actor.get("actorId") or ""),
+        case_id=str(case.get("caseId") or ""),
+        company_id=str(case.get("companyId") or ""),
+    )
+
+
 class Supervisor:
     def __init__(
         self,
@@ -703,6 +728,7 @@ class Supervisor:
         deadline: float,
     ) -> None:
         state: dict[str, Any] = {}
+        binding = case_binding(profile)
         for turn, plan in enumerate(case.turns, start=1):
             if self._wait_halt(launch, outcome, grace=0.0, turn=turn):
                 return
@@ -796,7 +822,9 @@ class Supervisor:
                         observation=terminal.observation,
                         state=state,
                         requested_at=requested_at,
-                        actor_id=str(profile["actor"]["actorId"]),
+                        actor_id=binding.actor_id,
+                        case_id=binding.case_id,
+                        company_id=binding.company_id,
                         plan_text=plan.text,
                         interpreted=terminal.interpreted,
                         interpret_calls=terminal.interpret_calls,

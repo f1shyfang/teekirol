@@ -23,48 +23,64 @@ operator procedure; nothing here needs network, pnpm or a live service.
 
 ## Stage a protected release
 
-Installing is a maintainer action, run once from the approved source tree. `--stage-only` records
-the administrator-ownership requirement and stops; it never claims the installation is complete.
+An operator stages the release. An administrator installs it under separate ownership.
+
+1. The operator makes a fresh stage directory it owns and runs the default provisioner into it.
+   Provisioning checks the staged bytes without executing the stage.
+2. The administrator installs those exact bytes in a fresh, protected `/opt/teekirol-sim`,
+   ensures administrator ownership and clears every write bit on the whole tree.
+3. The operator runs `bin/simulate --verify-only` from a trusted directory to prove the
+   transfer, then runs suites.
 
 ```sh
+stage=$(mktemp -d)/teekirol-sim
 python3 tools/simulations/provision.py \
   --source "$PWD" \
-  --release-dir /opt/teekirol-sim \
+  --release-dir "$stage" \
   --python /path/to/cpython-3.12.16/bin/python3.12 \
   --uv /path/to/uv \
-  --node /path/to/node \
-  --test-seam \
-  --stage-only
+  --node /path/to/node
 ```
 
-- `--stage-only` is `--protect`: the approval records `protection.required = true` with
-  `stage: awaiting_admin_transfer`, so the entry refuses every normal invocation until the
-  transfer below happens.
-- `--test-seam` also installs `bin/simulate-gate`, the reviewed test-only seam. It is absent
-  from an ordinary release and the ordinary entry refuses `--gate-mode`, `--release` and
-  `--keep-work`.
+- No `--test-seam`: the ordinary release has one entry, `bin/simulate`, and no gate seam. The
+  ordinary invocation below, `--verify-only` included, is the documented one.
+- `--stage-only` and `--protect` are compatibility aliases for the default. The ordinary
+  approval records `protection.required = true` and `stage: awaiting_admin_transfer`. The
+  entry refuses every ordinary invocation until the transfer happens.
 - Provisioning copies the harness components, the approved catalog, the contract assets, the
   synthetic suites and the pinned runtime; writes the interpreter, environment, library and
-  release digests; writes the approval; and runs the installed entry with `--verify-only`. A
-  release that cannot verify itself is never left behind.
-- `python3 tools/simulations/provision.py --release-dir /opt/teekirol-sim --attest` recomputes
-  the harness release commit from the installed bytes.
+  release digests; writes the approval; and proves the byte closure with its own code. It never
+  executes the installed entry.
+- Stage attestation is maintainer-side byte checking and never executes the stage:
+  `python3 tools/simulations/provision.py --release-dir "$stage" --attest` recomputes the
+  harness release commit from the staged bytes. Use the installed path to attest after transfer.
 - Regenerate the lock only when the dependency set changes:
   `uv pip compile --offline --no-config --no-build --generate-hashes tools/simulations/runtime.in -o tools/simulations/runtime.lock`
 
 ## Administrator transfer
 
 ```sh
+sudo install -d -o root -g root -m 0555 /opt/teekirol-sim
+sudo cp -a "$stage"/. /opt/teekirol-sim/
 sudo chown -R root:root /opt/teekirol-sim
 sudo chmod -R a-w /opt/teekirol-sim
-/opt/teekirol-sim/bin/simulate --verify-only
+cd "$trusted_dir" && /opt/teekirol-sim/bin/simulate --verify-only
 ```
 
-Mode bits alone are not a trust boundary: the owner of a file can restore them. The verify
-document therefore reports the owner, the ancestor owners, whether the operator could still write
-and whether protection is enforced (`runtime.protection`) instead of asserting read-only-ness it
-cannot prove. Until the transfer is done every invocation refuses with a `preflight` document
-whose reason is `protection_required`.
+Mode bits alone are not a trust boundary: the owner of a file can restore them. The release
+therefore has to be owned by someone other than the operator, no ancestor may be owned or
+effectively writable by the operator, and neither the release root nor any entry may carry a
+write bit. The launcher enforces that itself, with `find -uid`, `-writable` and `-perm /222`,
+before it sources a release helper or starts the interpreter; the bootstrap decides the same
+boundary again before any approved binary runs. Ancestors are judged by ownership and effective
+write access only, so an ordinary administrator parent keeps its group bits. Protection covers
+the separately pinned absolute runtime as well - the CPython tree, the offline environment, Node,
+`bubblewrap`, `git`, `prlimit` and their libraries - and the relevant ancestors of those paths.
+
+The verify document reports the owner, the ancestor owners, whether the operator could still
+write and whether protection is enforced (`runtime.protection`) instead of asserting
+read-only-ness it cannot prove. Until the transfer is done every invocation refuses with a
+`preflight` document whose reason is `protection_required`.
 
 ## Run a suite
 
@@ -88,10 +104,17 @@ whose reason is `protection_required`.
 - For retained evidence, `umask 077` and a fresh private directory first, redirect stdout into it,
   validate the complete document before use, and delete the evidence after review.
 
-## Integration matrix
+## Historical integration matrix
 
-The driver lives outside `tests/acceptance`, so the Node acceptance runner's discovery never picks
-it up. Run it with the verified Node binary, from the approved checkout:
+The combined driver below is kept as the record of the reviewed integration run, not as a
+current procedure: do not rerun it as part of an installation. `--test-seam` produces a
+dedicated feasibility-only release in its own directory, and that release is reachable only
+through `bin/simulate-gate` in the fixed modes the approval lists - it cannot admit an ordinary
+run, `--verify-only` included, because `bin/simulate` refuses when the installed approval records
+`testSeam.admission = feasibility_only`. A gate entry is explicitly distinct and test-only; it
+is never installed over an ordinary release.
+
+The driver lives outside `tests/acceptance`, so the Node acceptance runner's discovery never picks it up:
 
 ```sh
 "$approved_node" tests/simulations-integration/run.mjs \
@@ -114,9 +137,9 @@ it up. Run it with the verified Node binary, from the approved checkout:
 
 ## Archived milestone 1 gate
 
-The two-fixture gate is kept for the earlier milestone and runs against a release provisioned
-with `--test-seam`. It uses the catalog's two approved cases rather than a suite, so keep it
-separate from the v1 operator procedure above.
+The two-fixture gate belongs to the earlier milestone and is historical as well. It ran against
+its original seam-enabled release using the catalog's two approved cases. The command below
+is kept for reference.
 
 ```sh
 python3 tools/simulations/gate/run_gate.py \
@@ -125,6 +148,7 @@ python3 tools/simulations/gate/run_gate.py \
   --work-dir "$(mktemp -d)"
 ```
 
-It drives the installed entries only: the two cases, the denial probes before the first turn and
+It drove the installed entries only: the two cases, the denial probes before the first turn and
 after the final result, the withheld-receipt case, each resource bound, the entry refusals and a
-tampered-release copy.
+tampered-release copy. Nothing here is a current installation step, and neither old driver is
+rerun for an ordinary release.

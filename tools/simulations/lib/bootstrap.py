@@ -5,11 +5,25 @@ so it deliberately imports nothing from the harness until every other component,
 approval record, the whole pinned runtime and the protection of the installation have been
 verified. If any check fails, no candidate code runs at all.
 
+The administrator boundary is not one of the approval's options. Every ordinary installed
+replay and every `--verify-only` needs a release the running operator cannot change - owner,
+ancestors, entries, effective write access and the approved external runtime paths - and is
+refused before any case is staged. There is one implementation of that decision, and this
+file does not keep a second copy of it: the generated shell entry decides the release closure
+before it sources a release helper or starts the installed interpreter, and `envverify`
+decides the whole closure once, after this file has verified the byte manifest, before an
+approved binary is executed. An approval that omits, softens or disables the protection
+record changes nothing on either path. Provisioning therefore produces a protected stage that
+must be transferred to an administrator and then verified as a non-owner; a release the
+operator can still write never verifies itself.
+
 It exposes the specification's operator options and nothing else: the repository, the
 candidate commit, the suite, its reviewed digest, `--jobs` and the work directory. The private
 pins and the gate's test seam are a closed vocabulary that only an approval record approved
 for the seam may use, so an ordinary installation refuses those switches rather than trusting
-the caller.
+the caller. The seam is a separate feasibility entry with a closed mode name, installed as
+its own release and never by default; an ordinary invocation cannot reach it, and the only
+thing it may skip is ordinary admission, never the byte closure.
 
 Nothing here reads the candidate checkout, a working tree or a network: the repository path
 is only ever handed to trusted Git plumbing inside the supervisor.
@@ -134,7 +148,6 @@ VERIFICATION_REASONS = {
     "the pinned prlimit is missing": "binary_mismatch",
     "a pinned binary is missing": "binary_mismatch",
     "an approval copy may not replace the installed approval": "approval_mismatch",
-    "release entries are writable by the operator": "protection_required",
     "the release is not protected from the running operator": "protection_required",
     "the pinned interpreter tree is missing": "interpreter_tree_mismatch",
     "the pinned interpreter tree carries a symlink": "interpreter_tree_mismatch",
@@ -163,6 +176,7 @@ VERIFICATION_REASONS = {
     "the pinned Git reports an unexpected version": "version_mismatch",
     "the release path must be absolute": "harness_error",
     "this release is not approved for the requested test seam": "test_seam_unapproved",
+    "this feasibility release refuses ordinary admission": "test_seam_unapproved",
     "a run needs a repository and a candidate": "unsupported_option",
     "the approval pins bounds this release does not accept": "resources_pinned",
     "the catalog changed after verification": "catalog_mismatch",
@@ -201,18 +215,6 @@ def _load_json(path: Path, limit: int) -> Any:
     finally:
         os.close(descriptor)
     return json.loads(data.decode("utf-8"))
-
-
-def _write_bits(root: Path) -> list[str]:
-    found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames + filenames:
-            path = Path(dirpath) / name
-            if path.lstat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
-                found.append(path.relative_to(root).as_posix())
-    if root.lstat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
-        found.append(".")
-    return sorted(found)
 
 
 def verify_release(
@@ -344,7 +346,6 @@ def run(argv: list[str]) -> int:
     release = Path(arguments.release)
     if not release.is_absolute():
         raise VerificationError("the release path must be absolute")
-    sys.path.insert(0, str(release / "lib"))
     approval, _manifest, catalog_path = verify_release(
         release=release,
         manifest_sha256=arguments.manifest_sha256,
@@ -354,12 +355,32 @@ def run(argv: list[str]) -> int:
     if arguments.approval and Path(arguments.approval).resolve() != (release / APPROVAL_NAME).resolve():
         raise VerificationError("an approval copy may not replace the installed approval")
 
+    # The test seam is a closed vocabulary only a feasibility release's own entry may use:
+    # an ordinary entry refuses `--gate-mode` in the shell, and the approval has to name the
+    # exact mode even when it arrives. Nothing else about the seam is special - the byte
+    # closure is still verified, and the boundary is decided by the same implementation every
+    # ordinary invocation uses. An ordinary release keeps `--gate-mode` empty, which is what
+    # selects ordinary admission.
+    seam = str(arguments.gate_mode)
+    seam_record = approval.get("testSeam") if isinstance(approval.get("testSeam"), dict) else {}
+    if seam:
+        approved_modes = [str(mode) for mode in seam_record.get("modes", [])]
+        if seam not in approved_modes:
+            raise VerificationError("this release is not approved for the requested test seam")
+    elif str(seam_record.get("admission", "")) == "feasibility_only":
+        # A feasibility release still installs `bin/simulate`, so the refusal is explicit here
+        # rather than left to the shell: the approval names one entry and one admission, and an
+        # ordinary invocation - `--verify-only` included - is not it. Only an ordinary release,
+        # whose approval carries no such marker, reaches ordinary admission.
+        raise VerificationError("this feasibility release refuses ordinary admission")
+
+    sys.path.insert(0, str(release / "lib"))
     _remember(approval, None)
     from simlib import envverify  # noqa: PLC0415 - only after the manifest is verified
 
-    if _write_bits(release) and (approval.get("protection") or {}).get("required"):
-        raise VerificationError("release entries are writable by the operator")
-    runtime_facts = envverify.verify_runtime(release, approval)
+    # One shared boundary implementation, read here only after the byte manifest above has
+    # matched: it runs before any approved binary and before any case is staged.
+    runtime_facts = envverify.verify_runtime(release, approval, require_protection=not seam)
     _remember(approval, runtime_facts)
     if arguments.verify_only:
         if not _emit(
@@ -386,12 +407,7 @@ def run(argv: list[str]) -> int:
         raise VerificationError("unsupported_resource_setting") from None
     if jobs < 1 or jobs > 4:
         raise VerificationError("unsupported_resource_setting")
-    seam_approved = False
-    if arguments.gate_mode:
-        approved_modes = [str(mode) for mode in (approval.get("testSeam") or {}).get("modes", [])]
-        if arguments.gate_mode not in approved_modes:
-            raise VerificationError("this release is not approved for the requested test seam")
-        seam_approved = True
+    seam_approved = bool(seam)
     if arguments.keep_work and not seam_approved:
         # Retaining a staging tree is a test-workspace knob, not an operator option.
         raise VerificationError("private_option_refused")

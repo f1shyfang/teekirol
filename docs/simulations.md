@@ -15,7 +15,7 @@ The proposed distribution has an independently reviewed, read-only launcher inst
 Run the proposed command from a trusted directory outside the candidate. Paths below illustrate a local installation. The reviewer supplies the approved SHA-256 of the exact suite bytes independently of the candidate. This binds the ticket order, input text, fixture choices and expectations.
 
 ```sh
-/opt/teekirol-sim/bin/simulate --approval /opt/teekirol-sim/releases/booking-v1.json \
+/opt/teekirol-sim/bin/simulate --approval /opt/teekirol-sim/approval.json \
   --repo "$local_repo" --candidate "$full_local_commit" \
   --suite "$sanitized_suite" --suite-sha256 "$reviewed_suite_sha256" --jobs 2
 ```

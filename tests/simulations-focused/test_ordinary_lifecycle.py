@@ -16,11 +16,14 @@ work. Nothing here prints, logs or emits fixture text.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import time
@@ -35,7 +38,8 @@ for _entry in (REPO / "tools" / "simulations" / "lib", REPO / "tools" / "simulat
         sys.path.insert(0, str(_entry))
 
 import bootstrap  # noqa: E402 - after the verified-shaped load path is set up
-from simlib import adapter, checker, fsx, gitstage, ipc, protocol, supervisor, worker  # noqa: E402
+import provision  # noqa: E402 - the generated entries, read as text and never run
+from simlib import adapter, checker, envverify, fsx, gitstage, ipc, protocol, supervisor, worker  # noqa: E402
 from simlib.catalog import CasePlan, TurnPlan  # noqa: E402
 
 CATALOG_PATH = REPO / "tests" / "acceptance" / "simulations" / "fixtures" / "catalog.booking-v1.json"
@@ -49,6 +53,10 @@ def approved_catalog_document() -> dict:
 APPROVED = approved_catalog_document()
 RENDERED = APPROVED["rendered"]
 EXPECTATIONS = APPROVED["expectations"]
+#: The case context the approved profile pins, which the checker binds a turn's documents to.
+CASE_ID = APPROVED["profiles"]["verified_booking"]["case"]["caseId"]
+COMPANY_ID = APPROVED["profiles"]["verified_booking"]["case"]["companyId"]
+ACTOR_ID = APPROVED["profiles"]["verified_booking"]["actor"]["actorId"]
 
 
 # -- inert doubles ---------------------------------------------------------
@@ -126,6 +134,8 @@ class _FakeCatalog:
         self.channel = dict(channel or {"channel": "web-chat", "address": "customer"})
         self.contract_version = "1.0.0"
         self.provider = "deterministic"
+        # The approved catalog's own workflow; the checker binds a proposal's action to it.
+        self.workflow = "update_booking"
 
     def cases(self):
         return self._cases
@@ -903,6 +913,35 @@ def _approved_confirmation_text() -> str:
     )
 
 
+def _approved_options_reply(text: str) -> dict:
+    """A returned text-only options turn that matches the approved expectation in full.
+
+    The message is the approved outbound fixture carrying this text and the expected claim
+    kind, the offers are the approved ones, and nothing else is present: the turn is
+    contract-valid, claim-consistent and rendered-complete, so only the interpretation can
+    decide it.
+    """
+    expectation = EXPECTATIONS["two_friday_options"]
+    message = _copy(VALID_MESSAGE)
+    message["content"] = {**message["content"], "text": text}
+    message["resolutionClaim"] = {"kind": expectation["claimKind"], "summary": "Which time works for you?"}
+    document = _document(text)
+    document["claimKind"] = expectation["claimKind"]
+    document["resolutionClaimKind"] = expectation["claimKind"]
+    document["intent"] = {"kind": expectation["intentKind"]}
+    document["offers"] = [
+        {
+            "slot": {"date": offer["date"], "startTime": offer["startTime"]},
+            "fee": {"amountMinor": offer["feeMinor"], "currency": offer["currency"]},
+            "priceDifference": {"amountMinor": offer["priceDifferenceMinor"], "currency": offer["currency"]},
+            "totalDelta": {"amountMinor": offer["totalMinor"], "currency": offer["currency"]},
+        }
+        for offer in expectation["offers"]
+    ]
+    document["customerMessage"] = message
+    return adapter.observe(_FakeResult(document))
+
+
 def _options_observation(expectation, text) -> dict:
     offers = [
         {
@@ -945,6 +984,8 @@ class DisplayedPriceTest(unittest.TestCase):
             state={},
             requested_at="2026-03-04T02:17:00Z",
             actor_id="actor-1",
+            case_id=CASE_ID,
+            company_id=COMPANY_ID,
             plan_text="text",
             interpreted="text",
             interpret_calls=1,
@@ -998,6 +1039,10 @@ class DisplayedPriceTest(unittest.TestCase):
                 "resolutionClaim": {"kind": expectation["claimKind"]},
             },
             "proposal": {
+                "caseId": CASE_ID,
+                "companyId": COMPANY_ID,
+                "workflow": "update_booking",
+                "action": "booking.update",
                 "parameters": {"toSlot": expectation["slot"], "feeMinor": expectation["feeMinor"], "currency": expectation["currency"]},
                 "status": expectation["proposalStatus"],
                 "parametersDigest": "digest",
@@ -2076,6 +2121,8 @@ class ApprovedDocumentVerdictTest(unittest.TestCase):
             state=dict(state or {}),
             requested_at="2026-03-04T02:17:00Z",
             actor_id="actor-1",
+            case_id=CASE_ID,
+            company_id=COMPANY_ID,
             plan_text="text",
             interpreted="text",
             interpret_calls=1,
@@ -2242,6 +2289,8 @@ class ApprovedDocumentVerdictTest(unittest.TestCase):
                     state={"proposalId": "proposal-1", "digest": "digest-1"},
                     requested_at="2026-03-04T02:17:00Z",
                     actor_id="actor-1",
+                    case_id=CASE_ID,
+                    company_id=COMPANY_ID,
                     plan_text="text",
                     interpreted="text",
                     interpret_calls=1,
@@ -3028,3 +3077,847 @@ class FailurePairTest(unittest.TestCase):
             frame = protocol.failure(stage, code, 1)
             self.assertNotIsInstance(protocol.parse_terminal(frame, 1), protocol.Violation)
             self.assertNotIsInstance(protocol.parse_terminal(frame, 1), protocol.Aborted)
+
+
+#
+# Four final scopes, again on the host with inert inputs only.
+#
+# First: the installed entry's administrator boundary. Every ordinary replay and every
+# `--verify-only` needs a release the running operator cannot change, and the decision must
+# not depend on what the approval record claims about protection. The tests decide that
+# boundary from fabricated metadata - nothing is chowned, no release is provisioned, no
+# entry is invoked and no tamper or bypass is reproduced.
+#
+# Second and third: the checker's binding rules and its rule order. A proposal is bound to
+# the approved workflow and action and to the case context the supervisor validated before
+# the candidate ran, a confirmation to the exact customer role, actor, proposal ids, digest,
+# channel and time, and a returned document's contract is compared before the interpretation
+# the worker witnessed.
+#
+# Every observation here is a schema-valid one-field variant of an approved fixture, driven
+# through the real checker and the real settlement with the installed contract runtime.
+
+# ------------------------------------------------- scope: administrator boundary
+
+#: The six fields the closed verify/provenance schema allows under `runtime.protection`.
+PROTECTION_FIELDS = {
+    "operatorUid",
+    "releaseOwnerUid",
+    "ancestorOwnerUids",
+    "ownedByOperator",
+    "writableByOperator",
+    "enforced",
+}
+
+
+def _inode(uid: int, mode: int, gid: int = 0):
+    """One fabricated inode: the metadata an administrator transfer would have left."""
+    return mock.Mock(st_uid=uid, st_mode=mode, st_gid=gid)
+
+
+@contextlib.contextmanager
+def _inert_release():
+    """A tiny mode-cleared tree shaped like a release, holding no code that can run."""
+    outer = Path(tempfile.mkdtemp(prefix="sim-boundary-"))
+    try:
+        release = outer / "release"
+        (release / "lib").mkdir(parents=True)
+        (release / "lib" / "bootstrap.py").write_bytes(b"# inert\n")
+        (release / "bin").mkdir()
+        (release / "bin" / "simulate").write_bytes(b"#!/bin/sh\n")
+        (release / "approval.json").write_bytes(b"{}\n")
+        for path in sorted(release.rglob("*")):
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        release.chmod(0o555)
+        yield release
+    finally:
+        for dirpath, _dirnames, filenames in os.walk(outer):
+            with contextlib.suppress(OSError):
+                os.chmod(dirpath, 0o755)
+            for name in filenames:
+                with contextlib.suppress(OSError):
+                    os.chmod(Path(dirpath) / name, 0o644)
+        shutil.rmtree(outer, ignore_errors=True)
+
+
+def _metadata(
+    release: Path,
+    *,
+    operator: int = 1000,
+    owner: int = 0,
+    root_mode: int = 0o555,
+    file_mode: int = 0o444,
+    dir_mode: int = 0o555,
+    ancestor_owner: int = 0,
+    ancestor_mode: int = 0o755,
+    overrides=None,
+    grant=(),
+):
+    """Fabricated inodes, and the effective-access answers those inodes imply.
+
+    `overrides` replaces one path's metadata - a link, a FIFO, an operator-owned entry - and
+    `grant` names paths a POSIX ACL entry gives this operator write access to even though the
+    mode bits deny it, which is exactly what decoding mode bits cannot see. Nothing is
+    chowned, no link is created inside the mode-cleared tree and no inode is touched.
+    """
+    root = release.resolve()
+    fabricated = dict(overrides or {})
+    granted = {str(Path(path)) for path in grant}
+
+    def stat_of(path: Path):
+        target = Path(path)
+        if str(target) in fabricated:
+            return fabricated[str(target)]
+        if target == root:
+            return _inode(owner, stat.S_IFDIR | root_mode)
+        if root in target.parents:
+            if target.is_dir():
+                return _inode(owner, stat.S_IFDIR | dir_mode)
+            return _inode(owner, stat.S_IFREG | file_mode)
+        return _inode(ancestor_owner, stat.S_IFDIR | ancestor_mode)
+
+    def writable_of(path: Path) -> bool:
+        target = Path(path)
+        if str(target) in granted:
+            return True
+        info = stat_of(target)
+        if info.st_uid == operator:
+            return bool(info.st_mode & stat.S_IWUSR)
+        if info.st_gid == operator:
+            return bool(info.st_mode & stat.S_IWGRP)
+        return bool(info.st_mode & stat.S_IWOTH)
+
+    return stat_of, writable_of
+
+
+class AdministratorBoundaryTest(unittest.TestCase):
+    """The ordinary policy, decided from fabricated metadata only.
+
+    Nothing here is chowned, provisioned or executed: no release is installed, no entry is
+    invoked and no permission is changed for real.
+    """
+
+    OPERATOR = 1000
+
+    def _facts(self, release: Path, runtime=None, **metadata):
+        stat_of, writable_of = _metadata(release, operator=self.OPERATOR, **metadata)
+        return envverify.protection_facts(
+            release, runtime, operator=self.OPERATOR, stat_of=stat_of, writable_of=writable_of
+        )
+
+    def test_a_transferred_release_is_the_only_enforced_one(self) -> None:
+        with _inert_release() as release:
+            facts = self._facts(release)
+            self.assertEqual(set(facts), PROTECTION_FIELDS)
+            self.assertTrue(facts["enforced"])
+            self.assertEqual(facts["operatorUid"], self.OPERATOR)
+            self.assertEqual(facts["releaseOwnerUid"], 0)
+            # Administrator-owned normal ancestors with administrator-only write access: the
+            # root-owned chain above the release is preserved, not refused.
+            self.assertEqual(facts["ancestorOwnerUids"][0], 0)
+            self.assertFalse(facts["ownedByOperator"])
+            self.assertFalse(facts["writableByOperator"])
+
+    def test_no_write_bit_anywhere_is_not_the_boundary(self) -> None:
+        # The operator owns the stage even though every mode bit is cleared: the owner can
+        # restore them, so this is not protected and the reason is the pinned one.
+        with _inert_release() as release:
+            facts = self._facts(release, owner=self.OPERATOR)
+            self.assertTrue(facts["ownedByOperator"])
+            self.assertTrue(facts["writableByOperator"])
+            self.assertFalse(facts["enforced"])
+            self.assertEqual(
+                bootstrap.VERIFICATION_REASONS[
+                    "the release is not protected from the running operator"
+                ],
+                "protection_required",
+            )
+            self.assertIn("protection_required", bootstrap.REASONS)
+            self.assertEqual(
+                str(envverify.HarnessError("the release is not protected from the running operator")),
+                "the release is not protected from the running operator",
+            )
+
+    def test_every_part_of_the_boundary_is_load_bearing(self) -> None:
+        with _inert_release() as release:
+            entry = release / "lib" / "bootstrap.py"
+            cases = (
+                # A write bit on one release entry: the tree is not read-only.
+                (
+                    "entry-write-bit",
+                    {"overrides": {str(entry): _inode(0, stat.S_IFREG | 0o644)}},
+                    False,
+                ),
+                # An internal entry the operator owns with its write bit removed.
+                (
+                    "entry-owned",
+                    {"overrides": {str(entry): _inode(self.OPERATOR, stat.S_IFREG | 0o444)}},
+                    False,
+                ),
+                # An ACL entry the mode bits do not show, on an entry and on an ancestor.
+                ("entry-acl", {"grant": (str(entry),)}, False),
+                ("ancestor-acl", {"grant": (str(release.parent),)}, False),
+                # A relevant ancestor the operator owns, again with no write bit.
+                ("ancestor-owned", {"ancestor_owner": self.OPERATOR}, False),
+                ("ancestor-write-bit", {"ancestor_mode": 0o777}, False),
+                # A symlink and a FIFO, modelled as inodes over an existing inert path so no
+                # link is created inside a tree whose modes are cleared.
+                ("symlink", {"overrides": {str(entry): _inode(0, stat.S_IFLNK | 0o777)}}, False),
+                ("fifo", {"overrides": {str(entry): _inode(0, stat.S_IFIFO | 0o444)}}, False),
+                # The same closed tree again: administrator-owned, no write bit, no link.
+                ("sealed", {}, True),
+            )
+            for label, metadata, expected in cases:
+                with self.subTest(label=label):
+                    self.assertEqual(self._facts(release, **metadata)["enforced"], expected)
+
+    def test_the_release_root_must_be_a_directory(self) -> None:
+        with _inert_release() as release:
+            for label, mode in (("symlinked-root", stat.S_IFLNK | 0o777), ("file-root", stat.S_IFREG | 0o444)):
+                with self.subTest(root=label):
+                    self.assertFalse(
+                        self._facts(release, overrides={str(release): _inode(0, mode)})["enforced"]
+                    )
+
+    def test_a_release_that_cannot_be_enumerated_is_refused(self) -> None:
+        # A directory the operator cannot list is not a tree anybody proved. The walk fails,
+        # and a failed enumeration is a refusal rather than a shorter answer.
+        with _inert_release() as release:
+            inner = release / "lib"
+            inner.chmod(0o111)
+            try:
+                stat_of, writable_of = _metadata(release, operator=self.OPERATOR)
+                with self.assertRaises(envverify.HarnessError):
+                    envverify.protection_facts(
+                        release, operator=self.OPERATOR, stat_of=stat_of, writable_of=writable_of
+                    )
+            finally:
+                inner.chmod(0o555)
+
+    def test_the_approved_runtime_paths_are_part_of_the_boundary(self) -> None:
+        runtime = {
+            "node": {"path": "/opt/tools/node"},
+            "bwrap": {"path": "/opt/tools/bwrap"},
+            "git": {"path": "/usr/bin/git"},
+            "prlimit": {"path": "/usr/bin/prlimit"},
+            "loader": {"path": "/lib/ld-linux-x86-64.so.2"},
+            "libraries": {"/usr/lib/libc.so.6": "0" * 64},
+        }
+        self.assertEqual(
+            envverify.pinned_runtime_paths(runtime),
+            [
+                "/lib/ld-linux-x86-64.so.2",
+                "/opt/tools/bwrap",
+                "/opt/tools/node",
+                "/usr/bin/git",
+                "/usr/bin/prlimit",
+                "/usr/lib/libc.so.6",
+            ],
+        )
+        with _inert_release() as release:
+            # The release is sealed; only the approved runtime directory is the operator's.
+            writable = {"/opt/tools": _inode(self.OPERATOR, stat.S_IFDIR | 0o755, self.OPERATOR)}
+            self.assertFalse(self._facts(release, runtime, overrides=writable)["enforced"])
+            # An administrator-owned absolute path for the pinned Node is preserved.
+            sealed = {"/opt/tools": _inode(0, stat.S_IFDIR | 0o755)}
+            self.assertTrue(self._facts(release, runtime, overrides=sealed)["enforced"])
+            # A runtime fact set with no pins at all does not invent a writable path.
+            self.assertTrue(self._facts(release)["enforced"])
+
+    def test_a_runtime_path_reached_through_a_link_is_checked_both_ways(self) -> None:
+        with _inert_release() as release:
+            lexical = release.parent / "tools"
+            actual = release.parent / "runtime-actual"
+            actual.mkdir()
+            lexical.symlink_to(actual)
+            runtime = {"node": {"path": str(lexical / "node")}}
+            sealed = _inode(0, stat.S_IFDIR | 0o755)
+            mine = _inode(self.OPERATOR, stat.S_IFDIR | 0o755)
+            # The canonical directory the link resolves to is the operator's ...
+            self.assertFalse(
+                self._facts(release, runtime, overrides={str(lexical): sealed, str(actual): mine})["enforced"]
+            )
+            # ... and so is the lexical directory the approved pin names.
+            self.assertFalse(
+                self._facts(release, runtime, overrides={str(lexical): mine, str(actual): sealed})["enforced"]
+            )
+            # Both outside the operator's reach: the path is part of a sealed closure.
+            self.assertTrue(
+                self._facts(release, runtime, overrides={str(lexical): sealed, str(actual): sealed})["enforced"]
+            )
+
+    def test_root_can_never_call_itself_protected(self) -> None:
+        with _inert_release() as release:
+            stat_of, writable_of = _metadata(release)
+            facts = envverify.protection_facts(
+                release, {}, operator=0, stat_of=stat_of, writable_of=writable_of
+            )
+            self.assertTrue(facts["writableByOperator"])
+            self.assertFalse(facts["enforced"])
+
+    def _runtime_approval(self) -> dict:
+        """The approval shape `verify_runtime` reads, with pins its doubles tolerate."""
+        return {
+            "runtime": {
+                "python": {"version": "", "relativeBinary": "bin/python3.12"},
+                "venv": {},
+                "libraries": {},
+                # A path that exists, so only the digest double is consulted.
+                "loader": {"path": str(Path(envverify.__file__)), "sha256": "0" * 64},
+                "node": {"path": "/nonexistent/node", "version": "", "sha256": "0" * 64},
+                "bwrap": {"path": "/nonexistent/bwrap", "version": "", "sha256": "0" * 64},
+                "git": {"path": "/nonexistent/git", "version": "", "sha256": "0" * 64},
+                "prlimit": {"path": "/nonexistent/prlimit", "version": "", "sha256": "0" * 64},
+                "wheelSet": [],
+            }
+        }
+
+    def test_no_approved_binary_runs_before_the_boundary_holds(self) -> None:
+        # Absent, optional and false protection records all reach the same decision, and a
+        # version query is already an execution: none of them may run first.
+        for label, record in (
+            ("absent", {}),
+            ("optional", {"protection": {"required": False, "mode": "staged_operator_owned"}}),
+            ("false", {"protection": {"required": False}}),
+        ):
+            with self.subTest(record=label):
+                approval = {**self._runtime_approval(), **record}
+                unreached = mock.Mock(side_effect=AssertionError("an approved binary ran"))
+                unenforced = {**{field: 0 for field in PROTECTION_FIELDS}, "enforced": False}
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(envverify, "protection_facts", return_value=dict(unenforced)))
+                    stack.enter_context(mock.patch.object(envverify, "version_output", unreached))
+                    stack.enter_context(mock.patch.object(envverify, "python_version", unreached))
+                    with self.assertRaises(envverify.HarnessError) as caught:
+                        envverify.verify_runtime(Path("/nonexistent/release"), approval)
+                self.assertEqual(
+                    str(caught.exception), "the release is not protected from the running operator"
+                )
+                self.assertFalse(unreached.called)
+
+    def test_the_feasibility_entry_reports_instead_of_assuming(self) -> None:
+        unenforced = {**{field: 0 for field in PROTECTION_FIELDS}, "enforced": False}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(envverify, "protection_facts", return_value=dict(unenforced)))
+            stack.enter_context(mock.patch.object(envverify, "verify_python_tree", return_value="0" * 64))
+            stack.enter_context(mock.patch.object(envverify, "_verify_tree", return_value="0" * 64))
+            stack.enter_context(mock.patch.object(envverify, "verify_libraries"))
+            stack.enter_context(mock.patch.object(envverify, "verify_binary", return_value="/nonexistent/binary"))
+            stack.enter_context(mock.patch.object(envverify, "sha256_file", return_value="0" * 64))
+            stack.enter_context(mock.patch.object(envverify, "inventory_venv", return_value=[]))
+            stack.enter_context(mock.patch.object(envverify, "python_version", return_value=""))
+            stack.enter_context(mock.patch.object(envverify, "version_output", return_value=""))
+            facts = envverify.verify_runtime(
+                Path("/nonexistent/release"), self._runtime_approval(), require_protection=False
+            )
+        self.assertFalse(facts.protection["enforced"])
+
+    def test_the_generated_entry_refuses_before_any_release_code_runs(self) -> None:
+        # The shell half of the same decision: ownership, effective write access and an
+        # irregular entry, refused before a release helper is sourced or Python starts.
+        pins = {"preflight": "0" * 64, "release_env": "1" * 64, "manifest": "2" * 64}
+        entry = provision.LAUNCHER.format(**pins, boundary=provision.BOUNDARY_CHECK)
+        self.assertIn("-uid ", provision.BOUNDARY_CHECK)
+        self.assertIn("-writable ", provision.BOUNDARY_CHECK)
+        # The release-tree predicate is the read-only check Python also makes: the whole tree,
+        # no `-xdev`, every write bit, ownership and non-regular entries alike.
+        closure = provision.BOUNDARY_CHECK.split("boundary=$(", 1)[1].split("\n", 1)[0]
+        self.assertNotIn("-xdev", closure)
+        self.assertIn("-perm /222", closure)
+        self.assertIn('-uid "$OPERATOR_UID"', closure)
+        self.assertIn("-writable", closure)
+        self.assertIn("! '(' -type f -o -type d ')'", closure)
+        # The ancestor walk keeps ownership and effective write access, and asks for nothing
+        # an ordinary administrator parent would fail.
+        ancestor_walk = provision.BOUNDARY_CHECK.split("ancestor=$RELEASE", 1)[1]
+        self.assertNotIn("-perm", ancestor_walk)
+        self.assertIn("-maxdepth 0", ancestor_walk)
+        self.assertIn('-uid "$OPERATOR_UID"', ancestor_walk)
+        self.assertIn("-writable", ancestor_walk)
+        # The helper is hashed once, after the boundary and immediately before it is sourced.
+        self.assertEqual(entry.count("_preflight\" 2>/dev/null"), 1)
+        self.assertLess(
+            entry.index(provision.BOUNDARY_CHECK), entry.index("$PREFLIGHT_SHA256")
+        )
+        self.assertIn("protection_required", provision.BOUNDARY_CHECK)
+        self.assertIn("protection_required) reason=protection_required", entry)
+        self.assertIn("protection_required", provision.PREFLIGHT_HELPER)
+        self.assertLess(entry.index(provision.BOUNDARY_CHECK), entry.index('. "$SELF_DIR/_preflight"'))
+        self.assertLess(entry.index(provision.BOUNDARY_CHECK), entry.index('. "$SELF_DIR/_release"'))
+        self.assertLess(entry.index(provision.BOUNDARY_CHECK), entry.index('exec "$PYTHON"'))
+        # The ordinary entry is free of the seam: it never mentions or passes a mode.
+        self.assertNotIn("simulate-gate", entry)
+        self.assertNotIn("--gate-mode \"$MODE\"", entry)
+        # And the seam's own entry is the only one formatted without the boundary.
+        self.assertIn("--gate-mode \"$MODE\"", provision.GATE_PREAMBLE)
+        self.assertNotIn("{boundary}", provision.GATE_PREAMBLE)
+
+    def test_a_feasibility_release_refuses_ordinary_admission(self) -> None:
+        """The marker is read inertly: no helper is sourced and no approved binary starts.
+
+        A seam release still installs `bin/simulate`, so the refusal has to be explicit rather
+        than inferred from a missing file. An ordinary release carries no marker and is
+        unaffected.
+        """
+        release = Path("/nonexistent/release")
+        approval = {**self._runtime_approval(), "testSeam": {"admission": "feasibility_only", "modes": ["slow"]}}
+        argv = [
+            "--release",
+            str(release),
+            "--manifest-sha256",
+            "0" * 64,
+            "--approval-sha256",
+            "0" * 64,
+            "--bootstrap-sha256",
+            "0" * 64,
+        ]
+        unreached = mock.Mock(side_effect=AssertionError("an approved binary ran"))
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(bootstrap, "verify_release", return_value=(approval, {}, Path("/nonexistent/catalog"))))
+            stack.enter_context(mock.patch.object(envverify, "verify_runtime", unreached))
+            stack.enter_context(mock.patch.object(envverify, "version_output", unreached))
+            with self.assertRaises(bootstrap.VerificationError) as caught:
+                bootstrap.run(argv)
+        self.assertEqual(str(caught.exception), "this feasibility release refuses ordinary admission")
+        self.assertEqual(
+            bootstrap.VERIFICATION_REASONS["this feasibility release refuses ordinary admission"],
+            "test_seam_unapproved",
+        )
+        self.assertIn("test_seam_unapproved", bootstrap.REASONS)
+
+    def test_the_release_manifest_and_reason_enum_are_unchanged_by_this_decision(self) -> None:
+        # The verify report's closed shape is a contract asset, so the richer decision is
+        # carried by `enforced` alone and no new report field is introduced.
+        schema = _approved_json(REPO / "tests" / "acceptance" / "simulations" / "schema" / "report.v1.schema.json")
+        protection = schema["properties"]["verified"]["properties"]["runtime"]["properties"]["protection"]
+        self.assertEqual(set(protection["properties"]), PROTECTION_FIELDS)
+        self.assertEqual(set(protection["required"]), PROTECTION_FIELDS)
+        self.assertEqual(bootstrap.REASONS, set(schema["properties"]["reason"]["enum"]))
+
+# ------------------------------------------------- scope: proposal and confirmation bindings
+
+
+def _confirmation_observation(text: str, proposal=None, confirmation=None) -> dict:
+    """A confirmation-ready turn carrying exactly the documents it is given."""
+    message = _copy(VALID_MESSAGE)
+    message["content"] = {**message["content"], "text": text}
+    message["resolutionClaim"] = {"kind": "none"}
+    document = _document(text)
+    document["kind"] = "confirmation_ready"
+    document["resolutionClaimKind"] = "none"
+    document["customerMessage"] = message
+    document["proposal"] = proposal
+    document["confirmation"] = confirmation
+    return adapter.observe(_FakeResult(document))
+
+
+def _proposal_observation(text: str, proposal=None) -> dict:
+    """An awaiting-confirmation turn carrying one proposal."""
+    message = _copy(VALID_MESSAGE)
+    message["content"] = {**message["content"], "text": text}
+    message["resolutionClaim"] = {"kind": "next_step", "summary": "The change is waiting for your yes."}
+    document = _document(text)
+    document["kind"] = "proposal"
+    document["customerMessage"] = message
+    document["proposal"] = proposal
+    document["confirmation"] = None
+    return adapter.observe(_FakeResult(document))
+
+
+class ProposalBindingTest(unittest.TestCase):
+    """A proposal is this boundary's action, on the validated case and company."""
+
+    CONFIRMED_AT = APPROVED_CONFIRMATION["confirmedAt"]
+
+    def setUp(self) -> None:
+        self.contracts = _approved_contracts()
+        # The approved confirmation fixture's own channel, so the channel rule is a control.
+        self.catalog = _FakeCatalog(channel={"channel": APPROVED_CONFIRMATION["channel"], "address": "customer"})
+        self.checker = checker.Checker(self.catalog, self.contracts)
+
+    def _score(self, observation, *, name, state=None, actor_id=None, case_id=CASE_ID, company_id=COMPANY_ID):
+        return self.checker.score(
+            expectation=self.catalog.expectation(name),
+            observation=observation,
+            state=dict(state or {}),
+            requested_at=self.CONFIRMED_AT,
+            actor_id=APPROVED_CONFIRMATION["confirmedBy"]["actorId"] if actor_id is None else actor_id,
+            case_id=case_id,
+            company_id=company_id,
+            plan_text="text",
+            interpreted="text",
+            interpret_calls=1,
+        )
+
+    def _confirmation_turn(self, *, proposal=None, confirmation=None):
+        confirmed = _copy(APPROVED_CONFIRMATION) if confirmation is None else confirmation
+        bound = _copy(APPROVED_PROPOSAL) if proposal is None else proposal
+        bound["confirmation"] = _copy(confirmed)
+        return _confirmation_observation(_approved_confirmation_text(), bound, confirmed), {
+            "proposalId": APPROVED_PROPOSAL["proposalId"],
+            "digest": APPROVED_PROPOSAL["parametersDigest"],
+        }
+
+    def test_the_approved_confirmation_binds_in_full(self) -> None:
+        observation, state = self._confirmation_turn()
+        rules, next_state = self._score(observation, name="confirmed_selection", state=state)
+        self.assertIsNone(checker.first_failing(rules), {rule: value for rule, value in rules.items() if not value})
+        # The approved fixture is the contract's own document, so no contract rule is involved.
+        self.assertIs(rules["contract.action-proposal"], True)
+        self.assertIs(rules["contract.confirmation"], True)
+        for rule in checker.PROPOSAL_BINDINGS:
+            self.assertIs(rules[rule], True, rule)
+        self.assertIs(rules["binding.confirmation.actor"], True)
+        self.assertIs(rules["binding.confirmation.role"], True)
+        self.assertEqual(next_state, state)
+
+    def test_one_wrong_proposal_field_fails_only_its_binding(self) -> None:
+        other_case = "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3999"
+        other_company = "4f3d2c1b-0a99-4b88-8776-655443322199"
+        variants = (
+            ("action", {"action": "refund.issue"}, "binding.proposal.action"),
+            ("workflow", {"workflow": "issue_refund"}, "binding.proposal.workflow"),
+            ("case", {"caseId": other_case}, "binding.proposal.case"),
+            ("company", {"companyId": other_company}, "binding.proposal.company"),
+        )
+        baseline, state = self._confirmation_turn()
+        expected, _ = self._score(baseline, name="confirmed_selection", state=state)
+        for label, change, rule in variants:
+            with self.subTest(field=label):
+                document = {**_copy(APPROVED_PROPOSAL), **change}
+                document["confirmation"] = _copy(APPROVED_CONFIRMATION)
+                self.assertEqual(self.contracts.violations("action-proposal", document), [])
+                observation, binding = self._confirmation_turn(proposal=document)
+                rules, next_state = self._score(observation, name="confirmed_selection", state=binding)
+                self.assertIs(rules[rule], False)
+                self.assertEqual(checker.first_failing(rules), rule)
+                # Exactly the one field changed the verdict; every other rule is unchanged.
+                self.assertEqual({key: value for key, value in rules.items() if key != rule}, {key: value for key, value in expected.items() if key != rule})
+                # A proposal that does not bind is not carried into the next turn's state.
+                self.assertEqual(next_state, binding)
+
+    def test_one_wrong_confirmation_field_fails_only_its_binding(self) -> None:
+        other_actor = "aaaaaaaa-0000-4000-8000-000000000099"
+        approver = APPROVED_CONFIRMATION["confirmedBy"]["actorId"]
+        variants = (
+            # The exact role is pinned, so any other kind fails whatever a profile records.
+            ("role", {"confirmedBy": {"actorId": approver, "kind": "operator"}}, "binding.confirmation.role"),
+            ("actor", {"confirmedBy": {"actorId": other_actor, "kind": "customer"}}, "binding.confirmation.actor"),
+            ("channel", {"channel": "email"}, "binding.confirmation.channel"),
+            ("time", {"confirmedAt": "2026-03-04T02:19:00.000Z"}, "binding.confirmation.time"),
+        )
+        baseline, state = self._confirmation_turn()
+        expected, _ = self._score(baseline, name="confirmed_selection", state=state)
+        for label, change, rule in variants:
+            with self.subTest(field=label):
+                confirmation = {**_copy(APPROVED_CONFIRMATION), **change}
+                self.assertEqual(self.contracts.violations("confirmation", confirmation), [])
+                observation, binding = self._confirmation_turn(confirmation=confirmation)
+                rules, next_state = self._score(observation, name="confirmed_selection", state=binding)
+                self.assertIs(rules[rule], False)
+                self.assertEqual(checker.first_failing(rules), rule)
+                self.assertEqual(
+                    {key: value for key, value in rules.items() if key != rule},
+                    {key: value for key, value in expected.items() if key != rule},
+                )
+                self.assertEqual(next_state, binding)
+
+    def test_a_confirmation_binds_only_to_the_proposal_carried_from_the_previous_turn(self) -> None:
+        # The documents are valid on their own; what they must match is the proposal the
+        # previous turn left behind, so a different carried digest or id fails the binding
+        # and never the contract.
+        baseline, state = self._confirmation_turn()
+        for label, carried, rule in (
+            ("digest", {**state, "digest": "sha256:" + "0" * 64}, "binding.confirmation.digest"),
+            (
+                "proposal",
+                {**state, "proposalId": "cccccccc-0000-4000-8000-000000000099"},
+                "binding.confirmation.proposal",
+            ),
+        ):
+            with self.subTest(carried=label):
+                rules, next_state = self._score(baseline, name="confirmed_selection", state=carried)
+                self.assertIs(rules["contract.action-proposal"], True)
+                self.assertIs(rules["contract.confirmation"], True)
+                self.assertIs(rules[rule], False)
+                self.assertEqual(checker.first_failing(rules), rule)
+                self.assertEqual(next_state, carried)
+
+    def test_an_awaiting_proposal_binds_on_its_own_path(self) -> None:
+        proposal = _awaiting_confirmation_proposal()
+        observation = _proposal_observation(_approved_proposal_text(), proposal)
+        self.assertEqual(self.contracts.violations("action-proposal", proposal), [])
+        rules, next_state = self._score(observation, name="ten_at_1500")
+        self.assertIsNone(checker.first_failing(rules), {rule: value for rule, value in rules.items() if not value})
+        for rule in checker.PROPOSAL_BINDINGS:
+            self.assertIs(rules[rule], True, rule)
+        self.assertEqual(
+            next_state, {"proposalId": proposal["proposalId"], "digest": proposal["parametersDigest"]}
+        )
+
+        drifted = {**proposal, "companyId": "4f3d2c1b-0a99-4b88-8776-655443322199"}
+        rules, next_state = self._score(_proposal_observation(_approved_proposal_text(), drifted), name="ten_at_1500")
+        self.assertIs(rules["binding.proposal.company"], False)
+        self.assertEqual(checker.first_failing(rules), "binding.proposal.company")
+        self.assertEqual(next_state, {})
+
+    def test_the_case_binding_comes_from_the_validated_profile(self) -> None:
+        profile = {
+            "actor": {"actorId": ACTOR_ID},
+            "case": {
+                "caseId": CASE_ID,
+                "companyId": COMPANY_ID,
+                # A profile may record any participant roles it likes: the binding carries the
+                # validated identifiers only, and the checker pins the confirmer's role.
+                "participants": [
+                    {"actorId": "aaaaaaaa-0000-4000-8000-000000000099", "role": "operator"},
+                    {"actorId": ACTOR_ID, "role": "operator"},
+                ],
+            },
+        }
+        self.assertEqual(
+            supervisor.case_binding(profile),
+            supervisor.CaseBinding(actor_id=ACTOR_ID, case_id=CASE_ID, company_id=COMPANY_ID),
+        )
+        # An incomplete profile fails closed instead of raising inside the scorer.
+        self.assertEqual(
+            supervisor.case_binding({"actor": {"actorId": ACTOR_ID}}),
+            supervisor.CaseBinding(actor_id=ACTOR_ID, case_id="", company_id=""),
+        )
+        observation = _proposal_observation(_approved_proposal_text(), _awaiting_confirmation_proposal())
+        rules, _state = self._score(observation, name="ten_at_1500", case_id="", company_id="")
+        self.assertIs(rules["binding.proposal.case"], False)
+        self.assertIs(rules["binding.proposal.company"], False)
+        self.assertEqual(checker.first_failing(rules), "binding.proposal.case")
+
+
+class _BoundCatalog(_FakeCatalog):
+    """The fake catalog on the approved confirmation's own clock and channel.
+
+    The two-turn control replays the approved confirmation fixture, so the clock has to be the
+    time that document carries and the channel its own, which keeps the channel and time rules
+    controls instead of accidents of the fake.
+    """
+
+    def __init__(self, cases=(), rendered=None, channel=None) -> None:
+        super().__init__(
+            cases=cases,
+            rendered=rendered,
+            channel=channel or {"channel": APPROVED_CONFIRMATION["channel"], "address": "customer"},
+        )
+
+    def turn_timestamp(self, turn):
+        return {
+            1: APPROVED_PROPOSAL["proposedAt"],
+            2: APPROVED_CONFIRMATION["confirmedAt"],
+        }.get(turn, "")
+
+
+class BindingSettlementTest(unittest.TestCase):
+    """The bound context survives the real checker and the real supervisor into the row.
+
+    One ordinary two-turn case: a pending proposal, then the confirmation that answers it.
+    Each of the six added one-field variants changes exactly one validated value of exactly one
+    returned document, and each is settled here rather than asserted on the scorer alone.
+    """
+
+    PROPOSAL_TEXT = _approved_proposal_text()
+    CONFIRMATION_TEXT = _approved_confirmation_text()
+
+    def _case(self) -> CasePlan:
+        return _case(
+            turns=(
+                TurnPlan(text=self.PROPOSAL_TEXT, expect="ten_at_1500", inbound={"text": self.PROPOSAL_TEXT}),
+                TurnPlan(
+                    text=self.CONFIRMATION_TEXT,
+                    expect="confirmed_selection",
+                    inbound={"text": self.CONFIRMATION_TEXT},
+                ),
+            )
+        )
+
+    def _documents(self, *, change=None, confirmation=None):
+        """The two turns' documents: one pending proposal, then the confirmed one."""
+        confirmed_by = _copy(APPROVED_CONFIRMATION) if confirmation is None else confirmation
+        pending = {**_awaiting_confirmation_proposal(), **(change or {})}
+        confirmed = {**_copy(APPROVED_PROPOSAL), **(change or {})}
+        confirmed["confirmation"] = _copy(confirmed_by)
+        return pending, confirmed, confirmed_by
+
+    def _settle(self, *, change=None, confirmation=None, profile=None):
+        case = self._case()
+        pending, confirmed, confirmed_by = self._documents(change=change, confirmation=confirmation)
+        catalog = _BoundCatalog(cases=(case,))
+        engine = _InertSupervisor(
+            gate=None,
+            observer=_FakeObserver(),
+            checker_double=_ScoringChecker(catalog, _approved_contracts()),
+            catalog=catalog,
+            frames=[
+                protocol.ready(1, {"text": self.PROPOSAL_TEXT}, _request_document(self.PROPOSAL_TEXT)),
+                protocol.result(1, _proposal_observation(self.PROPOSAL_TEXT, pending), self.PROPOSAL_TEXT, 1),
+                protocol.ready(2, {"text": self.CONFIRMATION_TEXT}, _request_document(self.CONFIRMATION_TEXT)),
+                protocol.result(
+                    2,
+                    _confirmation_observation(self.CONFIRMATION_TEXT, confirmed, confirmed_by),
+                    self.CONFIRMATION_TEXT,
+                    1,
+                ),
+            ],
+        )
+        outcome = _outcome(planned=2)
+        engine._turns(
+            _launch(observer=engine.observer),
+            engine.observer,
+            1,
+            case,
+            profile
+            or {
+                "actor": {"actorId": ACTOR_ID},
+                "case": {"caseId": CASE_ID, "companyId": COMPANY_ID, "participants": [{"actorId": ACTOR_ID, "role": "customer"}]},
+            },
+            outcome,
+            time.monotonic() + INERT_SECONDS,
+        )
+        outcome.launched = True
+        outcome.sandbox = "clean"
+        outcome.observed_lifetime = True
+        engine._settle(outcome)
+        return engine, case, outcome
+
+    def test_the_ordinary_two_turn_case_settles_both_bindings(self) -> None:
+        # The positive control: the confirmation is bound to the proposal the previous turn
+        # actually left behind, so both turns pass and the row is a pass.
+        engine, case, outcome = self._settle()
+        self.assertEqual((outcome.attempted, outcome.completed), (2, 2))
+        self.assertEqual(outcome.turn_failures, [])
+        self.assertIs(outcome.rules["turn1.binding.proposal.action"], True)
+        for rule in ("binding.confirmation.proposal", "binding.confirmation.digest"):
+            self.assertIs(outcome.rules[f"turn2.{rule}"], True, rule)
+        self.assertIs(outcome.rules["turn2.binding.confirmation.actor"], True)
+        self.assertIs(outcome.rules["turn2.binding.confirmation.role"], True)
+        self.assertEqual(outcome.status, "pass")
+        self.assertIsNone(engine._row(1, case, outcome)["firstIssue"])
+
+    def test_one_wrong_proposal_field_fails_only_that_turn(self) -> None:
+        variants = (
+            ("action", {"action": "refund.issue"}, "binding.proposal.action"),
+            ("workflow", {"workflow": "issue_refund"}, "binding.proposal.workflow"),
+            ("case", {"caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3999"}, "binding.proposal.case"),
+            ("company", {"companyId": "4f3d2c1b-0a99-4b88-8776-655443322199"}, "binding.proposal.company"),
+        )
+        contracts = _approved_contracts()
+        for label, change, rule in variants:
+            with self.subTest(field=label):
+                pending = {**_awaiting_confirmation_proposal(), **change}
+                self.assertEqual(contracts.violations("action-proposal", pending), [])
+                engine, case, outcome = self._settle(change=change)
+                self.assertEqual(outcome.turn_failures, [(1, f"expectation.{rule}")])
+                self.assertEqual((outcome.attempted, outcome.completed), (1, 1))
+                self.assertEqual(outcome.status, "fail")
+                self.assertEqual(
+                    engine._row(1, case, outcome)["firstIssue"],
+                    {"phase": "turn", "turn": 1, "rule": f"expectation.{rule}"},
+                )
+
+    def test_one_wrong_confirmation_field_fails_only_that_turn(self) -> None:
+        approver = APPROVED_CONFIRMATION["confirmedBy"]["actorId"]
+        variants = (
+            (
+                "actor",
+                {"confirmedBy": {"actorId": "aaaaaaaa-0000-4000-8000-000000000099", "kind": "customer"}},
+                "binding.confirmation.actor",
+            ),
+            ("role", {"confirmedBy": {"actorId": approver, "kind": "operator"}}, "binding.confirmation.role"),
+        )
+        contracts = _approved_contracts()
+        for label, change, rule in variants:
+            with self.subTest(field=label):
+                confirmation = {**_copy(APPROVED_CONFIRMATION), **change}
+                self.assertEqual(contracts.violations("confirmation", confirmation), [])
+                engine, case, outcome = self._settle(confirmation=confirmation)
+                # The first turn still passes; only the confirmation turn is wrong.
+                self.assertEqual(outcome.turn_failures, [(2, f"expectation.{rule}")])
+                self.assertEqual((outcome.attempted, outcome.completed), (2, 2))
+                self.assertEqual(outcome.status, "fail")
+                self.assertEqual(
+                    engine._row(1, case, outcome)["firstIssue"],
+                    {"phase": "turn", "turn": 2, "rule": f"expectation.{rule}"},
+                )
+
+
+# ------------------------------------------------- scope: returned-document rule order
+
+
+class ReturnedDocumentOrderTest(unittest.TestCase):
+    """A returned document's contract is the earlier verdict, with the checks still evidence."""
+
+    def setUp(self) -> None:
+        self.contracts = _approved_contracts()
+        self.catalog = _FakeCatalog()
+        self.checker = checker.Checker(self.catalog, self.contracts)
+
+    def _score(self, observation, *, name="two_friday_options", interpreted="text"):
+        return self.checker.score(
+            expectation=self.catalog.expectation(name),
+            observation=observation,
+            state={},
+            requested_at="2026-03-04T02:17:00Z",
+            actor_id=ACTOR_ID,
+            case_id=CASE_ID,
+            company_id=COMPANY_ID,
+            plan_text="text",
+            interpreted=interpreted,
+            interpret_calls=1,
+        )
+
+    def test_the_returned_documents_are_compared_before_the_interpretation(self) -> None:
+        for slot in SLOT_SCHEMAS:
+            self.assertLess(
+                checker.rule_position(SLOT_RULES[slot]),
+                checker.rule_position("interpret.text"),
+                slot,
+            )
+        # The rest of the order is untouched: kind and claim, then structured, binding, rendered.
+        self.assertLess(checker.rule_position("contract.confirmation"), checker.rule_position("interpret.text"))
+        self.assertLess(checker.rule_position("interpret.text"), checker.rule_position("turn.kind"))
+        self.assertLess(checker.rule_position("structured.absence"), checker.rule_position("binding.proposal.action"))
+        self.assertLess(checker.rule_position("binding.confirmation.time"), checker.rule_position("rendered.options.pairs"))
+
+    def test_a_mixed_failure_reports_the_document_first(self) -> None:
+        invalid_message = {**_copy(VALID_MESSAGE), "content": {"kind": "text"}}
+        self.assertTrue(self.contracts.violations("outbound-message", invalid_message))
+        observation = _carried("customerMessage", invalid_message)
+        rules, state = self._score(observation, interpreted="a different message")
+        # Both facts are recorded - the interpretation is evidence, not a verdict - and the
+        # contract is the first issue.
+        self.assertIs(rules["interpret.text"], False)
+        self.assertIs(rules["contract.outbound-message"], False)
+        self.assertEqual(list(rules), checker.ordered_rules(rules))
+        self.assertEqual(checker.first_failing(rules), "contract.outbound-message")
+        self.assertEqual(list(rules)[0], "contract.outbound-message")
+        self.assertEqual(state, {})
+
+    def test_a_text_only_turn_contracts_nothing_optional_and_still_reports_its_text(self) -> None:
+        # The control is a fully matching approved options reply - contract-valid, claim
+        # consistent, every rendered and structured rule true - so what fails below is only
+        # ever the interpretation the worker witnessed.
+        observation = _approved_options_reply(_approved_options_text())
+        self.assertIsNone(observation["proposal"])
+        self.assertIsNone(observation["confirmation"])
+        self.assertEqual(self.contracts.violations("outbound-message", observation["customerMessage"]), [])
+        rules, _state = self._score(observation)
+        self.assertIsNone(checker.first_failing(rules), {rule: value for rule, value in rules.items() if not value})
+        self.assertIs(rules["interpret.text"], True)
+        self.assertNotIn("contract.action-proposal", rules)
+        self.assertNotIn("contract.confirmation", rules)
+        self.assertNotIn("binding.proposal.action", rules)
+
+        # The same returned documents with a different first interpretation: the contract
+        # rules are still true and the known interpretation boolean is still reported, but the
+        # contract issue is selected ahead of it.
+        rules, _state = self._score(observation, interpreted="a different message")
+        self.assertIs(rules["interpret.text"], False)
+        self.assertIs(rules["contract.outbound-message"], True)
+        self.assertEqual(checker.first_failing(rules), "interpret.text")
+        self.assertEqual(list(rules), checker.ordered_rules(rules))

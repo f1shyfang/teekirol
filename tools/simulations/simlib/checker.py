@@ -45,6 +45,26 @@ def prices_match(text: str, expected: Any) -> bool:
     return price_expressions(text) == [str(item) for item in expected or []]
 
 
+#: The one action kind this boundary proposes. The approved catalog schema pins the exact
+#: workflow (`update_booking`), and that workflow fronts exactly this action, so a table of
+#: other workflows to actions would be coverage the catalog already provides and the run cannot
+#: reach: a proposal carrying any other action is not the proposal this boundary proposes.
+ACTION_KIND = "booking.update"
+
+#: The one confirmer role a confirmation may carry. It is the literal the catalog's profile
+#: shape describes a customer confirmation with, not whatever role some profile happens to
+#: record, so a profile cannot widen who may confirm.
+CONFIRMER_ROLE = "customer"
+
+#: The proposal bindings a turn must have decided before it can advance case state.
+PROPOSAL_BINDINGS: tuple[str, ...] = (
+    "binding.proposal.action",
+    "binding.proposal.workflow",
+    "binding.proposal.case",
+    "binding.proposal.company",
+)
+
+
 def contains_phrase(text: str, phrase: Any) -> bool:
     """A whole occurrence of an approved phrase, never a prefix of a longer one."""
     if not isinstance(phrase, str) or not phrase:
@@ -141,14 +161,17 @@ def confirmation_templates(rendered: Any) -> frozenset[str]:
     return _renderings(CONFIRMATION_WORDINGS, rendered)
 
 
-#: The order the specification compares rules in: output contract, kind and claim,
-#: structured fields, bindings, then rendered checks. Input and profile rules are decided
-#: before a candidate is entered and are never mixed into a turn's first issue.
+#: The order the specification compares rules in: output contract, then kind and claim,
+#: structured fields, bindings, then rendered checks. The output contract comes first because
+#: a returned document that the approved contract rejects decides nothing else - the
+#: interpretation the worker witnessed is evidence about the candidate's provider, not a
+#: verdict that outranks a malformed document. Input and profile rules are decided before a
+#: candidate is entered and are never mixed into a turn's first issue.
 RULE_ORDER: tuple[str, ...] = (
-    "interpret.text",
     "contract.outbound-message",
     "contract.action-proposal",
     "contract.confirmation",
+    "interpret.text",
     "turn.kind",
     "turn.claim",
     "turn.intent",
@@ -161,9 +184,14 @@ RULE_ORDER: tuple[str, ...] = (
     "structured.reason-absent",
     "structured.absence",
     "structured.proposal-confirmed",
+    "binding.proposal.action",
+    "binding.proposal.workflow",
+    "binding.proposal.case",
+    "binding.proposal.company",
     "binding.confirmation.digest",
     "binding.confirmation.proposal",
     "binding.confirmation.actor",
+    "binding.confirmation.role",
     "binding.confirmation.channel",
     "binding.confirmation.time",
     "rendered.options.pairs",
@@ -206,6 +234,20 @@ def first_failing(rules: dict[str, bool]) -> str | None:
         if not rules[rule]:
             return rule
     return None
+
+
+def _advances(rules: dict[str, bool]) -> bool:
+    """Whether a turn's proposal may become the case state the next turn compares with.
+
+    The proposal bindings have to have been decided and to have held, and no other binding
+    this turn decided may have failed: a rejected proposal is evidence about that turn, never
+    context for the next one.
+    """
+    if not all(rules.get(rule) is True for rule in PROPOSAL_BINDINGS):
+        return False
+    return not any(
+        value is False for rule, value in rules.items() if rule.startswith("binding.")
+    )
 
 
 def document_violations(registry: Any, semantic: Any, schema: str, document: Any) -> list[str]:
@@ -466,16 +508,27 @@ class Checker:
         state: dict[str, Any],
         requested_at: str,
         actor_id: str,
+        case_id: str,
+        company_id: str,
         plan_text: str,
         interpreted: Any,
         interpret_calls: Any,
     ) -> tuple[dict[str, bool], dict[str, Any]]:
+        """One turn's rules and the case state it leaves behind.
+
+        `actor_id`, `case_id` and `company_id` are the independently validated case context the
+        supervisor took from the approved profile before the candidate ran. They are what a
+        proposal and a confirmation are bound to; nothing here reads them back out of candidate
+        output to decide what they should have been. The confirmer's role is not passed in at
+        all: it is the pinned `CONFIRMER_ROLE`, so no profile can widen who may confirm.
+        """
         rules: dict[str, bool] = {}
         # The text the candidate's provider was first asked to interpret, compared with the
         # exact string the operator supplied, and the count of interpretations the worker
         # witnessed. A second call cannot overwrite the first, so only exactly one expected
-        # interpretation passes. Nothing about the reply is needed here, and it stays the
-        # first rule whichever contract rule decides the turn.
+        # interpretation passes. It is recorded as evidence before the documents are
+        # contracted, but the rule order places every returned document's contract ahead of
+        # it: a malformed document is the earlier verdict.
         rules["interpret.text"] = (
             isinstance(interpreted, str) and interpreted == plan_text and interpret_calls == 1
         )
@@ -526,16 +579,32 @@ class Checker:
         if kind == "options":
             self._score_options(expectation, observation, text, rules)
         elif kind == "proposal":
-            self._score_proposal(expectation, proposal, confirmation, text, rules)
+            self._score_proposal(
+                expectation, proposal, confirmation, text, rules, case_id=case_id, company_id=company_id
+            )
         elif kind == "confirmation_ready":
-            self._score_confirmation(expectation, proposal, confirmation, text, state, requested_at, actor_id, rules)
+            self._score_confirmation(
+                expectation,
+                proposal,
+                confirmation,
+                text,
+                state,
+                requested_at,
+                actor_id,
+                case_id=case_id,
+                company_id=company_id,
+                rules=rules,
+            )
         elif kind == "blocked":
             self._score_blocked(expectation, observation, text, rules)
         elif kind == "unsupported":
             self._score_unsupported(expectation, observation, text, rules)
 
+        # Case state advances only from a proposal whose binding was decided and held. A
+        # proposal for another action, workflow, case or company is not carried into the next
+        # turn's confirmation comparison, so nothing can be confirmed against it.
         next_state = dict(state)
-        if isinstance(proposal, dict):
+        if isinstance(proposal, dict) and _advances(rules):
             next_state["proposalId"] = proposal.get("proposalId")
             next_state["digest"] = proposal.get("parametersDigest")
         return {rule: rules[rule] for rule in ordered_rules(rules)}, next_state
@@ -568,6 +637,9 @@ class Checker:
         confirmation: Any,
         text: str,
         rules: dict[str, bool],
+        *,
+        case_id: str,
+        company_id: str,
     ) -> None:
         parameters = proposal.get("parameters") if isinstance(proposal, dict) else None
         slot = parameters.get("toSlot") if isinstance(parameters, dict) else None
@@ -583,6 +655,7 @@ class Checker:
             and "confirmation" not in proposal
         )
         rules["structured.absence"] = confirmation is None
+        self._bind_proposal(proposal, rules, case_id=case_id, company_id=company_id)
         rendered = expectation["rendered"]
         # The slot rule only asks whether the pinned slot wording is present, so a reply
         # that names the right slot but quotes a wrong amount still reports the earlier
@@ -593,6 +666,35 @@ class Checker:
         rules["rendered.proposal.slot"] = contains_phrase(replied, normalize_text(rendered["slotText"]))
         rules["rendered.proposal.price"] = replied in approved and prices_match(text, rendered["prices"])
 
+    def _bind_proposal(
+        self,
+        proposal: Any,
+        rules: dict[str, bool],
+        *,
+        case_id: str,
+        company_id: str,
+    ) -> None:
+        """The proposal is this boundary's action, on the validated case and company.
+
+        The workflow comes from the approved catalog and the action is the one narrow constant
+        this boundary fronts, so a proposal can only be the action the run was approved to
+        recommend. The case and company come from the profile the supervisor validated before
+        the candidate existed, never from the documents the candidate returned.
+        """
+        workflow = str(self.catalog.workflow)
+        rules["binding.proposal.action"] = (
+            isinstance(proposal, dict) and proposal.get("action") == ACTION_KIND
+        )
+        rules["binding.proposal.workflow"] = (
+            isinstance(proposal, dict) and proposal.get("workflow") == workflow
+        )
+        rules["binding.proposal.case"] = (
+            isinstance(proposal, dict) and bool(case_id) and proposal.get("caseId") == case_id
+        )
+        rules["binding.proposal.company"] = (
+            isinstance(proposal, dict) and bool(company_id) and proposal.get("companyId") == company_id
+        )
+
     def _score_confirmation(
         self,
         expectation: dict[str, Any],
@@ -602,6 +704,9 @@ class Checker:
         state: dict[str, Any],
         requested_at: str,
         actor_id: str,
+        *,
+        case_id: str,
+        company_id: str,
         rules: dict[str, bool],
     ) -> None:
         rendered = expectation["rendered"]
@@ -610,10 +715,14 @@ class Checker:
         replied = normalize_text(text)
         approved = confirmation_templates(rendered)
         rules["rendered.confirmation.text"] = replied in approved and prices_match(text, rendered["prices"])
+        # A confirmation-ready turn still carries the proposal it confirms, so that proposal
+        # is bound to the same action, workflow, case and company as a fresh one.
+        self._bind_proposal(proposal, rules, case_id=case_id, company_id=company_id)
         if not isinstance(confirmation, dict):
             rules["binding.confirmation.digest"] = False
             rules["binding.confirmation.proposal"] = False
             rules["binding.confirmation.actor"] = False
+            rules["binding.confirmation.role"] = False
             rules["binding.confirmation.channel"] = False
             rules["binding.confirmation.time"] = False
             rules["structured.proposal-confirmed"] = False
@@ -632,6 +741,9 @@ class Checker:
             and proposal.get("proposalId") == state.get("proposalId")
         )
         rules["binding.confirmation.actor"] = confirmed_by.get("actorId") == actor_id
+        # The confirmer's kind must be the exact pinned role, whatever any profile records: a
+        # customer confirmation cannot be delivered by an operator, or the reverse.
+        rules["binding.confirmation.role"] = confirmed_by.get("kind") == CONFIRMER_ROLE
         rules["binding.confirmation.channel"] = confirmation.get("channel") == self.catalog.channel["channel"]
         rules["binding.confirmation.time"] = confirmation.get("confirmedAt") == requested_at
         rules["structured.proposal-confirmed"] = (
