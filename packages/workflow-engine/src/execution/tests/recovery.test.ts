@@ -11,7 +11,9 @@ import { bookingWorld, dispatchRequest } from './support.js';
 
 test('a crash after the claim but before the request is recovered without a duplicate write', async () => {
   const world = await bookingWorld();
-  world.store.crashAfterNextCommit = true;
+  // Die on the claim boundary itself: the claim, its lease and the case projection commit, and
+  // the request is never issued, whatever transactions the dispatch opens before the claim.
+  world.store.crashAfterNextClaimCommit = true;
 
   await assert.rejects(async () => world.execution.dispatch(dispatchRequest(world)), /died after committing/);
   assert.equal(world.connector.calls.length, 0);
@@ -54,10 +56,13 @@ test('a crash after the claim but before the request is recovered without a dupl
 
 test('a crash after the provider applied the write is deduplicated by the operation key', async () => {
   const world = await bookingWorld();
-  // Transactions: 1 claim, 2 lease re-read, 3 record the result. Die before recording.
-  world.store.crashBeforeTransaction(3);
+  // The provider applies the write, then the process dies before the attempt is recorded.
+  world.store.crashBeforeRecordingResult = true;
 
-  await assert.rejects(async () => world.execution.dispatch(dispatchRequest(world)), /died before transaction 3/);
+  await assert.rejects(
+    async () => world.execution.dispatch(dispatchRequest(world)),
+    /died before recording the attempt result/,
+  );
   assert.equal(world.connector.appliedWrites, 1);
   const interrupted = world.store.operation(world.operation.operationId);
   assert.equal(interrupted?.status, 'in_flight');
@@ -149,9 +154,14 @@ test('a provider that cannot deduplicate is asked instead of repeated', async ()
       },
     ],
   });
-  world.store.crashBeforeTransaction(2);
+  // Interrupt after the claim commits and before the request is issued, so the operation is
+  // claimed by a worker that died and the provider was never asked.
+  world.store.crashAfterNextClaimCommit = true;
 
-  await assert.rejects(async () => world.execution.dispatch(dispatchRequest(world)), /died before transaction 2/);
+  await assert.rejects(
+    async () => world.execution.dispatch(dispatchRequest(world)),
+    /died after committing the dispatch claim/,
+  );
   assert.equal(world.connector.calls.length, 0);
 
   world.clock.advance(60_000);
@@ -172,7 +182,7 @@ test('a provider that cannot deduplicate is asked instead of repeated', async ()
 
 test('recovery never authorises a repeat without the verified subject', async () => {
   const world = await bookingWorld();
-  world.store.crashAfterNextCommit = true;
+  world.store.crashAfterNextClaimCommit = true;
   await assert.rejects(async () => world.execution.dispatch(dispatchRequest(world)), /died after committing/);
   world.clock.advance(60_000);
 
@@ -200,10 +210,10 @@ test('a settled operation is left alone by recovery', async () => {
 
 test('a sweep recovers the interrupted operations for one company only', async () => {
   const world = await bookingWorld();
-  world.store.crashAfterNextCommit = true;
+  world.store.crashAfterNextClaimCommit = true;
   await assert.rejects(async () => world.execution.dispatch(dispatchRequest(world)), /died after committing/);
   world.clock.advance(60_000);
-  world.store.resetTransactionCounters();
+  world.store.resetFaults();
 
   const outcomes = await world.recovery.recoverDue({
     companyId: world.companyId,

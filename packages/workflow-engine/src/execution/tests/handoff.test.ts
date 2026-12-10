@@ -11,7 +11,9 @@ import { bookingWorld, dispatchRequest, handoffRequest } from './support.js';
 
 test('a handoff between the claim and the request stops the write', async () => {
   const world = await bookingWorld();
-  world.store.hookAtTransaction(2, async () => {
+  // The operator takes the case in the window the engine leaves between the committed claim and
+  // its own lease precheck; the fault names that boundary rather than a transaction ordinal.
+  world.store.hookAfterNextClaimCommit(async () => {
     await world.handoff.open(handoffRequest(world));
   });
 
@@ -102,7 +104,9 @@ test('a handoff during the provider call still records the outcome the provider 
 
 test('an accepted handoff leaves the interrupted operation recoverable but not redispatched', async () => {
   const world = await bookingWorld();
-  world.store.hookAtTransaction(2, async () => {
+  // The operator takes the case in the window the engine leaves between the committed claim and
+  // its own lease precheck; the fault names that boundary rather than a transaction ordinal.
+  world.store.hookAfterNextClaimCommit(async () => {
     await world.handoff.open(handoffRequest(world));
   });
   await world.execution.dispatch(dispatchRequest(world));

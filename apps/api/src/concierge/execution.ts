@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
+import { isConciergePersistenceError } from '@teekirol/db';
 import { resolveGuardSettings } from '@teekirol/guardrails';
 import {
   bookingChangeConditionsSchema,
@@ -9,7 +10,9 @@ import {
 import type {
   ActionKind,
   AuthenticatedActor,
+  BookingMutationAuthority,
   CaseRepository,
+  ConnectorError,
   ConnectorExecutionResult,
   ConnectorLookupResult,
 } from '@teekirol/shared-types';
@@ -67,11 +70,41 @@ export interface ExecutionWiringOptions {
   readonly freshness?: EffectFreshnessPort;
 }
 
-function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
+/** What the locked binding check decided. */
+type ConnectorBindingDecision =
+  | { readonly kind: 'allowed' }
+  /** No operation, or one whose stored claim is not the claim this call was assembled from. */
+  | { readonly kind: 'unbound' }
+  /** An intact binding whose case origin does not reach a booking write. */
+  | { readonly kind: 'refused' };
+
+/**
+ * The rejection a caller sees when the provider was never asked to write.
+ *
+ * Both are bounded, fixed sentences: the operation record and the audit event keep the code, so
+ * nothing about the origin, the case or the operation crosses into them beyond the refusal.
+ */
+const UNBOUND_REJECTION: ConnectorError = {
+  code: 'operation_binding_mismatch',
+  detail: 'the operation binding does not match the requested write',
+  retryable: false,
+};
+
+const ORIGIN_REFUSAL: ConnectorError = {
+  code: 'case_origin_refused',
+  detail: 'the case origin does not permit this booking write',
+  retryable: false,
+};
+
+function connectorPort(
+  connector: BookingConnector,
+  repositories: ConciergeRepositories,
+  clock: ExecutionClock,
+): ExecutionConnectorPort {
   return {
     connectorId: connector.connectorId,
     guarantees: connector.guarantees,
-    execute(
+    async execute(
       request: ExecutionCall,
       context,
     ): Promise<ConnectorExecutionResult<unknown>> {
@@ -83,6 +116,76 @@ function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
         request.conditions === undefined
           ? undefined
           : bookingChangeConditionsSchema.parse(request.conditions);
+
+      // The last fence before the provider: the trusted binding is resolved, held and decided in
+      // one transaction of its own. It is committed and released before any provider IO, so a
+      // slow backend never holds the case anchor lock, and a refusal commits its own quarantine.
+      const decision = await repositories.store.transaction(
+        context.companyId,
+        async (scope): Promise<ConnectorBindingDecision> => {
+          const operationId = context.operationId;
+          if (operationId === undefined) return { kind: 'unbound' };
+
+          const binding = await scope.origin.lockOperation(context.companyId, operationId);
+          if (binding === null || binding.caseId !== context.caseId) {
+            // An operation in this company that is absent, or bound to another case, is answered
+            // as unbound: nothing is written against either case and the provider is not called.
+            return { kind: 'unbound' };
+          }
+
+          // The write is issued from the operation the engine reloaded, so that exact row — not
+          // the caller's description of it — must still be the claim behind this call.
+          const operation = await scope.operations.findById(context.companyId, operationId);
+          if (
+            operation === null ||
+            operation.caseId !== binding.caseId ||
+            operation.operationKey !== context.operationKey ||
+            operation.action !== request.action ||
+            operation.parametersDigest !== request.parametersDigest
+          ) {
+            return { kind: 'unbound' };
+          }
+
+          let authority: BookingMutationAuthority;
+          try {
+            authority = await scope.origin.authorizeBookingMutation({
+              companyId: context.companyId,
+              caseId: binding.caseId,
+              purpose: 'dispatch',
+              operationId,
+              // Stable per operation, so a repeated dispatch reuses its quarantine row.
+              targetKey: operationId,
+              detectedAt: clock.now(),
+            });
+          } catch (error) {
+            // The store throws only when the operation moved between the binding and the
+            // decision. Caught so the transaction can return rather than roll back a quarantine
+            // it may have written, and answered as unbound: still no provider call.
+            if (
+              isConciergePersistenceError(error) &&
+              (error.code === 'not_found' || error.code === 'conflict')
+            ) {
+              return { kind: 'unbound' };
+            }
+            throw error;
+          }
+
+          // A refusal wrote the quarantine row in this transaction. Returning commits it, so the
+          // refusal and its evidence survive; a throw would erase them. An intact API, ambiguous
+          // or below-ceiling binding is exactly this case: durable refusal, no provider write.
+          return authority.allowed ? { kind: 'allowed' } : { kind: 'refused' };
+        },
+      );
+
+      // Both refusals are reported after the transaction committed, as ordinary rejections: the
+      // adapter returns its compiled result union, and no provider call or fallback path exists.
+      if (decision.kind === 'unbound') {
+        return { status: 'rejected', error: UNBOUND_REJECTION, observedAt: clock.now() };
+      }
+      if (decision.kind === 'refused') {
+        return { status: 'rejected', error: ORIGIN_REFUSAL, observedAt: clock.now() };
+      }
+
       return connector.execute(
         {
           parameters,
@@ -100,7 +203,7 @@ function connectorPort(connector: BookingConnector): ExecutionConnectorPort {
 
 export function createExecutionWiring(options: ExecutionWiringOptions): ExecutionWiring {
   const { repositories, connector, clock, ids, claimLeaseMs, effectGuard, freshness } = options;
-  const booking = connectorPort(connector);
+  const booking = connectorPort(connector, repositories, clock);
 
   const connectors: ExecutionConnectorResolver = {
     forAction(action: ActionKind): ExecutionConnectorPort {
@@ -121,6 +224,9 @@ export function createExecutionWiring(options: ExecutionWiringOptions): Executio
           deliveries: scope.deliveries,
           ownership: scope.ownership,
           audit: scope.audit,
+          // The booking-capability fence is the store's own repository, taken from this
+          // transaction, so a dispatch decision reads the origin row the case was opened with.
+          origin: scope.origin,
           // The dispatch binding is written through the shared capture surface, in this
           // transaction, so it records the instant the claim was won.
           analytics: scope.analytics,
