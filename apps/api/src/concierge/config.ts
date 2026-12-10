@@ -304,8 +304,13 @@ function isLoopback(url: URL): boolean {
   return (LOOPBACK_HOSTS as readonly string[]).includes(url.hostname);
 }
 
-/** True for a loopback listener address, which is where a fixture process belongs. */
-function isLoopbackHost(host: string): boolean {
+/**
+ * True for a loopback listener address, which is where a fixture process belongs.
+ *
+ * Exported so the Conversations foundation judges the *effective* listener `main` binds against
+ * the same list, rather than a second copy of it.
+ */
+export function isLoopbackHost(host: string): boolean {
   return (LOOPBACK_HOSTS as readonly string[]).includes(host);
 }
 
@@ -797,7 +802,7 @@ function loadSharedBookingFixtureConfig(
 }
 
 /** True when an absolute URL names a loopback host and nothing else. */
-function isLoopbackUrl(value: string): boolean {
+export function isLoopbackUrl(value: string): boolean {
   try {
     return isLoopback(new URL(value));
   } catch {

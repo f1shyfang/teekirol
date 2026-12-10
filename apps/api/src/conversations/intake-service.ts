@@ -25,6 +25,7 @@ import type { AuthenticatedConversationAccess, ConversationAuthenticator } from 
 import type { ConversationBearerCredential } from './credential.js';
 import { isCanonicalUuidV4 } from './identifiers.js';
 import type { SubjectBinding } from './keyring.js';
+import { lockedConversationRefusal, lockedGrantRefusal } from './locked-access.js';
 import {
   conversationFailure,
   utcIso,
@@ -473,7 +474,7 @@ export class ConversationSendService {
     }
 
     const at = this.now();
-    const refusedGrant = grantRefusal(locked.principal, locked.kid, at);
+    const refusedGrant = lockedGrantRefusal(locked.principal, locked.kid, SEND_SCOPE, at);
     if (refusedGrant !== null) return { kind: 'refused', outcome: refusedGrant };
     if (locked.kind !== 'locked') {
       return { kind: 'refused', outcome: conversationFailure('not_found', 'conversation_not_found') };
@@ -482,7 +483,7 @@ export class ConversationSendService {
     const { principal, kid, conversation } = locked;
     // Past its retention deadline the conversation keeps its receipt tombstones but admits and
     // replays nothing.
-    const refusedConversation = conversationRefusal(conversation, at);
+    const refusedConversation = lockedConversationRefusal(conversation, at);
     if (refusedConversation !== null) return { kind: 'refused', outcome: refusedConversation };
     return { kind: 'locked', principal, kid, conversation, at };
   }
@@ -523,7 +524,7 @@ export class ConversationSendService {
       // expired, was revoked or lost its scope while this call read the receipt must not consume an
       // M, and the refusal is answered without writing a receipt, checkpoint or guard decision.
       const spendAt = this.now();
-      const refusedGrant = grantRefusal(principal, kid, spendAt);
+      const refusedGrant = lockedGrantRefusal(principal, kid, SEND_SCOPE, spendAt);
       if (refusedGrant !== null) return settled(refusedGrant);
 
       const spent = await tx.intake.recordNegative(delivery);
@@ -623,7 +624,9 @@ export class ConversationSendService {
     // The clock is retaken immediately before the append, so the binding answers for the state this
     // transaction now holds rather than the state the empty retry saw.
     const at = this.now();
-    const refusedGrant = grantRefusal(principal, kid, at) ?? conversationRefusal(conversation, at);
+    const refusedGrant =
+      lockedGrantRefusal(principal, kid, SEND_SCOPE, at) ??
+      lockedConversationRefusal(conversation, at);
     if (refusedGrant !== null) return refusedGrant;
     const refusedReceipt = this.spentReceipt(existing, at);
     if (refusedReceipt !== null) return refusedReceipt;
@@ -765,7 +768,8 @@ export class ConversationSendService {
     // intake back — the guard's decisions included — so neither answer leaves a write behind.
     const reserveAt = this.now();
     const late =
-      grantRefusal(principal, kid, reserveAt) ?? conversationRefusal(conversation, reserveAt);
+      lockedGrantRefusal(principal, kid, SEND_SCOPE, reserveAt) ??
+      lockedConversationRefusal(conversation, reserveAt);
     if (late !== null) throw new IntakeRollbackError(late);
 
     const reserved = await tx.intake.reserveAccepted({
@@ -893,43 +897,6 @@ export class ConversationSendService {
     });
     if (recorded !== 'recorded') throw new IntakeUnavailableError('guard_unavailable');
   }
-}
-
-/**
- * The refusal a credential under lock still has to answer before its resource does.
- *
- * A retired principal, a revoked or expired kid and a lost send scope are decided on the rows the
- * lock read, so a `404` or a `400` can never mask a `401` or a `403`. Effective scopes are
- * recomputed here: the pre-transaction set is only a filter, never the authorization for this
- * admission.
- */
-function grantRefusal(
-  principal: IntakePrincipal,
-  kid: IntakeKid,
-  at: Date,
-): ConversationFailure | null {
-  if (principal.retiredAt !== null) {
-    return conversationFailure('invalid_credential', 'principal_retired');
-  }
-  if (kid.revokedAt !== null) return conversationFailure('invalid_credential', 'kid_revoked');
-  if (kid.expiresAt !== null && kid.expiresAt.getTime() <= at.getTime()) {
-    return conversationFailure('invalid_credential', 'kid_expired');
-  }
-  if (!intersectScopes(principal.scopeCeiling, kid.scopes).includes(SEND_SCOPE)) {
-    return conversationFailure('insufficient_scope', 'missing_scope');
-  }
-  return null;
-}
-
-/** A conversation past its retention deadline admits and replays nothing. */
-function conversationRefusal(
-  conversation: IntakeConversation,
-  at: Date,
-): ConversationFailure | null {
-  if (conversation.retiredAt !== null || conversation.retireAt.getTime() <= at.getTime()) {
-    return conversationFailure('not_found', 'conversation_not_found');
-  }
-  return null;
 }
 
 /**

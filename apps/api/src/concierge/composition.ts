@@ -18,6 +18,13 @@ import {
 } from '@teekirol/guardrails';
 
 import { createCaseIdentityService } from '../cases/identity-service.js';
+import type { ConversationFixtureConfig } from '../conversations/config.js';
+import {
+  assertConversationsFoundationIsLocal,
+  createConversationFoundation,
+  probeConversationDatabase,
+  type ConversationFoundation,
+} from '../conversations/foundation.js';
 import type { ChatCoordinationPanel } from '../channels/web-chat/ports.js';
 import type { MerchantCallbackHandler } from '../coordination/callback-handler.js';
 import type { CoordinationCustomerPort } from '../coordination/ports.js';
@@ -160,7 +167,13 @@ export interface ConciergeComposition {
     readonly authenticator: OperatorAuthenticator;
     readonly workerId: string;
   } | null;
-  /** One pass of the expiry and recovery sweeps; also run at startup. */
+  /**
+   * The Conversations application foundation, or null when the fixture option is absent.
+   *
+   * Absent by default, so an unchanged baseline or pilot composes exactly what it did. No HTTP
+   * route is mounted for it on this checkpoint.
+   */
+  readonly conversations: ConversationFoundation | null;  /** One pass of the expiry and recovery sweeps; also run at startup. */
   runMaintenance(): Promise<MaintenanceReport>;
   stop(): Promise<void>;
 }
@@ -197,6 +210,14 @@ export interface ConciergeCompositionOptions {
   readonly prisma?: PrismaClient;
   readonly log?: (line: string) => void;
   readonly clock?: { now(): string };
+  /**
+   * The Conversations fixture option, or absent.
+   *
+   * Programmatic on purpose: no environment variable of the running pilot can turn the foundation
+   * on, and opting in refuses an injected `prisma` client because the validated local DSN must
+   * determine the connection.
+   */
+  readonly conversations?: ConversationFixtureConfig | null;
 }
 
 /** A stable UUID for one guard logical request, derived from its own scope. */
@@ -319,7 +340,31 @@ export async function createConciergeComposition(
   const config = options.config ?? loadConciergeConfig();
   const log = options.log ?? ((line: string) => console.log(line));
   const clock = options.clock ?? systemClock;
+  const conversationsConfig = options.conversations ?? null;
+
+  // The boot gate runs on configuration alone, before a client is created, before this
+  // composition's first write (`ensureCompany`) and before any listener.
+  if (conversationsConfig !== null) {
+    assertConversationsFoundationIsLocal({
+      config,
+      conversations: conversationsConfig,
+      injectedPrisma: options.prisma !== undefined,
+    });
+  }
+
+  const ownsPrisma = options.prisma === undefined;
   const prisma = options.prisma ?? new PrismaClient({ datasourceUrl: config.databaseUrl });
+
+  // A connection that does not answer is refused before the first write below, and a client this
+  // composition created is closed again so a refused boot leaves nothing open behind it.
+  if (conversationsConfig !== null) {
+    try {
+      await probeConversationDatabase(prisma);
+    } catch (error) {
+      if (ownsPrisma) await prisma.$disconnect().catch(() => undefined);
+      throw error;
+    }
+  }
 
   // The store's clock is the composition's: the claim lease, the Analytics association time and
   // the guard decisions all read one instant, so a transaction that records all three records
@@ -412,6 +457,28 @@ export async function createConciergeComposition(
     checkedInbound: contentGate,
     sessions,
   });
+
+  // The foundation's services run over the store, content gate, Guardrails key, advisory lock and
+  // clock this composition already owns; nothing is forked or stubbed for it.
+  let conversations: ConversationFoundation | null = null;
+  if (conversationsConfig !== null) {
+    conversations = createConversationFoundation({
+      config,
+      conversations: conversationsConfig,
+      store,
+      prisma,
+      contentGate,
+      // The intake witness uses the composition's own synthetic key and excludes the configured
+      // synthetic proof the content gate excludes.
+      witnessKey: guardKey,
+      // The conversation's existing session lock, keyed by company and private address.
+      withChatSession: repositories.messages.withChatSession,
+      clock,
+    });
+    log(
+      `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}); no /v1/conversations route, worker, verification, attached-case projection, handoff or transport is mounted on this checkpoint`,
+    );
+  }
 
   // One durable ledger for the readers and, by default, the one the simulator writes. A shared
   // fixture process writes the snapshot instead, so the store here stays a read-only view of
@@ -813,6 +880,7 @@ export async function createConciergeComposition(
     contentGate,
     channelGuard,
     guardrails,
+    conversations,
     runMaintenance,
     async stop(): Promise<void> {
       if (stopped) return;

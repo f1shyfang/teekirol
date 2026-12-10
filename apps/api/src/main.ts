@@ -9,6 +9,7 @@ import {
   readConciergeMode,
 } from './concierge/config.js';
 import { ConciergeModule } from './concierge/module.js';
+import { readConversationsApiGate } from './conversations/readiness.js';
 import { createMerchantCallbackRawBodyMiddleware } from './coordination/merchant-callback-raw-body.js';
 import { HealthModule } from './health.js';
 
@@ -28,8 +29,20 @@ import { HealthModule } from './health.js';
  * In pilot mode the listener binds to loopback by default. The pilot is a local process and
  * the AI service it calls is loopback too; `CONCIERGE_HOST` exists only for a deliberate
  * override.
+ *
+ * One thing is refused before either mode runs: `CONCIERGE_CONVERSATIONS_API_ENABLED`. This
+ * checkpoint composes the Conversations services but mounts no route of that surface, so a request
+ * to enable the API exits nonzero instead of opening a listener over a half-built one.
  */
 async function bootstrap(): Promise<void> {
+  // First, before anything is composed or bound: this process owns no Conversations HTTP surface.
+  const conversationsApi = readConversationsApiGate();
+  if (conversationsApi.kind === 'refused') {
+    console.error(conversationsApi.diagnostic);
+    process.exitCode = 1;
+    return;
+  }
+
   if (readConciergeMode() === null) {
     await startBaseline();
     return;

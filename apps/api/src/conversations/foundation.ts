@@ -1,0 +1,262 @@
+import type { ConciergeStore, PrismaClient } from '@teekirol/db';
+import type { GuardFingerprintKey } from '@teekirol/guardrails';
+
+import {
+  CONCIERGE_MODE,
+  isLoopbackHost,
+  isLoopbackUrl,
+  type ConciergeConfig,
+} from '../concierge/config.js';
+import type { WebContentGate } from '../guardrails/content-gate.js';
+import { ConversationAuthenticator } from './authenticator.js';
+import { ConversationCaseBindService } from './case-bind-service.js';
+import { CONVERSATION_FIXTURE_POSTURE, type ConversationFixtureConfig } from './config.js';
+import { checkLoopbackDatabaseUrl } from './database-url.js';
+import { isCanonicalUuid } from './identifiers.js';
+import { ConversationSendService } from './intake-service.js';
+import type { ConversationSessionLock } from './ports.js';
+import { ConversationReadService } from './read-service.js';
+import { ConversationStartService } from './start-service.js';
+import { PrismaConversationStore } from './store.js';
+
+/**
+ * The Conversations application foundation, as one ordinary composition builds it.
+ *
+ * It is not an HTTP surface, a worker or a second composition root: it assembles the real
+ * application services this checkpoint has — authentication, start, guarded send, the first-case
+ * bind and the authorized pre-case read — over the dependencies the ordinary concierge composition
+ * already owns: its PostgreSQL client and store, its content gate and Guardrails key, its
+ * configured company, booking and verification values, its `withChatSession` advisory lock and its
+ * injected clock. Nothing is stubbed and no route is mounted here.
+ *
+ * The option is programmatic and explicit: no environment variable turns the foundation on, and an
+ * absent option leaves the baseline/pilot composition exactly as it was.
+ *
+ * What it deliberately does not provide, and the reason **no HTTP route is ready**: programmatic
+ * verification, the intake worker that would drain admitted receipts, authorized attached-case
+ * projection, handoff and transport.
+ */
+
+/** The Nest provider token the composed foundation is registered under: data, never a controller. */
+export const CONVERSATION_FOUNDATION = 'teekirol.conversations.foundation';
+
+/** The application services, each the real one this composition's dependencies support. */
+export interface ConversationFoundation {
+  /** Bearer/subject authentication: the credential, route scope and subject checks. */
+  readonly authenticator: ConversationAuthenticator;
+  /** Atomic owner-scoped start of one conversation and its start-key binding. */
+  readonly start: ConversationStartService;
+  /** Guarded atomic intake, its bodyless retry and the eligible continuation binding. */
+  readonly send: ConversationSendService;
+  /** The first-case bind of one admitted message, under the conversation's session lock. */
+  readonly caseBind: ConversationCaseBindService;
+  /** The authorized pre-case reads of one conversation; an attached case is refused, not served. */
+  readonly read: ConversationReadService;
+}
+
+/** The endpoint shape the fixture loader and the authenticator both enforce. */
+const ENDPOINT_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
+
+/**
+ * A refusal this composition can answer before it has written anything.
+ *
+ * The issues are fixed sentences owned by this module: no configured value, key, credential or
+ * database DSN is ever quoted, so a boot failure is safe to print.
+ */
+export class ConversationsFoundationError extends Error {
+  readonly issues: readonly string[];
+
+  constructor(issues: readonly string[]) {
+    super(`the Conversations foundation is refused for this composition:\n- ${issues.join('\n- ')}`);
+    this.name = 'ConversationsFoundationError';
+    this.issues = [...issues];
+  }
+}
+
+export interface ConversationsFoundationGateInput {
+  readonly config: ConciergeConfig;
+  readonly conversations: ConversationFixtureConfig;
+  /** True when the composition was handed a client instead of creating its own. */
+  readonly injectedPrisma?: boolean;
+}
+
+/**
+ * The boot gate: the foundation is only ever composed into a literal local fixture.
+ *
+ * Every check is decided on configuration alone, before a client is created and before the first
+ * ordinary write. The values that decide authority are judged exactly as they will be composed — no
+ * trim, case-fold or other normalisation — so a configured value that is not already the effective
+ * company and endpoint is refused rather than corrected.
+ */
+export function assertConversationsFoundationIsLocal(
+  input: ConversationsFoundationGateInput,
+): void {
+  const { config, conversations } = input;
+  const issues: string[] = [];
+
+  // A programmatic config and option are not parsed by the loaders, so both postures are judged as
+  // the strings they actually are at runtime rather than as their declared types.
+  const mode: string = config.mode;
+  if (mode !== CONCIERGE_MODE) {
+    issues.push(
+      `the composition must run in the existing ${JSON.stringify(CONCIERGE_MODE)} mode: the foundation has no other posture`,
+    );
+  }
+  const posture: string = conversations.posture;
+  if (posture !== CONVERSATION_FIXTURE_POSTURE) {
+    issues.push(
+      `posture must be ${JSON.stringify(CONVERSATION_FIXTURE_POSTURE)}: this checkpoint has no other Conversations posture`,
+    );
+  }
+
+  // The company is compared with stored rows exactly, so it has to be the canonical UUID this
+  // composition already serves. A fixture option can never choose an effective company.
+  const companyId = conversations.companyId;
+  if (!isCanonicalUuid(companyId)) {
+    issues.push('companyId must be a canonical lowercase UUID: it is compared with stored rows exactly');
+  } else if (companyId !== config.companyId) {
+    issues.push('companyId must be exactly the company this composition already serves');
+  }
+
+  const endpoint = conversations.endpoint;
+  if (!ENDPOINT_PATTERN.test(endpoint)) {
+    issues.push('endpoint must be 1-120 characters of [A-Za-z0-9_.:-]');
+  }
+
+  // The listener is the effective address `main` binds and reports, not the raw variable.
+  if (!isLoopbackHost(config.listenerHost)) {
+    issues.push(
+      'the listener must bind a literal loopback address: the Conversations foundation is a local fixture',
+    );
+  }
+  // The same plain, named loopback DSN the offline provisioner accepts: no query, no fragment, no
+  // unnamed database, and no remote host this process would write a company row to.
+  const database = checkLoopbackDatabaseUrl(config.databaseUrl);
+  if (!database.ok) issues.push(database.issue);
+
+  if (!isLiteralLoopbackOrigin(config.ai.baseUrl)) {
+    issues.push(
+      'the AI service must be a literal loopback http origin, with no credentials, path, query or fragment: the foundation is a local fixture',
+    );
+  }
+
+  // A caller's client could name any database, and the foundation writes through the connection its
+  // own validated DSN determines, so the two cannot be combined.
+  if (input.injectedPrisma === true) {
+    issues.push(
+      'an injected Prisma client cannot be combined with the foundation: the validated local DSN must determine the connection',
+    );
+  }
+
+  if (issues.length > 0) throw new ConversationsFoundationError(issues);
+}
+
+/**
+ * Prove the configured connection really answers before the composition's first ordinary write.
+ *
+ * Configuration can say "loopback PostgreSQL" without there being a database there, and the
+ * composition's very next call writes a company row. One read-only probe stands in front of that
+ * write; it reads nothing and records nothing.
+ */
+export async function probeConversationDatabase(prisma: PrismaClient): Promise<void> {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+  } catch {
+    throw new ConversationsFoundationError([
+      'the configured PostgreSQL connection did not answer its readiness probe: no ordinary write was attempted',
+    ]);
+  }
+}
+
+export interface ConversationFoundationInput {
+  /** The composition's validated configuration: the company, booking and verification values. */
+  readonly config: ConciergeConfig;
+  /** The explicit programmatic fixture option that opted this foundation in. */
+  readonly conversations: ConversationFixtureConfig;
+  /** The composition's own store: the intake, first-case-bind and read transactions. */
+  readonly store: ConciergeStore;
+  /** The composition's own client: the credential and conversation rows of this deployment. */
+  readonly prisma: PrismaClient;
+  /** The platform content gate every admitted submission is decided through. */
+  readonly contentGate: WebContentGate;
+  /** The composition's Guardrails fingerprint key, as the intake witness key. */
+  readonly witnessKey: GuardFingerprintKey;
+  /** The existing advisory lock of one conversation, keyed by company and private address. */
+  readonly withChatSession: ConversationSessionLock;
+  /** The composition's injected clock: no service below reads an instant from a caller. */
+  readonly clock: { now(): string };
+}
+
+/**
+ * Compose the foundation from this composition's real dependencies.
+ *
+ * Every value that decides authority comes from the deployment, not from a request: the company and
+ * endpoint are the authenticated tuple of the running process, the booking and verification window
+ * are the configured ones, and the intake witness is keyed by the same synthetic Guardrails key the
+ * content gate uses, with the same configured synthetic proof excluded.
+ */
+export function createConversationFoundation(
+  input: ConversationFoundationInput,
+): ConversationFoundation {
+  // Repeated here so this constructor cannot build a foundation for another company even if a
+  // caller skipped the boot gate that runs before the first write.
+  assertConversationsFoundationIsLocal({
+    config: input.config,
+    conversations: input.conversations,
+  });
+
+  const now = () => new Date(input.clock.now());
+  const store = new PrismaConversationStore(input.prisma);
+  const authenticator = new ConversationAuthenticator({
+    store,
+    credentialKeys: input.conversations.credentialKeys,
+    subjectKeys: input.conversations.subjectKeys,
+    companyId: input.conversations.companyId,
+    endpoint: input.conversations.endpoint,
+    now,
+  });
+
+  return {
+    authenticator,
+    start: new ConversationStartService({
+      store,
+      authenticator,
+      retryLimit: input.conversations.startRetryLimit,
+      now,
+    }),
+    send: new ConversationSendService({
+      store: input.store,
+      authenticator,
+      contentGate: input.contentGate,
+      witnessKey: input.witnessKey,
+      configuredProofs: [input.config.verification.code],
+      withChatSession: input.withChatSession,
+      now,
+    }),
+    caseBind: new ConversationCaseBindService({
+      store: input.store,
+      contentGate: input.contentGate,
+      withChatSession: input.withChatSession,
+      booking: { bookingId: input.config.booking.bookingId },
+      verificationTtlSeconds: input.config.verification.ttlSeconds,
+      now,
+    }),
+    read: new ConversationReadService({ store: input.store, authenticator, now }),
+  };
+}
+
+/**
+ * True for a literal loopback *origin*: `http`/`https`, a loopback host, and nothing after it.
+ *
+ * The AI service is addressed by an origin, so a configured value carrying credentials, a path, a
+ * query or a fragment is not the address the client would call and is refused rather than
+ * normalised into one. The host list is the configuration's own, so this cannot drift from the
+ * loopback rule the rest of the composition validates against.
+ */
+function isLiteralLoopbackOrigin(value: string): boolean {
+  if (!isLoopbackUrl(value)) return false;
+  const url = new URL(value);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  if (url.username !== '' || url.password !== '') return false;
+  return url.pathname === '/' && url.search === '' && url.hash === '';
+}

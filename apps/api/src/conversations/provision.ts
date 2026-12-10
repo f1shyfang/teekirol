@@ -6,6 +6,11 @@ import {
   loadConversationFixtureConfig,
   type ConversationFixtureConfig,
 } from './config.js';
+import {
+  checkLoopbackDatabaseUrl,
+  DATABASE_VARIABLE,
+  type DatabaseUrlResult,
+} from './database-url.js';
 import { provisionConversationAccess, readFixtureProvisioningFile } from './provisioning.js';
 import { toWireScopes } from './scopes.js';
 import { PrismaConversationStore } from './store.js';
@@ -30,7 +35,7 @@ import { PrismaConversationStore } from './store.js';
  * the database DSN are never printed. A posture or manifest refusal prints its fixed code and
  * nothing else: those loaders quote configured key versions and unknown JSON keys in their
  * sentences, and untrusted text of either kind is not this entry's to print. The database-URL
- * refusal is a sentence this module owns, so it is printed. The kid, the principal, the company,
+ * refusal is a fixed sentence of the shared loopback rules, so it is printed. The kid, the principal, the company,
  * the endpoint and the grants are printed too, because an operator needs them to hand the
  * credential reference to the partner, and the kid is already the public half of the bearer token.
  *
@@ -41,51 +46,10 @@ import { PrismaConversationStore } from './store.js';
  */
 
 const ENTRY = 'conversations-provision';
-const DATABASE_VARIABLE = 'DATABASE_URL';
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
-export type DatabaseUrlResult =
-  | { readonly ok: true; readonly url: string }
-  | { readonly ok: false; readonly issue: string };
-
-/**
- * The database URL this process is allowed to use: loopback PostgreSQL, and nothing else.
- *
- * Query parameters are refused outright. `host`, `hostaddr`, `options`, `sslmode` and the rest are
- * connection overrides, so a URL that could still redirect the connection is not a loopback URL.
- * The URL is returned unparsed-normalised so the driver sees exactly what was configured, and it
- * is never logged.
- */
+/** The `DATABASE_URL` of this process, judged by the shared loopback rules. */
 export function readLoopbackDatabaseUrl(env: NodeJS.ProcessEnv): DatabaseUrlResult {
-  const raw = env[DATABASE_VARIABLE]?.trim() ?? '';
-  if (raw === '') {
-    return { ok: false, issue: `${DATABASE_VARIABLE} is required: this provisioner has no default database` };
-  }
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return { ok: false, issue: `${DATABASE_VARIABLE} must be a postgresql URL` };
-  }
-  if (!/^postgres(ql)?:$/.test(url.protocol)) {
-    return { ok: false, issue: `${DATABASE_VARIABLE} must be a postgresql URL` };
-  }
-  if (!LOOPBACK_HOSTS.has(url.hostname)) {
-    return {
-      ok: false,
-      issue: `${DATABASE_VARIABLE} must point at loopback PostgreSQL: this process never opens a remote connection`,
-    };
-  }
-  if (url.search !== '' || url.hash !== '') {
-    return {
-      ok: false,
-      issue: `${DATABASE_VARIABLE} must carry no query or fragment: a connection override cannot change where this run connects`,
-    };
-  }
-  if (url.pathname.length <= 1) {
-    return { ok: false, issue: `${DATABASE_VARIABLE} must name a database` };
-  }
-  return { ok: true, url: raw };
+  return checkLoopbackDatabaseUrl(env[DATABASE_VARIABLE] ?? '');
 }
 
 export interface ProvisioningEntryIo {

@@ -24,6 +24,7 @@ import { WebChatModule } from '../channels/web-chat/module.js';
 import { GuardrailsModule } from '../guardrails/module.js';
 import { COORDINATION_CALLBACK_HANDLER } from '../coordination/ports.js';
 import { MerchantCallbackController } from '../coordination/merchant-callback.controller.js';
+import { CONVERSATION_FOUNDATION } from '../conversations/foundation.js';
 import type { ConciergeComposition } from './composition.js';
 
 /**
@@ -46,6 +47,9 @@ import type { ConciergeComposition } from './composition.js';
  * | `/v1/*` (AI service) | F | service token when configured, loopback otherwise |
  *
  * The AI service is a separate process: this module never exposes its turn endpoint.
+ *
+ * `/v1/conversations` is deliberately absent: an opted-in foundation is registered as a provider
+ * and no controller mounts it, because no route of that surface can be answered yet.
  */
 
 export const CONCIERGE_OPERATIONS_ACTOR = 'teekirol.concierge.operationsActor';
@@ -196,6 +200,11 @@ export class ConciergeModule {
       ],
       providers: [
         { provide: OPERATIONS_SERVICE, useValue: composition.operator.operations },
+        // Data, not a route: registered so a local acceptance run resolves the real services from
+        // the ordinary module, and absent when the fixture option was not passed.
+        ...(composition.conversations === null
+          ? []
+          : [{ provide: CONVERSATION_FOUNDATION, useValue: composition.conversations }]),
         {
           provide: CONCIERGE_OPERATIONS_ACTOR,
           useValue: (token: string | null) => composition.operator.operationsActorFor(token),
