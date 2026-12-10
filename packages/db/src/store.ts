@@ -48,6 +48,10 @@ import {
   createConversationProofRepository,
   type ConversationProofRepository,
 } from './repositories/conversation-proof.js';
+import {
+  createConversationVisibilityRepository,
+  type ConversationVisibilityRepository,
+} from './repositories/conversation-visibility.js';
 import { createGuardRepository } from './repositories/guardrails.js';
 import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
 import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
@@ -94,6 +98,13 @@ export interface ConciergeTransactionScope extends TransactionScope {
    * provider, records no proof and grants no access.
    */
   readonly proof: ConversationProofRepository;
+  /**
+   * The persisted transcript index of one conversation: the stamp two authorized writers call in the
+   * transaction that published the turn, the committed visibility watermark a first page captures, the
+   * bounded seek above it and the reportable handoff of this conversation's case. It holds membership
+   * and no text.
+   */
+  readonly visibility: ConversationVisibilityRepository;
   /**
    * Team of Agents coordination. The namespace is the shared `CoordinationScope`
    * contract, which the workflow-engine coordinator dispatches against.
@@ -145,6 +156,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     intake: createConversationIntakeRepository(context),
     issuance: createConversationIssuanceRepository(context, { cases, origin }),
     proof: createConversationProofRepository(context),
+    visibility: createConversationVisibilityRepository(context),
     coordination: createCoordinationRepositories(context),
     analytics: createAnalyticsRepositories(context),
   };

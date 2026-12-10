@@ -88,6 +88,12 @@ export type FirstCaseUnavailable =
   | 'guard_unavailable'
   | 'attachment_refused'
   | 'case_link_conflict'
+  /**
+   * The admitted inbound could not be stamped into the conversation's transcript index, so the case
+   * that would hold it was rolled back with it: an attached case whose first customer turn no page
+   * could show is worse than an attempt a later pass retries whole.
+   */
+  | 'transcript_membership_refused'
   | 'serialization_conflict'
   | 'persistence_unavailable';
 
@@ -357,6 +363,22 @@ export class ConversationCaseBindService {
     });
     if (bound.kind !== 'bound') {
       throw new CaseBindRollback({ kind: 'unavailable', reason: 'case_link_conflict' });
+    }
+
+    // The admitted inbound joins the conversation's transcript index in this same commit, as the
+    // customer turn the receipt, the guard's checkpoint and the authenticated message above already
+    // prove. A stamp that refused would commit a case whose first customer turn no page can ever
+    // show, so the whole bind rolls back and this attempt can be retried whole.
+    const stamped = await tx.visibility.stamp({
+      companyId: conversation.companyId,
+      conversationId: context.conversationId,
+      caseId: created.caseId,
+      messageId,
+      role: 'customer',
+      provenance: 'receipt_linked_inbound',
+    });
+    if (stamped.kind === 'refused') {
+      throw new CaseBindRollback({ kind: 'unavailable', reason: 'transcript_membership_refused' });
     }
     return { kind: 'bound', caseId: created.caseId, replayed: false };
   }

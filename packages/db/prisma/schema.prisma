@@ -440,6 +440,8 @@ model CaseMessage {
   analyticsTurnProvenance AnalyticsTurnProvenance?
   analyticsReplyBasis   AnalyticsReplyBasis?
   analyticsHolds        AnalyticsResolutionHold[]
+  /// The one Conversations transcript membership this exact message may hold, if any.
+  transcriptMembership  ConversationMessageVisibility?
 
   @@unique([companyId, messageId])
   @@index([companyId, caseId, createdAt])
@@ -512,12 +514,25 @@ model VerificationAttemptReservation {
   /// submission and is never matched by a repeat. Unique per challenge, so one submission can
   /// never hold two slots however often, or however concurrently, it is presented.
   submissionRef      String?                    @db.Uuid
+  /// The exact public submission identity `S` this slot was counted for, as the caller presented it.
+  ///
+  /// This is routing metadata the partner already holds and the platform already answers with — the
+  /// canonical lowercase UUIDv4 a submission is addressed by — never proof, a hash of proof, the raw
+  /// subject, the offered code or the challenge handle. It is written by the API reservation only, in
+  /// the same statement as `submissionRef` and beside it, so the two can never describe different
+  /// submissions; the pair is uniquely scoped to the verification and immutable, exactly as the slot
+  /// is. Nullable: a slot written before this column existed, or one whose caller named no canonical
+  /// public identifier, belongs to no reportable `S` and is never described as one.
+  apiSubmissionId    String?                    @db.Uuid
 
   @@unique([companyId, verificationId, attemptNumber], map: "VerificationAttemptReservation_companyId_verificationId_attempt")
   // Named explicitly: the generated name for this index outruns PostgreSQL's 63-byte identifier
   // limit, which truncates it to a different string than Prisma's own truncation and reports drift
   // against the migration. One short name, written identically here and in the migration.
   @@unique([companyId, verificationId, submissionRef], map: "VerificationReservation_scope_submission_key")
+  // One public `S` names one slot of one verification, however often it is presented; like the index
+  // above, the short name is written identically here and in the migration that creates it.
+  @@unique([companyId, verificationId, apiSubmissionId], map: "VerificationReservation_scope_api_submission_key")
   @@index([companyId, verificationId, outcome], map: "VerificationAttemptReservation_companyId_verificationId_outcome")
   @@index([companyId, outcome, reservedAt])
 
@@ -2934,6 +2949,10 @@ model Conversation {
   serviceCase      ServiceCase?      @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict, map: "Conversation_company_case_fkey")
   /// Committed admissions so far. Monotonic, advanced under the conversation row lock.
   admissionCounter BigInt            @default(0)
+  /// The committed visibility order of this conversation's transcript. A stamp takes the
+  /// conversation row lock, advances this counter and writes the member that cites the new value, so
+  /// the sequence follows commit order rather than a business timestamp.
+  visibilityCounter BigInt           @default(0)
   createdAt        DateTime          @db.Timestamptz(3)
   /// Creation plus the retention window: services stop work and retire by this deadline.
   retireAt         DateTime          @db.Timestamptz(3)
@@ -2950,6 +2969,8 @@ model Conversation {
   proofScopes         ConversationProofScope[]
   proofVerdicts       ConversationProofVerdict[]
   proofCompletions    ConversationProofCompletion[]
+  /// The persisted transcript membership of this conversation, in committed visibility order.
+  visibleMessages     ConversationMessageVisibility[]
 
   /// One conversation per owner and start key, kept as a tombstone across retirement.
   @@unique([companyId, ownerId, startKey], map: "Conversation_owner_start_key")
@@ -3336,7 +3357,8 @@ model ConversationProofCompletion {
 ///
 /// It exists at most once per `(C, M, H)`: the enqueue is one conditional insert on that identity, so
 /// a replayed acknowledgement of the same proof never queues a second turn. A completion marked
-/// `completed` queues it; the historical repair of a non-live grant retires it without running it.
+/// `completed` queues it; the historical repair of a non-live grant retires it without running it, and
+/// the held-turn reply moves it `completed` once, in the transaction that published that reply.
 model ConversationContinuation {
   conversationId  String                        @db.Uuid
   clientMessageId String                        @db.Uuid
@@ -3348,6 +3370,8 @@ model ConversationContinuation {
   queuedAt        DateTime                      @db.Timestamptz(3)
   /// When the continuation was retired unrun. Set once.
   retiredAt       DateTime?                     @db.Timestamptz(3)
+  /// When the continuation finished by publishing the held turn's final reply. Set once.
+  completedAt     DateTime?                     @db.Timestamptz(3)
 
   @@id([companyId, conversationId, clientMessageId, challengeAlias], map: "ConversationContinuation_pkey")
   @@index([companyId, state, queuedAt], map: "ConversationContinuation_due_idx")
@@ -3370,8 +3394,93 @@ enum ConversationProofCompletionState {
   retired
 }
 
-/// The state of one queued continuation. `queued` is the only live state; `retired` is terminal.
+/// The state of one queued continuation. `queued` is the only live state; `retired` and `completed`
+/// are its two terminal states, and neither can be reached twice: `retired` means the continuation was
+/// given up without running, `completed` that the held turn's final reply was published under it.
 enum ConversationContinuationState {
   queued
   retired
+  completed
+}
+
+// ---------------------------------------------------------------------------
+// Conversations API: transcript visibility (phase 4).
+//
+// The page of one attached Conversations case is an index, not a query over a case transcript. A
+// message becomes a member of its conversation's index only when a trusted writer stamps it, in the
+// same transaction that made it publishable: the first-case bind stamps the admitted inbound it
+// attached, and the issuance lifecycle stamps the one prompt it published. Nothing else writes here,
+// no legacy writer is touched, and no membership is inferred from a stored string, a stored
+// direction or a row nothing stamped.
+//
+// The stamp takes the `Conversation` row lock, advances `visibilityCounter` and writes the member
+// with the new value, so `(companyId, conversationId, sequence)` is the committed order: a page can
+// seek strictly after the cursor's last sequence up to the watermark the first page captured, and a
+// later attachment can never be spliced in front of a page that was already handed out.
+//
+// The role of a member is proven by the writer and checked against the facts the transaction had:
+// a customer turn is the authenticated inbound of this conversation's own accepted receipt, an
+// assistant turn is an outbound reply whose recorded producer is the system prompt or the model, and
+// an adviser turn is an outbound reply whose recorded producer is an authenticated operator. A row
+// whose provenance is unknown is not a member at all — it is excluded before membership is decided,
+// never guessed and never projected as somebody's turn.
+//
+// No text, claim, projection or credential has a column here. `createdAt` is the member's own
+// recorded instant, copied from the message at stamp time; the content itself is projected later,
+// under the authorization and revision in force at that read.
+// ---------------------------------------------------------------------------
+
+/// One message of one conversation's transcript index, at its committed visibility sequence.
+///
+/// The row is membership only: it names the tenant, the conversation, the sequence, the exact message
+/// and case, the proven role and provenance of that turn, and the instant the message records. It
+/// holds no text, no claim and no projection. `(companyId, messageId)` is unique, so an exact message
+/// belongs to at most one conversation's index, and `(companyId, conversationId, sequence)` is both
+/// the primary key and the seek order a page reads.
+///
+/// The case is part of the conversation foreign key, so a member can only name the case of the
+/// conversation it belongs to, and the migration requires the message to be that case's durable row,
+/// on the conversation's own private web-chat address, with a direction and a producer that prove the
+/// role the row claims. The row is written once and never rewritten or removed.
+model ConversationMessageVisibility {
+  companyId      String                             @db.Uuid
+  conversationId String                             @db.Uuid
+  /// The committed visibility order, allocated from `Conversation.visibilityCounter` under its lock.
+  sequence       BigInt
+  messageId      String                             @db.Uuid
+  caseId         String                             @db.Uuid
+  role           ConversationTranscriptRole
+  provenance     ConversationTranscriptProvenance
+  /// The member's own recorded instant, copied from the message when it was stamped. Never rewritten.
+  createdAt      DateTime                           @db.Timestamptz(3)
+  conversation   Conversation                       @relation(fields: [companyId, conversationId, caseId], references: [companyId, conversationId, caseId], onDelete: Restrict, map: "ConversationMessageVisibility_conversation_fkey")
+  message        CaseMessage                        @relation(fields: [companyId, messageId], references: [companyId, messageId], onDelete: Restrict, map: "ConversationMessageVisibility_message_fkey")
+
+  /// The seek order of one conversation's pages, and the uniqueness of its committed positions.
+  @@id([companyId, conversationId, sequence], map: "ConversationMessageVisibility_pkey")
+  /// One membership per exact stamped message, in the whole tenant.
+  @@unique([companyId, messageId], map: "ConversationMessageVisibility_message_key")
+}
+
+/// The role a transcript member speaks as. It is never derived from a stored string or an
+/// unprovenanced row: a member is stamped with the role its trusted writer proved, and a row with
+/// unknown provenance is excluded before membership.
+enum ConversationTranscriptRole {
+  customer
+  assistant
+  adviser
+}
+
+/// How the writer of one member proved whose turn it is. Each value is a fact the stamping
+/// transaction can show from rows it committed: the receipt of the admitted inbound, the prompt the
+/// issuance lifecycle published, or the recorded producer of an outbound reply.
+enum ConversationTranscriptProvenance {
+  /// The authenticated inbound of this conversation's own accepted receipt.
+  receipt_linked_inbound
+  /// The one verification prompt the issuance lifecycle committed for its challenge.
+  issued_prompt
+  /// A model-composed reply, stamped by the reply writer that published it.
+  model_reply
+  /// An authenticated operator's reply, stamped by the adviser path that recorded the actor.
+  operator_reply
 }

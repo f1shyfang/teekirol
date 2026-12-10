@@ -23,9 +23,11 @@ import {
 } from './fixture-issuance-lifecycle.js';
 import { ConversationSendService } from './intake-service.js';
 import { ConversationIssuanceService } from './issuance-service.js';
+import type { TranscriptPublication } from '../guardrails/transcript-writer.js';
+import type { HeldReplyModelPort } from './held-reply.js';
 import type { ConversationSessionLock } from './ports.js';
 import { ConversationProofService, type ConversationProofSeams } from './proof-service.js';
-import { ConversationReadService } from './read-service.js';
+import { ConversationReadService, type TranscriptProjectionPort } from './read-service.js';
 import { ConversationStartService } from './start-service.js';
 import { PrismaConversationStore } from './store.js';
 import { ConversationWorkProcessor } from './work-processor.js';
@@ -52,10 +54,16 @@ import { ConversationWorkProcessor } from './work-processor.js';
  * activation and prompt, and the proof path's submit, exact retry and completion over that same
  * fixture provider — and neither implies the other.
  *
- * What it still deliberately does not provide, and the reason **no HTTP route is ready**: authorized
- * attached-case projection, the model input and reply that a held continuation would run, handoff and
- * transport. The proof path's continuation pass therefore stops at a paused queue rather than at an
- * effect, and nothing here mounts, listens or starts itself.
+ * Two further programmatic options each add exactly one stage beside the proof path: the attached-case read
+ * — the shared case authority, the re-checked projection of each stored message and the opaque cursor — and
+ * the held turn's final reply, which drafts from one proved view with an explicitly injected model port and publishes the
+ * reply through the guard, stamped and finished, with its held link and turn released. Both are inert
+ * without their own option: absent them, a case-attached conversation stops at `requires_case_authorization`
+ * and the continuation pass leaves every candidate queued rather than at an effect.
+ *
+ * What it still deliberately does not provide, and the reason **no HTTP route is ready**: handoff and
+ * transport, any booking write, and a model served over a network. Nothing here mounts, listens or starts
+ * itself.
  */
 
 /** The Nest provider token the composed foundation is registered under: data, never a controller. */
@@ -71,7 +79,14 @@ export interface ConversationFoundation {
   readonly send: ConversationSendService;
   /** The first-case bind of one admitted message, under the conversation's session lock. */
   readonly caseBind: ConversationCaseBindService;
-  /** The authorized pre-case reads of one conversation; an attached case is refused, not served. */
+  /**
+   * The authorized reads of one conversation.
+   *
+   * Pre-case reads answer exactly as they always did. A conversation whose case is attached is refused
+   * (`requires_case_authorization`) unless the explicit attached-read fixture composed the shared case
+   * authority, the projection and the cursor; then its State and pages are served under that
+   * authority, and still under no HTTP route.
+   */
   readonly read: ConversationReadService;
   /**
    * The prepared stage of challenge issuance, for the turn the work processor has just bound.
@@ -102,8 +117,10 @@ export interface ConversationFoundation {
    *
    * It is the three operations of the settled-code path — submit, the bodyless exact retry and the
    * completer — plus the bounded continuation pass. Absent by default: a composition with an issuance
-   * fixture still activates and prompts challenges, and nothing can settle one. It is data and not a
-   * controller; no route is mounted for it, and its read-after-case state stays disabled.
+   * fixture still activates and prompts challenges, and nothing can settle one. Its continuation pass runs
+   * a held turn only when the held-reply fixture composed the model port, the guarded writer and the
+   * projection; otherwise every candidate stays queued. It is data and not a controller, and no route is
+   * mounted for it.
    */
   readonly proof: ConversationProofService | null;
 }
@@ -261,6 +278,20 @@ export interface ConversationFoundationInput {
     readonly afterAcceptanceCommitted?: (intent: IssuanceIntent) => Promise<void>;
   } | null;
   /**
+   * The explicit attached-case read fixture, or absent.
+   *
+   * It carries the read's own 32-byte cursor key; the projection is the composition's content gate and
+   * the company's active revision. Without it the foundation is exactly the read it was: pre-case
+   * answers only, and a conversation whose case is attached stops at `requires_case_authorization`.
+   */
+  readonly attachedRead?:
+    | {
+        readonly cursorKey: Uint8Array;
+        /** The current-revision re-check of one projected message: `reviewMaterialized`, wired by name. */
+        readonly projection: TranscriptProjectionPort;
+      }
+    | null;
+  /**
    * The explicit proof-check fixture, or absent.
    *
    * It is only meaningful beside the issuance fixture it belongs to — one provider owns both the
@@ -280,6 +311,20 @@ export interface ConversationFoundationInput {
         readonly seams?: ConversationProofSeams;
       }
     | null;
+  /**
+   * The explicit held-turn reply fixture, or absent.
+   *
+   * It is the one seam that lets the proof path's continuation pass actually run a held turn: the local
+   * model port, the composition's guarded transcript writer, the current-revision re-check of stored text
+   * and the trusted directory the case authority is decided against. It is only meaningful beside the
+   * proof fixture — a continuation exists only once a challenge can be settled — and absent means every
+   * candidate stays `queued` exactly as it did before this option existed.
+   */
+  readonly heldReply?: {
+    readonly model: HeldReplyModelPort;
+    readonly publication: TranscriptPublication;
+    readonly projection: TranscriptProjectionPort;
+  } | null;
 }
 
 /**
@@ -349,6 +394,18 @@ export function createConversationFoundation(
           connector: input.proofFixture.connector,
           companyId: input.conversations.companyId,
           endpoint: input.conversations.endpoint,
+          // The held-turn reply is the proof path's own optional seam: absent, the continuation pass
+          // authorizes a candidate and leaves it queued; present, it publishes the reply the completion
+          // earned. The directory is the composition's real one, never a caller's.
+          heldReply:
+            input.heldReply === undefined || input.heldReply === null
+              ? null
+              : {
+                  model: input.heldReply.model,
+                  publication: input.heldReply.publication,
+                  projection: input.heldReply.projection,
+                  directory: input.resources,
+                },
           now,
           ...(input.proofFixture.seams === undefined ? {} : input.proofFixture.seams),
         });
@@ -371,7 +428,21 @@ export function createConversationFoundation(
       now,
     }),
     caseBind,
-    read: new ConversationReadService({ store: input.store, authenticator, now }),
+    read: new ConversationReadService({
+      store: input.store,
+      authenticator,
+      now,
+      // The attached-case read is its own opt-in: absent means a case-attached conversation keeps the
+      // `requires_case_authorization` stop, with no cursor, no projection and no directory read.
+      attached:
+        input.attachedRead === undefined || input.attachedRead === null
+          ? null
+          : {
+              directory: input.resources,
+              cursorKey: input.attachedRead.cursorKey,
+              projection: input.attachedRead.projection,
+            },
+    }),
     issuance,
     work: new ConversationWorkProcessor({
       store: input.store,

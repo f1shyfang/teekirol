@@ -35,10 +35,15 @@ import {
 import type {
   ConversationCompletionRepairSummary,
   ConversationContinuationSummary,
+  ConversationProofExpirySummary,
   ConversationProofSeams,
 } from '../conversations/proof-service.js';
 import type { IssuanceLifecycleSummary } from '../conversations/fixture-issuance-lifecycle.js';
 import type { ConversationWorkSummary } from '../conversations/work-processor.js';
+import type { ConversationAttachedReadFixtureConfig } from '../conversations/fixture-attached-read-config.js';
+import { assertAttachedReadFixtureIsLocal } from '../conversations/fixture-attached-read-config.js';
+import type { ConversationHeldReplyFixtureConfig } from '../conversations/fixture-held-reply-config.js';
+import { assertHeldReplyFixtureIsLocal } from '../conversations/fixture-held-reply-config.js';
 import {
   assertConversationsFoundationIsLocal,
   createConversationFoundation,
@@ -238,10 +243,23 @@ export interface MaintenanceReport {
    */
   readonly conversationsProofRepair: ConversationCompletionRepairSummary | null;
   /**
+   * The fixture-only deadline pass over the app's own counted slots.
+   *
+   * Null unless the explicit proof fixture composed it. This caller-free pass retires a slot that
+   * reached its canonical deadline with the same typed settlement and audited withholding the exact
+   * retry writes, so no slot and no held turn is left waiting on a caller who never returns. It runs
+   * before the issuance stage reads the challenge, so that stage's deadlined decision is the expiry
+   * itself instead of a deferral on a slot nothing else was going to settle. It presents no
+   * credential, names no submission, calls no provider and grants nothing.
+   */
+  readonly conversationsProofExpiry: ConversationProofExpirySummary | null;
+  /**
    * The proof continuation pass.
    *
-   * Null unless the explicit proof fixture composed it. Every candidate it can authorize is still left
-   * queued on this checkpoint, so this count is a queue depth and never an effect count.
+   * Null unless the explicit proof fixture composed it. It reports this pass's own decisions: the held
+   * turns it replied to, those it withheld terminally, those it authorized but could not publish, and the
+   * candidates they came from. Without the held-reply fixture every candidate is still left queued, so the
+   * pause count is then a queue depth and never an effect count.
    */
   readonly conversationsProof: ConversationContinuationSummary | null;
   readonly errors: readonly string[];
@@ -307,6 +325,29 @@ export interface ConciergeCompositionOptions {
    * leaves the ordinary path with no way to stop between those stages.
    */
   readonly conversationsProofSeams?: ConversationProofSeams | null;
+  /**
+   * The explicit programmatic attached-read fixture, or absent.
+   *
+   * It opts this composition into the guarded State/Page application of an attached case: the shared
+   * case read authority, the re-checked projection of each message and the opaque cursor. It is only
+   * meaningful together with `conversations`, it carries one independent 32-byte cursor key and
+   * nothing else, and no environment variable of the running pilot can turn it on. No route is
+   * mounted for it: the composition provides the services, and the transport stays disabled.
+   */
+  readonly conversationsAttachedRead?: ConversationAttachedReadFixtureConfig | null;
+  /**
+   * The explicit programmatic held-turn reply fixture, or absent.
+   *
+   * It opts this composition into the one thing a verified held turn still lacked: the final reply. The
+   * option carries the model port it must name explicitly — there is no default, so no canned reply and no
+   * placeholder worker can compose one — and nothing else: the guarded writer, the shared projection and
+   * the trusted directory are this composition's own.
+   * It needs the Conversations foundation, the proof fixture and the attached-read fixture, because a
+   * continuation only exists once a challenge can be settled and its stored text is re-checked by the same
+   * projection a page uses. No environment variable of the running pilot can turn it on, and no route is
+   * mounted for it.
+   */
+  readonly conversationsHeldReply?: ConversationHeldReplyFixtureConfig | null;
 }
 
 /**
@@ -524,6 +565,35 @@ export async function createConciergeComposition(
       .update('teekirol/guard/fingerprint/v1')
       .digest('hex'),
   };
+  // The attached read is the closest opt-in to a transport this composition has, so it is validated
+  // before anything is composed with it: the key must be its own 32 bytes, independent of the guard
+  // fingerprint and of every credential and subject key version this fixture holds.
+  const attachedReadFixtureConfig = options.conversationsAttachedRead ?? null;
+  if (attachedReadFixtureConfig !== null) {
+    if (conversationsConfig === null) {
+      throw new TypeError(
+        'the attached-read fixture needs the Conversations foundation: an attached case cannot be read without its conversation',
+      );
+    }
+    assertAttachedReadFixtureIsLocal({
+      config,
+      conversations: conversationsConfig,
+      attachedRead: attachedReadFixtureConfig,
+      witnessKey: guardKey,
+    });
+  }
+
+  const heldReplyFixtureConfig = options.conversationsHeldReply ?? null;
+  if (heldReplyFixtureConfig !== null) {
+    assertHeldReplyFixtureIsLocal({
+      config,
+      conversations: conversationsConfig,
+      attachedRead: attachedReadFixtureConfig,
+      proof: proofFixtureConfig,
+      heldReply: heldReplyFixtureConfig,
+    });
+  }
+
   const guardUnitOfWork = createGuardUnitOfWork(store);
   const guardService = new GuardDecisionService({
     store: guardUnitOfWork,
@@ -586,6 +656,78 @@ export async function createConciergeComposition(
   // The guarded transcript publication is the composition's own writer: the prompt a challenge
   // publishes is decided and stored inside the transaction that stores its row, exactly as a reply is.
   const publication = createTranscriptPublication({ gate: contentGate });
+
+  /**
+   * The current-revision re-check of projected fields, composed once.
+   *
+   * The attached-case page and the held turn's model input take the same decision about the same row: the
+   * content gate's `reviewMaterialized`, keyed by the company's active revision and by one stable field key
+   * per field, so a re-read replays its recorded decision and a tightened revision decides it again. One
+   * object is shared by both so a stored message can never be admitted for a page and withheld for a reply
+   * by two different rules.
+   *
+   * The held turn's model input has two fields, and they are decided separately: the held message under
+   * its message key, and the case's public request summary under its own case key. Neither is derived from
+   * the other's verdict, so a summary a tightened revision would withhold cannot reach a model behind the
+   * inbound text it was written from.
+   */
+  const transcriptProjection = {
+    readRevision: (companyId: string) => guardSettings.activeRevision(companyId),
+    async reviewMessage(review: {
+      readonly companyId: string;
+      readonly caseId: string;
+      readonly conversationId: string;
+      readonly messageId: string;
+      readonly role: 'customer' | 'assistant' | 'adviser';
+      readonly direction: 'inbound' | 'outbound';
+      readonly text: string;
+      readonly at: Date;
+    }) {
+      const verdict = await contentGate.reviewMaterialized({
+        companyId: review.companyId,
+        // The conversation is the review's own scope, so one message's decisions are
+        // stable across reads and cannot collide with another conversation's.
+        sessionId: `conversations:${review.conversationId}`,
+        // One stable key per stored message: a re-read replays its recorded decision and a
+        // tightened revision decides it again. The direction is the stored row's own.
+        fieldKey: `transcript.message:${review.messageId}`,
+        text: review.text,
+        direction: review.direction,
+        at: review.at.toISOString(),
+        caseId: review.caseId,
+      });
+      if (verdict.kind === 'keep') return { kind: 'keep' as const, text: verdict.text };
+      if (verdict.kind === 'withhold') return { kind: 'withhold' as const };
+      return { kind: 'unavailable' as const };
+    },
+    async reviewCaseRequestSummary(review: {
+      readonly companyId: string;
+      readonly caseId: string;
+      readonly conversationId: string;
+      readonly text: string;
+      readonly at: Date;
+    }) {
+      const verdict = await contentGate.reviewMaterialized({
+        companyId: review.companyId,
+        // The same conversation scope as the transcript review, so this field's decisions sit beside the
+        // held message's in the same delivery scope without ever sharing a slot with them.
+        sessionId: `conversations:${review.conversationId}`,
+        // Its own stable key, naming the case rather than a message: one slot per case summary, replayed on
+        // a re-read and decided again when the revision moves.
+        fieldKey: `held.case.requestSummary:${review.caseId}`,
+        text: review.text,
+        // The summary is the customer's own request, materialized from what they wrote, so it is reviewed
+        // in the inbound direction the held message is reviewed in. It is not outbound copy and is never
+        // decided as a reply.
+        direction: 'inbound',
+        at: review.at.toISOString(),
+        caseId: review.caseId,
+      });
+      if (verdict.kind === 'keep') return { kind: 'keep' as const, text: verdict.text };
+      if (verdict.kind === 'withhold') return { kind: 'withhold' as const };
+      return { kind: 'unavailable' as const };
+    },
+  };
 
   // The fixture provider owns its ledger, in a database of its own. It is constructed only when the
   // explicit lifecycle option named one, it connects on its first statement, and its DSN was proved to
@@ -659,6 +801,27 @@ export async function createConciergeComposition(
                 now: () => new Date(clock.now()),
               }),
               ...(proofSeams === null ? {} : { seams: proofSeams }),
+            },
+      // The attached-case read, or nothing: the composition's own content gate re-checks each stored
+      // message under the revision in force now, and the cursor key is the fixture's own 32 bytes.
+      attachedRead:
+        attachedReadFixtureConfig === null
+          ? null
+          : {
+              cursorKey: attachedReadFixtureConfig.cursorKey,
+              projection: transcriptProjection,
+            },
+      // The held turn's final reply, or nothing: the explicitly supplied model port drafts from one proved
+      // view, the composition's own guarded writer publishes it, and the shared projection re-checks the held
+      // text and the case summary separately under the revision in force. Absent, the continuation pass
+      // leaves every candidate queued.
+      heldReply:
+        heldReplyFixtureConfig === null
+          ? null
+          : {
+              model: heldReplyFixtureConfig.model,
+              publication,
+              projection: transcriptProjection,
             },
     });
     log(
@@ -1035,6 +1198,27 @@ export async function createConciergeComposition(
         errors.push('conversations: the proof repair pass did not complete');
       }
     }
+    // The caller-free deadline pass runs after the repair and before the issuance stage and the
+    // continuation pass, and only when the explicit proof fixture composed it. It retires a counted
+    // slot that reached its own deadline with the typed settlement and audited withholding the exact
+    // retry would have written, so the issuance stage below reads a challenge whose proof work is
+    // finished instead of deferring on a slot no caller was going to settle. It contacts no provider
+    // and grants nothing.
+    let conversationsProofExpiry: ConversationProofExpirySummary | null = null;
+    if (conversations !== null && conversations.proof !== null) {
+      try {
+        conversationsProofExpiry = await conversations.proof.expire();
+        if (conversationsProofExpiry.scanned > 0) {
+          log(
+            `concierge conversations: proof deadline scanned ${conversationsProofExpiry.scanned}, expired ${conversationsProofExpiry.expired}, retired ${conversationsProofExpiry.retired}, replayed ${conversationsProofExpiry.replayed}, paused ${conversationsProofExpiry.paused}`,
+          );
+        }
+      } catch {
+        // A fixed sentence, never the exception: a maintenance line is printed, and a driver or a
+        // persistence error can carry a statement, an identifier or a value this line must not.
+        errors.push('conversations: the proof deadline pass did not complete');
+      }
+    }
     // The fixture-only issuance lifecycle runs after the preparation pass, only when its own explicit
     // option composed it, and only inside this cadence: it claims the one issue call, activates the
     // challenge and publishes its single prompt. A failure here changes nothing the passes above did.
@@ -1054,16 +1238,18 @@ export async function createConciergeComposition(
       }
     }
     // The proof continuation pass runs last and only when its own explicit option composed it. It
-    // authorizes each queued continuation and leaves it queued: the guarded projection a held turn
-    // would resume through does not exist on this checkpoint, and no model, booking or placeholder
-    // outcome is reached in its place.
+    // decides each queued continuation on its own rows under the conversation's session lock: with no
+    // held-reply fixture it authorizes the candidate and leaves it queued, and with one it drafts the
+    // held turn's reply with the local model and publishes it through the guard — stamped, finished and
+    // released in one transaction — or withholds the turn terminally when the reply may not be published.
+    // No booking, proposal, handoff or placeholder outcome is reached either way.
     let conversationsProof: ConversationContinuationSummary | null = null;
     if (conversations !== null && conversations.proof !== null) {
       try {
         conversationsProof = await conversations.proof.tick();
         if (conversationsProof !== null && conversationsProof.scanned > 0) {
           log(
-            `concierge conversations: proof continuation scanned ${conversationsProof.scanned}, paused ${conversationsProof.paused}, gone ${conversationsProof.absent}`,
+            `concierge conversations: proof continuation scanned ${conversationsProof.scanned}, replied ${conversationsProof.replied}, withheld ${conversationsProof.withheld}, paused ${conversationsProof.paused}, gone ${conversationsProof.absent}`,
           );
         }
       } catch {
@@ -1080,6 +1266,7 @@ export async function createConciergeComposition(
       conversations: conversationsWork,
       conversationsIssuance,
       conversationsProofRepair,
+      conversationsProofExpiry,
       conversationsProof,
       errors,
     };

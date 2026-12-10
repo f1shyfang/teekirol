@@ -449,6 +449,25 @@ function deriveSubmissionRef(
   return challengeSubmissionRequestId(companyId, verificationId, submissionId);
 }
 
+/**
+ * The exact public `S` one slot may record beside its derived reference, or `null`.
+ *
+ * The contract addresses a submission by a canonical lowercase UUIDv4 and by nothing else, so that
+ * exact spelling is the only one this release stores: an opaque-but-accepted reference of any other
+ * shape names a slot that has no public identity to report. The value is the caller's own routing
+ * metadata — never the offered answer, the challenge handle, the subject or a hash of any of them —
+ * and it is written in the same statement as the reference derived from it, so a reader can re-derive
+ * the one from the other instead of trusting either alone.
+ */
+function publicSubmissionId(submissionId: string | undefined): string | null {
+  if (submissionId === undefined) return null;
+  return CANONICAL_PUBLIC_SUBMISSION.test(submissionId) ? submissionId : null;
+}
+
+/** The one public identifier shape `submitVerification` and `retryVerification` accept as `S`. */
+const CANONICAL_PUBLIC_SUBMISSION =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** Keep the case summary equal to the verification it summarizes. */
 async function syncCaseSummary(
   tx: TransactionClient,
@@ -1357,9 +1376,12 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
         lifetimeSeconds: input.lifetimeSeconds,
       });
 
-      // Every API submission has a public identity, and the verdict of its slot is keyed by it.
+      // Every API submission has a public identity, and the verdict of its slot is keyed by it. The
+      // slot records both the identity the caller addressed and the reference this derivation makes of
+      // it, in one statement, so no later reader has to guess one from the other.
       const submissionRef = deriveSubmissionRef(companyId, input.verificationId, input.submissionId);
       if (submissionRef === null) return { kind: 'scope_mismatch' };
+      const apiSubmissionId = publicSubmissionId(input.submissionId);
 
       // The challenge row is the fence every writer of this challenge takes, and it is what makes the
       // count and the one-pending rule below conditional on this read.
@@ -1491,13 +1513,13 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       const reservations = await tx.$queryRaw<ReservationRow[]>`
         INSERT INTO "VerificationAttemptReservation" (
           "reservationId", "companyId", "verificationId", "attemptNumber", "reservedAt",
-          "effectiveLimit", "effectiveExpiresAt", "outcome", "submissionRef"
+          "effectiveLimit", "effectiveExpiresAt", "outcome", "submissionRef", "apiSubmissionId"
         )
         VALUES (
           ${randomUUID()}::uuid, ${companyId}::uuid, ${input.verificationId}::uuid,
           ${spent[0].attemptsUsed}, ${input.attemptedAt}::timestamptz,
           ${effectiveLimit}, ${slotExpiresAt}::timestamptz,
-          'pending', ${submissionRef}::uuid
+          'pending', ${submissionRef}::uuid, ${apiSubmissionId}::uuid
         )
         RETURNING *
       `;

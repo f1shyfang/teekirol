@@ -460,6 +460,9 @@ async function runProofChild() {
             submissionId: null,
             status: 'maintenance',
             proofRepair: maintenance.conversationsProofRepair,
+            // The deadline pass the maintenance cadence ran before the issuance stage, so a driver
+            // checking a new pending slot sees the real summary rather than a null it never read.
+            proofExpiry: maintenance.conversationsProofExpiry,
             errors: maintenance.errors,
           })}`,
         );
@@ -1048,22 +1051,25 @@ async function runPendingHalf(databaseUrl, ledgerDsn, challenge) {
   }
 
   const expiredTuple = { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias };
-  const expiredRetry = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
-    tuple: expiredTuple,
-    submissionId: SUBMISSION_MATCH,
-  });
+
+  // The caller-free deadline pass: one ordinary maintenance run at the challenge's own immutable
+  // deadline. It presents no credential, names no submission and contacts no provider, and it is the
+  // cadence a deployment runs whether or not the customer ever retries.
+  const sweep = runProofRole('--repair', databaseUrl, ledgerDsn, challenge.expiresAt);
   check(
-    'the bodyless retry at the challenge deadline answers the approved public `409 verification_unavailable`',
-    expiredRetry.report?.ok === false &&
-      expiredRetry.report.status === 409 &&
-      expiredRetry.report.code === 'verification_unavailable',
-    expiredRetry.output,
+    'an ordinary maintenance pass at the deadline retires the one counted slot with no credential and no provider: one scanned, one expired, none paused',
+    sweep.ok &&
+      sweep.report?.status === 'maintenance' &&
+      sweep.report.proofExpiry?.scanned === 1 &&
+      sweep.report.proofExpiry?.expired === 1 &&
+      sweep.report.proofExpiry?.paused === 0,
+    sweep.output,
   );
 
   const expiredState = await readProofState(databaseUrl, challenge);
   const expiredLedger = await readProofLedger(ledgerDsn, challenge);
   check(
-    'the deadline settled the one counted slot as unknown with one expired verdict and one withholding, and left no held link, no grant and no provider call',
+    'the deadline pass settled the one counted slot as unknown with one expired verdict and one withholding, and left no held link, no grant and no provider call',
     JSON.stringify(expiredState.slots) === JSON.stringify(['unknown']) &&
       JSON.stringify(expiredState.verdicts) === JSON.stringify(['expired']) &&
       expiredState.withheldEvents === 1 &&
@@ -1075,6 +1081,47 @@ async function runPendingHalf(databaseUrl, ledgerDsn, challenge) {
       expiredLedger.invocations === 0 &&
       expiredLedger.results === 0,
     JSON.stringify({ state: expiredState, ledger: expiredLedger }),
+  );
+
+  // The same cadence a moment later: the slot is no longer waiting, so the scan finds nothing, no
+  // event is appended and the provider is not asked anything.
+  const sweptAgain = runProofRole('--repair', databaseUrl, ledgerDsn, challenge.expiresAt);
+  check(
+    'a repeated maintenance pass at the same deadline scans nothing and retires nothing',
+    sweptAgain.ok &&
+      sweptAgain.report?.status === 'maintenance' &&
+      sweptAgain.report.proofExpiry?.scanned === 0 &&
+      sweptAgain.report.proofExpiry?.expired === 0,
+    sweptAgain.output,
+  );
+
+  const sweptAgainState = await readProofState(databaseUrl, challenge);
+  const sweptAgainLedger = await readProofLedger(ledgerDsn, challenge);
+  check(
+    'the repeated deadline pass appended no second withholding and asked the provider nothing',
+    JSON.stringify(sweptAgainState.slots) === JSON.stringify(expiredState.slots) &&
+      JSON.stringify(sweptAgainState.verdicts) === JSON.stringify(expiredState.verdicts) &&
+      sweptAgainState.withheldEvents === expiredState.withheldEvents &&
+      sweptAgainState.heldLinks === expiredState.heldLinks &&
+      sweptAgainState.identityVerifiedEvents === expiredState.identityVerifiedEvents &&
+      JSON.stringify(sweptAgainState.completions) === JSON.stringify(expiredState.completions) &&
+      JSON.stringify(sweptAgainState.continuations) === JSON.stringify(expiredState.continuations) &&
+      sweptAgainState.linkedChannels === expiredState.linkedChannels &&
+      sweptAgainLedger.invocations === expiredLedger.invocations &&
+      sweptAgainLedger.results === expiredLedger.results,
+    JSON.stringify({ before: expiredState, after: sweptAgainState, ledger: sweptAgainLedger }),
+  );
+
+  const expiredRetry = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple: expiredTuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the bodyless retry at the challenge deadline answers the approved public `409 verification_unavailable`',
+    expiredRetry.report?.ok === false &&
+      expiredRetry.report.status === 409 &&
+      expiredRetry.report.code === 'verification_unavailable',
+    expiredRetry.output,
   );
 
   const repeated = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {

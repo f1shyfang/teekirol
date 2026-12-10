@@ -624,6 +624,11 @@ export class ConversationIssuanceLifecycle {
    * exactly as it stands. The case summary follows only through that record's own guarded write, which
    * matches the challenge id. The audit is content-free, the held link is cleared only for an active
    * challenge that actually held one, and the occupied turn is released only for this exact message.
+   *
+   * Active work is judged first and fails closed: while a counted slot of this exact message is still
+   * waiting, this method writes nothing and pauses with `proof_outstanding`, so the caller-free
+   * deadline pass keeps sole ownership of that slot's typed settlement no matter which branch called
+   * here.
    */
   private async withhold(
     tx: ConciergeTransactionScope,
@@ -631,6 +636,23 @@ export class ConversationIssuanceLifecycle {
     state: 'expired' | 'unavailable',
     at: Date,
   ): Promise<ClaimDecision> {
+    // Fail closed for active work, whichever branch reached this method: while the proof path still
+    // holds a counted slot of this exact message, the shared verification settle below would reconcile
+    // that slot as `unknown` and take its typed outcome away from the caller-free deadline pass, which
+    // is its only owner. The direct withhold branches — the immutable deadline in the claim pass and
+    // the two deferred judgements — therefore pause here exactly as the deadline decision does, rather
+    // than settling an unknown slot with no typed verdict.
+    if (
+      intent.state === 'active' &&
+      (await tx.proof.hasPendingAttempt({
+        companyId: intent.companyId,
+        conversationId: intent.conversationId,
+        clientMessageId: intent.clientMessageId,
+      }))
+    ) {
+      return { kind: 'paused', reason: 'proof_outstanding' };
+    }
+
     const live: Extract<IssuanceIntentState, 'prepared' | 'contacting' | 'active'> =
       intent.state === 'active' ? 'active' : intent.state === 'contacting' ? 'contacting' : 'prepared';
     const record =
@@ -992,6 +1014,22 @@ export class ConversationIssuanceLifecycle {
         at: writtenAt,
       });
       if (prompted.kind !== 'advanced') {
+        throw new LifecycleRollback({ kind: 'retry', reason: 'serialization_conflict' });
+      }
+      // The prompt joins the conversation's transcript index in this same commit, as the assistant
+      // turn the issuance itself proves: the stored row is the one this transaction published, it
+      // replies to the admitted inbound of this exact `(C, M)`, and its recorded producer is the
+      // system prompt. A stamp that refused would publish a prompt no page can show, so the whole
+      // step rolls back and a later pass reads the queue as it then stands.
+      const stamped = await tx.visibility.stamp({
+        companyId: intent.companyId,
+        conversationId: intent.conversationId,
+        caseId: intent.caseId,
+        messageId: published.message.messageId,
+        role: 'assistant',
+        provenance: 'issued_prompt',
+      });
+      if (stamped.kind === 'refused') {
         throw new LifecycleRollback({ kind: 'retry', reason: 'serialization_conflict' });
       }
       return { kind: 'published' };

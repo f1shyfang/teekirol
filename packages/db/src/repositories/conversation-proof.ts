@@ -39,8 +39,15 @@ export type ProofVerdictResult = 'verified' | 'mismatched' | 'locked' | 'expired
 /** The state of one matched completion: written `outstanding`, then one terminal state. */
 export type ProofCompletionState = 'outstanding' | 'completed' | 'retired';
 
-/** The state of one queued continuation: `queued`, then terminal `retired`. */
-export type ContinuationState = 'queued' | 'retired';
+/**
+ * The state of one queued continuation: `queued`, then one of its two terminal states.
+ *
+ * `completed` is the held-turn reply: the transaction that published that reply moved the row, so a
+ * continuation is never both finished and waiting. `retired` is the other terminal state — the
+ * continuation was given up without running, because the grant it belonged to is no longer live or the
+ * exact hold that earned it was released.
+ */
+export type ContinuationState = 'queued' | 'completed' | 'retired';
 
 const VERDICT_RESULTS: ReadonlySet<string> = new Set<ProofVerdictResult>([
   'verified',
@@ -56,10 +63,32 @@ const COMPLETION_STATES: ReadonlySet<string> = new Set<ProofCompletionState>([
   'retired',
 ]);
 
-const CONTINUATION_STATES: ReadonlySet<string> = new Set<ContinuationState>(['queued', 'retired']);
+const CONTINUATION_STATES: ReadonlySet<string> = new Set<ContinuationState>([
+  'queued',
+  'completed',
+  'retired',
+]);
 
 /** A canonical server UUID, as every identity column of these tables is stored. */
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The issuance stages and verification statuses this release may describe, in stored spelling. */
+const CHALLENGE_ISSUANCE_STATES: readonly ConversationChallengeIssuanceState[] = [
+  'prepared',
+  'contacting',
+  'active',
+  'expired',
+  'unavailable',
+];
+
+const CHALLENGE_VERIFICATION_STATUSES: readonly ConversationChallengeVerificationStatus[] = [
+  'pending',
+  'succeeded',
+  'failed',
+  'expired',
+  'locked',
+  'abandoned',
+];
 
 /**
  * The accepted shape of an opaque submission reference, exactly as the verification store takes it.
@@ -271,6 +300,8 @@ export interface ApiProofContinuation {
   readonly state: ContinuationState;
   readonly queuedAt: Date;
   readonly retiredAt: Date | null;
+  /** When the continuation finished by publishing the held turn's reply, or null. */
+  readonly completedAt: Date | null;
 }
 
 /** The exact `(C, M, H)` of one completion, its continuation or its outstanding proof work. */
@@ -330,11 +361,152 @@ export interface ReadOutstandingCompletionsInput {
   readonly limit?: number;
 }
 
+/**
+ * One counted slot of one issued challenge, as a caller-free deadline scan reads it.
+ *
+ * Every field is a candidate and none is an authority: the scan takes no lock, presents no credential
+ * and asks no provider, and the pass that retires a row re-reads the conversation, the challenge, the
+ * case, the issuance and this exact slot under their own locks before it writes anything. `address` is
+ * the conversation's own stored private address — the key of its session advisory lock — and
+ * `reservationId` is the slot's server-generated correlation, which is what makes one counted slot
+ * distinguishable from another. `expiresAt` is the canonical deadline this candidate is due at: the
+ * earlier of the deadline the slot was counted under and the deadline the issuance committed.
+ */
+export interface ExpiredReservationCandidate {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly verificationId: string;
+  readonly issueKey: string;
+  /** The issuance intent this challenge's scope belongs to: the hold the slot was counted on. */
+  readonly intentId: string;
+  readonly reservationId: string;
+  readonly attemptNumber: number;
+  readonly reservedAt: Date;
+  /** The deadline the slot itself was counted under, as the reservation holds it. */
+  readonly slotExpiresAt: Date;
+  /** The canonical deadline: the earlier of that and the deadline the issuance committed. */
+  readonly expiresAt: Date;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+}
+
+export interface ReadExpiredReservationsInput {
+  readonly companyId: string;
+  /** The server instant the deadline is compared at. Never a caller's, and never read from a row. */
+  readonly at: Date;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/** The exact counted slot of one challenge, as a caller-free pass re-reads it before writing. */
+export interface PendingReservation {
+  readonly reservationId: string;
+  readonly verificationId: string;
+  readonly attemptNumber: number;
+  readonly reservedAt: Date;
+  /** The deadline this slot was counted under. */
+  readonly slotExpiresAt: Date;
+}
+
+/** One counted slot named by its own identity: the tenant, the challenge and the reservation. */
+export interface PendingReservationLookupInput {
+  readonly companyId: string;
+  readonly verificationId: string;
+  readonly reservationId: string;
+}
+
 /** The one completion outstanding work probe: the exact `(C, M)` of a challenge, without its alias. */
 export interface ProofAttemptWorkInput {
   readonly companyId: string;
   readonly conversationId: string;
   readonly clientMessageId: string;
+}
+
+/** The one conversation whose committed challenge a read reports. */
+export interface ConversationChallengeLookupInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+}
+
+/**
+ * The stage of one issuance intent, as the challenge read reports it.
+ *
+ * The three live stages move forward and the two others are terminal, so a State projection can
+ * describe a challenge that was never answered without inventing a stage.
+ */
+export type ConversationChallengeIssuanceState =
+  | 'prepared'
+  | 'contacting'
+  | 'active'
+  | 'expired'
+  | 'unavailable';
+
+/** The status of the verification record a challenge's own intent activated. */
+export type ConversationChallengeVerificationStatus =
+  | 'pending'
+  | 'succeeded'
+  | 'failed'
+  | 'expired'
+  | 'locked'
+  | 'abandoned';
+
+/**
+ * The challenge of one conversation, as a State projection may describe it.
+ *
+ * Every field is a fact of the *issuance intent* that issued the challenge — the durable row that
+ * already names this conversation's own case, contact and principal — joined with the proof scope the
+ * first reservation wrote, the verification the intent activated and the one slot that may still be
+ * waiting. Reading the intent rather than the scope is what makes an active, freshly earned challenge
+ * answerable before anyone has attempted it: the scope is created lazily by the first reservation, so
+ * a scope-only read reports nothing at all for a challenge the customer is looking at.
+ *
+ * The deadline is the canonical one: the earliest of the intent's own window, the verification's and
+ * the scope's, since the challenge can be answered only while all three are open. It holds no verdict,
+ * no submission reference and no authority: a caller that needs the verdict of a submission has the
+ * authorized proof path, and a caller that needs current read authority has the locked rows.
+ */
+export interface ConversationChallengeState {
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly clientMessageId: string;
+  readonly verificationId: string;
+  /** The canonical deadline: the earliest of the intent's, the verification's and the scope's. */
+  readonly expiresAt: Date;
+  /** The stage the intent that issued this challenge has reached. */
+  readonly issuanceState: ConversationChallengeIssuanceState;
+  /** When the provider's acceptance was bound to the intent, or null while it never was. */
+  readonly activatedAt: Date | null;
+  /** When the one prompt for this challenge was published, or null while it was not. */
+  readonly promptedAt: Date | null;
+  /** The status of the verification record this intent activated. */
+  readonly verificationStatus: ConversationChallengeVerificationStatus;
+  /** The internal reservation id of the one slot still waiting, or null. */
+  readonly pendingReservationId: string | null;
+  /** The numbered attempt that slot occupies, or null. */
+  readonly pendingAttemptNumber: number | null;
+  /**
+   * The exact public `S` that waiting slot was counted for, or null.
+   *
+   * It is the identifier the caller addressed the submission by, reported only after this read
+   * re-derived the slot's stored scoped reference from it; a slot that stored no binding, or whose two
+   * identities disagree, names nothing here.
+   */
+  readonly pendingSubmissionId: string | null;
+  /** The deadline that waiting slot itself was counted under, or null when nothing waits. */
+  readonly pendingSubmissionExpiresAt: Date | null;
+  /**
+   * The exact public `S` of the slot whose check matched, or null.
+   *
+   * A challenge's success is owed an audit, a link and a turn that only the submission that earned it
+   * can finish, so the identifier it was counted for travels with the challenge. It obeys the same rule
+   * as the waiting slot: re-derived here, and reported only when the derivation reproduces the stored
+   * reference exactly.
+   */
+  readonly verifiedSubmissionId: string | null;
 }
 
 /** The immutable verdict of one completion's own submission reference. */
@@ -430,6 +602,14 @@ export interface ConversationProofRepository {
    */
   retireContinuation(input: ProofCompletionMoveInput): Promise<ApiProofContinuation | null>;
   /**
+   * Finish a queued continuation exactly once, for the reply that was just published under it.
+   *
+   * `queued -> completed` with the instant the reply committed, in the same transaction as that reply,
+   * its transcript stamp and the release of the held turn. `null` means the row was no longer queued —
+   * another pass finished or retired it — so the caller must not claim its own reply as this turn's.
+   */
+  completeContinuation(input: ProofCompletionMoveInput): Promise<ApiProofContinuation | null>;
+  /**
    * Whether this challenge still has proof work or a completion outstanding.
    *
    * The next composition phase uses this to defer the issuance expiry that today calls the legacy
@@ -458,6 +638,43 @@ export interface ConversationProofRepository {
    * here.
    */
   readOutstandingCompletions(input: ReadOutstandingCompletionsInput): Promise<OutstandingCompletionCandidate[]>;
+  /**
+   * A bounded, non-locking page of this company's counted slots that are due at their own deadline.
+   *
+   * One row is one counted slot a caller may never come back for: it is still `pending`, its scope and
+   * the issuance intent that issued it are joined, and the canonical deadline — the earlier of the
+   * slot's own counted deadline and the issuance's — is at or before `at`. The page is ordered by the
+   * instant each slot was counted, so a row that cannot be retired cannot starve the work behind it,
+   * and every row is only a candidate: the retirement re-reads all of it under the conversation's own
+   * session lock and the rows that decision holds. Nothing is locked, decided or written here.
+   */
+  readExpiredReservations(input: ReadExpiredReservationsInput): Promise<ExpiredReservationCandidate[]>;
+  /**
+   * The exact counted slot this pass may finish, or `null` when it is absent or no longer waiting.
+   *
+   * It is the caller-free counterpart of the submission lookup: a pass with no credential and no
+   * public submission identity names the reservation the scan read, and this read proves that row is
+   * still the waiting slot of this challenge before any settlement is written for it. Nothing is
+   * locked and nothing is decided.
+   */
+  readPendingReservation(input: PendingReservationLookupInput): Promise<PendingReservation | null>;
+  /**
+   * The challenge this conversation most recently activated, and the slot it may still be waiting on.
+   *
+   * It is the one conversation-scoped read a State projection needs, and it takes no lock. The anchor
+   * is the newest durable issuance intent of exactly this tenant and conversation whose provider
+   * acceptance was bound to it — the row that already names this conversation's own case, principal
+   * and contact — and the proof scope, the activated verification and the earliest still-`pending`
+   * reservation are left-joined to it. The scope is created lazily by the first reservation, so
+   * anchoring on it alone would report an unissued State for an active challenge nobody has answered
+   * yet; the intent is committed before the prompt is published.
+   *
+   * It answers `null` when this conversation has activated no challenge at all, which is the
+   * difference between an unissued state and one this read may describe. Nothing is decided, granted
+   * or written here, and no submission identity leaves this port: the pending slot is reported by its
+   * internal reservation and attempt, never by the opaque reference the caller presented.
+   */
+  readConversationChallenge(input: ConversationChallengeLookupInput): Promise<ConversationChallengeState | null>;
   /**
    * The immutable verdict of one completion's own recorded submission reference, or `null`.
    *
@@ -520,6 +737,7 @@ interface ContinuationRow {
   readonly state: string;
   readonly queuedAt: Date;
   readonly retiredAt: Date | null;
+  readonly completedAt: Date | null;
 }
 
 /** One challenge's binding as the active intent and its own verification committed it. */
@@ -572,9 +790,32 @@ interface OutstandingCompletionRow {
   readonly address: string;
 }
 
+/** One counted slot due at its own deadline, as the bounded sweep reads it, with its conversation. */
+interface ExpiredReservationRow {
+  readonly reservationId: string;
+  readonly verificationId: string;
+  readonly attemptNumber: number;
+  readonly reservedAt: Date;
+  readonly slotExpiresAt: Date;
+  readonly scopeExpiresAt: Date;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+  readonly caseId: string;
+  readonly issueKey: string;
+  readonly intentId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+}
+
 /** At most this many queued continuations per scan, and the default page. */
 const DEFAULT_CONTINUATION_SCAN = 16;
 const MAX_CONTINUATION_SCAN = 64;
+
+/** At most this many due counted slots per sweep, and the default page. */
+const DEFAULT_RESERVATION_SCAN = 16;
+const MAX_RESERVATION_SCAN = 64;
 
 /** At most this many outstanding completions per repair scan, and the default page. */
 const DEFAULT_COMPLETION_SCAN = 16;
@@ -595,7 +836,7 @@ const COMPLETION_COLUMNS = Prisma.sql`
 
 const CONTINUATION_COLUMNS = Prisma.sql`
   "companyId", "conversationId", "clientMessageId", "challengeAlias", "caseId", "state", "queuedAt",
-  "retiredAt"`;
+  "retiredAt", "completedAt"`;
 
 function toScope(row: ScopeRow): ApiProofScope {
   return {
@@ -674,6 +915,7 @@ function toContinuation(row: ContinuationRow): ApiProofContinuation {
     state: row.state as ContinuationState,
     queuedAt: row.queuedAt,
     retiredAt: row.retiredAt,
+    completedAt: row.completedAt,
   };
 }
 
@@ -874,6 +1116,29 @@ function submissionRefOf(
 ): string | null {
   if (typeof submissionId !== 'string' || !SUBMISSION_REF.test(submissionId)) return null;
   return challengeSubmissionRequestId(companyId, verificationId, submissionId);
+}
+
+/**
+ * The exact public `S` one stored slot may be described by, or `null`.
+ *
+ * A slot holds two identities of the same submission: the public identifier the caller addressed it
+ * by, and the scoped reference derived from that identifier, the tenant and the challenge. This read
+ * reports the public one only when re-deriving it reproduces the stored reference exactly. A row whose
+ * pair disagrees — a value written by something other than the reservation that owns both, or one this
+ * release can no longer derive — describes no submission it may name, and a slot written before the
+ * public column existed names none at all. Reporting nothing is the honest answer in both cases: the
+ * customer is told no hint rather than one the platform cannot stand behind.
+ */
+export function exactSubmissionId(
+  companyId: string,
+  verificationId: string,
+  apiSubmissionId: string | null,
+  submissionRef: string | null,
+): string | null {
+  if (apiSubmissionId === null || submissionRef === null) return null;
+  return submissionRefOf(companyId, verificationId, apiSubmissionId) === submissionRef
+    ? apiSubmissionId
+    : null;
 }
 
 export function createConversationProofRepository(
@@ -1249,6 +1514,24 @@ export function createConversationProofRepository(
       return row === undefined ? null : toContinuation(row);
     },
 
+    async completeContinuation(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a continuation move needs the instant it happened at');
+      // `queued` is the compare-and-set: a continuation another pass already finished or retired is left
+      // exactly as it stands, and the caller reads that as "not this turn's reply".
+      const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
+        UPDATE "ConversationContinuation"
+        SET "state" = 'completed', "completedAt" = ${at}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid
+          AND "state" = 'queued'
+        RETURNING ${CONTINUATION_COLUMNS}`);
+      const row = rows[0];
+      return row === undefined ? null : toContinuation(row);
+    },
+
     async hasPendingAttempt(input) {
       assertCompany(context, input.companyId);
       return pendingSlotOf(input);
@@ -1314,6 +1597,216 @@ export function createConversationProofRepository(
       if (!CANONICAL_UUID.test(input.verificationId)) return null;
       if (!CANONICAL_UUID.test(input.submissionRef)) return null;
       return readProofVerdictForSubmission(tx, companyId, input.verificationId, input.submissionRef);
+    },
+
+    async readExpiredReservations(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a deadline sweep needs the instant it is judged at');
+      const limit = Number.isInteger(input.limit)
+        ? Math.min(Math.max(input.limit as number, 1), MAX_RESERVATION_SCAN)
+        : DEFAULT_RESERVATION_SCAN;
+      // One page of slots that are still waiting at their own canonical deadline. The scope is the
+      // challenge's own committed binding, the intent is the hold it was issued on and the
+      // conversation is joined on that same case, so the session lock this row is retired under is
+      // the one its challenge belongs to. `LEAST` is the canonical deadline: a slot whose counted
+      // deadline or issuance deadline is at or before this instant can no longer be answered.
+      const rows = await tx.$queryRaw<ExpiredReservationRow[]>(Prisma.sql`
+        SELECT r."reservationId", r."verificationId", r."attemptNumber", r."reservedAt",
+               r."effectiveExpiresAt" AS "slotExpiresAt", s."expiresAt" AS "scopeExpiresAt",
+               s."conversationId", s."clientMessageId", s."challengeAlias", s."caseId", s."issueKey",
+               i."intentId", v."principalId", v."ownerId", v."address"
+        FROM "VerificationAttemptReservation" r
+        JOIN "ConversationProofScope" s
+          ON s."companyId" = r."companyId"
+         AND s."verificationId" = r."verificationId"
+        JOIN "ConversationIssuanceIntent" i
+          ON i."companyId" = s."companyId"
+         AND i."conversationId" = s."conversationId"
+         AND i."clientMessageId" = s."clientMessageId"
+         AND i."challengeAlias" = s."challengeAlias"
+        JOIN "Conversation" v
+          ON v."companyId" = s."companyId"
+         AND v."conversationId" = s."conversationId"
+         AND v."caseId" = s."caseId"
+         AND v."principalId" = i."principalId"
+        WHERE r."companyId" = ${companyId}::uuid
+          AND r."outcome" = 'pending'::"VerificationAttemptOutcome"
+          AND LEAST(r."effectiveExpiresAt", s."expiresAt") <= ${at.toISOString()}::timestamptz
+        ORDER BY r."reservedAt" ASC, r."reservationId" ASC
+        LIMIT ${limit}`);
+      return rows.map((row) => ({
+        companyId,
+        conversationId: row.conversationId,
+        clientMessageId: row.clientMessageId,
+        challengeAlias: row.challengeAlias,
+        caseId: row.caseId,
+        verificationId: row.verificationId,
+        issueKey: row.issueKey,
+        intentId: row.intentId,
+        reservationId: row.reservationId,
+        attemptNumber: row.attemptNumber,
+        reservedAt: row.reservedAt,
+        slotExpiresAt: row.slotExpiresAt,
+        expiresAt: new Date(
+          Math.min(row.slotExpiresAt.getTime(), row.scopeExpiresAt.getTime()),
+        ),
+        principalId: row.principalId,
+        ownerId: row.ownerId,
+        address: row.address,
+      }));
+    },
+
+    async readPendingReservation(input) {
+      assertCompany(context, input.companyId);
+      if (!CANONICAL_UUID.test(input.verificationId)) return null;
+      if (!CANONICAL_UUID.test(input.reservationId)) return null;
+      const rows = await tx.$queryRaw<
+        {
+          reservationId: string;
+          verificationId: string;
+          attemptNumber: number;
+          reservedAt: Date;
+          effectiveExpiresAt: Date;
+        }[]
+      >`SELECT "reservationId", "verificationId", "attemptNumber", "reservedAt", "effectiveExpiresAt"
+        FROM "VerificationAttemptReservation"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "verificationId" = ${input.verificationId}::uuid
+          AND "reservationId" = ${input.reservationId}::uuid
+          AND "outcome" = 'pending'::"VerificationAttemptOutcome"`;
+      const row = rows[0];
+      if (row === undefined) return null;
+      return {
+        reservationId: row.reservationId,
+        verificationId: row.verificationId,
+        attemptNumber: row.attemptNumber,
+        reservedAt: row.reservedAt,
+        slotExpiresAt: row.effectiveExpiresAt,
+      };
+    },
+
+    async readConversationChallenge(input) {
+      assertCompany(context, input.companyId);
+      if (!CANONICAL_UUID.test(input.conversationId)) return null;
+      // The newest activated challenge of this exact conversation. The anchor is the issuance intent,
+      // not the proof scope: the intent is committed before the prompt is published and before any
+      // attempt exists, while the scope is written lazily by the first reservation — so a scope-only
+      // read reports nothing at all for the one challenge the customer is currently looking at.
+      //
+      // Every join repeats the intent's own binding instead of trusting a caller: the verification is
+      // the one this intent activated for this case, the conversation is this intent's conversation
+      // under this intent's principal, and the pending slot is a reservation of this verification. The
+      // deadline is the canonical `LEAST` of the three windows, and the stage, activation, prompt and
+      // verification statuses travel with it so the projection describes what was actually committed.
+      //
+      // The two slots travel as the identities they were counted under: the one still waiting, and the
+      // one whose check matched — the submission each of them may be presented again by. Each pair is
+      // returned only after this read re-derives the stored scoped reference from the stored public
+      // identity, so a row whose two identities disagree describes no submission at all.
+      // One statement, no lock: a read never waits on the writers it describes, and a slot that
+      // settles while this runs simply stops being reported.
+      const rows = await tx.$queryRaw<
+        {
+          challengeAlias: string;
+          caseId: string;
+          clientMessageId: string;
+          verificationId: string;
+          expiresAt: Date;
+          issuanceState: string;
+          activatedAt: Date | null;
+          promptedAt: Date | null;
+          verificationStatus: string;
+          pendingReservationId: string | null;
+          pendingAttemptNumber: number | null;
+          pendingApiSubmissionId: string | null;
+          pendingSubmissionRef: string | null;
+          pendingExpiresAt: Date | null;
+          verifiedApiSubmissionId: string | null;
+          verifiedSubmissionRef: string | null;
+        }[]
+      >`SELECT i."challengeAlias", i."caseId", i."clientMessageId", i."verificationId",
+               LEAST(i."expiresAt", v."expiresAt", COALESCE(s."expiresAt", v."expiresAt")) AS "expiresAt",
+               i."state"::text AS "issuanceState", i."activatedAt", i."promptedAt",
+               v."status"::text AS "verificationStatus",
+               slot."reservationId" AS "pendingReservationId",
+               slot."attemptNumber" AS "pendingAttemptNumber",
+               slot."apiSubmissionId" AS "pendingApiSubmissionId",
+               slot."submissionRef" AS "pendingSubmissionRef",
+               slot."effectiveExpiresAt" AS "pendingExpiresAt",
+               verified."apiSubmissionId" AS "verifiedApiSubmissionId",
+               verified."submissionRef" AS "verifiedSubmissionRef"
+        FROM "ConversationIssuanceIntent" i
+        JOIN "VerificationRecord" v
+          ON v."companyId" = i."companyId"
+         AND v."verificationId" = i."verificationId"
+         AND v."caseId" = i."caseId"
+        JOIN "Conversation" c
+          ON c."companyId" = i."companyId"
+         AND c."conversationId" = i."conversationId"
+         AND c."caseId" = i."caseId"
+         AND c."principalId" = i."principalId"
+        LEFT JOIN "ConversationProofScope" s
+          ON s."companyId" = i."companyId"
+         AND s."verificationId" = i."verificationId"
+        LEFT JOIN LATERAL (
+          SELECT r."reservationId", r."attemptNumber", r."apiSubmissionId", r."submissionRef",
+                 r."effectiveExpiresAt"
+          FROM "VerificationAttemptReservation" r
+          WHERE r."companyId" = i."companyId"
+            AND r."verificationId" = i."verificationId"
+            AND r."outcome" = 'pending'::"VerificationAttemptOutcome"
+          ORDER BY r."attemptNumber" ASC
+          LIMIT 1
+        ) slot ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT r."apiSubmissionId", r."submissionRef"
+          FROM "VerificationAttemptReservation" r
+          WHERE r."companyId" = i."companyId"
+            AND r."verificationId" = i."verificationId"
+            AND r."outcome" = 'matched'::"VerificationAttemptOutcome"
+          ORDER BY r."attemptNumber" DESC
+          LIMIT 1
+        ) verified ON TRUE
+        WHERE i."companyId" = ${companyId}::uuid
+          AND i."conversationId" = ${input.conversationId}::uuid
+          AND i."activatedAt" IS NOT NULL
+        ORDER BY i."activatedAt" DESC, i."intentId" DESC
+        LIMIT 1`;
+      const row = rows[0];
+      if (row === undefined) return null;
+      const issuanceState = CHALLENGE_ISSUANCE_STATES.find((state) => state === row.issuanceState);
+      const verificationStatus = CHALLENGE_VERIFICATION_STATUSES.find(
+        (status) => status === row.verificationStatus,
+      );
+      // A row whose stored stage or verification status this release does not know is not a challenge
+      // it may describe: the relation's own enums make this unreachable, and the caller refuses.
+      if (issuanceState === undefined || verificationStatus === undefined) return null;
+      return {
+        challengeAlias: row.challengeAlias,
+        caseId: row.caseId,
+        clientMessageId: row.clientMessageId,
+        verificationId: row.verificationId,
+        expiresAt: row.expiresAt,
+        issuanceState,
+        activatedAt: row.activatedAt,
+        promptedAt: row.promptedAt,
+        verificationStatus,
+        pendingReservationId: row.pendingReservationId,
+        pendingAttemptNumber: row.pendingAttemptNumber,
+        pendingSubmissionId: exactSubmissionId(
+          companyId,
+          row.verificationId,
+          row.pendingApiSubmissionId,
+          row.pendingSubmissionRef,
+        ),
+        pendingSubmissionExpiresAt: row.pendingExpiresAt,
+        verifiedSubmissionId: exactSubmissionId(
+          companyId,
+          row.verificationId,
+          row.verifiedApiSubmissionId,
+          row.verifiedSubmissionRef,
+        ),
+      };
     },
   };
 }

@@ -80,7 +80,15 @@ export type ConversationFailureReason =
   | 'provider_unavailable'
   | 'completion_unavailable'
   | 'serialization_conflict'
-  | 'persistence_unavailable';
+  | 'persistence_unavailable'
+  /* The attached-case read vocabulary: cursor refusals and unproven case authority. */
+  | 'malformed_cursor'
+  | 'cursor_expired'
+  | 'cursor_mismatch'
+  | 'case_unproven'
+  | 'case_read_unauthorized'
+  | 'transcript_unavailable'
+  | 'revision_drift';
 
 export interface ConversationFailure {
   readonly ok: false;

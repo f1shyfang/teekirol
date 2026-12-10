@@ -92,6 +92,16 @@ function keyFor(ring: VersionedKeyring, version: string): Buffer | null {
   return MATERIAL.get(ring)?.get(version) ?? null;
 }
 
+/**
+ * The secret material of one version, for the independence checks of a programmatic key.
+ *
+ * It is the same read `keyFor` makes internally; it is exported because a composition must be able to
+ * refuse a new key that repeats one of these, without a second copy of the ring's material escaping.
+ */
+export function keyringSecret(ring: VersionedKeyring, version: string): Buffer | null {
+  return keyFor(ring, version);
+}
+
 /** The keyed digest stored on a kid row, in its version. */
 export function credentialDigest(
   ring: VersionedKeyring,

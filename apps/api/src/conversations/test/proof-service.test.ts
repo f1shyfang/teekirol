@@ -114,8 +114,9 @@ interface ContinuationRow {
   readonly challengeAlias: string;
   readonly caseId: string;
   readonly queuedAt: Date;
-  state: 'queued' | 'retired';
+  state: 'queued' | 'completed' | 'retired';
   retiredAt: Date | null;
+  completedAt: Date | null;
 }
 
 interface LinkRow {
@@ -140,6 +141,8 @@ class World {
   receiptLive = true;
   conversationLive = true;
   held = false;
+  /** True while the provider can record a check; false is its own typed `ledger_unavailable` answer. */
+  providerAvailable = true;
   /** A link another verification already holds for this case's channel, when a test sets one. */
   foreignLink: { readonly verificationId: string } | null = null;
 
@@ -750,6 +753,7 @@ function transactionScope(world: World): ConciergeTransactionScope {
           queuedAt: input.at,
           state: 'queued',
           retiredAt: null,
+          completedAt: null,
         };
         world.continuations.push(row);
         return { kind: 'queued' as const, continuation: continuationOf(row) };
@@ -760,6 +764,14 @@ function transactionScope(world: World): ConciergeTransactionScope {
         if (row === undefined || row.state !== 'queued') return null;
         row.state = 'retired';
         row.retiredAt = input.at;
+        return continuationOf(row);
+      },
+      async completeContinuation(input: { readonly at: Date }) {
+        world.log.push('proof:completeContinuation');
+        const row = world.continuations[0];
+        if (row === undefined || row.state !== 'queued') return null;
+        row.state = 'completed';
+        row.completedAt = input.at;
         return continuationOf(row);
       },
       async hasOutstandingWork() {
@@ -892,6 +904,7 @@ function continuationOf(row: ContinuationRow): ApiProofContinuation {
     state: row.state,
     queuedAt: row.queuedAt,
     retiredAt: row.retiredAt,
+    completedAt: row.completedAt,
   };
 }
 
@@ -975,6 +988,8 @@ function buildConnector(world: World): FixtureProofConnector {
       // A check is a provider entry and never runs inside a row transaction.
       if (world.openTransactions !== 0) throw new Error('the connector was called with a transaction open');
       if (world.sessionDepth !== 1) throw new Error('the connector was called without the session lock');
+      // A provider that cannot record the entry claims nothing at all: one typed `unknown`, no verdict.
+      if (!world.providerAvailable) return { kind: 'unknown', reason: 'ledger_unavailable', observedAt: world.at() };
       const standing = world.observations.get(command.correlation);
       if (standing !== undefined) {
         return {
@@ -1162,6 +1177,48 @@ test('the final allowed mismatch locks the challenge and withholds the turn in t
     3,
     'the read-only preflight, the reservation and the settlement each committed once',
   );
+});
+
+test('a provider that cannot record the check is one public 503 and leaves the slot counted and unresolved', async () => {
+  const { world, service, authorization, subject } = harness();
+  world.setClock(now(60));
+  // The provider's own typed answer to a valid request: it could not record the call.
+  world.providerAvailable = false;
+
+  const outcome = await service.submit({ ...submitRequest(), authorization, subject });
+
+  assert.equal(outcome.ok, false, 'a check nobody could record is not a verdict');
+  assert.equal(outcome.ok === false ? outcome.status : null, 503);
+  assert.equal(outcome.ok === false ? outcome.code : null, 'temporarily_unavailable');
+  assert.equal(outcome.ok === false ? outcome.reason : null, 'provider_unavailable');
+  // The one counted slot stands: the entry was made, so a later reconciliation may still settle it.
+  assert.equal(world.slots.length, 1);
+  assert.equal(world.slots[0]?.outcome, 'pending');
+  assert.equal(world.attemptsUsed, 1, 'the slot was counted exactly once');
+  assert.equal(world.checks.length, 1, 'the provider was asked exactly once');
+  assert.equal(world.lookups.length, 0, 'an unavailable check reads no result');
+  // Nothing was claimed: no verdict, no completion, no link, no audit, no continuation, no release.
+  assert.equal(world.verdicts.length, 0);
+  assert.equal(world.completions.length, 0);
+  assert.equal(world.continuations.length, 0);
+  assert.equal(world.links.length, 0);
+  assert.equal(world.audits.length, 0);
+  assert.equal(world.intentState, 'active');
+  assert.equal(world.verificationStatus, 'pending');
+  assert.equal(world.held, false);
+  assert.equal(world.turnOpen, true, 'the held turn is still waiting for its reply');
+
+  // The bodyless retry afterwards presents no answer and reads no result: it answers the pending status
+  // and takes no second slot and no second provider call, and it writes nothing at all.
+  const afterUnavailable = world.snapshot();
+  const retried = await service.retry({ ...retryRequest(), authorization, subject });
+  assert.equal(retried.ok, false);
+  assert.equal(retried.ok === false ? retried.status : null, 503);
+  assert.equal(retried.ok === false ? retried.reason : null, 'verification_pending');
+  assert.equal(world.slots.length, 1);
+  assert.equal(world.checks.length, 1);
+  assert.equal(world.verdicts.length, 0);
+  assert.equal(world.snapshot(), afterUnavailable, 'the retry wrote nothing at all');
 });
 
 /**
