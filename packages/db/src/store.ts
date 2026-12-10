@@ -36,6 +36,10 @@ import type { CaseListFilter } from './filters.js';
 import { createApprovalRepository, type ApprovalRepository } from './repositories/approvals.js';
 import { createAuditRepository } from './repositories/audit.js';
 import { createCaseRepository, type ConciergeCaseRepository } from './repositories/cases.js';
+import {
+  createConversationIntakeRepository,
+  type ConversationIntakeRepository,
+} from './repositories/conversation-intake.js';
 import { createGuardRepository } from './repositories/guardrails.js';
 import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
 import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
@@ -62,6 +66,12 @@ export interface ConciergeTransactionScope extends TransactionScope {
   readonly origin: ConciergeCaseOriginRepository;
   /** Platform guard settings, decision ledger, restricted inbox/outbox and quote bindings. */
   readonly guard: GuardScope;
+  /**
+   * Owner-scoped conversation intake. It is the one namespace in which the guard decision, the
+   * sanitized checkpoint, the exact-text witness, the receipt and the conversation's sole turn
+   * commit together, so a guarded admission cannot leave a half-admitted message id behind.
+   */
+  readonly intake: ConversationIntakeRepository;
   /**
    * Team of Agents coordination. The namespace is the shared `CoordinationScope`
    * contract, which the workflow-engine coordinator dispatches against.
@@ -106,6 +116,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     proposals: createProposalRepository(context),
     origin: createCaseOriginRepository(context),
     guard: createGuardRepository(context),
+    intake: createConversationIntakeRepository(context),
     coordination: createCoordinationRepositories(context),
     analytics: createAnalyticsRepositories(context),
   };

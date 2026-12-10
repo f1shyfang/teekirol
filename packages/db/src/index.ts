@@ -33,6 +33,24 @@ export type { ApprovalRepository, DecideApprovalInput } from './repositories/app
 export type { HandoffRepository, UpdateHandoffStatusInput } from './repositories/handoffs.js';
 export type { ProposalRepository } from './repositories/proposals.js';
 export { createGuardRepository } from './repositories/guardrails.js';
+export type {
+  ConversationIntakeRepository,
+  IntakeConversation,
+  IntakeKid,
+  IntakePrincipal,
+  IntakeReceipt,
+  LockConversationAccessInput,
+  LockConversationAccessResult,
+  OccupiedTurnSlot,
+  ReadIntakeReceiptInput,
+  ReadOccupiedTurnInput,
+  ReauthorizeIntakeInput,
+  ReauthorizeIntakeResult,
+  RecordNegativeIntakeInput,
+  RecordNegativeIntakeResult,
+  ReserveAcceptedIntakeInput,
+  ReserveAcceptedIntakeResult,
+} from './repositories/conversation-intake.js';
 export {
   LEGACY_ENTITIES,
   MAX_SANITATION_BATCH,

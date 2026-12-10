@@ -53,6 +53,7 @@ const BLOCK_DETAILS: Readonly<Record<GuardReasonCode, string>> = {
   guard_decision_unavailable: 'the decision ledger is unavailable',
   guard_key_missing: 'the content binding key is missing',
   replay_conflict: 'the request was reused with different content',
+  turn_pending: 'another message of the conversation is still unfinished',
   body_too_large: 'the body exceeds the ceiling',
   subject_too_large: 'the subject exceeds the ceiling',
   sms_segments_exceeded: 'the message exceeds the segment ceiling',
