@@ -8,12 +8,15 @@
  *   1. the trusted application-boundary smoke admits one conversation with `--verify`, so its manifest
  *      is provisioned with the proof scope and the conversation is bound to its first case;
  *   2. a read process composes the compiled Nest context and asks the *pre-case* State and Page of
- *      that conversation: the ordinary `access: 'empty'`, `verificationState: 'none'` and empty page;
+ *      that conversation: the ordinary `access: 'empty'`, `verificationState: 'none'` and empty page,
+ *      while an authorized same-owner direct request for a person is refused the contract's own
+ *      `403 verification_required` and writes no handoff, no audit and no case;
  *   3. the existing issuance driver prepares the intent and issues, activates and publishes the
  *      challenge through the fixture provider;
  *   4. a read process asks the attached State and Page before any proof: `access: 'locked'` and
- *      `verificationState: 'answerable'` with the answerable `H` hint, while the Page is refused
- *      `403 verification_required` and the two guarded turns are read as persisted rows instead;
+ *      `verificationState: 'answerable'` with the answerable `H` hint, while the Page and an
+ *      authorized direct request are both refused `403 verification_required` — the request writes
+ *      nothing at all — and the two guarded turns are read as persisted rows instead;
  *   5. the existing proof driver offers the matching code and completes the grant;
  *   6. a fresh read process (a new process, after the restart) asks the State of the verified case;
  *   7. a first page of size one is walked before the held reply exists, so its cursor captures the
@@ -33,6 +36,14 @@
  * rows and the provider's own ledger on its own connections and compares bounded facts. No page text,
  * token, DSN, proof or key is printed: children report counts, enum members, digests and booleans only.
  *
+ * The operator pair is read back by shape and never by a total. The one deterministic request-only audit
+ * is identified by its four request details, its requester and its instant; the ownership port's own
+ * `handoff_started`/`handoff_completed` appends are identified by `claimedBy`/`releasedBy`, the operator
+ * actor, the same handoff id and the operator's instant; and the supplementary `operatorId`/`claimVersion`
+ * append the ordinary operator use case writes after that port returned is counted separately, because
+ * both are production behaviour. A release reports `automation` and no active transfer on its own DTO
+ * while the persisted transfer is `completed` and the verified customer State still reports `completed`.
+ *
  * Three opt-in modes run one trusted handoff journey each, on their own fresh pair, instead of the read
  * journey above:
  *
@@ -41,8 +52,10 @@
  *    unavailable once (a temporary audit-write refusal on this test database), the retry queues the
  *    request and publishes the fixed sentence, and a fresh direct replay and an ordinary operator
  *    session follow;
- *  * `--explicit-first` — a direct request first, then a restart, an ordinary operator session, and the
- *    held turn's own fixed terminal sentence through the real assistant.
+ *  * `--explicit-first` — a direct request first whose audit write is genuinely unavailable once (its own
+ *    temporary audit-write refusal, answered as one bounded `503` with nothing written), the ordinary
+ *    retry, then a restart, an ordinary operator session, and the held turn's own fixed terminal
+ *    sentence through the real assistant.
  *
  * All three read `CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`: the
  * already running assistant's loopback port and its synthetic bearer. Those two values, and no other
@@ -943,6 +956,130 @@ function runOperator(databaseUrl, ledgerDsn, clock) {
 const isoOrNull = (value) => (value === null || value === undefined ? null : new Date(value).toISOString());
 
 /**
+ * Every audit row of the tenant, classified by the one handoff transfer it belongs to.
+ *
+ * The plan fixes the exact audits one request and one operator claim-then-release leave behind, so each
+ * expected append is identified by its own shape — the kind, the details it carries, the actor it was
+ * written for, the transfer it names and the instant it was written at — and never by a total. The
+ * ordinary stack appends each ownership step twice: once inside the ownership port's own transaction (a
+ * `claimedBy`/`releasedBy` detail, written under this run's operator instant) and once, supplementary,
+ * from the ordinary operator use case after that port returned (an `operatorId`/`claimVersion` detail).
+ * Both are production behaviour, so both are counted, separately. The supplementary release is the one
+ * append that names no transfer (`handoffId: null`, because the ordinary release result reports no active
+ * handoff), so it is classified by its case, actor, version, instant and null transfer before the
+ * transfer-id gate applies to every other expected append.
+ *
+ * `unlinked` is a transfer audit that names no transfer of this case, `offCase` one written against a
+ * case this conversation is not bound to, and `unclassified` one that fits no expected shape. A replay,
+ * a refusal or a rollback has to leave every count exactly where it was.
+ */
+function handoffAuditFacts(rows, handoff, caseId) {
+  const counts = {
+    requestOnly: 0,
+    transactionalClaim: 0,
+    supplementaryClaim: 0,
+    transactionalRelease: 0,
+    supplementaryRelease: 0,
+    unclassified: 0,
+    unlinked: 0,
+    offCase: 0,
+  };
+  const handoffId = handoff === null ? null : handoff.handoffId;
+  const atOperatorInstant = (row) => isoOrNull(row.occurredAt) === OPERATOR_CLOCK;
+  for (const row of rows) {
+    if (row.kind !== 'handoff_started' && row.kind !== 'handoff_completed') continue;
+    const details = row.details !== null && typeof row.details === 'object' ? row.details : {};
+    if (caseId === null || row.caseId !== caseId) {
+      counts.offCase += 1;
+      continue;
+    }
+    // The operator use case's supplementary release: appended after that port returned, at version three.
+    // Its DTO is the ordinary release result, which names no active transfer, so this append carries
+    // `handoffId: null`; the case and the operator instant are what bind it to this one transfer. It is
+    // therefore classified ahead of the handoff-id gate below, which still owns the transaction-bound
+    // release (whose nonnull transfer id and operator actor are required exactly as before).
+    if (
+      row.kind === 'handoff_completed' &&
+      details.operatorId === OPERATOR_ACTOR_ID &&
+      details.claimVersion === 3 &&
+      details.note === null &&
+      details.handoffId === null &&
+      row.actorId === OPERATOR_ACTOR_ID &&
+      atOperatorInstant(row)
+    ) {
+      counts.supplementaryRelease += 1;
+      continue;
+    }
+    if (handoffId === null || details.handoffId !== handoffId) {
+      counts.unlinked += 1;
+      continue;
+    }
+    // The queue write itself: the four request details, the transfer's own requester and its instant.
+    if (
+      row.kind === 'handoff_started' &&
+      details.handoffRequestOnly === true &&
+      details.reason === 'customer_request' &&
+      details.requestedByKind === 'customer' &&
+      Object.keys(details).length === 4 &&
+      row.operationId === null &&
+      row.actorId === handoff.requestedByActorId &&
+      isoOrNull(row.occurredAt) === isoOrNull(handoff.createdAt)
+    ) {
+      counts.requestOnly += 1;
+      continue;
+    }
+    // The ownership port's claim: appended inside the claim transaction, by the operator's own actor.
+    if (
+      row.kind === 'handoff_started' &&
+      details.claimedBy === OPERATOR_ACTOR_ID &&
+      details.operatorId === undefined &&
+      row.actorId === OPERATOR_ACTOR_ID &&
+      atOperatorInstant(row)
+    ) {
+      counts.transactionalClaim += 1;
+      continue;
+    }
+    // The operator use case's supplementary claim: appended after that port returned.
+    if (
+      row.kind === 'handoff_started' &&
+      details.operatorId === OPERATOR_ACTOR_ID &&
+      typeof details.claimVersion === 'number' &&
+      typeof details.expectedClaimVersion === 'number' &&
+      row.actorId === OPERATOR_ACTOR_ID &&
+      atOperatorInstant(row)
+    ) {
+      counts.supplementaryClaim += 1;
+      continue;
+    }
+    // The ownership port's release: appended inside the release transaction, after the transfer ends.
+    if (
+      row.kind === 'handoff_completed' &&
+      details.releasedBy === OPERATOR_ACTOR_ID &&
+      details.operatorId === undefined &&
+      row.actorId === OPERATOR_ACTOR_ID &&
+      atOperatorInstant(row)
+    ) {
+      counts.transactionalRelease += 1;
+      continue;
+    }
+    // The operator use case's supplementary release in its transfer-naming form: appended after that
+    // port returned and, unlike the ordinary release above, still carrying this transfer's id.
+    if (
+      row.kind === 'handoff_completed' &&
+      details.operatorId === OPERATOR_ACTOR_ID &&
+      typeof details.claimVersion === 'number' &&
+      row.actorId === OPERATOR_ACTOR_ID &&
+      atOperatorInstant(row)
+    ) {
+      counts.supplementaryRelease += 1;
+      continue;
+    }
+    counts.unclassified += 1;
+  }
+  return counts;
+}
+
+/**
  * The application's own rows, read on this driver's own connection and reduced to bounded facts.
  *
  * The parent never composes the application: what it compares is the committed transcript index (its
@@ -999,9 +1136,19 @@ async function readApplicationFacts(databaseUrl, challenge, conversationId) {
       where: { companyId: COMPANY_ID },
       orderBy: { createdAt: 'asc' },
     });
+    // Every audit row of the tenant, with the details that identify which append wrote it.
     const auditRows = await prisma.auditEventRecord.findMany({
       where: { companyId: COMPANY_ID },
-      select: { kind: true },
+      orderBy: [{ occurredAt: 'asc' }, { eventId: 'asc' }],
+      select: {
+        eventId: true,
+        caseId: true,
+        kind: true,
+        actorId: true,
+        operationId: true,
+        occurredAt: true,
+        details: true,
+      },
     });
 
     return {
@@ -1080,6 +1227,12 @@ async function readApplicationFacts(databaseUrl, challenge, conversationId) {
         counts[row.kind] = (counts[row.kind] ?? 0) + 1;
         return counts;
       }, {}),
+      /** Which appends of that one transfer exist, each by the exact shape it was written with. */
+      handoffAudits: handoffAuditFacts(
+        auditRows,
+        handoffs[0] ?? null,
+        conversation === null ? null : conversation.caseId,
+      ),
       /** The booking-shaped writes this conversation's turn would leave behind: none is expected. */
       quoteBindings: await prisma.guardQuoteBinding.count({ where: { companyId: COMPANY_ID } }),
       caseQuarantines: await prisma.caseOriginQuarantine.count({ where: { companyId: COMPANY_ID } }),
@@ -1212,7 +1365,48 @@ async function verifiedCase(application, ledger, { textChoice }) {
 
 /** The application's own facts of one trusted request-for-a-person case, as this driver reads them. */
 const handoffFacts = (facts) =>
-  JSON.stringify({ case: facts.case, handoffs: facts.handoffs, audit: facts.auditByKind, members: facts.members.length });
+  JSON.stringify({
+    case: facts.case,
+    handoffs: facts.handoffs,
+    audit: facts.auditByKind,
+    audits: facts.handoffAudits,
+    members: facts.members.length,
+  });
+
+/** No transfer audit at all: what a refused or rolled-back request has to leave behind. */
+const noHandoffAudits = (facts) => Object.values(facts.handoffAudits).every((count) => count === 0);
+
+/** Exactly the one deterministic request-only audit, before any operator walked the case. */
+const onlyRequestAudit = (facts) =>
+  facts.handoffAudits.requestOnly === 1 &&
+  facts.handoffAudits.transactionalClaim === 0 &&
+  facts.handoffAudits.supplementaryClaim === 0 &&
+  facts.handoffAudits.transactionalRelease === 0 &&
+  facts.handoffAudits.supplementaryRelease === 0 &&
+  facts.handoffAudits.unclassified === 0 &&
+  facts.handoffAudits.unlinked === 0 &&
+  facts.handoffAudits.offCase === 0 &&
+  facts.auditByKind['handoff_started'] === 1 &&
+  facts.auditByKind['handoff_completed'] === undefined;
+
+/**
+ * The one request and the one operator claim-then-release, as the ordinary stack appends them.
+ *
+ * Each ownership step is audited twice — once by the ownership port inside its own transaction and
+ * once, supplementary, by the operator use case after the port returned — so this tenant's aggregate is
+ * three `handoff_started` and two `handoff_completed` events over exactly one transfer row.
+ */
+const requestAndOperatorAudits = (facts) =>
+  facts.handoffAudits.requestOnly === 1 &&
+  facts.handoffAudits.transactionalClaim === 1 &&
+  facts.handoffAudits.supplementaryClaim === 1 &&
+  facts.handoffAudits.transactionalRelease === 1 &&
+  facts.handoffAudits.supplementaryRelease === 1 &&
+  facts.handoffAudits.unclassified === 0 &&
+  facts.handoffAudits.unlinked === 0 &&
+  facts.handoffAudits.offCase === 0 &&
+  facts.auditByKind['handoff_started'] === 3 &&
+  facts.auditByKind['handoff_completed'] === 2;
 
 /**
  * `--text-first`: the customer asks for a person, the continuation pass is genuinely unavailable once and
@@ -1233,7 +1427,7 @@ async function textFirstJourney(application, ledger) {
       before.continuations[0].state === 'queued' &&
       before.handoffs.length === 0 &&
       before.case?.status === 'open' &&
-      before.auditByKind['handoff_started'] === undefined,
+      noHandoffAudits(before),
     handoffFacts(before),
   );
 
@@ -1259,7 +1453,7 @@ async function textFirstJourney(application, ledger) {
   check(
     'the unavailable pass rolled back its queue item, its audit event and the case transition',
     afterFailure.handoffs.length === 0 &&
-      afterFailure.auditByKind['handoff_started'] === undefined &&
+      noHandoffAudits(afterFailure) &&
       afterFailure.case?.status === 'open' &&
       afterFailure.case?.ownerKind === 'automation' &&
       afterFailure.replyDigestPresent === false &&
@@ -1301,7 +1495,7 @@ async function textFirstJourney(application, ledger) {
       requested.case?.status === 'awaiting_operator' &&
       requested.case?.ownerKind === 'automation' &&
       requested.case?.automationPaused === false &&
-      requested.auditByKind['handoff_started'] === 1,
+      onlyRequestAudit(requested),
     handoffFacts(requested),
   );
   check(
@@ -1367,7 +1561,7 @@ async function textFirstJourney(application, ledger) {
   const afterReplay = await readApplicationFacts(application.url, challenge, conversationId);
   check(
     'the replay wrote no second queue item and no second request audit',
-    afterReplay.handoffs.length === 1 && afterReplay.auditByKind['handoff_started'] === 1,
+    afterReplay.handoffs.length === 1 && onlyRequestAudit(afterReplay),
     handoffFacts(afterReplay),
   );
 
@@ -1383,9 +1577,10 @@ async function textFirstJourney(application, ledger) {
     operator.output,
   );
   check(
-    'that session claims the case, which accepts exactly that queue item',
+    'that session claims the case at version two, which accepts exactly that queue item',
     operator.operator?.claim?.ok === true &&
       operator.operator.claim.ownerKind === 'operator' &&
+      operator.operator.claim.claimVersion === 2 &&
       operator.operator.claim.handoffStatus === 'accepted',
     operator.output,
   );
@@ -1398,22 +1593,22 @@ async function textFirstJourney(application, ledger) {
     operator.output,
   );
   check(
-    'the same session releases it, which completes exactly that handoff',
+    'the same session releases it at version three: automation owns the case and that answer names no active transfer',
     operator.operator?.release?.ok === true &&
       operator.operator.release.ownerKind === 'automation' &&
-      operator.operator.release.handoffStatus === 'completed',
+      operator.operator.release.claimVersion === 3 &&
+      operator.operator.release.handoffStatus === null,
     operator.output,
   );
 
   const afterOperator = await readApplicationFacts(application.url, challenge, conversationId);
   check(
-    'the operator wrote its own claim and release audits beside the request, on one transfer row only',
+    'the claim and the release are each audited twice beside the request, on the one transfer row that is now completed',
     afterOperator.handoffs.length === 1 &&
       afterOperator.handoffs[0].status === 'completed' &&
       afterOperator.handoffs[0].accepted === true &&
       afterOperator.handoffs[0].completed === true &&
-      afterOperator.auditByKind['handoff_started'] === 2 &&
-      afterOperator.auditByKind['handoff_completed'] === 1 &&
+      requestAndOperatorAudits(afterOperator) &&
       afterOperator.case?.status === 'awaiting_operator' &&
       afterOperator.case?.ownerKind === 'automation' &&
       afterOperator.operations === 0 &&
@@ -1437,11 +1632,10 @@ async function textFirstJourney(application, ledger) {
   );
   const final = await readApplicationFacts(application.url, challenge, conversationId);
   check(
-    'the terminal refusal changed nothing: one completed transfer, three audited events, three turns',
+    'the terminal refusal changed nothing: one completed transfer, the same five appends, three turns',
     final.handoffs.length === 1 &&
       final.handoffs[0].status === 'completed' &&
-      final.auditByKind['handoff_started'] === 2 &&
-      final.auditByKind['handoff_completed'] === 1 &&
+      requestAndOperatorAudits(final) &&
       final.members.length === 3 &&
       final.case?.status === 'awaiting_operator',
     handoffFacts(final),
@@ -1449,14 +1643,46 @@ async function textFirstJourney(application, ledger) {
 }
 
 /**
- * `--explicit-first`: the direct request comes first, an ordinary operator session accepts and releases it
- * after a restart, and the still-queued held turn then publishes the ended request's own fixed sentence.
+ * `--explicit-first`: the direct request comes first — made once with its audit dependency genuinely
+ * unavailable, then on the ordinary retry — an ordinary operator session accepts and releases it after a
+ * restart, and the still-queued held turn then publishes the ended request's own fixed sentence.
  */
 async function explicitFirstJourney(application, ledger) {
   HELD_REPLY_TEXT = HANDOFF_ENDED_REPLY;
-  const verified = await verifiedCase(application, ledger, { textChoice: 'standard' });
+  const verified = await verifiedCase(application, ledger, { textChoice: 'handoff' });
   if (verified === null) return;
   const { conversationId, challenge } = verified;
+
+  // The audit dependency is genuinely unavailable for exactly one direct request: the queue item, its
+  // audit event and the case status all belong to that one transaction, so the refusal has to leave
+  // nothing behind and the ordinary retry is what commits.
+  const unavailable = await withAuditWriteUnavailable(application.url, async () =>
+    runHandoff(application.url, ledger.url, UNAVAILABLE_CLOCK, {
+      conversationId,
+      phase: 'explicit-first-unavailable',
+    }),
+  );
+  check(
+    'with the audit dependency unavailable a direct request is one bounded 503 and writes nothing',
+    unavailable.ok &&
+      unavailable.handoff?.request?.ok === false &&
+      unavailable.handoff.request.status === 503 &&
+      unavailable.handoff.request.code === 'temporarily_unavailable',
+    unavailable.output,
+  );
+  const afterUnavailable = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the unavailable request rolled back its queue item, its transfer audit and the case transition',
+    afterUnavailable.handoffs.length === 0 &&
+      noHandoffAudits(afterUnavailable) &&
+      afterUnavailable.case?.status === 'open' &&
+      afterUnavailable.case?.ownerKind === 'automation' &&
+      afterUnavailable.replyDigestPresent === false &&
+      afterUnavailable.members.length === 2 &&
+      afterUnavailable.continuations.length === 1 &&
+      afterUnavailable.continuations[0].state === 'queued',
+    handoffFacts(afterUnavailable),
+  );
 
   const direct = runHandoff(application.url, ledger.url, REQUESTED_CLOCK, {
     conversationId,
@@ -1473,13 +1699,13 @@ async function explicitFirstJourney(application, ledger) {
   );
   const requested = await readApplicationFacts(application.url, challenge, conversationId);
   check(
-    'that request wrote one requested queue item and its one audit, and published nothing',
+    'the retried request wrote one requested queue item and its one request audit, and published nothing',
     requested.handoffs.length === 1 &&
       requested.handoffs[0].status === 'requested' &&
       requested.handoffs[0].requestedByKind === 'customer' &&
       requested.case?.status === 'awaiting_operator' &&
       requested.case?.ownerKind === 'automation' &&
-      requested.auditByKind['handoff_started'] === 1 &&
+      onlyRequestAudit(requested) &&
       requested.members.length === 2 &&
       requested.replyDigestPresent === false &&
       requested.continuations.length === 1 &&
@@ -1498,23 +1724,27 @@ async function explicitFirstJourney(application, ledger) {
     operator.output,
   );
   check(
-    'it claims the case and accepts that queue item, reads it as its own, then releases it as complete',
+    'it claims the case at version two and accepts that queue item, reads it as its own, then releases it at version three',
     operator.operator?.claim?.ok === true &&
+      operator.operator.claim.ownerKind === 'operator' &&
+      operator.operator.claim.claimVersion === 2 &&
       operator.operator.claim.handoffStatus === 'accepted' &&
       operator.operator.read?.ok === true &&
       operator.operator.read.ownerKind === 'operator' &&
+      operator.operator.read.handoffStatus === 'accepted' &&
       operator.operator.release?.ok === true &&
       operator.operator.release.ownerKind === 'automation' &&
-      operator.operator.release.handoffStatus === 'completed',
+      operator.operator.release.claimVersion === 3 &&
+      operator.operator.release.handoffStatus === null,
     operator.output,
   );
   const afterOperator = await readApplicationFacts(application.url, challenge, conversationId);
   check(
-    'the release completed the one transfer on a still-open case, with its own claim and release audits',
+    'the release completed the one transfer on a still-open case, audited twice for the claim and twice for the release',
     afterOperator.handoffs.length === 1 &&
       afterOperator.handoffs[0].status === 'completed' &&
-      afterOperator.auditByKind['handoff_started'] === 2 &&
-      afterOperator.auditByKind['handoff_completed'] === 1 &&
+      afterOperator.handoffs[0].completed === true &&
+      requestAndOperatorAudits(afterOperator) &&
       afterOperator.case?.status === 'awaiting_operator' &&
       afterOperator.case?.ownerKind === 'automation' &&
       afterOperator.operations === 0 &&
@@ -1587,10 +1817,9 @@ async function explicitFirstJourney(application, ledger) {
   );
   const final = await readApplicationFacts(application.url, challenge, conversationId);
   check(
-    'the refusal changed nothing: one completed transfer, three audited events, three turns, no operation',
+    'the refusal changed nothing: one completed transfer, the same five appends, three turns, no operation',
     final.handoffs.length === 1 &&
-      final.auditByKind['handoff_started'] === 2 &&
-      final.auditByKind['handoff_completed'] === 1 &&
+      requestAndOperatorAudits(final) &&
       final.members.length === 3 &&
       final.operations === 0 &&
       final.proposals === 0,
@@ -1644,6 +1873,31 @@ async function main() {
     preCase.output,
   );
 
+  // 1b. The same authorized caller asks for a person before any case is bound: a request with no case
+  // to prove is the contract's one `403`, and it has to leave no queue item, no audit and no case.
+  const preCaseHandoff = runHandoff(application.url, ledger.url, ADMISSION_CLOCK, {
+    conversationId,
+    phase: 'pre-case-direct',
+  });
+  check(
+    'before the first case is bound an authorized same-owner direct request is refused `403 verification_required`',
+    preCaseHandoff.ok &&
+      preCaseHandoff.handoff?.request?.ok === false &&
+      preCaseHandoff.handoff.request.status === 403 &&
+      preCaseHandoff.handoff.request.code === 'verification_required' &&
+      preCaseHandoff.handoff.request.reason === 'case_unproven',
+    preCaseHandoff.output,
+  );
+  const preCaseFacts = await readApplicationFacts(application.url, null, conversationId);
+  check(
+    'the refused pre-case request wrote no handoff, no transfer audit and no case',
+    preCaseFacts.handoffs.length === 0 &&
+      noHandoffAudits(preCaseFacts) &&
+      preCaseFacts.case === null &&
+      preCaseFacts.members.length === 0,
+    handoffFacts(preCaseFacts),
+  );
+
   // 2. The existing issuance driver's own stages: prepare the intent, then issue, activate and prompt.
   const prepared = runIssuanceRole('--prepare', application.url, ledger.url, PREPARE_CLOCK);
   check(
@@ -1694,8 +1948,23 @@ async function main() {
     beforeProof.output,
   );
 
-  // The refused page cannot disclose the two guarded turns it holds, so they are read as rows: this
-  // driver's own connection, the committed membership index at this instant, no authorized read.
+  // The Page cannot disclose the two guarded turns it holds, so they are read as rows: this driver's
+  // own connection, the committed membership index at this instant, no authorized read. The same
+  // authorized caller's direct request is refused on the same ground, and must change nothing either.
+  const beforeProofHandoff = runHandoff(application.url, ledger.url, BEFORE_PROOF_CLOCK, {
+    conversationId,
+    phase: 'before-proof-direct',
+  });
+  check(
+    'before any proof an authorized same-owner direct request is refused `403 verification_required`',
+    beforeProofHandoff.ok &&
+      beforeProofHandoff.handoff?.request?.ok === false &&
+      beforeProofHandoff.handoff.request.status === 403 &&
+      beforeProofHandoff.handoff.request.code === 'verification_required' &&
+      beforeProofHandoff.handoff.request.reason === 'case_unproven',
+    beforeProofHandoff.output,
+  );
+
   const beforeProofFacts = await readApplicationFacts(application.url, challenge, conversationId);
   const beforeProofMembers = beforeProofFacts.members.map(
     (member) => `${member.sequence}:${member.role}:${member.provenance}`,
@@ -1706,6 +1975,14 @@ async function main() {
       JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
       beforeProofFacts.replyDigestPresent === false,
     JSON.stringify({ members: beforeProofMembers, replyDigestPresent: beforeProofFacts.replyDigestPresent }),
+  );
+  check(
+    'the refused direct request left no handoff, no transfer audit and no case movement',
+    beforeProofFacts.handoffs.length === 0 &&
+      noHandoffAudits(beforeProofFacts) &&
+      beforeProofFacts.case?.status === 'open' &&
+      beforeProofFacts.case?.ownerKind === 'automation',
+    handoffFacts(beforeProofFacts),
   );
 
   // 4. The ordinary proof: one matching submission settles the grant, and one completion owes the turn.
