@@ -1,0 +1,6 @@
+# Direct runtime dependencies of the simulation worker.
+#
+# The worker imports the candidate conversation service, which imports pydantic models and
+# the approved shared-contract runtime. FastAPI and uvicorn are the HTTP layer above this
+# boundary and are deliberately absent: the simulation calls ConversationService directly.
+pydantic==2.14.4
