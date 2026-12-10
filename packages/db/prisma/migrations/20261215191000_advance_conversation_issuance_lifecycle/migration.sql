@@ -152,10 +152,32 @@ CREATE INDEX "ConversationIssuance_due_idx"
 
 -- ---------------------------------------------------------------------------
 -- The protected handle is write-once, and only while its intent is active.
+--
+-- Rows are never rewritten and never removed. The one statement that removes nothing is a TRUNCATE
+-- of a relation that is already empty: an ordinary disposable-database reset such as
+-- `TRUNCATE "Company" CASCADE` reaches this table through its own foreign key and must not have to
+-- know that the row trigger is here. That allowance is a property of the data, not of the command:
+-- PostgreSQL takes the same ACCESS EXCLUSIVE lock on every relation of a TRUNCATE before firing its
+-- statement triggers and holds it for the whole statement, so nothing can be inserted or deleted
+-- while the emptiness read below runs, and a TRUNCATE that would remove any handle still raises.
+-- The read names the relation the trigger fired on through `TG_TABLE_SCHEMA`/`TG_TABLE_NAME`
+-- rather than a hard-coded name, so an identically named table elsewhere in the search path can
+-- never be the one this function certifies as empty.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION "ConversationIssuanceHandle_append_only"() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+  handle_rows_exist boolean;
 BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    -- Emptiness of the relation this statement is actually truncating, quoted as written.
+    EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I)', TG_TABLE_SCHEMA, TG_TABLE_NAME)
+      INTO handle_rows_exist;
+    IF NOT handle_rows_exist THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+
   RAISE EXCEPTION 'an issuance handle is written once and never rewritten or removed'
     USING ERRCODE = 'insufficient_privilege';
 END;
