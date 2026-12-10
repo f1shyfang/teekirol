@@ -19,6 +19,7 @@ import {
 
 import { createCaseIdentityService } from '../cases/identity-service.js';
 import type { ConversationFixtureConfig } from '../conversations/config.js';
+import type { ConversationWorkSummary } from '../conversations/work-processor.js';
 import {
   assertConversationsFoundationIsLocal,
   createConversationFoundation,
@@ -194,6 +195,13 @@ export interface MaintenanceReport {
    * nothing is scanned, projected, evaluated or exposed by default.
    */
   readonly analytics: AnalyticsMaintenanceReport | null;
+  /**
+   * The local Conversations work pass.
+   *
+   * Null unless the programmatic fixture option composed the foundation: this pass drains admitted
+   * turns through the first-case bind into one prepared issuance intent and contacts nothing.
+   */
+  readonly conversations: ConversationWorkSummary | null;
   readonly errors: readonly string[];
 }
 
@@ -473,10 +481,12 @@ export async function createConciergeComposition(
       witnessKey: guardKey,
       // The conversation's existing session lock, keyed by company and private address.
       withChatSession: repositories.messages.withChatSession,
+      // The real configured directory: the one fixture booking, its owner and its contact.
+      resources: repositories.resources,
       clock,
     });
     log(
-      `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}); no /v1/conversations route, worker, verification, attached-case projection, handoff or transport is mounted on this checkpoint`,
+      `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}); the maintenance cadence drains admitted turns through the first-case bind into one prepared issuance intent, and no /v1/conversations route, provider contact, proof, attached-case projection, handoff or transport exists on this checkpoint`,
     );
   }
 
@@ -808,7 +818,26 @@ export async function createConciergeComposition(
         errors.push(`analytics: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return { expiredVerifications, recoveredOperations, coordination, analytics, errors };
+    // The Conversations pass runs only when the programmatic fixture option composed the foundation
+    // and only inside this cadence: it drains admitted turns through the first-case bind into one
+    // prepared issuance intent each. It contacts no provider, and a failure here changes nothing the
+    // sweeps above did.
+    let conversationsWork: ConversationWorkSummary | null = null;
+    if (conversations !== null) {
+      try {
+        conversationsWork = await conversations.work.tick();
+        if (conversationsWork !== null && conversationsWork.scanned > 0) {
+          log(
+            `concierge conversations: scanned ${conversationsWork.scanned} turn(s), prepared ${conversationsWork.prepared}, already prepared ${conversationsWork.replayed}, paused ${conversationsWork.paused}, moved ${conversationsWork.stale}, failed ${conversationsWork.failed}`,
+          );
+        }
+      } catch {
+        // A fixed sentence, never the exception: a maintenance line is printed, and a driver or a
+        // persistence error can carry a statement, an identifier or a value this line must not.
+        errors.push('conversations: the local work pass did not complete');
+      }
+    }
+    return { expiredVerifications, recoveredOperations, coordination, analytics, conversations: conversationsWork, errors };
   }
 
   const chat = {
@@ -888,6 +917,9 @@ export async function createConciergeComposition(
       // Fence the evaluator before any pool closes: no claim starts after this, and a pass
       // already running is awaited, so a publication is never cut in half by process exit.
       if (analyticsWiring !== null) await analyticsWiring.stop();
+      // A local Conversations pass that is already draining is fenced and awaited before any pool
+      // closes: a case and its prepared intent are never cut in half by process exit.
+      if (conversations !== null) await conversations.work.stop();
       await Promise.all([store.disconnect(), chatLockClient.$disconnect()]);
     },
   };

@@ -2935,10 +2935,16 @@ model Conversation {
   receipts    ConversationReceipt[]
   authorities ConversationReceiptAuthority[]
   turns       ConversationTurn[]
+  /// Prepared issuance intents of this conversation, and the same rows through the case they name.
+  issuanceIntents     ConversationIssuanceIntent[]
+  issuanceCaseIntents ConversationIssuanceIntent[] @relation("ConversationIssuanceCase")
 
   /// One conversation per owner and start key, kept as a tombstone across retirement.
   @@unique([companyId, ownerId, startKey], map: "Conversation_owner_start_key")
   @@unique([companyId, conversationId], map: "Conversation_company_key")
+  /// The case together with the conversation it is bound to, so a prepared issuance intent can only
+  /// name a case that is *this* conversation's own case.
+  @@unique([companyId, conversationId, caseId], map: "Conversation_company_conversation_case_key")
   /// The conversation's exact principal, for the receipt and reauthorization foreign keys.
   @@unique([companyId, principalId, conversationId], map: "Conversation_company_principal_key")
   /// One API conversation per API case.
@@ -2994,6 +3000,8 @@ model ConversationReceipt {
 
   authorities ConversationReceiptAuthority[]
   turns       ConversationTurn[]
+  /// The one prepared issuance intent of this exact (C, M), if its first case has been bound.
+  issuanceIntent ConversationIssuanceIntent?
 
   @@id([conversationId, clientMessageId], map: "ConversationReceipt_pkey")
   @@unique([companyId, messageId], map: "ConversationReceipt_company_message_key")
@@ -3049,4 +3057,75 @@ model ConversationTurn {
   reservedAt      DateTime                 @db.Timestamptz(3)
 
   @@id([conversationId], map: "ConversationTurn_pkey")
+}
+
+/// The prepared stage of one Conversations challenge issuance (issuance phase 3).
+///
+/// This is the first, committed stage of the lifecycle the [approved specification] describes as
+/// `prepared → contacting → active`: one immutable intent per exact admitted `(C, M)`, written once
+/// the conversation's first case is bound and before anything is delivered. Nothing here contacts a
+/// provider, holds a provider handle, an answer, a prompt or a live challenge: the enum has exactly
+/// one member, so no row can claim a later stage this release cannot perform.
+///
+/// What the row binds, and why each binding is structural:
+///  * the admitted `(C, M)` and its receipt, so the target is the held turn's own delivery and the
+///    admission outlives the intent (the receipt is the durable identity, the intent is not);
+///  * the conversation's exact tenant tuple and its exact attached case: the case foreign key
+///    overlaps `(companyId, conversationId, caseId)` with the conversation's own unique key, so an
+///    intent can only name the case of the conversation it belongs to;
+///  * independently generated `H`, verification id and provider issue key, the deadline and attempt
+///    limit the current guard revision implies, and the guard revision it implies them from;
+///  * the resource and internal action the challenge is about, the trusted subject actor the
+///    resource directory names, a keyed reference to that actor's registered contact, and the fixed
+///    local connector id. The contact itself, the subject, the raw text and any proof are never
+///    stored.
+///
+/// Rows are insert-only: the migration refuses an update or a delete, so a later stage can only add
+/// its own columns and transitions in its own reviewed migration.
+model ConversationIssuanceIntent {
+  intentId          String                    @id @db.Uuid
+  companyId         String                    @db.Uuid
+  principalId       String                    @db.Uuid
+  conversationId    String                    @db.Uuid
+  clientMessageId   String                    @db.Uuid
+  conversation      Conversation              @relation(fields: [companyId, principalId, conversationId], references: [companyId, principalId, conversationId], onDelete: Restrict, map: "ConversationIssuance_conversation_fkey")
+  /// The case this conversation's first admitted message was bound to, and that case's own
+  /// conversation: both references overlap, so the case is provably this conversation's.
+  caseId            String                    @db.Uuid
+  caseConversation  Conversation              @relation("ConversationIssuanceCase", fields: [companyId, conversationId, caseId], references: [companyId, conversationId, caseId], onDelete: Restrict, map: "ConversationIssuance_case_fkey")
+  receipt           ConversationReceipt       @relation(fields: [conversationId, clientMessageId], references: [conversationId, clientMessageId], onDelete: Restrict, map: "ConversationIssuance_receipt_fkey")
+  /// The immutable identity the eventual provider issue key names, and the public alias `H`.
+  verificationId    String                    @db.Uuid
+  challengeAlias    String                    @db.Uuid
+  issueKey          String                    @db.Uuid
+  /// The guard revision the limits below were resolved from, and the limits themselves.
+  settingsRevision  Int
+  attemptLimit      Int
+  /// The resource and the internal action the challenge is issued for.
+  resourceType      String                    @db.VarChar(32)
+  resourceId        String                    @db.VarChar(120)
+  action            String                    @db.VarChar(32)
+  /// The trusted subject actor the resource directory named, and a keyed reference to the contact
+  /// registered to that actor. Neither the actor's subject nor the contact address is stored.
+  subjectActorId    String                    @db.VarChar(120)
+  contactRef        String                    @db.VarChar(80)
+  contactKeyVersion String                    @db.VarChar(32)
+  /// The fixed local connector this release would contact; nothing has contacted it.
+  connectorId       String                    @db.VarChar(120)
+  /// Only ever `prepared` in this release; the migration refuses any other value.
+  state             ConversationIssuanceState @default(prepared)
+  startedAt         DateTime                  @db.Timestamptz(3)
+  expiresAt         DateTime                  @db.Timestamptz(3)
+  preparedAt        DateTime                  @db.Timestamptz(3)
+
+  /// One prepared intent per admitted (C, M): a repeat or a restarted pass cannot add a second.
+  @@unique([conversationId, clientMessageId], map: "ConversationIssuance_prepared_key")
+  @@unique([companyId, challengeAlias], map: "ConversationIssuance_alias_key")
+  @@unique([companyId, verificationId], map: "ConversationIssuance_verification_key")
+  @@unique([companyId, issueKey], map: "ConversationIssuance_issue_key")
+}
+
+/// The stage of one issuance intent. `prepared` is the only member this release can write.
+enum ConversationIssuanceState {
+  prepared
 }

@@ -1,20 +1,28 @@
 /**
  * The public-bootstrap readiness gate for the Conversations API.
  *
- * This checkpoint composes the Conversations application services (see `foundation.ts`) but has no
- * Conversations HTTP surface, so no documented operation could be answered. A request to enable the
- * API is refused here, before a listener is opened, with one bounded diagnostic and a nonzero exit.
- * Nothing here reads a credential, a path or a database URL, and nothing it prints can carry one.
+ * This checkpoint composes the Conversations application services (see `foundation.ts`), and the
+ * composition's maintenance cadence drives the local work pass, but the surface is still short of
+ * what a public operation needs and no route is mounted. A request to enable the API is refused
+ * here, before a listener is opened, with one bounded diagnostic and a nonzero exit.
+ *
+ * The diagnostic is precise about how far the worker goes and what is still missing: it says the
+ * pass exists and what it prepares, and names the prerequisites no operation could be answered
+ * without. Nothing here reads a credential, a path or a database URL, and nothing it prints can
+ * carry one.
  */
 
 /** The one variable this gate reads. Nothing else in the process consults it. */
 export const CONVERSATIONS_API_FLAG = 'CONCIERGE_CONVERSATIONS_API_ENABLED';
 
-/** One bounded diagnostic naming exactly which services are still missing. */
+/** One bounded diagnostic naming exactly what exists and which services are still missing. */
 const READINESS_DIAGNOSTIC = [
   `${CONVERSATIONS_API_FLAG} requests the Conversations API, which this checkpoint cannot serve:`,
-  'no /v1/conversations route is mounted, and programmatic verification, the intake worker that',
-  'drains admitted receipts, authorized attached-case reads, handoff and transport are missing.',
+  'no /v1/conversations route is mounted. The local work pass is present only through preparation',
+  '— it drains an admitted turn through the first-case bind and commits one prepared issuance',
+  'intent — and it stops there, because contacting a verification provider with independent',
+  'durable acceptance and read-only lookup by its issue key is not available. Proof submission,',
+  'authorized attached-case reads, handoff and transport are missing as well.',
   `Unset ${CONVERSATIONS_API_FLAG} (or set it to false) to run the baseline or the fixture pilot unchanged.`,
 ].join(' ');
 

@@ -7,6 +7,8 @@ import {
   isLoopbackUrl,
   type ConciergeConfig,
 } from '../concierge/config.js';
+import type { ResourceDirectoryPort } from '../cases/ports.js';
+import { LOCAL_VERIFICATION_CONNECTOR_ID } from '../concierge/verification.js';
 import type { WebContentGate } from '../guardrails/content-gate.js';
 import { ConversationAuthenticator } from './authenticator.js';
 import { ConversationCaseBindService } from './case-bind-service.js';
@@ -14,27 +16,34 @@ import { CONVERSATION_FIXTURE_POSTURE, type ConversationFixtureConfig } from './
 import { checkLoopbackDatabaseUrl } from './database-url.js';
 import { isCanonicalUuid } from './identifiers.js';
 import { ConversationSendService } from './intake-service.js';
+import { ConversationIssuanceService } from './issuance-service.js';
 import type { ConversationSessionLock } from './ports.js';
 import { ConversationReadService } from './read-service.js';
 import { ConversationStartService } from './start-service.js';
 import { PrismaConversationStore } from './store.js';
+import { ConversationWorkProcessor } from './work-processor.js';
 
 /**
  * The Conversations application foundation, as one ordinary composition builds it.
  *
- * It is not an HTTP surface, a worker or a second composition root: it assembles the real
- * application services this checkpoint has — authentication, start, guarded send, the first-case
- * bind and the authorized pre-case read — over the dependencies the ordinary concierge composition
- * already owns: its PostgreSQL client and store, its content gate and Guardrails key, its
+ * It is not an HTTP surface or a second composition root: it assembles the real application services
+ * this checkpoint has — authentication, start, guarded send, the first-case bind, the authorized
+ * pre-case read and the local drain of admitted turns — over the dependencies the ordinary concierge
+ * composition already owns: its PostgreSQL client and store, its content gate and Guardrails key, its
  * configured company, booking and verification values, its `withChatSession` advisory lock and its
- * injected clock. Nothing is stubbed and no route is mounted here.
+ * injected clock. Nothing is stubbed, no route is mounted here and no service below is started by
+ * being composed.
  *
  * The option is programmatic and explicit: no environment variable turns the foundation on, and an
  * absent option leaves the baseline/pilot composition exactly as it was.
  *
- * What it deliberately does not provide, and the reason **no HTTP route is ready**: programmatic
- * verification, the intake worker that would drain admitted receipts, authorized attached-case
- * projection, handoff and transport.
+ * What it deliberately does not provide, and the reason **no HTTP route is ready**: contacting a
+ * verification provider, proof submission, the final reply and terminal outcome that release a turn
+ * or complete a checkpoint, authorized attached-case projection, handoff and transport. The work
+ * processor it composes drains an admitted occupied turn through the first-case bind into one
+ * *prepared* issuance intent and stops there: nothing contacts a provider, records a challenge
+ * handle or a grant, publishes a prompt or changes the case, and no model, booking or dispatch path
+ * is opened. It runs only inside the composition's maintenance cadence and never starts itself.
  */
 
 /** The Nest provider token the composed foundation is registered under: data, never a controller. */
@@ -52,6 +61,22 @@ export interface ConversationFoundation {
   readonly caseBind: ConversationCaseBindService;
   /** The authorized pre-case reads of one conversation; an attached case is refused, not served. */
   readonly read: ConversationReadService;
+  /**
+   * The prepared stage of challenge issuance, for the turn the work processor has just bound.
+   *
+   * It is an internal seam: it takes the caller's transaction and locked turn, reads the guard
+   * revision and the configured resource directory, and writes the one immutable intent per (C, M).
+   */
+  readonly issuance: ConversationIssuanceService;
+  /**
+   * The local drain of this company and endpoint's admitted turns.
+   *
+   * It is composed with the configured tuple, the real store, the first-case bind, the prepared
+   * issuance stage and the existing session lock, and it runs only when a caller asks it to — the
+   * composition's maintenance cadence, or one direct bounded call. No boot, route or lifecycle hook
+   * starts it.
+   */
+  readonly work: ConversationWorkProcessor;
 }
 
 /** The endpoint shape the fixture loader and the authenticator both enforce. */
@@ -181,6 +206,8 @@ export interface ConversationFoundationInput {
   readonly contentGate: WebContentGate;
   /** The composition's Guardrails fingerprint key, as the intake witness key. */
   readonly witnessKey: GuardFingerprintKey;
+  /** The composition's real resource directory: the fixture booking, its owner and its contact. */
+  readonly resources: ResourceDirectoryPort;
   /** The existing advisory lock of one conversation, keyed by company and private address. */
   readonly withChatSession: ConversationSessionLock;
   /** The composition's injected clock: no service below reads an instant from a caller. */
@@ -215,6 +242,28 @@ export function createConversationFoundation(
     endpoint: input.conversations.endpoint,
     now,
   });
+  // The bind is the first-case seam the work processor drains into, so it is composed once and
+  // shared by the two services rather than built a second time behind the processor.
+  const caseBind = new ConversationCaseBindService({
+    store: input.store,
+    contentGate: input.contentGate,
+    withChatSession: input.withChatSession,
+    booking: { bookingId: input.config.booking.bookingId },
+    verificationTtlSeconds: input.config.verification.ttlSeconds,
+    now,
+  });
+
+  // The prepared issuance stage holds no provider: the fixed local connector id is recorded for a
+  // later stage that would call it, and the contact reference is keyed in its own domain.
+  const issuance = new ConversationIssuanceService({
+    resources: input.resources,
+    bookingId: input.config.booking.bookingId,
+    attemptLimit: input.config.verification.attemptLimit,
+    lifetimeSeconds: input.config.verification.ttlSeconds,
+    contactKey: input.witnessKey,
+    connectorId: LOCAL_VERIFICATION_CONNECTOR_ID,
+    now,
+  });
 
   return {
     authenticator,
@@ -233,15 +282,20 @@ export function createConversationFoundation(
       withChatSession: input.withChatSession,
       now,
     }),
-    caseBind: new ConversationCaseBindService({
+    caseBind,
+    read: new ConversationReadService({ store: input.store, authenticator, now }),
+    issuance,
+    work: new ConversationWorkProcessor({
       store: input.store,
-      contentGate: input.contentGate,
+      caseBind,
+      issuance,
       withChatSession: input.withChatSession,
-      booking: { bookingId: input.config.booking.bookingId },
-      verificationTtlSeconds: input.config.verification.ttlSeconds,
+      // The configured tuple of this composition: the scan filters on both and every candidate's
+      // locked re-read is judged against the same pair.
+      companyId: input.conversations.companyId,
+      endpoint: input.conversations.endpoint,
       now,
     }),
-    read: new ConversationReadService({ store: input.store, authenticator, now }),
   };
 }
 

@@ -40,6 +40,10 @@ import {
   createConversationIntakeRepository,
   type ConversationIntakeRepository,
 } from './repositories/conversation-intake.js';
+import {
+  createConversationIssuanceRepository,
+  type ConversationIssuanceRepository,
+} from './repositories/conversation-issuance.js';
 import { createGuardRepository } from './repositories/guardrails.js';
 import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
 import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
@@ -73,6 +77,11 @@ export interface ConciergeTransactionScope extends TransactionScope {
    */
   readonly intake: ConversationIntakeRepository;
   /**
+   * Prepared challenge issuance of one admitted conversation turn. It locks the conversation's case
+   * and origin and writes the one immutable intent per (C, M); it never contacts a provider.
+   */
+  readonly issuance: ConversationIssuanceRepository;
+  /**
    * Team of Agents coordination. The namespace is the shared `CoordinationScope`
    * contract, which the workflow-engine coordinator dispatches against.
    */
@@ -97,13 +106,17 @@ export interface ConciergeStore extends TransactionalRepository {
 }
 
 function buildScope(context: RepositoryContext, startedAt: string): ConciergeTransactionScope {
+  // The case and origin namespaces are created first: the issuance namespace locks and reads the
+  // case through the same repositories every other case-scoped writer uses.
+  const cases = createCaseRepository(context);
+  const origin = createCaseOriginRepository(context);
   return {
     context: {
       transactionId: randomUUID(),
       companyId: context.companyId,
       startedAt,
     },
-    cases: createCaseRepository(context),
+    cases,
     deliveries: createDeliveryRepository(context),
     ownership: createOwnershipRepository(context),
     operations: createOperationRepository(context),
@@ -114,9 +127,10 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     approvals: createApprovalRepository(context),
     handoffs: createHandoffRepository(context),
     proposals: createProposalRepository(context),
-    origin: createCaseOriginRepository(context),
+    origin,
     guard: createGuardRepository(context),
     intake: createConversationIntakeRepository(context),
+    issuance: createConversationIssuanceRepository(context, { cases, origin }),
     coordination: createCoordinationRepositories(context),
     analytics: createAnalyticsRepositories(context),
   };

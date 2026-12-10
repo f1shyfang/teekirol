@@ -346,6 +346,68 @@ export type ReauthorizeIntakeResult =
   | { readonly kind: 'kid_mismatch' };
 
 /**
+ * One unit of admitted Conversations work, as the bounded queue scan reads it.
+ *
+ * The durable queue is the conversation's persisted session, the accepted receipt and the occupied
+ * turn. Every field is a candidate, not an authority: the scan takes no lock and the worker re-reads
+ * the binding under the conversation's row lock before it acts, so the candidate carries only the
+ * keys that lock is taken with and the credential hint that decides which kid is re-read.
+ *
+ * `address` is the conversation's own private stored address — the key of its session advisory lock
+ * — and never a derived or caller-supplied value. `eligibleKidId` is the kid an authorized bodyless
+ * retry bound, which the worker may take as its optimistic credential; `admittingKidId` is the kid
+ * that admitted the text. Neither is trusted: the locked re-read decides which one is current.
+ */
+export interface ConversationWorkCandidate {
+  readonly conversationId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  /** The conversation's private stored address: internal, never returned to a partner. */
+  readonly address: string;
+  readonly clientMessageId: string;
+  readonly admittingKidId: string | null;
+  readonly eligibleKidId: string | null;
+}
+
+export interface ReadWorkCandidatesInput {
+  readonly companyId: string;
+  /** The configured endpoint this composition serves; part of every candidate's principal. */
+  readonly endpoint: string;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/**
+ * The whole binding one candidate names, as the worker re-resolves it under its row locks.
+ *
+ * The caller only names rows it read as a candidate; every field is re-read here, in the fixed order
+ * principal, kid, owner's conversation, then the admission's own receipt and turn. Nothing is
+ * adopted: a tuple that no longer matches is answered as absent or as a binding the caller must
+ * abandon.
+ */
+export interface LockWorkBindingInput extends ConversationCaseBindingScope {
+  readonly endpoint: string;
+  readonly kidId: string;
+  readonly clientMessageId: string;
+}
+
+/** The locked binding, or nothing. A null receipt or turn is a changed binding for the caller. */
+export type LockWorkBindingResult =
+  | {
+      readonly kind: 'locked';
+      readonly principal: IntakePrincipal;
+      readonly kid: IntakeKid;
+      readonly conversation: IntakeConversation;
+      readonly receipt: IntakeReceipt | null;
+      readonly turn: OccupiedTurnSlot | null;
+    }
+  /** No principal or kid of this exact company, endpoint and principal: nothing is locked. */
+  | { readonly kind: 'credential_not_found' }
+  /** The conversation is absent for this company, principal, owner and address. */
+  | { readonly kind: 'conversation_not_found' };
+
+/**
  * The company-bound intake namespace of one transaction.
  *
  * Every method runs in the caller's transaction, so the guard decision, the checkpoint, the witness,
@@ -389,6 +451,33 @@ export interface ConversationIntakeRepository {
    * live send under the shared session lock; this method only binds the retry to the receipt.
    */
   reauthorize(input: ReauthorizeIntakeInput): Promise<ReauthorizeIntakeResult>;
+  /**
+   * The bounded, non-locking scan of this company and endpoint's admitted, unfinished work.
+   *
+   * It reads only work a pass can actually progress: a live conversation inside its retention window
+   * with an accepted, unspent receipt carrying a message, checkpoint, decision and acceptance
+   * instant, the turn that receipt still occupies, and no prepared issuance intent for that exact
+   * `(C, M)`. An attached case is a candidate too — the prepared intent may still be missing after a
+   * restart — but only while it is still this checkpoint's own automation case on a proven
+   * `conversations_v1` origin, so a case an operator claimed or paused cannot fill the bounded page.
+   * The endpoint is part of the candidate's principal, so a work row of another composition's
+   * endpoint is not this one's work.
+   *
+   * The answer is a bounded page in committed admission order, oldest first, and it takes no lock:
+   * a worker that is only looking must not block the admission or the retry that commits beside it.
+   * Every candidate is re-resolved under the conversation lock before it is acted on.
+   */
+  readWorkCandidates(input: ReadWorkCandidatesInput): Promise<ConversationWorkCandidate[]>;
+  /**
+   * Re-read one candidate's binding under its row locks, in the module's fixed order.
+   *
+   * The principal and the kid are locked first, then the conversation through its whole tenant
+   * tuple and private address, then the admission's receipt and the turn it occupies. An expired,
+   * revoked or retired grant is still returned as it stands: the caller decides the authority, on
+   * the rows this lock actually read and the instant read beside them. Nothing is created, and a
+   * retired conversation is returned too, so the caller answers for the state it holds.
+   */
+  lockWorkBinding(input: LockWorkBindingInput): Promise<LockWorkBindingResult>;
   /**
    * Lock C through its whole tenant tuple, including the private address, for a case binding.
    *
@@ -453,6 +542,29 @@ interface TurnRow {
 
 interface SequenceRow {
   readonly sequence: number;
+}
+
+interface WorkCandidateRow {
+  readonly conversationId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+  readonly clientMessageId: string;
+  readonly admittingKidId: string | null;
+  readonly eligibleKidId: string | null;
+}
+
+/** The bounded queue page: how many candidates one scan may name, and its default. */
+const DEFAULT_WORK_SCAN = 16;
+const MAX_WORK_SCAN = 64;
+
+function workScanLimit(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_WORK_SCAN;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw contractViolation('a work scan needs a positive whole page size', { limit });
+  }
+  return Math.min(limit, MAX_WORK_SCAN);
 }
 
 const SCOPE_MEMBERS: ReadonlySet<string> = new Set<string>(Object.values(ConversationScope));
@@ -533,6 +645,19 @@ function toTurnSlot(row: TurnRow): OccupiedTurnSlot {
     conversationId: row.conversationId,
     clientMessageId: row.clientMessageId,
     reservedAt: row.reservedAt,
+  };
+}
+
+function toWorkCandidate(row: WorkCandidateRow): ConversationWorkCandidate {
+  return {
+    conversationId: row.conversationId,
+    companyId: row.companyId,
+    principalId: row.principalId,
+    ownerId: row.ownerId,
+    address: row.address,
+    clientMessageId: row.clientMessageId,
+    admittingKidId: row.admittingKidId,
+    eligibleKidId: row.eligibleKidId,
   };
 }
 
@@ -1135,6 +1260,150 @@ export function createConversationIntakeRepository(
         sequence: sequence.sequence,
         boundAt: now,
         eligibleKidId: input.kidId,
+      };
+    },
+
+    async readWorkCandidates(input) {
+      assertCompany(context, input.companyId);
+      if (typeof input.endpoint !== 'string' || input.endpoint.length === 0) {
+        throw contractViolation('the work scan needs the endpoint it serves', {
+          companyId: input.companyId,
+        });
+      }
+      const limit = workScanLimit(input.limit);
+      const now = context.clock().toISOString();
+
+      // A candidate is the whole admitted unit of work and nothing else: the conversation still
+      // inside its retention window, the accepted unspent receipt with every identity the work needs,
+      // and the turn that receipt still occupies. The receipt is joined to the turn on its own message
+      // id, so the slot the worker will find is this admission's. The credential join is on the
+      // receipt's exact current kid — the kid an authorized retry bound, else the kid that admitted
+      // the text — and it drops the rows whose grant is already spent, revoked or the wrong member:
+      // an obviously ineligible old row must not occupy a page of the bounded scan when the locked
+      // re-read would only pause it again. That re-read stays authoritative; this join is a filter.
+      // The last two joins and the filters below keep the page moving as well: prepared work belongs
+      // to the next stage, and an attached case that is no longer this checkpoint's automation case is
+      // not this pass's work.
+      const rows = await tx.$queryRaw<WorkCandidateRow[]>`
+        SELECT c."conversationId", c."companyId", c."principalId", c."ownerId", c."address",
+               r."clientMessageId", r."admittingKidId", r."eligibleKidId"
+        FROM "Conversation" c
+        JOIN "ConversationPrincipal" p
+          ON p."companyId" = c."companyId"
+         AND p."principalId" = c."principalId"
+        JOIN "ConversationReceipt" r
+          ON r."companyId" = c."companyId"
+         AND r."principalId" = c."principalId"
+         AND r."conversationId" = c."conversationId"
+        JOIN "ConversationTurn" t
+          ON t."companyId" = c."companyId"
+         AND t."conversationId" = c."conversationId"
+         AND t."clientMessageId" = r."clientMessageId"
+        JOIN "ConversationKid" k
+          ON k."companyId" = r."companyId"
+         AND k."principalId" = r."principalId"
+         AND k."endpoint" = p."endpoint"
+         AND k."kidId" = COALESCE(r."eligibleKidId", r."admittingKidId")
+        LEFT JOIN "ConversationIssuanceIntent" i
+          ON i."companyId" = c."companyId"
+         AND i."conversationId" = c."conversationId"
+         AND i."clientMessageId" = r."clientMessageId"
+        LEFT JOIN "ServiceCase" sc
+          ON sc."companyId" = c."companyId"
+         AND sc."caseId" = c."caseId"
+        LEFT JOIN "CaseOriginRecord" o
+          ON o."companyId" = c."companyId"
+         AND o."caseId" = c."caseId"
+        WHERE c."companyId" = ${input.companyId}::uuid
+          AND p."endpoint" = ${input.endpoint}
+          AND p."retiredAt" IS NULL
+          AND 'conversations_send'::"ConversationScope" = ANY(p."scopeCeiling")
+          AND c."retiredAt" IS NULL
+          AND c."retireAt" > ${now}::timestamptz
+          AND r."state" = 'accepted'
+          AND r."messageId" IS NOT NULL
+          AND r."checkpointId" IS NOT NULL
+          AND r."decisionId" IS NOT NULL
+          AND r."acceptedAt" IS NOT NULL
+          AND r."disposedAt" IS NULL
+          AND r."replayExpiresAt" > ${now}::timestamptz
+          AND k."revokedAt" IS NULL
+          AND (k."expiresAt" IS NULL OR k."expiresAt" > ${now}::timestamptz)
+          AND 'conversations_send'::"ConversationScope" = ANY(k."scopes")
+          AND i."intentId" IS NULL
+          AND (
+            c."caseId" IS NULL
+            OR (
+              sc."status" = 'open'
+              AND sc."ownerKind" = 'automation'
+              AND sc."ownerId" IS NULL
+              AND sc."automationPaused" = false
+              AND o."origin" = 'conversations_v1'
+              AND o."classification" = 'proven'
+              AND o."capability" = 'read_and_handoff'
+            )
+          )
+        ORDER BY r."acceptedAt", c."conversationId", r."admissionOrdinal"
+        LIMIT ${limit}`;
+      return rows.map(toWorkCandidate);
+    },
+
+    async lockWorkBinding(input) {
+      assertCompany(context, input.companyId);
+
+      // Principal first, then kid: the same order every other method of this module takes, so a
+      // worker can never deadlock with an admission or a retry on the same pair.
+      const principalRows = await tx.$queryRaw<PrincipalRow[]>`
+        SELECT "principalId", "companyId", "endpoint", "scopeCeiling"::text[] AS "scopeCeiling", "retiredAt"
+        FROM "ConversationPrincipal"
+        WHERE "companyId" = ${input.companyId}::uuid
+          AND "principalId" = ${input.principalId}::uuid
+          AND "endpoint" = ${input.endpoint}
+        FOR UPDATE`;
+      const principalRow = principalRows[0];
+      if (principalRow === undefined) return { kind: 'credential_not_found' };
+
+      const kidRows = await tx.$queryRaw<KidRow[]>`
+        SELECT "kidId", "companyId", "principalId", "endpoint", "scopes"::text[] AS "scopes",
+               "expiresAt", "revokedAt"
+        FROM "ConversationKid"
+        WHERE "companyId" = ${input.companyId}::uuid
+          AND "principalId" = ${input.principalId}::uuid
+          AND "endpoint" = ${input.endpoint}
+          AND "kidId" = ${input.kidId}::uuid
+        FOR UPDATE`;
+      const kidRow = kidRows[0];
+      if (kidRow === undefined) return { kind: 'credential_not_found' };
+
+      // Then C through its whole tenant tuple, private address included, exactly as the first-case
+      // bind locks it: the row a worker acts on is the row this transaction holds from here on.
+      const conversation = await lockCaseTarget({
+        companyId: input.companyId,
+        principalId: input.principalId,
+        ownerId: input.ownerId,
+        conversationId: input.conversationId,
+        address: input.address,
+      });
+      if (conversation === null) return { kind: 'conversation_not_found' };
+
+      // The admission and what it still occupies, read under the conversation lock that orders
+      // every write of this conversation. Both may have moved since the scan: that is the caller's
+      // to compare against the candidate it took.
+      const receipt = await readStoredReceipt({
+        companyId: input.companyId,
+        principalId: input.principalId,
+        conversationId: input.conversationId,
+        clientMessageId: input.clientMessageId,
+      });
+      const turn = await readOccupied(input.conversationId, input.companyId, input.principalId);
+
+      return {
+        kind: 'locked',
+        principal: toPrincipal(principalRow),
+        kid: toKid(kidRow),
+        conversation,
+        receipt,
+        turn,
       };
     },
 

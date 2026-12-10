@@ -43,7 +43,7 @@ import { utcIso } from './outcomes.js';
 import type { ConversationSessionLock } from './ports.js';
 
 /** The one workflow a Conversations case opens under, matching the booking it is about. */
-const FIRST_CASE_WORKFLOW = 'update_booking' as const;
+export const FIRST_CASE_WORKFLOW = 'update_booking' as const;
 
 /**
  * The receipt context an authenticated worker already holds under its locks.
