@@ -6,13 +6,20 @@
  * approval instead of releasing a stale authorisation. A decided approval cannot be
  * decided again: the operator has to re-request with the parameters the customer
  * actually confirmed.
+ *
+ * Deciding is itself a booking mutation, because the row may already exist: an approval
+ * raised before the case origin was enforced becomes an executable authorisation the
+ * moment it is approved. The decision therefore takes the same case origin fence the
+ * proposal, confirmation and approval writes take, inside this transaction and before
+ * the update.
  */
 import type { Approval } from '@teekirol/shared-types';
 
 import { assertCompany, type RepositoryContext } from '../context.js';
-import { notFound, stale } from '../errors.js';
-import { readApproval, readApprovalForProposal } from '../read.js';
+import { forbidden, notFound, stale } from '../errors.js';
+import { readApproval, readApprovalForProposal, readApprovalRow } from '../read.js';
 import { toApproval } from '../serialize.js';
+import { createCaseOriginRepository } from './origin.js';
 
 export interface DecideApprovalInput {
   readonly companyId: string;
@@ -35,10 +42,41 @@ export interface ApprovalRepository {
 
 export function createApprovalRepository(context: RepositoryContext): ApprovalRepository {
   const { tx, companyId } = context;
+  const origin = createCaseOriginRepository(context);
 
   return {
     async decide(input: DecideApprovalInput): Promise<Approval> {
       assertCompany(context, input.companyId);
+
+      // An approval names no case of its own, so the case to fence is read from the stored row.
+      // This first read is unlocked on purpose: it only discovers which case anchor to take, and
+      // the guarded update below then re-binds the row to that same case before writing.
+      const candidate = await readApprovalRow(tx, companyId, input.approvalId);
+      if (candidate === null) {
+        throw notFound('the approval does not exist in this company', {
+          approvalId: input.approvalId,
+        });
+      }
+
+      // The fence: the case anchor first, then its write-once origin row, both before this
+      // transaction writes anything about the approval. Only a proven origin that already holds
+      // `legacy_booking` may turn an approval into an executable authorisation; an absent or
+      // unproven row refuses instead of falling back to a legacy default, and nothing about the
+      // refusal is derived from a caught error.
+      const caseOrigin = await origin.lock(companyId, candidate.caseId);
+      if (
+        caseOrigin === null ||
+        caseOrigin.classification !== 'proven' ||
+        caseOrigin.capability !== 'legacy_booking'
+      ) {
+        throw forbidden('the case origin does not allow a booking approval to be decided', {
+          approvalId: input.approvalId,
+          caseId: candidate.caseId,
+          origin: caseOrigin?.origin ?? null,
+          classification: caseOrigin?.classification ?? null,
+          capability: caseOrigin?.capability ?? null,
+        });
+      }
 
       const updated = await tx.$queryRaw<{ approvalId: string }[]>`
         UPDATE "ApprovalRecord" a
@@ -51,9 +89,11 @@ export function createApprovalRepository(context: RepositoryContext): ApprovalRe
         FROM "ActionProposalRecord" p
         WHERE a."companyId" = ${companyId}::uuid
           AND a."approvalId" = ${input.approvalId}::uuid
+          AND a."caseId" = ${candidate.caseId}::uuid
           AND a."status" = 'pending'
           AND p."companyId" = a."companyId"
           AND p."proposalId" = a."proposalId"
+          AND p."caseId" = a."caseId"
           AND p."parametersDigest" = a."parametersDigest"
           AND (
             ${input.expectedParametersDigest ?? null}::varchar IS NULL
@@ -67,6 +107,13 @@ export function createApprovalRepository(context: RepositoryContext): ApprovalRe
         if (current === null) {
           throw notFound('the approval does not exist in this company', {
             approvalId: input.approvalId,
+          });
+        }
+        if (current.caseId !== candidate.caseId) {
+          throw stale('the approval is no longer stored on the case this decision locked', {
+            approvalId: input.approvalId,
+            caseId: candidate.caseId,
+            approvalCaseId: current.caseId,
           });
         }
         if (current.status !== 'pending') {

@@ -174,14 +174,24 @@ export interface OperatorWiringOptions {
 }
 
 /**
- * The one refusal a manual outcome returns when the case origin does not admit the mutation.
+ * The one refusal an operation review returns when the case origin does not admit the mutation.
  *
- * Deliberately fixed across API, ambiguous and below-ceiling origins: an operator learns that
- * the case cannot take a booking mutation and nothing else, so the refusal cannot be used to
- * probe how a case was classified.
+ * Deliberately fixed across API, ambiguous and below-ceiling origins, and identical for a manual
+ * outcome and a requested reconciliation: an operator learns that the case cannot take a booking
+ * mutation and nothing else, so the refusal cannot be used to probe how a case was classified.
  */
-const MANUAL_OUTCOME_NOT_RECONCILABLE =
+const OPERATION_ORIGIN_REFUSED =
   'this case cannot take a booking mutation; the attempt was recorded and the operation was left unchanged';
+
+/**
+ * The one refusal an approval decision returns when the case origin does not admit it.
+ *
+ * Fixed across API, ambiguous and below-ceiling origins for the same reason as the operation
+ * refusal. The approval is left pending and nothing was authorised: the decision, its audit
+ * event and the case transition all happen only after this fence allows them.
+ */
+const APPROVAL_ORIGIN_REFUSED =
+  'this case cannot take a booking approval; the approval was left pending and nothing was authorised';
 
 export function createOperatorWiring(options: OperatorWiringOptions): OperatorWiring {
   const { config, repositories, execution, policyRepository, textGuard, clock } = options;
@@ -432,6 +442,44 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
       if (input.actor.companyId !== config.companyId) {
         return { kind: 'not_authorized', detail: 'the operator session is not scoped to this company' };
       }
+
+      // Deciding is itself a booking mutation: an approval raised before the case origin was
+      // enforced becomes an executable authorisation the moment it is approved. The stored row is
+      // therefore reloaded and re-bound to this request, the exact case is resolved, and the
+      // `approval` purpose is decided against that case's origin — all in one transaction of its
+      // own, which commits before the approval service runs. A refusal commits the quarantine row
+      // it wrote and returns here, so the service cannot approve, audit or move the case.
+      const fence = await repositories.store.transaction(
+        input.companyId,
+        async (scope): Promise<'allowed' | 'refused' | 'not_found'> => {
+          const approval = await scope.approvals.findById(input.companyId, input.approvalId);
+          if (
+            approval === null ||
+            approval.caseId !== input.caseId ||
+            approval.proposalId !== input.proposalId ||
+            approval.parametersDigest !== input.parametersDigest
+          ) {
+            // The stored approval is not the one this request names, so neither is decided.
+            return 'not_found';
+          }
+          const serviceCase = await scope.cases.findById(input.companyId, approval.caseId);
+          if (serviceCase === null) return 'not_found';
+
+          const authority = await scope.origin.authorizeBookingMutation({
+            companyId: input.companyId,
+            caseId: approval.caseId,
+            purpose: 'approval',
+            // Stable per approval, so a repeated attempt reuses its quarantine row instead of
+            // appending a second refusal for the same target.
+            targetKey: input.approvalId,
+            detectedAt: input.decidedAt,
+          });
+          return authority.allowed ? 'allowed' : 'refused';
+        },
+      );
+      if (fence === 'not_found') return { kind: 'not_found' };
+      if (fence === 'refused') return { kind: 'not_authorized', detail: APPROVAL_ORIGIN_REFUSED };
+
       const outcome = await approvalService.decide({
         companyId: input.companyId,
         approvalId: input.approvalId,
@@ -461,6 +509,14 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
 
   const operationReview: OperationReviewPort = {
     async requestReconciliation(input: RequestReconciliationInput) {
+      // The engine resolves the operation again under the origin fence, but the answer is read
+      // against this request's own binding first: an operation that is absent, or that is held on
+      // another case, is answered as absent, so no lookup is ever borrowed across a case.
+      const binding = await repositories.store.transaction(input.companyId, (scope) =>
+        scope.origin.lockOperation(input.companyId, input.operationId),
+      );
+      if (binding === null || binding.caseId !== input.caseId) return { kind: 'not_found' };
+
       const outcome = await execution.execution.reconcile({
         companyId: input.companyId,
         operationId: input.operationId,
@@ -471,13 +527,23 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
         case 'not_required':
           return { kind: 'updated', operation: outcome.operation };
         case 'pending_review':
-          return {
-            kind: 'not_reconcilable',
-            detail:
-              outcome.reason === 'lookup_unsupported'
-                ? 'the provider cannot report this operation; record what the backend shows'
-                : 'the provider could not be reached; try again or record what the backend shows',
-          };
+          switch (outcome.reason) {
+            case 'origin_refused':
+              // The fence refused before anything was observed and quarantined the refusal. It is
+              // reported as the case's own refusal, never as an unreachable provider: no lookup
+              // ran, so a provider explanation would be false.
+              return { kind: 'not_reconcilable', detail: OPERATION_ORIGIN_REFUSED };
+            case 'lookup_unsupported':
+              return {
+                kind: 'not_reconcilable',
+                detail: 'the provider cannot report this operation; record what the backend shows',
+              };
+            case 'lookup_unavailable':
+              return {
+                kind: 'not_reconcilable',
+                detail: 'the provider could not be reached; try again or record what the backend shows',
+              };
+          }
         case 'not_found':
           return { kind: 'not_found' };
       }
@@ -523,7 +589,7 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
           // The quarantine row was written in this transaction. Returning normally commits it,
           // so the refusal and its evidence survive; a throw would erase them. The lookup, the
           // reference, the reconciled audit and the case projection are all skipped.
-          return { kind: 'not_reconcilable', detail: MANUAL_OUTCOME_NOT_RECONCILABLE } as const;
+          return { kind: 'not_reconcilable', detail: OPERATION_ORIGIN_REFUSED } as const;
         }
 
         // The operation row was locked as part of the binding and the decision above, so this

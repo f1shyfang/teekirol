@@ -11,7 +11,10 @@
  * - a second confirmation for the same parameters resolves to the first one;
  * - one approval row per proposal, bound to the same digest;
  * - a channel is only linked through a succeeded, unexpired verification of that
- *   same case.
+ *   same case;
+ * - a proposal, a confirmation, a policy decision and an approval are written only
+ *   for a case whose immutable origin proves `legacy_booking`, fenced under the same
+ *   case anchor the execution and recovery paths lock.
  */
 import { randomUUID } from 'node:crypto';
 
@@ -31,6 +34,7 @@ import {
 import type {
   ActionProposal,
   Approval,
+  CaseOriginRefusal,
   CaseStatus,
   Confirmation,
   Handoff,
@@ -43,7 +47,7 @@ import type { CaseRepository } from '@teekirol/shared-types';
 import { assertCompany, type RepositoryContext } from '../context.js';
 import type { CaseListFilter } from '../filters.js';
 import { actionKindToDb, parseContract, toDate } from '../contract.js';
-import { conflict, contractViolation, notFound } from '../errors.js';
+import { conflict, contractViolation, forbidden, notFound } from '../errors.js';
 import { translatePrismaError } from '../prisma-errors.js';
 import { readCase, readCaseRow, readProposal, readProposalRow, readApproval } from '../read.js';
 import { createCaseOriginRepository } from './origin.js';
@@ -66,13 +70,57 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
     return stored;
   }
 
-  async function lockProposalCase(caseId: string): Promise<void> {
+  /**
+   * Lock the case row every case-scoped write in this file serialises on.
+   *
+   * The anchor comes first, before the proposal, confirmation, decision or approval rows, because
+   * it is the store's lock anchor: a missing row is a case that does not exist in this company, so
+   * a crossed or unknown case fails as `not_found` before anything else is read about it.
+   */
+  async function lockCaseAnchor(caseId: string): Promise<void> {
     const rows = await tx.$queryRaw<{ caseId: string }[]>`
       SELECT "caseId" FROM "ServiceCase"
       WHERE "companyId" = ${companyId}::uuid AND "caseId" = ${caseId}::uuid
       FOR NO KEY UPDATE
     `;
     if (rows.length === 0) throw notFound('the case does not exist in this company', { caseId });
+  }
+
+  /**
+   * The booking fence these four writes run under, taken before the first row is written.
+   *
+   * A proposal, a confirmation, a policy decision and an approval are the artifacts of one
+   * booking change: storing them for a case that may not make one is already the execution the
+   * cap exists to prevent, and an approval stored on such a case is decided into an executable
+   * authorisation later. So the check is taken here, inside the caller's transaction, from the
+   * same case anchor and write-once origin row the execution engine, the recovery sweep and the
+   * operator path lock. Because the anchor is held first, the origin that decides is the origin
+   * of a case this tenant owns, and no caller-supplied origin, capability, channel label or
+   * caught error takes part in the decision.
+   *
+   * Absent, ambiguous, partner-API and below-`legacy_booking` origins all refuse, without writing
+   * an artifact or a milestone. The refusal is thrown rather than committed: this method has no
+   * commit of its own, so a quarantine row written now would roll back with the caller and leave
+   * no evidence. The durable refusal belongs to the service transaction that owns the commit.
+   */
+  async function requireBookingCapability(caseId: string): Promise<void> {
+    await lockCaseAnchor(caseId);
+    const stored = await origin.lock(companyId, caseId);
+
+    let refusal: CaseOriginRefusal | null = null;
+    if (stored === null) refusal = 'missing_origin';
+    else if (stored.classification !== 'proven') refusal = 'ambiguous_origin';
+    else if (stored.origin === 'conversations_v1') refusal = 'conversations_v1_origin';
+    else if (stored.capability !== 'legacy_booking') refusal = 'capability_exceeded';
+    if (refusal === null) return;
+
+    throw forbidden('the case origin does not allow a booking change', {
+      caseId,
+      refusal,
+      origin: stored?.origin ?? null,
+      classification: stored?.classification ?? null,
+      capability: stored?.capability ?? null,
+    });
   }
 
   async function supersedeOlderPendingProposals(proposal: {
@@ -301,7 +349,10 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
         });
       }
 
-      await lockProposalCase(proposal.caseId);
+      // The fence is taken before the existing row is read and before any of the transitions
+      // below, so a case that may not book cannot be moved to `superseded`, `rejected` or
+      // `awaiting_confirmation` either.
+      await requireBookingCapability(proposal.caseId);
       const existing = await readProposalRow(tx, companyId, proposal.proposalId);
       if (existing !== null && (
         existing.parametersDigest !== proposal.parametersDigest ||
@@ -392,6 +443,15 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       const decision = parseContract(policyDecisionSchema, input, 'policy decision');
       assertCompany(context, decision.companyId);
 
+      // The decision is evaluated for a proposal, and the case it will be stored on is the
+      // proposal's stored case, never a case named by the caller: the fence and the insert below
+      // therefore decide on the same row of the same tenant.
+      const target = await readProposalRow(tx, companyId, decision.proposalId);
+      if (target === null) {
+        throw notFound('the proposal does not exist in this company', { proposalId: decision.proposalId });
+      }
+      await requireBookingCapability(target.caseId);
+
       const inserted = await tx.$queryRaw<{ decisionId: string }[]>`
         INSERT INTO "PolicyDecisionRecord" (
           "decisionId", "companyId", "caseId", "proposalId", "action", "evaluatedAt",
@@ -411,16 +471,13 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
           AND p."proposalId" = ${decision.proposalId}::uuid
           AND p."parametersDigest" = ${decision.parametersDigest}
           AND p."action" = ${decision.action}::"ActionKind"
+          AND p."caseId" = ${target.caseId}::uuid
         ON CONFLICT ("decisionId") DO NOTHING
         RETURNING "decisionId"
       `;
 
       if (inserted.length === 0) {
-        const proposal = await readProposalRow(tx, companyId, decision.proposalId);
-        if (proposal === null) {
-          throw notFound('the proposal does not exist in this company', { proposalId: decision.proposalId });
-        }
-        if (proposal.parametersDigest !== decision.parametersDigest) {
+        if (target.parametersDigest !== decision.parametersDigest) {
           throw contractViolation('the decision was evaluated for different parameters than the proposal holds', {
             proposalId: decision.proposalId,
           });
@@ -435,12 +492,49 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
           decisionId: decision.decisionId,
         });
       }
+      // A decision id replayed in this company only resolves to the record it already stored for
+      // this proposal, action, locked case and parameters. The skipped insert above cannot tell a
+      // replay from a crossed id, so the read-back row is bound the same way the insert binds it
+      // instead of handing back another proposal's decision.
+      if (
+        stored.proposalId !== decision.proposalId ||
+        stored.caseId !== target.caseId ||
+        stored.action !== actionKindToDb(decision.action) ||
+        stored.parametersDigest !== decision.parametersDigest
+      ) {
+        throw conflict('the decision id is already used for a different record', {
+          decisionId: decision.decisionId,
+          proposalId: decision.proposalId,
+          caseId: target.caseId,
+          action: decision.action,
+          parametersDigest: decision.parametersDigest,
+        });
+      }
       return toPolicyDecision(stored);
     },
 
     async recordApproval(input: Approval): Promise<Approval> {
       const approval = parseContract(approvalSchema, input, 'approval');
       assertCompany(context, approval.companyId);
+
+      // An approval is bound to the stored proposal, not to the case the caller names: the case
+      // that is fenced, and the case the row will be stored on, is the proposal's own. A caller
+      // naming another case of this tenant is refused rather than having the approval moved onto
+      // it, and the digest, decision and requirement below all come from that same stored row.
+      const target = await readProposalRow(tx, companyId, approval.proposalId);
+      if (target === null) {
+        throw notFound('the proposal does not exist in this company', { proposalId: approval.proposalId });
+      }
+      if (target.caseId !== approval.caseId) {
+        throw conflict('the approval names a case its proposal is not stored on', {
+          approvalId: approval.approvalId,
+          caseId: approval.caseId,
+          proposalCaseId: target.caseId,
+        });
+      }
+      // The fence runs before the upsert, so an approval already stored on a case that may not
+      // book is neither refreshed nor re-decided by recording it again.
+      await requireBookingCapability(target.caseId);
 
       const inserted = await tx.$queryRaw<{ approvalId: string }[]>`
         INSERT INTO "ApprovalRecord" (
@@ -462,6 +556,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
         WHERE p."companyId" = ${companyId}::uuid
           AND p."proposalId" = ${approval.proposalId}::uuid
           AND p."parametersDigest" = ${approval.parametersDigest}
+          AND p."caseId" = ${target.caseId}::uuid
         ON CONFLICT ("companyId", "proposalId") DO UPDATE SET
           "requestedAt" = EXCLUDED."requestedAt",
           "requestedByKind" = EXCLUDED."requestedByKind",
@@ -473,18 +568,37 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
           "decidedAt" = EXCLUDED."decidedAt",
           "decisionNote" = EXCLUDED."decisionNote",
           "authorizationValidUntil" = EXCLUDED."authorizationValidUntil"
+        WHERE "ApprovalRecord"."companyId" = ${companyId}::uuid
+          AND "ApprovalRecord"."proposalId" = ${approval.proposalId}::uuid
+          AND "ApprovalRecord"."caseId" = ${target.caseId}::uuid
+          AND "ApprovalRecord"."parametersDigest" = ${approval.parametersDigest}
         RETURNING "approvalId"
       `;
 
       if (inserted.length === 0) {
-        const proposal = await readProposalRow(tx, companyId, approval.proposalId);
-        if (proposal === null) {
-          throw notFound('the proposal does not exist in this company', { proposalId: approval.proposalId });
+        // A skipped upsert is either a proposal bound to other parameters (the `SELECT` matched
+        // nothing) or a row already stored for this proposal on another case or digest (the
+        // `DO UPDATE ... WHERE` refused it). The second is a crossed historic row that would
+        // otherwise be moved onto, or refreshed from, a different allowed legacy case, so it is
+        // refused as a conflict rather than updated.
+        const existing = await tx.approvalRecord.findUnique({
+          where: { companyId_proposalId: { companyId, proposalId: approval.proposalId } },
+          select: { caseId: true, parametersDigest: true },
+        });
+        if (existing !== null) {
+          throw conflict('the proposal already has an approval bound to a different case or parameters', {
+            approvalId: approval.approvalId,
+            proposalId: approval.proposalId,
+            caseId: target.caseId,
+            storedCaseId: existing.caseId,
+            approvalDigest: approval.parametersDigest,
+            storedDigest: existing.parametersDigest,
+          });
         }
         throw contractViolation('an approval must be bound to the proposal parameters it requests', {
           proposalId: approval.proposalId,
           approvalDigest: approval.parametersDigest,
-          proposalDigest: proposal.parametersDigest,
+          proposalDigest: target.parametersDigest,
         });
       }
 
@@ -579,11 +693,14 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
    */
   async function recordConfirmationInto(input: Confirmation): Promise<Confirmation> {
     const confirmation = parseContract(confirmationSchema, input, 'confirmation');
+    // The unlocked read only discovers which case to anchor on; the capability that decides this
+    // confirmation is read from that case's own origin row after the anchor is held, so a
+    // confirmation cannot arrive on a case the fence never looked at.
     const target = await readProposalRow(tx, companyId, confirmation.proposalId);
     if (target === null) {
       throw notFound('the proposal does not exist in this company', { proposalId: confirmation.proposalId });
     }
-    await lockProposalCase(target.caseId);
+    await requireBookingCapability(target.caseId);
     const proposal = await readProposalRow(tx, companyId, confirmation.proposalId);
     if (proposal === null) {
       throw notFound('the proposal does not exist in this company', {
@@ -634,6 +751,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       WHERE p."companyId" = ${companyId}::uuid
         AND p."proposalId" = ${confirmation.proposalId}::uuid
         AND p."parametersDigest" = ${confirmation.parametersDigest}
+        AND p."caseId" = ${target.caseId}::uuid
         AND p."status" IN ('proposed', 'awaiting_confirmation')
       ON CONFLICT ("companyId", "proposalId", "parametersDigest") DO NOTHING
       RETURNING "confirmationId"
@@ -643,6 +761,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       UPDATE "ActionProposalRecord"
       SET "confirmationId" = ${confirmation.confirmationId}::uuid, "status" = 'confirmed'
       WHERE "companyId" = ${companyId}::uuid
+        AND "caseId" = ${target.caseId}::uuid
         AND "proposalId" = ${confirmation.proposalId}::uuid
         AND "parametersDigest" = ${confirmation.parametersDigest}
         AND "status" IN ('proposed', 'awaiting_confirmation')

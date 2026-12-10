@@ -19,9 +19,10 @@ import type {
   AuditEvent,
   AuditRepository,
   AuthenticatedActor,
-  ChannelAddress,
+  CaseOriginRecord,
   CaseSnapshot,
   CaseStatus,
+  ChannelAddress,
   Confirmation,
   DeliveryOutcome,
   Handoff,
@@ -218,6 +219,16 @@ export interface ConciergeRepositories {
     channel: ChannelAddress['channel'],
     address: string,
   ): Promise<string | null>;
+  /**
+   * The immutable origin of one case, read in that company's transaction.
+   *
+   * This is the read half of the shared case-origin fence: it goes through the store's own
+   * origin repository, so the row a caller branches on is the row the booking-mutation fence
+   * decides on, and never a channel label, an owner or a session's own claim. A case with no
+   * origin row answers `null`, which a caller must treat as unproven rather than as legacy.
+   * Nothing is written and nothing is locked, so this read authorises no mutation by itself.
+   */
+  caseOrigin(companyId: string, caseId: string): Promise<CaseOriginRecord | null>;
   readCaseSnapshot(
     companyId: string,
     caseId: string,
@@ -311,6 +322,24 @@ export function currentProposalForCase(rows: readonly ActionProposal[]): ActionP
   return rows.filter((row) => row.proposedAt === latest.proposedAt && (
     row.status === 'awaiting_confirmation' || row.status === 'proposed'
   )).at(-1) ?? latest;
+}
+
+/**
+ * The one stored origin a legacy web-chat booking path may work on.
+ *
+ * A conversation record only names a case; permission to work on it comes from the case's own
+ * immutable origin, and this is the single reading of that permission shared by the application
+ * gateway and by the checked inbound writer that asserts it under its own transaction. Every
+ * other answer refuses, including a case with no origin row at all: an absent origin is unproven
+ * history, never an implied legacy one.
+ */
+export function allowsLegacyBooking(origin: CaseOriginRecord | null): boolean {
+  return (
+    origin !== null &&
+    origin.classification === 'proven' &&
+    origin.origin === 'legacy_web_chat' &&
+    origin.capability === 'legacy_booking'
+  );
 }
 
 /**
@@ -818,6 +847,12 @@ export function createConciergeRepositories(
      * message id, delivery, sender, text — from those two sources. Without the admission
      * resolver, without the conversation record, or when the checkpoint names another message,
      * nothing is written at all.
+     *
+     * The case the message is stored against is resolved the same way, from the durable
+     * conversation record this writer already reads, never from a second session source and never
+     * from the caller. Because that record can name a case this path does not serve, the
+     * association is asserted under the writing transaction: a stored inbound row is never left
+     * naming a case whose own origin refuses the legacy booking path.
      */
     async recordInbound(input) {
       if (checkedInbound === undefined || sessions === undefined) {
@@ -868,7 +903,21 @@ export function createConciergeRepositories(
         text: admitted.text,
         consent: { status: 'not_requested' },
       };
-      return open(session.companyId, (scope) => scope.messages.recordInbound(checked));
+      // A durable conversation can be left attached to a case this writer must not serve: the
+      // session file only names the case, and the case's own origin decides whether the name may
+      // be used. The association is asserted here, inside the transaction that writes the row and
+      // before it writes it, from the same scoped origin read the booking fence takes. A crossed
+      // or unproven case therefore stores no inbound message at all, and the refusal is the
+      // bounded one this entry point already answers with, so nothing about the case leaks.
+      return open(session.companyId, async (scope) => {
+        if (
+          session.caseId !== undefined &&
+          !allowsLegacyBooking(await scope.origin.read(session.companyId, session.caseId))
+        ) {
+          throw new ChatIntakeNotAdmittedError();
+        }
+        return scope.messages.recordInbound(checked);
+      });
     },
     async findInbound(companyId, messageId) {
       const message = await open(companyId, (scope) => scope.messages.findById(companyId, messageId));
@@ -1157,6 +1206,8 @@ export function createConciergeRepositories(
       });
       return row?.caseId ?? null;
     },
+    caseOrigin: (companyId, caseId) =>
+      open(companyId, (scope) => scope.origin.read(companyId, caseId)),
     readCaseSnapshot,
     async listCases(companyId, filter) {
       return store.listCases(companyId, {
