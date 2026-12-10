@@ -11,8 +11,9 @@
  *      that conversation: the ordinary `access: 'empty'`, `verificationState: 'none'` and empty page;
  *   3. the existing issuance driver prepares the intent and issues, activates and publishes the
  *      challenge through the fixture provider;
- *   4. a read process asks the attached State and Page before any proof: `access: 'locked'`,
- *      `verificationState: 'answerable'`, the answerable `H` hint and the two guarded turns;
+ *   4. a read process asks the attached State and Page before any proof: `access: 'locked'` and
+ *      `verificationState: 'answerable'` with the answerable `H` hint, while the Page is refused
+ *      `403 verification_required` and the two guarded turns are read as persisted rows instead;
  *   5. the existing proof driver offers the matching code and completes the grant;
  *   6. a fresh read process (a new process, after the restart) asks the State of the verified case;
  *   7. a first page of size one is walked before the held reply exists, so its cursor captures the
@@ -780,6 +781,8 @@ async function readApplicationFacts(databaseUrl, challenge, conversationId) {
       /** The booking-shaped writes this conversation's turn would leave behind: none is expected. */
       quoteBindings: await prisma.guardQuoteBinding.count({ where: { companyId: COMPANY_ID } }),
       caseQuarantines: await prisma.caseOriginQuarantine.count({ where: { companyId: COMPANY_ID } }),
+      operations: await prisma.operation.count({ where: { companyId: COMPANY_ID } }),
+      proposals: await prisma.actionProposalRecord.count({ where: { companyId: COMPANY_ID } }),
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
@@ -884,14 +887,15 @@ async function main() {
   );
   if (challenge === null) return;
 
-  // 3. The attached read before any proof: the case authority is locked, H is answerable, and the two
-  // guarded turns (the admitted customer turn and the issued prompt) are projected.
+  // 3. The attached read before any proof: the case authority is locked and H is answerable, so the
+  // State answers with the public hint while the Page refuses with the contract's own denial — an
+  // unproven case authority discloses no turn at all.
   const beforeProof = runReadRole('--state', application.url, ledger.url, BEFORE_PROOF_CLOCK, {
     conversationId,
     phase: 'before-proof',
   });
   check(
-    'before any proof the attached State is locked with an answerable challenge and the two guarded turns',
+    'before any proof the attached State is locked with an answerable challenge and the Page is denied `403 verification_required`',
     beforeProof.ok &&
       beforeProof.report?.state?.ok === true &&
       beforeProof.report.state.access === 'locked' &&
@@ -901,12 +905,24 @@ async function main() {
       beforeProof.report.state.challengeExpiresAt === new Date(challenge.expiresAt).toISOString() &&
       beforeProof.report.state.retrySubmissionIdPresent === false &&
       beforeProof.report.state.handoffPresent === false &&
-      beforeProof.report.page?.ok === true &&
-      beforeProof.report.page.count === 2 &&
-      JSON.stringify(beforeProof.report.page.roles) === JSON.stringify(['customer', 'assistant']) &&
-      beforeProof.report.page.customerTextMatches === 1 &&
-      beforeProof.report.page.withheld === 0,
+      beforeProof.report.page?.ok === false &&
+      beforeProof.report.page.status === 403 &&
+      beforeProof.report.page.code === 'verification_required',
     beforeProof.output,
+  );
+
+  // The refused page cannot disclose the two guarded turns it holds, so they are read as rows: this
+  // driver's own connection, the committed membership index at this instant, no authorized read.
+  const beforeProofFacts = await readApplicationFacts(application.url, challenge, conversationId);
+  const beforeProofMembers = beforeProofFacts.members.map(
+    (member) => `${member.sequence}:${member.role}:${member.provenance}`,
+  );
+  check(
+    'the persisted membership at that instant is the admitted customer turn and the issued prompt, with no reply',
+    JSON.stringify(beforeProofMembers) ===
+      JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
+      beforeProofFacts.replyDigestPresent === false,
+    JSON.stringify({ members: beforeProofMembers, replyDigestPresent: beforeProofFacts.replyDigestPresent }),
   );
 
   // 4. The ordinary proof: one matching submission settles the grant, and one completion owes the turn.
@@ -1060,7 +1076,9 @@ async function main() {
       JSON.stringify(providerAfterReply.outcomes) === JSON.stringify(['matched']) &&
       JSON.stringify(replyFacts.verdicts) === JSON.stringify(['verified']) &&
       replyFacts.quoteBindings === 0 &&
-      replyFacts.caseOriginQuarantines === 0,
+      replyFacts.caseQuarantines === 0 &&
+      replyFacts.operations === 0 &&
+      replyFacts.proposals === 0,
     JSON.stringify({ ledger: providerAfterReply, facts: replyFacts }),
   );
 
@@ -1090,10 +1108,14 @@ async function main() {
   check(
     'the repeated cursor answers the same position although the reply is now visible to a new walk',
     repeated.ok &&
+      continued.report?.page?.ok === true &&
       repeated.report?.page?.ok === true &&
-      repeated.report.page.idDigest === firstPage.report.page.idDigest &&
-      repeated.report.page.count === firstPage.report.page.count &&
-      repeated.report.page.customerTextMatches === 1,
+      repeated.report.page.idDigest === continued.report.page.idDigest &&
+      repeated.report.page.count === continued.report.page.count &&
+      JSON.stringify(repeated.report.page.roles) === JSON.stringify(['assistant']) &&
+      repeated.report.page.customerTextMatches === 0 &&
+      repeated.report.page.replyTextMatches === 0 &&
+      repeated.report.page.nextCursor === null,
     repeated.output,
   );
 
