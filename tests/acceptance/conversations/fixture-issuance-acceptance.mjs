@@ -696,8 +696,15 @@ function noBookingEffect(booking) {
 
 // ---------------------------------------------------------------------------------- parent
 
-/** The preconditions an already-admitted database must show before the lifecycle is exercised. */
-function predecessorHeld(state) {
+/**
+ * The occupied admission this driver's lifecycle resumes from: one conversation, one accepted receipt
+ * and its still-occupied turn.
+ *
+ * A predecessor that an earlier run already prepared keeps exactly this admission — the case, the
+ * intent and the inbound link are added beside it, never in place of it — so this half of the
+ * preconditions is what a `--no-admit` run can and must still prove.
+ */
+function admissionOccupied(state) {
   return (
     state.conversationCount === 1 &&
     state.receiptCount === 1 &&
@@ -708,7 +715,14 @@ function predecessorHeld(state) {
     state.receipt?.replayExpiresAt?.getTime() === Date.parse(ADMISSION_CLOCK) + REPLAY_MS &&
     state.turnCount === 1 &&
     state.turn?.clientMessageId === CLIENT_MESSAGE_ID &&
-    state.turn?.state === 'accepted' &&
+    state.turn?.state === 'accepted'
+  );
+}
+
+/** The preconditions an already-admitted database must show before the lifecycle is exercised. */
+function predecessorHeld(state) {
+  return (
+    admissionOccupied(state) &&
     state.caseCount === 0 &&
     state.intentCount === 0 &&
     state.inbound.length === 0 &&
@@ -775,7 +789,8 @@ function predecessorSummary(state) {
 
 /**
  * The accepted-restart scenario on `DATABASE_URL`: admit, prepare, interrupt, prove the absent key,
- * recover, then repeat.
+ * recover, then repeat. With `--no-admit` the admission and the preparation are already durable and
+ * belong to an earlier run, so they are accepted as they are and are neither repeated nor reasserted.
  */
 async function driveAccepted({ admit }) {
   const realLedger = scratchDatabase('CONVERSATIONS_FIXTURE_LEDGER_DSN');
@@ -807,18 +822,22 @@ async function driveAccepted({ admit }) {
     console.log(`      ${boundedOutput(admission.summary, 0)}`);
   }
 
-  const admitted = await readState(application().url);
-  check(
-    'the predecessor holds one conversation with one accepted receipt, its occupied turn and no case',
-    predecessorHeld(admitted),
-    JSON.stringify(stableFacts(admitted)),
-  );
-  if (!predecessorHeld(admitted)) return null;
-  const conversationId = admitted.conversation.conversationId;
-  const receiptMessageId = admitted.receipt.messageId;
+  // The prepared predecessor the lifecycle resumes from, and the admission it still occupies.
+  let prepared = null;
+  let conversationId = null;
+  let receiptMessageId = null;
 
-  let prepared = admitted;
   if (admit) {
+    const admitted = await readState(application().url);
+    check(
+      'the predecessor holds one conversation with one accepted receipt, its occupied turn and no case',
+      predecessorHeld(admitted),
+      JSON.stringify(stableFacts(admitted)),
+    );
+    if (!predecessorHeld(admitted)) return null;
+    conversationId = admitted.conversation.conversationId;
+    receiptMessageId = admitted.receipt.messageId;
+
     const preparation = runChild({
       role: '--prepare',
       databaseUrl: application().url,
@@ -843,6 +862,20 @@ async function driveAccepted({ admit }) {
       JSON.stringify(preparation.report.booking),
     );
     prepared = await readState(application().url);
+  } else {
+    // `--no-admit` resumes a predecessor an earlier run already admitted and prepared. Exactly that
+    // prepared state is the accepted predecessor here: its occupied receipt, its case, its intent and
+    // its opened placeholder are the ones this run carries forward, so neither the admission nor the
+    // preparation step is repeated. Only the fresh branch above may expect an unprocessed database.
+    prepared = await readState(application().url);
+    check(
+      'the populated predecessor still holds one conversation with one accepted receipt and its occupied turn',
+      admissionOccupied(prepared),
+      JSON.stringify(stableFacts(prepared)),
+    );
+    if (!admissionOccupied(prepared)) return null;
+    conversationId = prepared.conversation.conversationId;
+    receiptMessageId = prepared.receipt.messageId;
   }
 
   check(
@@ -1158,7 +1191,8 @@ async function driveAccepted({ admit }) {
  * The same preparation and the same interrupted acceptance, then one ordinary process at exactly the
  * intent's immutable deadline: the challenge is settled terminally once, with its bounded audit and the
  * exact release of the turn it occupied, and nothing is issued through recovery. One pass after the
- * deadline finds no candidate at all, and repeating it changes nothing.
+ * deadline finds no candidate at all, and repeating it changes nothing. With `--no-admit` this database
+ * already holds the prepared predecessor, so its admission and preparation stay skipped as well.
  */
 async function driveExpiry({ admit }) {
   const expiry = scratchDatabase('CONVERSATIONS_ACCEPTANCE_EXPIRY_DATABASE_URL');
@@ -1178,21 +1212,22 @@ async function driveExpiry({ admit }) {
     const admission = runAdmission(expiry.url);
     check('the admission smoke passed in its own process on the expiry database', admission.ok, admission.output);
     if (!admission.ok) return null;
-  }
 
-  const admitted = await readState(expiry.url);
-  check(
-    'the expiry database holds one admitted message no worker has processed',
-    predecessorHeld(admitted),
-    JSON.stringify(stableFacts(admitted)),
-  );
-  if (!predecessorHeld(admitted)) return null;
+    const admitted = await readState(expiry.url);
+    check(
+      'the expiry database holds one admitted message no worker has processed',
+      predecessorHeld(admitted),
+      JSON.stringify(stableFacts(admitted)),
+    );
+    if (!predecessorHeld(admitted)) return null;
 
-  if (admit) {
     const preparation = runChild({ role: '--prepare', databaseUrl: expiry.url, ledgerDsn: null, clock: PREPARE_CLOCK });
     check('the expiry preparation process completed and prepared one intent', preparation.ok, preparation.output);
     if (!preparation.ok) return null;
   }
+
+  // On `--no-admit` this database already holds the prepared predecessor an earlier run left behind:
+  // the same accepted state below is the one this run resumes, and the two steps above stay skipped.
   const prepared = await readState(expiry.url);
   check(
     'the expiry database holds one prepared intent at the immutable deadline this run will land on',
