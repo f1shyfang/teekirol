@@ -184,6 +184,31 @@ def case_binding(profile: dict[str, Any]) -> CaseBinding:
     )
 
 
+def candidate_stage_allocation(
+    approval: dict[str, Any], commit: str
+) -> tuple[list[str], dict[str, tuple[str, str]]]:
+    """The literal candidate paths to stage for this commit, and the facts pinned to them.
+
+    The baseline allowlist the approval records is always staged exactly as it stands. The
+    closed allocation the installed approval may carry adds its two literal module paths - and
+    their mode and object ids, which `gitstage.stage_tree` checks against the commit's own tree
+    entries before it copies anything - only when the resolved candidate commit is the exact
+    commit the approval names. Every other candidate stages the baseline list alone, so an
+    allocation can never widen a run it does not name. A record that is not the approved shape
+    raises here, before staging starts.
+    """
+    allow = approval["candidateAllowlist"]
+    paths = list(allow["candidatePaths"])
+    if "candidateAllocation" not in approval:
+        return paths, {}
+    allocation = gitstage.candidate_allocation(approval["candidateAllocation"])
+    if allocation is None:
+        raise HarnessError("the installed candidate allocation must be a record")
+    if allocation.commit != commit:
+        return paths, {}
+    return paths + list(allocation.paths), dict(allocation.expected)
+
+
 class Supervisor:
     def __init__(
         self,
@@ -288,12 +313,14 @@ class Supervisor:
         )
         commit = git.resolve_commit(self.candidate)
         allow = self.approval["candidateAllowlist"]
+        candidate_paths, candidate_expected = candidate_stage_allocation(self.approval, commit)
         candidate_tree = gitstage.stage_tree(
             git=git,
             commit=commit,
-            paths=list(allow["candidatePaths"]),
+            paths=candidate_paths,
             strip_prefix=str(allow["candidatePrefix"]),
             destination=run_dir / "candidate",
+            expected=candidate_expected,
         )
         contracts_tree = gitstage.stage_tree(
             git=git,

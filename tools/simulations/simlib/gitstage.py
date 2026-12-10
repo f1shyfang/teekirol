@@ -55,6 +55,16 @@ POLL_SECONDS = 0.05
 #: How long one stop waits for a killed child to be reaped before it stops waiting at all.
 REAP_SECONDS = 5
 ALLOWED_MODES = frozenset({"100644", "100755"})
+#: The only candidate-specific allocation an approval may carry: two literal module paths, the
+#: one mode they are accepted at and the exact commit they are accepted for. A candidate that
+#: is any other commit is staged with the baseline allowlist alone.
+ALLOCATION_PATHS = (
+    "apps/ai-service/app/candidates.py",
+    "apps/ai-service/app/boundary.py",
+)
+ALLOCATION_MODE = "100644"
+ALLOCATION_FIELDS = frozenset({"schemaVersion", "kind", "candidateSha", "entries"})
+ALLOCATION_ENTRY_FIELDS = frozenset({"path", "mode", "blobSha"})
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,15 @@ class StagedTree:
     root: Path
     files: dict[str, str]
     digest: str
+
+
+@dataclass(frozen=True)
+class CandidateAllocation:
+    """The closed candidate-specific allocation an installed approval may carry."""
+
+    commit: str
+    paths: tuple[str, ...]
+    expected: dict[str, tuple[str, str]]
 
 
 def _git_blob_id(content: bytes) -> str:
@@ -392,6 +411,45 @@ def _check_literal(path: str) -> str:
     return path
 
 
+def candidate_allocation(record: Any) -> CandidateAllocation | None:
+    """Validate the optional allocation record; anything but the approved shape is refused.
+
+    The record names one exact commit and exactly the two literal module paths, each at the one
+    accepted mode with its Git blob id. The field set is closed, so an approval cannot use it to
+    add a third path, a pattern, another mode or a directory, and a record that is not exactly
+    this shape fails closed instead of being read loosely.
+    """
+    if record is None:
+        return None
+    if not isinstance(record, dict) or set(record) != ALLOCATION_FIELDS:
+        raise HarnessError("the candidate allocation does not carry exactly the approved fields")
+    if type(record["schemaVersion"]) is not int or record["schemaVersion"] != 1 or record["kind"] != "candidate_allocation":
+        raise HarnessError("the candidate allocation is not a schema version 1 allocation")
+    commit = record.get("candidateSha")
+    if not isinstance(commit, str) or not OBJECT_ID.fullmatch(commit):
+        raise HarnessError("the candidate allocation does not name an exact 40-hex commit")
+    entries = record.get("entries")
+    if not isinstance(entries, list) or len(entries) != len(ALLOCATION_PATHS):
+        raise HarnessError("the candidate allocation does not name exactly the two approved paths")
+    expected: dict[str, tuple[str, str]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != ALLOCATION_ENTRY_FIELDS:
+            raise HarnessError("a candidate allocation entry does not carry exactly the approved fields")
+        path = entry.get("path")
+        mode = entry.get("mode")
+        oid = entry.get("blobSha")
+        if path not in ALLOCATION_PATHS or path in expected:
+            raise HarnessError("a candidate allocation names a path the harness does not accept")
+        if mode != ALLOCATION_MODE:
+            raise HarnessError("a candidate allocation names a mode the harness does not accept")
+        if not isinstance(oid, str) or not OBJECT_ID.fullmatch(oid):
+            raise HarnessError("a candidate allocation entry does not name an exact 40-hex blob")
+        expected[path] = (mode, oid)
+    if set(expected) != set(ALLOCATION_PATHS):
+        raise HarnessError("the candidate allocation does not name both approved paths once")
+    return CandidateAllocation(commit=commit, paths=ALLOCATION_PATHS, expected=expected)
+
+
 def stage_tree(
     *,
     git: TrustedGit,
@@ -399,10 +457,24 @@ def stage_tree(
     paths: list[str],
     strip_prefix: str,
     destination: Path,
+    expected: dict[str, tuple[str, str]] | None = None,
 ) -> StagedTree:
     wanted = [_check_literal(path) for path in paths]
     if not wanted or len(set(wanted)) != len(wanted):
         raise HarnessError("the allowlist is empty or repeats a path")
+    # An approval may pin the exact mode and object id of individual paths. Those pins are read
+    # here, checked against the commit's own tree entry before any blob is read or copied, and a
+    # pin that names a path this stage does not request is refused rather than ignored.
+    pinned: dict[str, tuple[str, str]] = {}
+    for pinned_path, facts in (expected or {}).items():
+        if not isinstance(facts, tuple) or len(facts) != 2:
+            raise HarnessError("a pinned staging fact is not a mode and an object id")
+        mode, oid = str(facts[0]), facts[1]
+        if mode not in ALLOWED_MODES or not isinstance(oid, str) or not OBJECT_ID.match(oid):
+            raise HarnessError("a pinned staging fact is not an accepted mode and object id")
+        if pinned_path not in wanted:
+            raise HarnessError("a pinned staging fact names a path this stage does not request")
+        pinned[pinned_path] = (mode, oid)
     git.check_bounds()
     entries = git.tree_entries(commit, wanted)
     for path in wanted:
@@ -413,6 +485,8 @@ def stage_tree(
             raise HarnessError(f"{path} is not a regular file; symlinks and submodules are refused")
         if not OBJECT_ID.match(oid):
             raise HarnessError(f"{path} has an unreadable object id")
+        if path in pinned and pinned[path] != (mode, oid):
+            raise HarnessError(f"{path} does not match the approved mode and object id")
     facts = git.blob_facts(commit, wanted, {path: entries[path][1] for path in wanted})
     git.check_bounds()
     blobs = git.read_blobs(commit, facts)
