@@ -1,6 +1,6 @@
 import type { Channel, Consent, OutboundMessage } from '@teekirol/shared-types';
 
-import { buildReplySubject, sanitiseHeaderValue } from './headers.js';
+import { buildReplySubject, renderReplySubject, sanitiseHeaderValue } from './headers.js';
 import { resolveThreading } from './threading.js';
 import type {
   EmailDispatch,
@@ -72,6 +72,16 @@ export interface OutboundPlan {
   readonly dispatch: EmailDispatch;
   readonly threading: EmailThreadingOutcome;
   readonly subject: string;
+  /**
+   * Size, in UTF-16 code units, of the complete subject candidate: the supplied subject before
+   * any normalisation and the complete rendered subject before the header cap, whichever is
+   * longer.
+   *
+   * The header that goes out is shortened to fit; this number is what the platform guard
+   * measures, so a subject that would be cut on the way out is refused on its real length
+   * instead of being admitted as the shorter string.
+   */
+  readonly subjectCodeUnits: number;
 }
 
 export interface BuildOutboundDispatchInput {
@@ -102,12 +112,25 @@ export async function buildOutboundDispatch(input: BuildOutboundDispatchInput): 
   });
 
   const explicit = subject !== undefined ? sanitiseHeaderValue(subject) : '';
-  const replySubject =
+  const base = explicit.length > 0 ? explicit : threading.previousSubject;
+  // The complete rendered subject, before the header cap. A reply prepends `Re: ` and may reuse
+  // a long thread subject, so the rendered value is measured rather than its base.
+  const rendered =
     threading.outcome.mode === 'reply'
-      ? buildReplySubject(explicit.length > 0 ? explicit : threading.previousSubject, defaultSubject)
+      ? renderReplySubject(base, defaultSubject)
       : explicit.length > 0
         ? explicit
         : sanitiseHeaderValue(defaultSubject);
+  const replySubject =
+    threading.outcome.mode === 'reply'
+      ? buildReplySubject(base, defaultSubject)
+      : rendered;
+
+  // The complete candidate: the supplied subject exactly as the caller wrote it — before the
+  // newline projection, the whitespace collapsing and the trim — and the complete rendered
+  // subject before the header cap. Whoever measures the smaller of the two would admit a
+  // subject that is cut on the way out.
+  const subjectCodeUnits = Math.max(subject?.length ?? 0, rendered.length);
 
   return {
     dispatch: {
@@ -122,5 +145,6 @@ export async function buildOutboundDispatch(input: BuildOutboundDispatchInput): 
     },
     threading: threading.outcome,
     subject: replySubject,
+    subjectCodeUnits,
   };
 }

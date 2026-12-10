@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { deterministicGuardId } from '@teekirol/guardrails';
 import { findVerificationSecrets, inboundMessageSchema } from '@teekirol/shared-types';
 import type { Consent } from '@teekirol/shared-types';
 
@@ -14,6 +15,7 @@ import {
   signedCallback,
   transcriptEvent,
 } from './support/harness.js';
+import { fixtureProvisionedNumber } from '../fixtures.js';
 
 /**
  * Inbound callbacks through the fixture transport.
@@ -49,7 +51,23 @@ test('normalises a fixture call into the shared voice contract', async () => {
   assert.equal(outcome.kind, 'message_accepted');
   if (outcome.kind !== 'message_accepted') return;
 
-  assert.deepEqual(outcome.inbound, fixture, 'the normalised message must equal the published fixture');
+  // The message identity is derived from the authenticated scope and the provider event rather
+  // than generated per attempt, so a resumed callback names the same turn. Everything else is the
+  // published example byte for byte.
+  const number = fixtureProvisionedNumber();
+  assert.equal(
+    outcome.inbound.messageId,
+    deterministicGuardId('voice-inbound-message', [
+      fixture.companyId,
+      number.numberId,
+      fixture.delivery.deliveryId,
+    ]),
+  );
+  assert.deepEqual(
+    { ...outcome.inbound, messageId: fixture.messageId },
+    fixture,
+    'the normalised message must equal the published fixture',
+  );
   assert.equal(inboundMessageSchema.safeParse(outcome.inbound).success, true);
   assert.deepEqual(findVerificationSecrets(outcome.inbound), [], 'no verification secret may be recorded');
   assert.equal(outcome.session.state, 'active');

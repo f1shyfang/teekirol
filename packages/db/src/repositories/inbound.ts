@@ -1,8 +1,9 @@
 /**
  * Inbound delivery deduplication and transcript storage.
  *
- * The unique key `(companyId, channel, address, deliveryId)` gives a delivery one
- * receipt and one transcript message. Web chat uses its outbound reply to tell
+ * The unique key `(companyId, channel, endpointRef, address, deliveryId)` gives a delivery one
+ * receipt and one transcript message, and keeps the same provider id from the same sender on two
+ * configured endpoints as the two deliveries they are. Web chat uses its outbound reply to tell
  * whether processing finished.
  */
 import type {
@@ -16,6 +17,7 @@ import type {
 import {
   channelAddressSchema,
   deliveryIdSchema,
+  endpointRefSchema,
   inboundMessageSchema,
   outboundMessageSchema,
   timestampSchema,
@@ -169,6 +171,13 @@ function deliveredReceipt(scope: ReceiptScope, row: RecordedReceiptRow): Outboun
   };
 }
 
+/**
+ * The delivery's own identity inside a company, without its endpoint scope.
+ *
+ * A message contract carries no endpoint — the sender address and the provider delivery id are
+ * what it knows — so a lookup from a message filters on these columns instead of naming the
+ * compound key. `messageId` is unique per row, so at most one delivery can answer.
+ */
 function deliveryKey(message: InboundMessage) {
   return {
     companyId: message.companyId,
@@ -188,18 +197,80 @@ export function createDeliveryRepository(context: RepositoryContext): InboundDel
         'delivery address',
       );
       parseContract(deliveryIdSchema, input.subscription.deliveryId, 'delivery id');
+      // The endpoint is the authenticated scope the delivery arrived on. Absent means this caller
+      // has no endpoint of its own, which is answered from the single row that already holds its
+      // provider id and sender rather than guessed at.
+      if (input.endpointRef === undefined) {
+        const unscoped = await context.tx.inboundDelivery.findMany({
+          where: {
+            companyId: context.companyId,
+            channel: address.channel,
+            address: address.address,
+            deliveryId: input.subscription.deliveryId,
+          },
+          select: { firstReceivedAt: true, messageId: true },
+          take: 2,
+        });
+        if (unscoped.length > 1) {
+          // More than one endpoint scope already holds this provider id and sender. A caller with
+          // no endpoint of its own cannot prove which of them it repeats, so it is told the
+          // delivery conflicts instead of being handed one of them.
+          throw conflict('the delivery matches more than one endpoint scope', {
+            deliveryId: input.subscription.deliveryId,
+          });
+        }
+        const only = unscoped[0];
+        if (only !== undefined) {
+          return {
+            kind: 'duplicate',
+            messageId: only.messageId,
+            firstReceivedAt: only.firstReceivedAt.toISOString(),
+          };
+        }
+      }
+      const endpointRef = parseContract(endpointRefSchema, input.endpointRef ?? '', 'delivery endpoint');
+
+      /**
+       * A row recorded before the endpoint was part of the identity.
+       *
+       * Only an explicit, scoped lookup can find one, and it is proof only when the columns that
+       * used to be the whole key identify exactly one row: the same provider id from the same
+       * sender on the same channel and company. Two rows here would mean the identity is
+       * ambiguous, and the caller is told the delivery conflicts rather than being handed one of
+       * them as if it were the delivery it is looking for.
+       */
+      const legacyDuplicate = async (): Promise<DeliveryInsert | null> => {
+        const rows = await context.tx.inboundDelivery.findMany({
+          where: {
+            companyId: context.companyId,
+            channel: address.channel,
+            address: address.address,
+            deliveryId: input.subscription.deliveryId,
+            endpointRef: '',
+          },
+          select: { firstReceivedAt: true, messageId: true, receivedAt: true },
+          take: 2,
+        });
+        if (rows.length > 1) {
+          throw conflict('the delivery matches more than one row recorded before endpoint scoping', {
+            deliveryId: input.subscription.deliveryId,
+          });
+        }
+        return rows[0] ?? null;
+      };
 
       const inserted = await context.tx.$queryRaw<DeliveryInsert[]>`
-        INSERT INTO "InboundDelivery" ("companyId", "channel", "address", "deliveryId", "messageId", "receivedAt")
+        INSERT INTO "InboundDelivery" ("companyId", "channel", "endpointRef", "address", "deliveryId", "messageId", "receivedAt")
         VALUES (
           ${context.companyId}::uuid,
           ${address.channel}::"Channel",
+          ${endpointRef},
           ${address.address},
           ${input.subscription.deliveryId},
           ${input.messageId}::uuid,
           ${input.subscription.receivedAt}::timestamptz
         )
-        ON CONFLICT ("companyId", "channel", "address", "deliveryId") DO NOTHING
+        ON CONFLICT ("companyId", "channel", "endpointRef", "address", "deliveryId") DO NOTHING
         RETURNING "firstReceivedAt", "messageId", "receivedAt"
       `;
 
@@ -209,24 +280,38 @@ export function createDeliveryRepository(context: RepositoryContext): InboundDel
 
       const existing = await context.tx.inboundDelivery.findUnique({
         where: {
-          companyId_channel_address_deliveryId: {
+          companyId_channel_endpointRef_address_deliveryId: {
             companyId: context.companyId,
             channel: address.channel,
+            endpointRef,
             address: address.address,
             deliveryId: input.subscription.deliveryId,
           },
         },
       });
-      if (existing === null) {
-        throw conflict('the delivery conflicted with a row that is no longer visible', {
-          deliveryId: input.subscription.deliveryId,
-        });
+      if (existing !== null) {
+        return {
+          kind: 'duplicate',
+          messageId: existing.messageId,
+          firstReceivedAt: existing.firstReceivedAt.toISOString(),
+        };
       }
-      return {
-        kind: 'duplicate',
-        messageId: existing.messageId,
-        firstReceivedAt: existing.firstReceivedAt.toISOString(),
-      };
+
+      // The scoped row did not collide, but the delivery may already have been recorded before
+      // this schema knew about endpoints. That row is the same delivery only if it is the single
+      // one the old key identified, which the lookup above proves.
+      const legacy = await legacyDuplicate();
+      if (legacy !== null) {
+        return {
+          kind: 'duplicate',
+          messageId: legacy.messageId,
+          firstReceivedAt: legacy.firstReceivedAt.toISOString(),
+        };
+      }
+
+      throw conflict('the delivery conflicted with a row that is no longer visible', {
+        deliveryId: input.subscription.deliveryId,
+      });
     },
   };
 }
@@ -241,37 +326,60 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
       let message = parseContract(inboundMessageSchema, input, 'inbound message');
       assertCompany(context, message.companyId);
 
-      const inserted = await context.tx.$queryRaw<DeliveryInsert[]>`
-        INSERT INTO "InboundDelivery" ("companyId", "channel", "address", "deliveryId", "messageId", "receivedAt")
-        VALUES (
-          ${context.companyId}::uuid,
-          ${message.delivery.channel}::"Channel",
-          ${message.from.address},
-          ${message.delivery.deliveryId},
-          ${message.messageId}::uuid,
-          ${message.delivery.receivedAt}::timestamptz
-        )
-        ON CONFLICT ("companyId", "channel", "address", "deliveryId") DO NOTHING
-        RETURNING "firstReceivedAt", "messageId", "receivedAt"
-      `;
-
-      let receipt = inserted[0];
-      if (receipt === undefined) {
-        const existing = await context.tx.inboundDelivery.findUnique({
-          where: { companyId_channel_address_deliveryId: deliveryKey(message) },
+      // A message contract names no endpoint, so a delivery recorded here — rather than by the
+      // adapter that authenticated it — takes the empty scope. The receipt is looked up by the
+      // message it belongs to first: an adapter may already have recorded this delivery under
+      // its own endpoint scope, or under the empty scope before the endpoint was part of the
+      // identity, and either way it is the same delivery and gets no second row.
+      let recorded = await context.tx.inboundDelivery.findFirst({
+        where: { ...deliveryKey(message), messageId: message.messageId },
+      });
+      if (recorded === null) {
+        // The receipt may have been written by the same unscoped path before this message id was
+        // known — web chat records the receipt first and the transcript afterwards. The unique
+        // key holds at most one empty-scope row for this delivery, so it is the canonical
+        // receipt of the message being appended. A row under an authenticated endpoint scope is
+        // never adopted: that endpoint owns the delivery, and this caller cannot speak for it.
+        recorded = await context.tx.inboundDelivery.findFirst({
+          where: { ...deliveryKey(message), endpointRef: '' },
         });
-        if (existing === null) {
-          throw conflict('the delivery conflicted with a row that is no longer visible', {
-            deliveryId: message.delivery.deliveryId,
-          });
-        }
-        receipt = existing;
+      }
+      let firstReceivedAt: Date | null = recorded?.firstReceivedAt ?? null;
+      if (recorded !== null) {
         // A receipt written by an adapter may predate the transcript. Preserve its identity
         // and arrival time when the message is appended.
         message = {
           ...message,
-          messageId: receipt.messageId,
-          delivery: { ...message.delivery, receivedAt: receipt.receivedAt.toISOString() },
+          messageId: recorded.messageId,
+          delivery: { ...message.delivery, receivedAt: recorded.receivedAt.toISOString() },
+        };
+      } else {
+        await context.tx.$queryRaw<DeliveryInsert[]>`
+          INSERT INTO "InboundDelivery" ("companyId", "channel", "endpointRef", "address", "deliveryId", "messageId", "receivedAt")
+          VALUES (
+            ${context.companyId}::uuid,
+            ${message.delivery.channel}::"Channel",
+            '',
+            ${message.from.address},
+            ${message.delivery.deliveryId},
+            ${message.messageId}::uuid,
+            ${message.delivery.receivedAt}::timestamptz
+          )
+          ON CONFLICT ("companyId", "channel", "endpointRef", "address", "deliveryId") DO NOTHING
+        `;
+        const concurrent = await context.tx.inboundDelivery.findFirst({
+          where: { ...deliveryKey(message), messageId: message.messageId },
+        });
+        if (concurrent === null) {
+          throw conflict('the delivery conflicted with a row that is no longer visible', {
+            deliveryId: message.delivery.deliveryId,
+          });
+        }
+        firstReceivedAt = concurrent.firstReceivedAt;
+        message = {
+          ...message,
+          messageId: concurrent.messageId,
+          delivery: { ...message.delivery, receivedAt: concurrent.receivedAt.toISOString() },
         };
       }
 
@@ -324,7 +432,7 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
         return {
           kind: 'duplicate',
           messageId: stored.messageId,
-          firstReceivedAt: receipt.firstReceivedAt.toISOString(),
+          firstReceivedAt: (firstReceivedAt ?? toDate(message.delivery.receivedAt)).toISOString(),
         };
       }
 
@@ -358,16 +466,16 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
 
     async recordConfirmationLink(message: InboundMessage, proposalId: string): Promise<void> {
       assertCompany(context, message.companyId);
-      await context.tx.inboundDelivery.update({
-        where: { companyId_channel_address_deliveryId: deliveryKey(message), messageId: message.messageId },
+      await context.tx.inboundDelivery.updateMany({
+        where: { ...deliveryKey(message), messageId: message.messageId },
         data: { confirmationProposalId: proposalId },
       });
     },
 
     async findConfirmationLink(message: InboundMessage): Promise<string | null> {
       assertCompany(context, message.companyId);
-      const receipt = await context.tx.inboundDelivery.findUnique({
-        where: { companyId_channel_address_deliveryId: deliveryKey(message), messageId: message.messageId },
+      const receipt = await context.tx.inboundDelivery.findFirst({
+        where: { ...deliveryKey(message), messageId: message.messageId },
         select: { confirmationProposalId: true },
       });
       return receipt?.confirmationProposalId ?? null;
@@ -375,8 +483,8 @@ export function createMessageRepository(context: RepositoryContext): CaseMessage
 
     async findVerificationLink(message: InboundMessage): Promise<string | null> {
       assertCompany(context, message.companyId);
-      const receipt = await context.tx.inboundDelivery.findUnique({
-        where: { companyId_channel_address_deliveryId: deliveryKey(message), messageId: message.messageId },
+      const receipt = await context.tx.inboundDelivery.findFirst({
+        where: { ...deliveryKey(message), messageId: message.messageId },
         select: { heldVerificationId: true },
       });
       return receipt?.heldVerificationId ?? null;

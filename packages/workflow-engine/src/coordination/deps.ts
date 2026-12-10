@@ -4,8 +4,11 @@
  * One object, built once by the composition root, so the coordinator has no ambient
  * state: no environment read, no global clock, no module-level key. `replyHandleKey` is a
  * local fixture key used only to derive an unguessable reply handle; the handle itself is
- * never stored.
+ * never stored. `contentGuard` is required: a build that cannot decide a reply, a send or a
+ * publication must not run these boundaries at all, and a guard that cannot decide answers
+ * `unavailable`, which every caller treats as a refusal.
  */
+import type { CoordinationContentGuardPort } from './content-guard.js';
 import type {
   CoordinationClock,
   CoordinationIdSource,
@@ -28,6 +31,8 @@ export interface CoordinationDeps {
   readonly transport: OutreachTransportPort;
   readonly outreach: OutreachSpecialistPort;
   readonly evidence: EvidenceSpecialistPort;
+  /** Content decisions at the reply, send and publication boundaries. Never optional. */
+  readonly contentGuard: CoordinationContentGuardPort;
   /** The configured provider account a send leaves from. Never an address. */
   readonly providerAccountRef: string;
   /** The directory this slice may use. One release at a time. */

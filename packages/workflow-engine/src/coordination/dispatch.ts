@@ -54,6 +54,8 @@ import {
   type OutreachEvidence,
 } from '@teekirol/shared-types';
 
+import type { CoordinationContentVerdict } from './content-guard.js';
+import { REPLY_ENVELOPE_BYTES_CEILING } from './content-guard.js';
 import type { CoordinationDeps } from './deps.js';
 import {
   CLOSED_CASE_STATUSES,
@@ -66,6 +68,7 @@ import {
 import type { TrustedOutreachCallback } from './ports.js';
 import { outreachReplyHandleDigest } from './specialists.js';
 import {
+  ContentDecisionUnavailableError,
   acceptPendingForIntentInScope,
   appendCoordinationAudit,
   failTask,
@@ -387,6 +390,13 @@ type CommitOutcome =
   /** The claim found a refusal the provider wrote down: the key is spent and nothing is sent. */
   | { readonly kind: 'rejected_terminal' }
   | { readonly kind: 'blocked'; readonly decision: Extract<OutreachGateDecision, { kind: 'blocked' }> }
+  /**
+   * The content guard could not decide the outgoing message.
+   *
+   * It is the absence of a decision, not a refusal: nothing is written, no key is spent and no
+   * review is opened, so the step is released and an eligible restart asks again.
+   */
+  | { readonly kind: 'content_unavailable'; readonly detail: string }
   | { readonly kind: 'fence_lost' }
   | { readonly kind: 'aborted' };
 
@@ -479,6 +489,60 @@ async function commitSend(
     });
     if (decision.kind === 'blocked') return { kind: 'blocked' as const, decision };
 
+    // The last content boundary before the claim: the exact subject and question the customer
+    // consented to, decided inside this transaction, on the recipient, directory release and
+    // consent read above. A guard that would change any of those words withholds, and the
+    // block is recorded as the consent no longer describing a deliverable message — so the
+    // run goes to review and a fresh decision is needed rather than the same message leaving.
+    // The attempt number is the delivery attempt this claim would make, so a retry is decided
+    // again under the settings in force now instead of replaying an older allow; the send key
+    // is the stored one, so a retry is decided for the same key it would leave under.
+    const attempt =
+      existing === null ? 1 : existing.state === 'prepared' ? existing.attempt : existing.attempt + 1;
+    const sendKey = existing?.sendKey ?? `outreach.send-${run.runId}`;
+    const content = await deps.contentGuard.guardSendWithin(scope, {
+      companyId: run.companyId,
+      caseId: run.caseId,
+      runId: run.runId,
+      sendKey,
+      ...(existing === null ? {} : { intentId: existing.intentId }),
+      attempt,
+      subject: consent.terms.subject,
+      question: consent.terms.question,
+      templateId: consent.terms.templateId,
+      templateVersion: consent.terms.templateVersion,
+      questionId: consent.terms.questionId,
+      questionVersion: consent.terms.questionVersion,
+      channel: consent.terms.channel,
+      merchantPrincipalRef: consent.terms.merchantPrincipalRef,
+      destinationRef: consent.terms.destinationRef,
+      permittedFields: consent.terms.permittedFields,
+      consentDigest: consent.consentDigest,
+      policyVersion: consent.terms.policyVersion,
+      expiresAt: consent.terms.expiresAt,
+      now,
+    });
+    if (content.kind === 'unavailable') {
+      // No decision was taken, so nothing is written: no intent, no attempt, no key and no
+      // review. The caller gives the claim back, and an eligible restart decides this send
+      // again once a guard can answer.
+      return { kind: 'content_unavailable' as const, detail: content.detail };
+    }
+    if (content.kind === 'withhold') {
+      // A substantive refusal is a durable decision about these words: the same message must
+      // not leave, and the customer has to consent again before another one can. Nothing is
+      // written and no key is spent, so the caller records the refusal and fails the step,
+      // exactly as it does for a gate refusal whose consent no longer matches.
+      return {
+        kind: 'blocked' as const,
+        decision: {
+          kind: 'blocked',
+          reason: 'digest_mismatch',
+          detail: `the outgoing message was withheld: ${content.code}`,
+        },
+      };
+    }
+
     const intent = existing ?? (await scope.coordination.deliveries.prepare(buildIntent(deps, current, task, consent, now)));
 
     const claim = await scope.coordination.deliveries.claim({
@@ -505,6 +569,7 @@ async function commitSend(
           existing === null
             ? 'the send intent, its stable key and its attempt were stored before the provider call'
             : 'the retry re-used the stored intent and its stable key',
+        detail: { decisionId: content.decisionId },
       });
       return { kind: 'claimed' as const, intent: claim.intent, claimToken: claim.claimToken };
     }
@@ -683,6 +748,13 @@ export async function dispatchOutreachStep(
 
   const committed = await commitSend(deps, run, stepKey, fence, destinationDigest);
   if (committed.kind === 'fence_lost' || committed.kind === 'aborted') {
+    await releaseTask(deps, fence, now);
+    return false;
+  }
+  if (committed.kind === 'content_unavailable') {
+    // The guard could not answer, so there is no decision to hold anyone to and nothing was
+    // written: no attempt is spent and no review is opened. Releasing the claim leaves the
+    // step eligible, so a restart asks again rather than failing the case on an outage.
     await releaseTask(deps, fence, now);
     return false;
   }
@@ -1051,9 +1123,91 @@ async function reviewMayHoldReplyInScope(
  * transaction: the inbox event, the evidence or the review, and the next eligible step are
  * one write.
  */
+/**
+ * The longest authenticated body the reply boundary will hand to a guard.
+ *
+ * The callback schema already refuses a larger payload; this is the second, independent bound,
+ * so a caller that bypasses the route cannot ask the guard to decide an unbounded string.
+ */
+const REPLY_BODY_CEILING_CODE_UNITS = 4000;
+
+/**
+ * Decide the authenticated reply body under the caller's case lock.
+ *
+ * The body never leaves this call: it is the candidate, and only its verdict survives. A body
+ * that is absent or over the ceiling is withheld without a decision, and a guard that throws is
+ * `unavailable` rather than an allow — a reply that cannot be checked must not become evidence.
+ */
+async function guardReplyBody(
+  deps: CoordinationDeps,
+  scope: CoordinationScope,
+  input: {
+    readonly caseId: string;
+    readonly runId: string;
+    readonly intent: OutreachDelivery;
+    readonly callback: TrustedOutreachCallback;
+    /** The authenticated body and the measured size of the envelope it arrived in. */
+    readonly content: { readonly text: string; readonly envelopeBytes: number } | undefined;
+    /** The display name of the directory entry the principal was verified against. */
+    readonly merchantDisplayName: string;
+    readonly now: string;
+  },
+): Promise<CoordinationContentVerdict> {
+  const text = input.content?.text;
+  if (text === undefined || text.length === 0) {
+    return { kind: 'withhold', code: 'empty_text', detail: 'the reply carried no body to check' };
+  }
+  if (text.length > REPLY_BODY_CEILING_CODE_UNITS) {
+    return { kind: 'withhold', code: 'body_too_large', detail: 'the reply exceeds the ceiling' };
+  }
+  const envelopeBytes = input.content?.envelopeBytes;
+  if (
+    envelopeBytes === undefined ||
+    !Number.isSafeInteger(envelopeBytes) ||
+    envelopeBytes <= 0 ||
+    envelopeBytes > REPLY_ENVELOPE_BYTES_CEILING
+  ) {
+    return {
+      kind: 'withhold',
+      code: 'envelope_unmeasured',
+      detail: 'the reply envelope was not measured within its ceiling',
+    };
+  }
+  try {
+    return await deps.contentGuard.guardReplyWithin(scope, {
+      companyId: input.callback.companyId,
+      caseId: input.caseId,
+      runId: input.runId,
+      intentId: input.intent.intentId,
+      // The inbox key of this provider event: identity only, so a redelivery decides the same
+      // candidate and a different body under the same event is a conflict, never a second read.
+      eventKey: outreachEventDedupeKey(input.callback.providerAccountRef, input.callback.providerEventId),
+      providerAccountRef: input.callback.providerAccountRef,
+      merchantPrincipalRef: input.callback.merchantPrincipalRef,
+      merchantDisplayName: input.merchantDisplayName,
+      threadRef: input.callback.threadRef,
+      replyHandleDigest: input.intent.replyHandleDigest,
+      consentDigest: input.intent.consentDigest,
+      text,
+      envelopeBytes,
+      receivedAt: input.callback.receivedAt,
+      now: input.now,
+    });
+  } catch {
+    return { kind: 'unavailable', detail: 'the guard could not decide the reply' };
+  }
+}
+
 export async function ingestTrustedReply(
   deps: CoordinationDeps,
   callback: TrustedOutreachCallback,
+  /**
+   * The authenticated body and the measured size of the envelope it arrived in.
+   *
+   * Ephemeral: decided under the case lock once the reply is correlated to its send, and
+   * dropped here. Neither field is stored, logged or returned.
+   */
+  content?: { readonly text: string; readonly envelopeBytes: number },
 ): Promise<ReplyIntakeResult> {
   const now = deps.clock.now();
   const handleDigest = outreachReplyHandleDigest(callback.replyHandle);
@@ -1175,6 +1329,30 @@ export async function ingestTrustedReply(
       return quarantine('a reply from an unexpected principal was quarantined');
     }
 
+    // The content boundary of this inquiry: the exact authenticated body, decided under this
+    // case row lock, after the account, conversation, principal, status and window were matched
+    // and before any evidence row, task or publication exists — including before an unsupported
+    // answer is written down, so a refused body is never materialized as a review item either.
+    // The body is the candidate and it is dropped here: it is never stored. A refusal is a
+    // durable quarantine with this inbox event linked to it and no evidence; an unavailable
+    // guard throws, so the transaction rolls back and the delivery stays retryable. A redaction
+    // is a refusal too, because a redacted answer would be read as a semantic yes or no that the
+    // merchant never wrote.
+    const verdict = await guardReplyBody(deps, scope, {
+      caseId: run.caseId,
+      runId: run.runId,
+      intent,
+      callback,
+      content,
+      merchantDisplayName: entry.displayName,
+      now,
+    });
+    if (verdict.kind === 'unavailable') {
+      // No decision exists, so nothing may commit. The throw rolls this transaction back: the
+      // inbox event and its dedupe key are gone with it, so the provider's redelivery arrives
+      // as a first delivery and can be decided again once a guard answers.
+      throw new ContentDecisionUnavailableError(verdict.detail);
+    }
     // Authenticated, correlated and still live, but the body is not one of the allowed
     // answers. It becomes a durable review item in this same transaction, next to the inbox
     // event deduplicated above, and the answer path is never entered: no interpretation, no
@@ -1199,7 +1377,11 @@ export async function ingestTrustedReply(
         consentDigest: intent.consentDigest,
         sendKey: intent.sendKey,
         reason: UNSUPPORTED_REPLY.reason,
-        detail: { disposition: 'review_required', nextStep: UNSUPPORTED_REPLY.nextStep },
+        detail: {
+          disposition: 'review_required',
+          nextStep: UNSUPPORTED_REPLY.nextStep,
+          ...(verdict.decisionId === undefined ? {} : { decisionId: verdict.decisionId }),
+        },
       });
       await openReviewInScope(
         deps,
@@ -1210,6 +1392,13 @@ export async function ingestTrustedReply(
         now,
       );
       return { kind: 'quarantined' as const, reason: UNSUPPORTED_REPLY.reason };
+    }
+
+    if (verdict.kind === 'withhold') {
+      // A decision against these words is durable, and it writes no evidence: the answer the
+      // guard refused must not survive as a row, and the fixed copy tells the customer only
+      // that a person will follow up. The inbox event is linked to the review it opened.
+      return quarantine(`the reply was withheld: ${verdict.code}`);
     }
 
     const evidenceTask = (await scope.coordination.tasks.listForRun(callback.companyId, run.runId)).find(
@@ -1289,6 +1478,7 @@ export async function ingestTrustedReply(
         evidenceId: recorded.evidence.evidenceId,
         answer: recorded.evidence.answer,
         state: recorded.evidence.state,
+        decisionId: verdict.decisionId,
       },
     });
 
@@ -2033,20 +2223,22 @@ export async function runMaintenance(deps: CoordinationDeps, companyId: string):
       }
       const effectPending = intent !== null && intent.acknowledgedAt === undefined && intent.state !== 'cancelled';
       if (effectPending) {
-        await publishResultInScope(
+        // Only a committed result is an effect: a result the guard withheld, or one an
+        // unavailable guard left unpublished, returns null and is not counted.
+        const published = await publishResultInScope(
           deps,
           scope,
           target,
           { outcome: 'needs_review', reason: 'the send was never acknowledged before the deadline', evidence: null },
           now,
         );
-        return true;
+        return published !== null;
       }
       if (intent !== null && (await hasTimelyReceiptInScope(scope, companyId, intent.intentId))) {
         // A timely authenticated answer is a durable fact, independent of whether its evidence
         // survived retention or was ever interpreted. Reporting a silent merchant here would
         // contradict the record, so the outcome says the answer arrived and needs a person.
-        await publishResultInScope(
+        const published = await publishResultInScope(
           deps,
           scope,
           target,
@@ -2057,16 +2249,16 @@ export async function runMaintenance(deps: CoordinationDeps, companyId: string):
           },
           now,
         );
-        return true;
+        return published !== null;
       }
-      await publishResultInScope(
+      const published = await publishResultInScope(
         deps,
         scope,
         target,
         { outcome: 'inconclusive', reason: 'the merchant did not answer before the deadline', evidence: null },
         now,
       );
-      return true;
+      return published !== null;
     });
     if (decided) overdueRuns += 1;
   }

@@ -5,7 +5,6 @@ import type {
   SmsDeliveryRecordResult,
   SmsEndpointDirectory,
   SmsHmac,
-  SmsIdGenerator,
   SmsOutboundTransport,
   SmsReplayGuard,
   SmsSigningSecretResolver,
@@ -20,6 +19,7 @@ import type {
   SmsSendOutcome,
 } from './types.js';
 import { SmsChannelWorkflow } from './workflow.js';
+import { createFixtureChannelGuard, type FixtureChannelGuard } from '../../testing/guard.js';
 
 /**
  * Fixture transport for the SMS channel.
@@ -294,21 +294,6 @@ export function createFixedClock(now: string): SmsClock & { set(next: string): v
   };
 }
 
-/** Counting identifiers in UUID form, so a run is reproducible. */
-export function createFixtureIds(start = 1): SmsIdGenerator & { readonly issued: number } {
-  let counter = start;
-  return {
-    get issued() {
-      return counter - start;
-    },
-    messageId() {
-      const suffix = String(counter).padStart(12, '0');
-      counter += 1;
-      return `22222222-0000-4000-8000-${suffix}`;
-    },
-  };
-}
-
 export interface FixtureSmsChannelOptions {
   readonly conversation: SmsConversationPort;
   readonly hmac: SmsHmac;
@@ -317,14 +302,26 @@ export interface FixtureSmsChannelOptions {
   readonly now?: string;
   readonly responses?: (SmsProviderSendResponse | 'throw')[];
   readonly maxReplySegments?: number;
+  readonly maxCallbackBytes?: number;
+  /** A prepared guard, so a test can inspect decisions or make storage fail. */
+  readonly guard?: FixtureChannelGuard;
+  /** Build the workflow with no guard at all, to prove it fails closed. */
+  readonly withoutGuard?: boolean;
+  /**
+   * An already-built transport or ledger, for a run that reconstructs the workflow around the
+   * same ports. A recovered process keeps the provider side it was talking to; the effect
+   * identity, not a fresh object, is what stops a second dispatch.
+   */
+  readonly transport?: FixtureSmsTransport;
+  readonly ledger?: SmsDeliveryLedger & { readonly records: readonly SmsDeliveryRecordInput[] };
 }
 
 export interface FixtureSmsChannel {
   readonly workflow: SmsChannelWorkflow;
+  readonly guard: FixtureChannelGuard;
   readonly provider: SmsProviderAdapter;
   readonly transport: FixtureSmsTransport;
   readonly clock: SmsClock & { set(next: string): void };
-  readonly ids: SmsIdGenerator & { readonly issued: number };
   readonly ledger: SmsDeliveryLedger & { readonly records: readonly SmsDeliveryRecordInput[] };
   /** Signs a body the way the fixture provider signs its callbacks. */
   sign(
@@ -340,38 +337,48 @@ export interface FixtureSmsChannel {
  */
 export function createFixtureSmsChannel(options: FixtureSmsChannelOptions): FixtureSmsChannel {
   const provider = createFixtureSmsProvider();
-  const transport = createFixtureSmsTransport(options.responses);
+  const transport = options.transport ?? createFixtureSmsTransport(options.responses);
   const clock = createFixedClock(options.now ?? '2026-03-04T02:21:30.000Z');
-  const ids = createFixtureIds();
-  const ledger = createFixtureDeliveryLedger();
+  const ledger = options.ledger ?? createFixtureDeliveryLedger();
   const secrets = createFixtureSecrets(options.secrets);
   const endpoints = createFixtureEndpointDirectory(options.endpoints);
+  const guard = options.guard ?? createFixtureChannelGuard({ now: () => clock.now() });
 
+  // Nonces only have to be unique per signed callback; they are not message identity.
+  let signed = 0;
   const workflow = new SmsChannelWorkflow({
     provider,
     transport,
     clock,
-    ids,
     endpoints,
     secrets,
     hmac: options.hmac,
     replay: createFixtureReplayGuard(),
     conversation: options.conversation,
     ledger,
-    maxReplySegments: options.maxReplySegments,
+    ...(options.withoutGuard === true ? {} : { guard: guard.guard }),
+    ...(options.maxReplySegments === undefined ? {} : { maxReplySegments: options.maxReplySegments }),
+    ...(options.maxCallbackBytes === undefined ? {} : { maxCallbackBytes: options.maxCallbackBytes }),
   });
 
   return {
     workflow,
+    guard,
     provider,
     transport,
     clock,
-    ids,
     ledger,
     async sign(rawBody, signOptions = {}) {
       const timestamp = signOptions.timestamp ?? clock.now();
-      const nonce = signOptions.nonce ?? `nonce-${ids.issued + 1}-${timestamp}`;
-      const endpoint = options.endpoints?.[0] ?? FIXTURE_ENDPOINT;
+      signed += 1;
+      const nonce = signOptions.nonce ?? `nonce-${signed}-${timestamp}`;
+      // Sign for the endpoint the envelope names, so a multi-tenant fixture signs each
+      // callback with the secret provisioned for that number.
+      const endpoints = options.endpoints ?? [FIXTURE_ENDPOINT];
+      const endpoint =
+        endpoints.find((candidate) => candidate.endpointId === signOptions.endpointId) ??
+        endpoints[0] ??
+        FIXTURE_ENDPOINT;
       const secret = (options.secrets ?? { [endpoint.secretId]: FIXTURE_SECRET })[endpoint.secretId];
       const signature = await options.hmac.computeHex({
         secret: secret ?? FIXTURE_SECRET,

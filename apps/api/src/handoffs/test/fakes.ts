@@ -31,6 +31,9 @@ import type {
   OperatorAuditPort,
   OperatorCaseStore,
   OperatorOwnershipPort,
+  OperatorTextGuard,
+  OperatorTextInput,
+  OperatorTextVerdict,
   OperationReviewPort,
   OperationReviewResult,
   RecordManualOutcomeInput,
@@ -489,6 +492,27 @@ export class FakeAudit implements OperatorAuditPort {
   async append(event: AuditEvent): Promise<void> {
     this.events.push(event);
     this.store.stored(event.companyId, event.caseId)?.audit.push(event);
+  }
+}
+
+/**
+ * The operator text guard in tests.
+ *
+ * It keeps a value verbatim by default, which is what a tenant with no stricter setting does,
+ * and records every value it was asked about so a test can prove that authorization ran
+ * before the guard was consulted. A test supplies `policy` to refuse one field.
+ */
+export class FakeTextGuard implements OperatorTextGuard {
+  readonly reviewed: OperatorTextInput[] = [];
+  policy?: (input: OperatorTextInput) => OperatorTextVerdict | undefined;
+
+  async review(input: OperatorTextInput): Promise<OperatorTextVerdict> {
+    this.reviewed.push(input);
+    return this.policy?.(input) ?? { kind: 'keep', text: input.text, redacted: false };
+  }
+
+  fields(): string[] {
+    return this.reviewed.map((input) => input.fieldKey);
   }
 }
 

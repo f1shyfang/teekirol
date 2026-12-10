@@ -58,7 +58,7 @@ def test_service_reports_unavailable_contracts_without_breaking_health(
         raise ContractUnavailable("no contract package in this image")
 
     monkeypatch.setattr("app.main.load_runtime", unavailable)
-    app = create_app(settings=Settings())
+    app = create_app(settings=Settings(allow_unauthenticated_local=True))
     with TestClient(app) as client:
         assert client.get("/health").json() == {"status": "ok"}
         described = client.get("/v1/contracts").json()
@@ -286,7 +286,7 @@ def test_service_and_runtime_can_be_injected(
     runtime: ContractRuntime,
     service: ConversationService,
 ) -> None:
-    app = create_app(runtime=runtime, settings=Settings())
+    app = create_app(runtime=runtime, settings=Settings(allow_unauthenticated_local=True))
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
         assert client.get("/v1/contracts").json()["status"] == "ok"

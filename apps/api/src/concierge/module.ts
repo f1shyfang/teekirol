@@ -21,6 +21,7 @@ import { bearerToken } from '../handoffs/http/operator-session.js';
 import { OperationsController } from '../operations/operations.controller.js';
 import { OPERATIONS_SERVICE } from '../operations/operations.service.js';
 import { WebChatModule } from '../channels/web-chat/module.js';
+import { GuardrailsModule } from '../guardrails/module.js';
 import { COORDINATION_CALLBACK_HANDLER } from '../coordination/ports.js';
 import { MerchantCallbackController } from '../coordination/merchant-callback.controller.js';
 import type { ConciergeComposition } from './composition.js';
@@ -41,6 +42,7 @@ import type { ConciergeComposition } from './composition.js';
  * | `/analytics/*` | Coach | operator bearer session, company-scoped, plus an explicit grant |
  * | `/approvals/*`, `/policies/*` | D | operator bearer session |
  * | `/operations/*` | E | operator bearer session (this module) |
+ * | `/guard-settings/*` | platform guard | `policy_admin` operator session |
  * | `/v1/*` (AI service) | F | service token when configured, loopback otherwise |
  *
  * The AI service is a separate process: this module never exposes its turn endpoint.
@@ -152,6 +154,10 @@ export class ConciergeModule {
           clock: composition.clock,
           companyId: composition.config.companyId,
           gateway: composition.gateway,
+          guard: composition.contentGate,
+          // The transport boundary uses the same decision service and key, so a reply can
+          // only be sent under a current exact recipient and content claim.
+          claimGuard: composition.channelGuard,
           ...(composition.coordination === null
             ? {}
             : {
@@ -169,7 +175,18 @@ export class ConciergeModule {
           audit: composition.operator.approvalsModule.audit,
           operatorSessions: composition.operator.sessions,
         }),
+        // The operator authenticator is the analytics-extended one when the Coach surfaces are
+        // registered, so a configured local actor session resolves for the console and for these
+        // handoff routes through one guard.
         OperatorHandoffsModule.register(operatorPorts),
+        // Settings publication and the decision read. Both take the company from the
+        // authenticated operator session, never from the request.
+        GuardrailsModule.forRoot({
+          settings: composition.guardrails.settings,
+          reads: composition.guardrails.reads,
+          dispatches: composition.guardrails.dispatches,
+          sessions: composition.operator.sessions,
+        }),
       ],
       controllers: [
         ...(composition.coordination?.callback === null || composition.coordination === null

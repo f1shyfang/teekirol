@@ -1,5 +1,17 @@
 import type { ConciergeStore, ConciergeTransactionScope, PrismaClient } from '@teekirol/db';
-import { isConciergePersistenceError, toOperation, toPolicyDecision, toVerification } from '@teekirol/db';
+import {
+  isConciergePersistenceError,
+  toOperation,
+  toPolicyDecision,
+  toVerification,
+} from '@teekirol/db';
+import { effectiveChallengePolicy } from '@teekirol/guardrails';
+import {
+  ChatIntakeNotAdmittedError,
+  ChatIntakeUnavailableError,
+  webChatMessageId,
+  type ChatSessionStore,
+} from '@teekirol/integrations';
 import type {
   ActionKind,
   ActionProposal,
@@ -18,6 +30,7 @@ import type {
   OutboundMessage,
   OutboundProducer,
   PolicyDecision,
+  GuardSettingsRevision,
   ResourceType,
   ServiceCase,
   Verification,
@@ -31,6 +44,12 @@ import {
 } from '@teekirol/shared-types';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
+import type {
+  CaseAttachmentLinker,
+  CaseAttachmentVerdict,
+  CheckedInboundResolver,
+} from '../guardrails/content-gate.js';
+import { storedProducer, type TranscriptPublication } from '../guardrails/transcript-writer.js';
 import type {
   CaseRepository as IdentityCaseRepository,
   ResourceDirectoryPort,
@@ -116,7 +135,16 @@ export interface ConciergeRepositories {
     listForCase(companyId: string, caseId: string): Promise<Handoff[]>;
   };
   readonly messages: {
-    recordInbound(message: InboundMessage): Promise<DeliveryOutcome>;
+    /**
+     * Append one inbound turn under a durable admission.
+     *
+     * The caller names only the conversation, the delivery and the arrival instant. The tenant,
+     * the contract message id, the sender, the text and the case are resolved from the session
+     * record and the sanitized checkpoint the intake decision wrote for exactly that
+     * conversation and delivery, so no mutable case, sender or delivery envelope reaches the
+     * writer. Without an admission resolver nothing is written.
+     */
+    recordInbound(input: InboundAdmission): Promise<DeliveryOutcome>;
     findInbound(companyId: string, messageId: string): Promise<InboundMessage | null>;
     hasReplyTo(message: InboundMessage): Promise<boolean>;
     withChatSession<T>(companyId: string, address: string, process: () => Promise<T>): Promise<T>;
@@ -134,17 +162,47 @@ export interface ConciergeRepositories {
     findHeldInbound(companyId: string, address: string, verificationId: string): Promise<InboundMessage | null>;
     findLegacyHeldInbound(companyId: string, caseId: string, address: string, verifiedAt: string): Promise<InboundMessage | null>;
     /**
-     * Write a customer-facing reply. The producer declares who authored it and the
-     * operation revision it read, so the analytics side record states what this component
-     * observed rather than what the operation says later.
+     * Save one outbound reply. `null` means the guard refused both the reply and its fixed
+     * fallback: the typed refusals are durable and nothing was published.
+     *
+     * `producer` is what the writing component declares about the turn: who authored it and
+     * the operation revision it read. It is passed through to the reply basis the analytics
+     * side record keeps, in this reply's own transaction, so a later reconciliation cannot
+     * rewrite what this component observed. A caller that does not declare it leaves the turn
+     * unknown.
      */
     recordOutbound(
       message: OutboundMessage,
       heldVerificationId?: string,
       producer?: OutboundProducer,
-    ): Promise<OutboundMessage>;
-    /** Claim the first message of a conversation once its case exists. */
-    attachToCase(companyId: string, caseId: string, messageId: string): Promise<boolean>;
+    ): Promise<OutboundMessage | null>;
+    /**
+     * Attach one recorded message to the case it belongs to, recording the decision that links
+     * them in the same transaction.
+     *
+     * The message's content was admitted before the case existed, so the link names that intake
+     * decision: the ledger keeps the pre-case event and the attachment that followed it, and a
+     * retry appends nothing. `refused` means no admitting intake decision covers this case and
+     * message, and `unavailable` means the ledger could not record the link; in neither case is
+     * the message attached.
+     */
+    attachToCase(input: {
+      readonly companyId: string;
+      readonly caseId: string;
+      readonly messageId: string;
+      /** The intake decision that admitted the message before the case existed. */
+      readonly intakeDecisionId: string;
+      readonly at: string;
+      /**
+       * The conversation and client delivery intake resolved, from the authenticated session.
+       * It is what proves a pre-message-id admission is the one for this exact delivery.
+       */
+      readonly delivery?: {
+        readonly sessionId: string;
+        readonly address: string;
+        readonly clientMessageId: string;
+      };
+    }): Promise<CaseAttachmentVerdict>;
     listForCase(
       companyId: string,
       caseId: string,
@@ -172,7 +230,32 @@ export interface ConciergeRepositories {
   ): Promise<ServiceCase[]>;
   latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null>;
   findVerification(companyId: string, verificationId: string): Promise<VerificationRecord | null>;
+  /**
+   * Whether this challenge succeeded on exactly this submission.
+   *
+   * The reference is derived from the company, the challenge and the opaque submission the
+   * caller presents — never proof material — and compared with the one stored when the
+   * challenge succeeded. An absent or unusable submission, a success recorded before the
+   * reference existed and a reference naming another submission all answer false. It is a read
+   * of one scoped row: nothing is written, no contract shape changes and no ledger entry is
+   * appended.
+   */
+  hasSuccessfulProofSubmission(input: {
+    readonly companyId: string;
+    readonly verificationId: string;
+    readonly submissionId?: string;
+  }): Promise<boolean>;
   latestDecision(companyId: string, proposalId: string): Promise<PolicyDecision | null>;
+}
+
+/** One submission as the repository is allowed to see it: a conversation, a delivery, an instant. */
+export interface InboundAdmission {
+  /** The conversation the submission was resolved to; re-read from the session store. */
+  readonly sessionId: string;
+  /** The client's delivery id, unique within the conversation. */
+  readonly clientMessageId: string;
+  /** The server instant the submission arrived. */
+  readonly receivedAt: string;
 }
 
 export interface ConciergeRepositoryOptions {
@@ -180,6 +263,42 @@ export interface ConciergeRepositoryOptions {
   readonly chatLockClient: PrismaClient;
   readonly config: ConciergeConfig;
   readonly verificationMetadata: VerificationMetadataStore;
+  /**
+   * The guarded transcript writer. When present, every outbound row is decided inside the
+   * same transaction that saves it, so the decision and the saved reply (and the held
+   * verification link) commit together or not at all.
+   */
+  readonly outbound?: TranscriptPublication;
+  /**
+   * The append-only writer that links an admitted pre-case message to its case. It runs inside
+   * the transaction that attaches the message, so the message never joins a case without the
+   * decision that records it. Absent means no message is attached.
+   */
+  readonly attachments?: CaseAttachmentLinker;
+  /**
+   * The server-only read of the content admitted for one conversation and delivery.
+   *
+   * Absent means no inbound message is written: the repository will not append the text a
+   * caller hands it. Present, `recordInbound` takes every field it stores from the conversation
+   * record and this checkpoint, so a hand-built message cannot become a stored turn.
+   */
+  readonly checkedInbound?: CheckedInboundResolver;
+  /** The conversation records an inbound submission is resolved against. */
+  readonly sessions?: ChatSessionStore;
+}
+
+/**
+ * A verdict raised inside the attach transaction so the transaction rolls back and the caller
+ * still receives the typed outcome.
+ *
+ * Returning the verdict from the transaction callback would commit the case attachment beside
+ * no linkage event, which is exactly the state the attachment decision exists to prevent.
+ */
+class AttachmentRollback extends Error {
+  constructor(readonly verdict: CaseAttachmentVerdict) {
+    super('the case attachment was rolled back');
+    this.name = 'AttachmentRollback';
+  }
 }
 
 export function currentProposalForCase(rows: readonly ActionProposal[]): ActionProposal | undefined {
@@ -305,10 +424,26 @@ function asCaseRepository(store: ConciergeStore): ConciergeCaseRepository {
   return repository;
 }
 
+/** The limits a published revision tightens, or `null` when the company published none. */
+function challengeLimitsOf(
+  active: GuardSettingsRevision | null,
+): { readonly attempts?: number; readonly lifetimeSeconds?: number } | null {
+  if (active === null) return null;
+  return {
+    ...(active.limits.challengeAttempts === undefined
+      ? {}
+      : { attempts: active.limits.challengeAttempts }),
+    ...(active.limits.challengeLifetimeSeconds === undefined
+      ? {}
+      : { lifetimeSeconds: active.limits.challengeLifetimeSeconds }),
+  };
+}
+
 export function createConciergeRepositories(
   options: ConciergeRepositoryOptions,
 ): ConciergeRepositories {
-  const { store, chatLockClient, config, verificationMetadata } = options;
+  const { store, chatLockClient, config, verificationMetadata, outbound, attachments, checkedInbound, sessions } =
+    options;
   const prisma = store.prisma;
 
   const open = <T>(companyId: string, work: (scope: ConciergeTransactionScope) => Promise<T>) =>
@@ -369,50 +504,196 @@ export function createConciergeRepositories(
       return verification === null ? null : withMetadata(verification);
     },
 
-    async recordAttempt(input) {
-      try {
-        const stored = await open(input.companyId, (scope) =>
-          scope.verifications.settle({
+    /**
+     * Spend and number one attempt slot, then hand the caller the identity of that slot.
+     *
+     * The tenant's published limits are read inside this transaction after taking the same
+     * per-company lock a publication takes, so a tightening cannot commit between the read and
+     * the spend. A read that fails refuses the attempt: the revision it could not see may have
+     * lowered the limit, and the default is never a substitute for it.
+     */
+    async reserveAttempt(input) {
+      return open(input.companyId, async (scope) => {
+        await scope.guard.settings.fence(input.companyId);
+        let policy: ReturnType<typeof effectiveChallengePolicy>;
+        try {
+          const active = await scope.guard.settings.readActive(input.companyId);
+          policy = effectiveChallengePolicy(input.policy, challengeLimitsOf(active));
+        } catch {
+          return { kind: 'settings_unavailable' as const };
+        }
+        const stored = await scope.verifications.reserveAttempt({
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          attemptedAt: input.attemptedAt,
+          expectedAttemptsUsed: input.expectedAttemptsUsed,
+          attempts: policy.attempts,
+          lifetimeSeconds: policy.lifetimeSeconds,
+          ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+        });
+        switch (stored.kind) {
+          case 'not_found':
+            return { kind: 'not_found' as const };
+          case 'attempt_conflict':
+          case 'blocked':
+            return { ...stored, record: await withMetadata(stored.verification) };
+          case 'recorded':
+            return {
+              kind: 'replayed' as const,
+              record: await withMetadata(stored.verification),
+              reservation: stored.reservation,
+              outcome: stored.outcome,
+              attemptsRemaining: stored.attemptsRemaining,
+            };
+          case 'reserved':
+            return {
+              kind: 'reserved' as const,
+              record: await withMetadata(stored.verification),
+              reservation: stored.reservation,
+            };
+        }
+      });
+    },
+
+    /**
+     * Consume the reservation this call holds with its typed result.
+     *
+     * The finish takes the same per-company settings fence a reservation takes and reads the
+     * revision in force inside that transaction, so a tightening published while the provider
+     * was being asked (or while an ownership check was awaited) shortens the deadline the result
+     * is applied against instead of being ignored. The store then re-samples its own clock under
+     * its row locks: the caller's instant predates those waits, and a late match is settled as an
+     * unknown result rather than granted. A match is applied even when it was the last reserved
+     * slot, because the count was spent at reservation time.
+     */
+    async completeAttempt(input) {
+      const completed = await open(input.companyId, async (scope) => {
+        await scope.guard.settings.fence(input.companyId);
+        const settle = (outcome: 'matched' | 'mismatched' | 'unknown', lifetimeSeconds?: number) =>
+          scope.verifications.completeAttempt({
             companyId: input.companyId,
             verificationId: input.verificationId,
-            expectedStatus: 'pending',
-            expectedAttemptsUsed: input.expectedAttemptsUsed,
-            status: input.nextStatus,
-            attemptsUsed: input.expectedAttemptsUsed + 1,
+            reservationId: input.reservation.reservationId,
+            outcome,
             completedAt: input.completedAt,
-            failureReason: input.failureReason,
-          }),
-        );
-        return { kind: 'recorded', record: await withMetadata(stored) };
-      } catch (error) {
-        if (!isConciergePersistenceError(error)) throw error;
-        if (error.code === 'not_found') return { kind: 'not_found' };
-        if (error.code !== 'conflict') throw error;
-        const current = await verifications.find(input.companyId, input.verificationId);
-        return current === null ? { kind: 'not_found' } : { kind: 'attempt_conflict', record: current };
+            ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+            ...(lifetimeSeconds === undefined ? {} : { fence: { lifetimeSeconds } }),
+          });
+        // Only the guarded settings read and its validation are inside this catch. The finish
+        // itself must not be: catching a settlement or ledger conflict here and then settling
+        // again would consume the slot a second time in the same transaction and leave a
+        // mutated reservation without matching evidence. A settlement fault therefore aborts
+        // this transaction, and the caller surfaces a safe retry.
+        let lifetimeSeconds: number | null = null;
+        try {
+          const active = await scope.guard.settings.readActive(input.companyId);
+          lifetimeSeconds = effectiveChallengePolicy(input.policy, challengeLimitsOf(active)).lifetimeSeconds;
+        } catch {
+          lifetimeSeconds = null;
+        }
+        if (lifetimeSeconds === null) {
+          // The revision in force is unreadable, so the deadline it may have tightened is
+          // unknown. The slot is still consumed as an unknown result — never left waiting and
+          // never applied — and the caller is told to retry.
+          return { settingsRead: false as const, result: await settle('unknown') };
+        }
+        return { settingsRead: true as const, result: await settle(input.outcome, lifetimeSeconds) };
+      });
+      const { result } = completed;
+      if (result.kind === 'not_found') return { kind: 'not_found' as const };
+      if (!completed.settingsRead && result.kind === 'settled') {
+        return { kind: 'settings_unavailable' as const, record: await withMetadata(result.verification) };
       }
+      return { ...result, record: await withMetadata(result.verification) };
     },
 
     async transition(input) {
-      const result = await prisma.verificationRecord.updateMany({
-        where: {
+      // The transition, the case summary and the reconciliation of a slot still waiting for a
+      // result commit together, so a challenge cannot end in one place and leave its evidence
+      // behind in another. A lock is refused while a slot this challenge gave out is waiting:
+      // that slot may still answer, and reaching the reserved count alone never retires it.
+      try {
+        const verification = await open(input.companyId, (scope) =>
+          scope.verifications.settle({
+            companyId: input.companyId,
+            verificationId: input.verificationId,
+            expectedStatus: input.expectedStatus,
+            status: input.status,
+            // A terminal success or failure cannot land after the challenge expired.
+            ...(input.status === 'succeeded' || input.status === 'failed'
+              ? { notExpiredAfter: input.at }
+              : {}),
+            ...(input.status === 'succeeded' || input.status === 'failed' || input.status === 'locked'
+              ? { completedAt: input.at }
+              : {}),
+            ...(input.failureReason === undefined ? {} : { failureReason: input.failureReason }),
+            ...(input.status === 'locked' ? { requireNoPendingReservations: true } : {}),
+          }),
+        );
+        return { kind: 'transitioned' as const, record: await withMetadata(verification) };
+      } catch (error) {
+        if (isConciergePersistenceError(error) && error.code === 'not_found') {
+          return { kind: 'not_found' as const };
+        }
+        if (isConciergePersistenceError(error) && error.code === 'conflict') {
+          const current = await open(input.companyId, (scope) =>
+            scope.verifications.findById(input.companyId, input.verificationId),
+          );
+          return current === null
+            ? { kind: 'not_found' as const }
+            : { kind: 'status_conflict' as const, record: await withMetadata(current) };
+        }
+        throw error;
+      }
+    },
+
+    /**
+     * Record the refusal of one terminal submission before it is reported.
+     *
+     * The submission is named by the opaque reference the server accepted for it, so a retry
+     * reads the disposition already on record and a distinct submission — even in the same tick,
+     * against the same challenge — is a different request. Nothing about the offered answer, the
+     * challenge handle or the provider reaches this write; the slot count it did not consume is
+     * the bounded unit. A ledger fault is reported as unavailable so the caller answers
+     * retryably rather than returning an unaudited refusal.
+     */
+    async recordTerminalSubmission(input) {
+      try {
+        const recorded = await open(input.companyId, (scope) =>
+          scope.verifications.recordTerminalSubmission({
+            companyId: input.companyId,
+            verificationId: input.verificationId,
+            submissionId: input.submissionId,
+            reason: input.reason,
+            at: input.at,
+          }),
+        );
+        if (recorded.kind === 'not_found') return { kind: 'not_found' as const };
+        return { kind: 'recorded' as const, reason: recorded.reason, replayed: recorded.replayed };
+      } catch {
+        return { kind: 'unavailable' as const };
+      }
+    },
+
+    /**
+     * Which slot this exact submission already holds, if it holds one.
+     *
+     * One scoped read inside the company's transaction: nothing is reserved, decided or sent, so a
+     * decided challenge can answer a repeat of a submission it already accounted for without
+     * appending a second disposition. It takes the same per-company settings fence a reservation
+     * takes, before the store locks the challenge row and reads the slot, so the order is the one
+     * every writer of this challenge already uses and a recorded answer is read from a settled
+     * state rather than from under a reserve or a finish.
+     */
+    async attemptOutcomeForSubmission(input) {
+      return open(input.companyId, async (scope) => {
+        await scope.guard.settings.fence(input.companyId);
+        return scope.verifications.attemptOutcomeForSubmission({
           companyId: input.companyId,
           verificationId: input.verificationId,
-          status: input.expectedStatus,
-        },
-        data: {
-          status: input.status,
-          failureReason: input.failureReason ?? null,
-          ...(input.status === 'succeeded' || input.status === 'failed' || input.status === 'locked'
-            ? { completedAt: new Date(input.at) }
-            : {}),
-        },
+          submissionId: input.submissionId,
+        });
       });
-      const refreshed = await verifications.find(input.companyId, input.verificationId);
-      if (refreshed === null) return { kind: 'not_found' };
-      if (result.count === 0) return { kind: 'status_conflict', record: refreshed };
-      await syncCaseSummary(refreshed.verification);
-      return { kind: 'transitioned', record: refreshed };
     },
 
     async listDueForExpiry(companyId, at, limit = 50) {
@@ -527,8 +808,67 @@ export function createConciergeRepositories(
   };
 
   const messages: ConciergeRepositories['messages'] = {
-    recordInbound: (message) =>
-      open(message.companyId, (scope) => scope.messages.recordInbound(message)),
+    /**
+     * Append one inbound turn, only when a durable admission covers it.
+     *
+     * The public facade is not a writer a caller can hand text to. It resolves the conversation
+     * from the session record, reads back the sanitized checkpoint the intake decision recorded
+     * for exactly that conversation and delivery, and rebuilds every field it stores — tenant,
+     * message id, delivery, sender, text — from those two sources. Without the admission
+     * resolver, without the conversation record, or when the checkpoint names another message,
+     * nothing is written at all.
+     */
+    async recordInbound(input) {
+      if (checkedInbound === undefined || sessions === undefined) {
+        // No admission source means no admitted content: a bare write is never allowed.
+        throw new ChatIntakeUnavailableError();
+      }
+      const session = await sessions.find(input.sessionId);
+      if (
+        session === null ||
+        session.sessionId !== input.sessionId ||
+        session.companyId !== config.companyId
+      ) {
+        throw new ChatIntakeNotAdmittedError();
+      }
+      const admitted = await checkedInbound.resumeInbound({
+        companyId: session.companyId,
+        sessionId: session.sessionId,
+        clientMessageId: input.clientMessageId,
+      });
+      if (admitted.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+      if (admitted.kind === 'not_committed') throw new ChatIntakeNotAdmittedError();
+      // The contract message id is derived from the conversation and delivery, so a record
+      // written for another conversation cannot be spent here. A historical checkpoint that
+      // carries no message id is compared through the same derived id.
+      const messageId = webChatMessageId({
+        companyId: session.companyId,
+        address: session.address,
+        clientMessageId: input.clientMessageId,
+      });
+      if (admitted.messageId !== undefined && admitted.messageId !== messageId) {
+        throw new ChatIntakeNotAdmittedError();
+      }
+      const checked: InboundMessage = {
+        contractVersion: '1.0',
+        messageId,
+        companyId: session.companyId,
+        delivery: {
+          channel: 'web_chat',
+          deliveryId: input.clientMessageId,
+          receivedAt: input.receivedAt,
+          provider: 'web-chat',
+          authenticated: true,
+          attempts: 1,
+        },
+        from: { channel: 'web_chat', address: session.address },
+        ...(session.caseId === undefined ? {} : { caseId: session.caseId }),
+        contentType: 'text',
+        text: admitted.text,
+        consent: { status: 'not_requested' },
+      };
+      return open(session.companyId, (scope) => scope.messages.recordInbound(checked));
+    },
     async findInbound(companyId, messageId) {
       const message = await open(companyId, (scope) => scope.messages.findById(companyId, messageId));
       return message !== null && 'delivery' in message ? message : null;
@@ -575,14 +915,64 @@ export function createConciergeRepositories(
       open(companyId, (scope) => scope.messages.findHeldInbound(companyId, address, verificationId)),
     findLegacyHeldInbound: (companyId, caseId, address, verifiedAt) =>
       open(companyId, (scope) => scope.messages.findLegacyHeldInbound(companyId, caseId, address, verifiedAt)),
-    recordOutbound: (message, heldVerificationId, producer) =>
-      open(message.companyId, async (scope) => {
-        const reply = await scope.messages.recordOutbound(message, producer);
+    recordOutbound: (message, heldVerificationId, producer) => {
+      // No publication decision means no publication: a reply that no guard admitted is not
+      // saved into the transcript the customer can read.
+      if (outbound === undefined) return Promise.resolve(null);
+      return open(message.companyId, async (scope) => {
+        // The publication decision is taken inside this transaction: it can rewrite the body
+        // to its sanitized form, replace a refused reply with a separately authorized fixed
+        // fallback, or refuse to save anything. The verification link therefore attaches to a
+        // reply that was actually admitted.
+        const published = await outbound.publishWithOrigin(scope.guard, message);
+        // A refused reply and its refused fallback leave the refusals committed and no row
+        // written: the caller keeps the case status and the operation it already had.
+        if (published.kind === 'omitted') return null;
+        // What is stored about the producer is chosen from the row that was actually published,
+        // beside it and inside this same transaction, so the receipt the platform wrote and the
+        // caller's own claims cannot be mixed.
+        const reply = await scope.messages.recordOutbound(
+          published.message,
+          storedProducer(published, producer),
+        );
         await scope.messages.setVerificationLink(reply, heldVerificationId ?? null);
         return reply;
-      }),
-    attachToCase: (companyId, caseId, messageId) =>
-      open(companyId, (scope) => scope.messages.attachToCase(companyId, caseId, messageId)),
+      });
+    },
+    attachToCase: async (input) => {
+      if (attachments === undefined) return { kind: 'unavailable' };
+      try {
+        return await open(input.companyId, async (scope) => {
+          // The attach and the decision that records it commit together or not at all: the
+          // message becomes this case's message only beside the event that links them.
+          await scope.messages.attachToCase(input.companyId, input.caseId, input.messageId);
+          // Only an unassigned message can be claimed and a repeated claim is a no-op, so the
+          // stored row is read back: the message must be this case's message now, and no other
+          // case's. Ownership, not the update count, decides whether the linkage is recorded.
+          const stored = await scope.messages.findById(input.companyId, input.messageId);
+          const ownerCaseId = stored !== null && 'delivery' in stored ? stored.caseId : undefined;
+          if (ownerCaseId !== input.caseId) {
+            throw new AttachmentRollback({ kind: 'unavailable' });
+          }
+          const verdict = await attachments.linkCaseWithin(scope.guard, {
+            companyId: input.companyId,
+            caseId: input.caseId,
+            messageId: input.messageId,
+            intakeDecisionId: input.intakeDecisionId,
+            at: input.at,
+            ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+          });
+          // A refusal or an unreadable ledger must leave the message exactly as it was. Raising
+          // rolls the case attachment back with the missing event instead of committing an
+          // attachment that no decision records.
+          if (verdict.kind !== 'linked') throw new AttachmentRollback(verdict);
+          return verdict;
+        });
+      } catch (error) {
+        if (error instanceof AttachmentRollback) return error.verdict;
+        throw error;
+      }
+    },
     listForCase: (companyId, caseId, limit, window) =>
       open(companyId, (scope) => scope.messages.listForCase(companyId, caseId, limit, window)),
   };
@@ -776,6 +1166,18 @@ export function createConciergeRepositories(
     },
     latestVerification,
     findVerification: (companyId, verificationId) => verifications.find(companyId, verificationId),
+    async hasSuccessfulProofSubmission(input) {
+      // Nothing is read without a submission to look for: absence is not an empty match.
+      const submissionId = input.submissionId;
+      if (submissionId === undefined) return false;
+      return open(input.companyId, (scope) =>
+        scope.verifications.hasSuccessfulProofSubmission({
+          companyId: input.companyId,
+          verificationId: input.verificationId,
+          submissionId,
+        }),
+      );
+    },
     latestDecision,
   };
 }

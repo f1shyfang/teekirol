@@ -8,6 +8,7 @@ import type { ConciergeStore } from '@teekirol/db';
 import type { ChatSession, ChatSessionStore } from '@teekirol/integrations';
 
 import type { ConciergeRepositories } from '../../concierge/repositories.js';
+import type { GuardDecisionService } from '@teekirol/guardrails';
 import { ConciergeConfigError, loadConciergeConfig } from '../../concierge/config.js';
 import { createCoordinationWiring } from '../wiring.js';
 
@@ -79,6 +80,18 @@ const emptySessions: ChatSessionStore & { forCase(caseId: string): Promise<reado
 
 const clock = { now: () => '2026-05-01T10:00:00.000Z' };
 
+/**
+ * The guard the wiring requires.
+ *
+ * Construction only stores these, so the stubs are never called: the test asserts the wiring
+ * cannot be built without a guard at all, and that building it touches no store, no decision
+ * service and no gate.
+ */
+const untouchedGuard = {
+  service: {} as GuardDecisionService,
+  configuredProofs: [VERIFICATION_CODE],
+};
+
 function wiring(env: NodeJS.ProcessEnv) {
   const config = loadConciergeConfig(env);
   return createCoordinationWiring({
@@ -88,6 +101,7 @@ function wiring(env: NodeJS.ProcessEnv) {
     sessions: emptySessions,
     clock,
     log: () => undefined,
+    guard: untouchedGuard,
   });
 }
 

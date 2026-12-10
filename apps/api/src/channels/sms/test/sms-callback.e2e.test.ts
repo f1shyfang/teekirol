@@ -15,16 +15,18 @@ import {
   type SmsReplyInstruction,
 } from '@teekirol/integrations/channels/sms';
 
+import { createCallbackHostModule } from '../../callback-host.js';
 import { createSmsChannelModule } from '../sms-channel.module.js';
 import { nodeCryptoHmac } from '../node-crypto-hmac.js';
 
 /**
  * The callback surface, over real HTTP.
  *
- * A Nest application is started on an ephemeral port with `rawBody: true`, the same option
- * the API needs in `main.ts`, and the callbacks are signed with the real `node:crypto` MAC.
- * That exercises the whole inbound and outbound path — route, raw body, signature,
- * normalisation, deduplication, conversation port, transport — not just a function call.
+ * A Nest application is started on an ephemeral port with `{ bodyParser: false }` and the
+ * shared bounded callback host, the same composition the API needs in `main.ts`, and the
+ * callbacks are signed with the real `node:crypto` MAC. That exercises the whole inbound and
+ * outbound path — route, original bytes, signature, normalisation, deduplication, conversation
+ * port, transport — not just a function call.
  */
 
 const CASE_ID = '6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928';
@@ -71,10 +73,15 @@ interface Api {
 async function startApi(conversationPort: SmsConversationPort): Promise<Api> {
   const channel = createFixtureSmsChannel({ conversation: conversationPort, hmac: nodeCryptoHmac });
 
-  @Module({ imports: [createSmsChannelModule({ workflow: channel.workflow, clock: channel.clock })] })
+  @Module({
+    imports: [
+      createCallbackHostModule(),
+      createSmsChannelModule({ workflow: channel.workflow, clock: channel.clock }),
+    ],
+  })
   class SmsCallbackTestModule {}
 
-  const app = await NestFactory.create(SmsCallbackTestModule, { rawBody: true, logger: false });
+  const app = await NestFactory.create(SmsCallbackTestModule, { bodyParser: false, logger: false });
   await app.listen(0, '127.0.0.1');
   return { app, url: await app.getUrl(), channel };
 }
@@ -184,11 +191,11 @@ test('an unreadable body and an unknown endpoint are refused distinctly over HTT
   const conversationPort = conversation(confirmationReply());
 
   await withApi(conversationPort, async (api) => {
-    // Nest captures the raw body for the JSON and urlencoded parsers only. A callback in
-    // another media type is refused rather than verified against a re-serialised body.
-    const withoutRawBody = await postCallback(api, 'not json', { contentType: 'text/plain' });
-    assert.equal(withoutRawBody.status, 400);
-    assert.equal(withoutRawBody.body.reason, 'missing_raw_body');
+    // The bounded host reads the original bytes whatever the media type, so this one reaches
+    // the workflow and fails as an unreadable payload rather than as a missing body.
+    const unreadable = await postCallback(api, 'not json', { contentType: 'text/plain' });
+    assert.equal(unreadable.status, 400);
+    assert.equal(unreadable.body.reason, 'malformed_payload');
 
     const unknown = await postCallback(api, inboundBody(), { endpointId: 'au-sms-unknown' });
     assert.equal(unknown.status, 404);

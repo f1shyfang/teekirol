@@ -39,6 +39,13 @@ import {
   type RecordOutreachDeliveryResultInput,
 } from '@teekirol/shared-types';
 
+import type {
+  CoordinationContentGuardPort,
+  CoordinationContentVerdict,
+  CoordinationPublicationContentInput,
+  CoordinationReplyContentInput,
+  CoordinationSendContentInput,
+} from '../content-guard.js';
 import type { CoordinationDeps } from '../deps.js';
 import type {
   CoordinationIdSource,
@@ -937,6 +944,13 @@ export class FakeCoordinationStore implements CoordinationStore {
         },
       },
       evidence: {
+        findById: async (callCompanyId: string, evidenceId: string) =>
+          world.evidence.find(
+            (row) =>
+              row.companyId === callCompanyId &&
+              row.companyId === companyId &&
+              row.evidenceId === evidenceId,
+          ) ?? null,
         recordInboxEvent: async (input: {
           readonly companyId: string;
           readonly event: Omit<OutreachInboxEvent, 'contractVersion'>;
@@ -1193,6 +1207,112 @@ export function refusingTransport(world: World, refusals: Record<string, string>
   };
 }
 
+/**
+ * A benign authenticated reply body, with the size of the envelope it arrived in.
+ *
+ * The guard suites decide these, so the flows that are about something else hand over content
+ * that would pass any reasonable policy: fixed, short and about the fixture question. The size
+ * is the length of the body, which is what a measured envelope of plain ASCII would be.
+ */
+export function benignReplyContent(text = 'Yes, that is fine.'): {
+  readonly text: string;
+  readonly envelopeBytes: number;
+} {
+  return { text, envelopeBytes: text.length };
+}
+
+/**
+ * A content guard that allows everything, for the flows these tests are about.
+ *
+ * It records what it was asked so a test can assert the boundary was reached with the exact
+ * candidate, and it never decides anything about content itself.
+ */
+export function allowingGuard(): CoordinationContentGuardPort & {
+  readonly replies: CoordinationReplyContentInput[];
+  readonly sends: CoordinationSendContentInput[];
+  readonly publications: CoordinationPublicationContentInput[];
+} {
+  const replies: CoordinationReplyContentInput[] = [];
+  const sends: CoordinationSendContentInput[] = [];
+  const publications: CoordinationPublicationContentInput[] = [];
+  let sequence = 0;
+  const allow = () => {
+    sequence += 1;
+    return { kind: 'allow' as const, decisionId: `guard-decision-${sequence}` };
+  };
+  return {
+    replies,
+    sends,
+    publications,
+    guardReplyWithin: async (_scope, input) => {
+      replies.push(input);
+      return allow();
+    },
+    guardSendWithin: async (_scope, input) => {
+      sends.push(input);
+      return allow();
+    },
+    guardPublicationWithin: async (_scope, input) => {
+      publications.push(input);
+      return allow();
+    },
+  };
+}
+
+export type GuardVerdictScript = {
+  readonly reply?: 'allow' | 'withhold' | 'unavailable' | 'throw';
+  readonly send?: 'allow' | 'withhold' | 'unavailable' | 'throw';
+  readonly publication?: 'allow' | 'withhold' | 'unavailable' | 'throw';
+};
+
+/**
+ * A content guard that decides as the test says and counts what it decided.
+ *
+ * The counts are the point: a withheld or unavailable decision must leave the durable effect
+ * at zero, so a test asserts on the store rather than on a narration of what happened.
+ */
+export function scriptedGuard(script: GuardVerdictScript = {}): CoordinationContentGuardPort & {
+  readonly replyCalls: CoordinationReplyContentInput[];
+  readonly sendCalls: CoordinationSendContentInput[];
+  readonly publicationCalls: CoordinationPublicationContentInput[];
+} {
+  const replyCalls: CoordinationReplyContentInput[] = [];
+  const sendCalls: CoordinationSendContentInput[] = [];
+  const publicationCalls: CoordinationPublicationContentInput[] = [];
+  let sequence = 0;
+  const decide = (kind: GuardVerdictScript[keyof GuardVerdictScript]): CoordinationContentVerdict => {
+    switch (kind ?? 'allow') {
+      case 'withhold':
+        return { kind: 'withhold', code: 'policy_denied', detail: 'the fixture policy refused this content' };
+      case 'unavailable':
+        return { kind: 'unavailable', detail: 'the fixture guard has no settings' };
+      case 'throw':
+        throw new Error('the fixture guard failed');
+      case 'allow': {
+        sequence += 1;
+        return { kind: 'allow', decisionId: `guard-decision-${sequence}` };
+      }
+    }
+  };
+  return {
+    replyCalls,
+    sendCalls,
+    publicationCalls,
+    guardReplyWithin: async (_scope, input) => {
+      replyCalls.push(input);
+      return decide(script.reply);
+    },
+    guardSendWithin: async (_scope, input) => {
+      sendCalls.push(input);
+      return decide(script.send);
+    },
+    guardPublicationWithin: async (_scope, input) => {
+      publicationCalls.push(input);
+      return decide(script.publication);
+    },
+  };
+}
+
 export function depsFor(input: {
   readonly store: CoordinationStore;
   readonly clock: FixedClock;
@@ -1209,6 +1329,7 @@ export function depsFor(input: {
     transport: input.transport,
     outreach: { requestSend: async () => ({ kind: 'approved' }) },
     evidence: { interpret: async (projection) => ({ kind: 'answer', answer: projection.answer }) },
+    contentGuard: allowingGuard(),
     providerAccountRef: PROVIDER_ACCOUNT,
     directoryId: 'fixture-directory',
     replyHandleKey: 'fixture-reply-handle-key',

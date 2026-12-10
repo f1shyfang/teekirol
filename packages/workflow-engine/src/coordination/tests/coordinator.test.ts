@@ -28,7 +28,12 @@ import {
 } from '@teekirol/shared-types';
 
 import { CoordinationCoordinator } from '../coordinator.js';
-import { dispatchOutreachStep, reconcileCaseEffects, runMaintenance } from '../dispatch.js';
+import {
+  dispatchOutreachStep,
+  interpretAndPublishStep,
+  reconcileCaseEffects,
+  runMaintenance,
+} from '../dispatch.js';
 import type { OutreachTransportPort } from '../ports.js';
 import {
   ACTOR_ID,
@@ -54,6 +59,7 @@ import {
   testTransport,
   reviewOpenedAudit,
   refusingTransport,
+  scriptedGuard,
   type World,
 } from './support.js';
 
@@ -110,6 +116,7 @@ function coordinatorFor(world: World, receipts: Record<string, string> = {}) {
     transport,
     outreach: deps.outreach,
     evidence: deps.evidence,
+    contentGuard: deps.contentGuard,
     providerAccountRef: deps.providerAccountRef,
     directoryId: deps.directoryId,
     replyHandleKey: deps.replyHandleKey,
@@ -1199,4 +1206,135 @@ test('a receipt that lands after a concurrent cancel is recorded without reopeni
 
   const acknowledged = world.audits.filter((row) => row.kind === 'send_acknowledged');
   assert.equal(acknowledged.length, 1, 'the receipt is audited once');
+});
+
+test('a message the guard withholds is never claimed, sent or recorded', async () => {
+  const world = emptyWorld();
+  const ids = new SequentialIds();
+  const terms = outreachTerms();
+  const consent: OutreachConsent = {
+    contractVersion: '1.0',
+    grantId: ids.uuid(),
+    proposalId: ids.uuid(),
+    companyId: COMPANY,
+    caseId: CASE_ID,
+    requestId: 'chat.request.withheld-send',
+    terms,
+    consentDigest: outreachConsentDigest(terms),
+    proposedAt: PROPOSED_AT,
+    status: 'active',
+    grantedBy: { kind: 'customer', actorId: ACTOR_ID },
+    sessionBinding: SESSION_BINDING,
+    verificationId: VERIFICATION_ID,
+    consentedAt: PROPOSED_AT,
+  };
+  (world.consents as OutreachConsent[]).push(consent);
+  const run = runDocument({ runId: ids.uuid(), caseId: CASE_ID, status: 'running', grantId: consent.grantId });
+  (world.runs as CoordinationRun[]).push(run);
+  const tasks = taskDocuments({ run, outreachTaskId: ids.uuid(), evidenceTaskId: ids.uuid() });
+  (world.tasks as ReturnType<typeof taskDocuments>).push(...tasks);
+
+  const sends: string[] = [];
+  const transport: OutreachTransportPort = {
+    ...testTransport(world, {}),
+    send: async (request) => {
+      sends.push(request.sendKey);
+      return { kind: 'accepted', providerReceiptRef: 'receipt.unexpected', acceptedAt: NOW };
+    },
+  };
+  const guard = scriptedGuard({ send: 'withhold' });
+  const store = new FakeCoordinationStore(world, ids);
+  const deps = { ...depsFor({ store, clock: new FixedClock(), ids, transport }), contentGuard: guard };
+
+  const worked = await dispatchOutreachStep(deps, run, tasks[0]!.stepKey, NOW);
+  assert.equal(worked, false, 'a withheld message is not an attempt');
+  assert.equal(guard.sendCalls.length, 1, 'the exact message was decided once');
+  assert.equal(guard.sendCalls[0]?.question, terms.question, 'the guard decided the consented question');
+  assert.deepEqual(sends, [], 'the transport is never asked to send it');
+  assert.deepEqual(world.deliveries, [], 'nothing is prepared, claimed or left outstanding');
+  assert.equal(
+    world.tasks.find((row) => row.taskId === tasks[0]!.taskId)?.state,
+    'failed',
+    'the refused step is spent rather than retried',
+  );
+  assert.equal(
+    world.runs.find((row) => row.runId === run.runId)?.status,
+    'needs_review',
+    'a person decides what the case does next',
+  );
+  assert.deepEqual(
+    world.audits.filter((row) => row.kind === 'send_acknowledged' || row.kind === 'send_intent_prepared'),
+    [],
+    'nothing claims the message left or was prepared',
+  );
+});
+
+test('a result the guard refuses is not published and holds the run for a person', async () => {
+  const world = emptyWorld();
+  const ids = new SequentialIds();
+  const run = runDocument({ runId: ids.uuid(), caseId: CASE_ID, status: 'running', grantId: ids.uuid() });
+  (world.runs as CoordinationRun[]).push(run);
+  const tasks = taskDocuments({ run, outreachTaskId: ids.uuid(), evidenceTaskId: ids.uuid() });
+  (world.tasks as ReturnType<typeof taskDocuments>).push(
+    { ...tasks[0]!, state: 'completed' },
+    { ...tasks[1]!, state: 'ready' },
+  );
+
+  // The answer the run is about to publish: accepted, attributed and inside its window.
+  const intentId = ids.uuid();
+  (world.evidence as OutreachEvidence[]).push({
+    contractVersion: '1.0',
+    evidenceId: ids.uuid(),
+    companyId: COMPANY,
+    caseId: CASE_ID,
+    runId: run.runId,
+    taskId: tasks[1]!.taskId,
+    intentId,
+    answer: 'yes',
+    source: {
+      kind: 'merchant_email',
+      providerAccountRef: 'mailbox.fixture.team',
+      providerEventId: 'event.fixture.published',
+      directoryId: 'fixture-directory',
+      directoryVersion: '2026-04-01.1',
+      merchantRef: 'merchant.step-free.alpha',
+      merchantDisplayName: 'Alpha Community Hall',
+      merchantPrincipalRef: 'principal.merchant.alpha',
+      replyHandleDigest: `sha256:${'c3'.repeat(32)}`,
+      threadRef: 'thread.fixture.team.0001',
+    },
+    dedupeKey: 'ev.fixture.published',
+    receivedAt: '2026-04-02T01:20:00.000Z',
+    recordedAt: '2026-04-02T01:20:00.000Z',
+    expiresAt: CONSENT_EXPIRES,
+    state: 'accepted',
+  });
+
+  const transport = testTransport(world, {});
+  const guard = scriptedGuard({ publication: 'withhold' });
+  const deps = {
+    ...depsFor({ store: new FakeCoordinationStore(world, ids), clock: new FixedClock(), ids, transport }),
+    contentGuard: guard,
+  };
+
+  const published = await interpretAndPublishStep(deps, run, tasks[1]!.stepKey, NOW);
+  assert.equal(published, false, 'a refused result is not an effect');
+  assert.equal(guard.publicationCalls.length, 1, 'the result was offered to the boundary once');
+  assert.equal(guard.publicationCalls[0]?.outcome, 'answered', 'the guard decided the answered result');
+  assert.deepEqual(world.publications, [], 'no result is written for the customer');
+  assert.deepEqual(world.lookups, [], 'publication touches no provider');
+  assert.equal(
+    world.tasks.find((row) => row.taskId === tasks[1]!.taskId)?.state,
+    'failed',
+    'the interpretation step is spent, not released for a retry',
+  );
+  const review = world.audits.filter((row) => row.kind === 'operator_review_opened');
+  assert.equal(review.length, 1, 'the refusal opens one review');
+  assert.equal(review[0]?.detail?.cause, coordinationReviewCauses.unsupportedReply, 'the review records why it opened');
+  assert.equal(review[0]?.caseId, CASE_ID, 'the review is scoped to this case');
+  assert.equal(
+    world.runs.find((row) => row.runId === run.runId)?.status,
+    'needs_review',
+    'a person owns the result from here',
+  );
 });

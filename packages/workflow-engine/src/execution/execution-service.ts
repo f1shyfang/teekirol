@@ -12,18 +12,26 @@ import type {
   ConnectorError,
   ConnectorExecutionResult,
   ConnectorLookupResult,
+  DispatchBlockReason,
   DispatchContext,
+  GuardDecision,
+  GuardReasonCode,
   Operation,
   OperationStatus,
   OperationStatusDetail,
   RecordAttemptResultInput,
 } from '@teekirol/shared-types';
 
+import { bookingChangeCeilingRefusal } from '../policy/ceiling.js';
 import { addMillis, appendAudit, describeError } from './audit.js';
 import { bindWorkflowResource } from './binding.js';
-import { ExecutionConflictError, ExecutionStateError } from './errors.js';
+import { ExecutionConflictError, ExecutionStateError, ExecutionUnavailableError } from './errors.js';
 import { evaluateExecutionGuard } from './guard.js';
 import type {
+  EffectFreshnessPort,
+  EffectGuardPort,
+  EffectGuardScope,
+  EffectQuoteFreshness,
   ExecutionCall,
   ExecutionClock,
   ExecutionConnectorPort,
@@ -42,13 +50,76 @@ import {
   type ReconcileOutcome,
   type ReconcileRequest,
   type RedispatchRequest,
+  type ReEvaluationCode,
   type ResourceBinding,
 } from './types.js';
+
+/**
+ * The bounded ledger code for each coarse business reason a dispatch can be refused on.
+ *
+ * The coarse reason stays what the caller and the shared records use; the ledger keeps one
+ * exact code per rule so a refusal is readable without the free-text detail.
+ */
+function dispatchRefusalReason(reason: DispatchBlockReason): GuardReasonCode {
+  switch (reason) {
+    case 'company_mismatch':
+      return 'dispatch_scope_mismatch';
+    case 'ownership_handoff':
+      return 'dispatch_ownership_handoff';
+    case 'authority_missing':
+      return 'authority_missing';
+    case 'verification_expired':
+      return 'dispatch_verification_expired';
+    case 'confirmation_stale':
+      return 'dispatch_confirmation_stale';
+    case 'policy_not_allowing':
+      return 'dispatch_policy_denied';
+    case 'awaiting_approval':
+      return 'dispatch_approval_missing';
+    case 'terminal_operation':
+      return 'dispatch_terminal_operation';
+    case 'requires_reconciliation':
+      return 'dispatch_reconciliation_required';
+  }
+}
+
+/**
+ * The bounded ledger code for a re-evaluation of the recorded business decision.
+ *
+ * `null` means the re-evaluation came from the platform guard, which appended its own decision
+ * before returning it: recording a second one for the same stop would duplicate the evidence.
+ */
+function reEvaluationRefusalReason(code: ReEvaluationCode): GuardReasonCode | null {
+  switch (code) {
+    case 'policy_version_superseded':
+      return 'dispatch_policy_superseded';
+    case 'policy_registry_changed':
+      return 'dispatch_policy_unavailable';
+    case 'platform_guard_re_evaluate':
+    case 'quote_changed_before_claim':
+    case 'quote_unreadable_before_claim':
+      return null;
+  }
+}
 export interface ExecutionServiceDependencies {
   readonly store: ExecutionStorePort;
   readonly connectors: ExecutionConnectorResolver;
   /** Local policy source for stores that do not provide a transaction-scoped registry. */
   readonly policy?: PolicyRegistryPort;
+  /**
+   * Optional platform guard evaluated at every fresh claim and reclaim. When supplied and
+   * the scope has no guard records, dispatch blocks rather than proceeding unguarded.
+   */
+  readonly effectGuard?: EffectGuardPort;
+  /**
+   * The authoritative re-read taken immediately before a claim or reclaim.
+   *
+   * A booking change is bound to a quote, and only the provider can say whether that quote is
+   * still the authoritative one. The read happens before the claim transaction opens, so no
+   * provider call is made while a transaction is held, and the guard compares the result with
+   * the recorded binding inside it.
+   */
+  readonly freshness?: EffectFreshnessPort;
   readonly clock: ExecutionClock;
   readonly ids: IdSource;
   /** How long a dispatch claim stays exclusive before recovery may reclaim it. */
@@ -68,6 +139,8 @@ interface ClaimedDispatch {
   readonly connector: ExecutionConnectorPort;
   readonly guaranteedIdempotent: boolean;
   readonly lookupSupported: boolean;
+  /** Freshness conditions from the platform guard, re-checked by the provider at the write. */
+  readonly conditions?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -80,7 +153,9 @@ interface ClaimedDispatch {
  *   second channel never creates a second write.
  * - `dispatch` revalidates identity, authority, ownership, policy, approval, the exact
  *   confirmation and the exact resource, claims the operation atomically, calls the
- *   connector outside the transaction, then records the durable outcome.
+ *   connector outside the transaction, then records the durable outcome. Each check that
+ *   refuses the effect appends its own typed gate decision in the same transaction before the
+ *   refusal is returned, so a stopped dispatch is never only a log line.
  * - `redispatchAfterLease` is the only path that repeats a write. It requires the exact
  *   expired lease token, so two recovery workers cannot both dispatch.
  * - `reconcile` asks the provider what happened to an operation key and never writes
@@ -95,6 +170,8 @@ export class ExecutionService {
   private readonly store: ExecutionStorePort;
   private readonly connectors: ExecutionConnectorResolver;
   private readonly policy?: PolicyRegistryPort;
+  private readonly effectGuard?: EffectGuardPort;
+  private readonly freshness?: EffectFreshnessPort;
   private readonly clock: ExecutionClock;
   private readonly ids: IdSource;
   private readonly leaseTtlMs: number;
@@ -104,6 +181,8 @@ export class ExecutionService {
     this.store = dependencies.store;
     this.connectors = dependencies.connectors;
     this.policy = dependencies.policy;
+    this.effectGuard = dependencies.effectGuard;
+    this.freshness = dependencies.freshness;
     this.clock = dependencies.clock;
     this.ids = dependencies.ids;
     this.leaseTtlMs = dependencies.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
@@ -274,6 +353,33 @@ export class ExecutionService {
     return { kind: 'reconciled', operation: reconciled, lookup };
   }
 
+  /**
+   * The authoritative read for one claim, taken before the transaction opens.
+   *
+   * A reader that throws is `unavailable`, never an implicit allow: the guard still runs and
+   * records its own block, so an outage cannot look like a fresh quote. The detail is fixed so
+   * no provider message can reach a stored decision.
+   */
+  private async observeFreshness(
+    request: DispatchRequest,
+    now: string,
+  ): Promise<EffectQuoteFreshness> {
+    if (this.freshness === undefined) return { kind: 'not_read' };
+    try {
+      return await this.freshness.observe({
+        companyId: request.companyId,
+        operationId: request.operationId,
+        now,
+      });
+    } catch {
+      return {
+        kind: 'unavailable',
+        code: 'quote_unavailable',
+        detail: 'the authoritative booking read failed before the claim',
+      };
+    }
+  }
+
   /** True when an operation may not be dispatched again until its outcome is known. */
   private mustReconcile(operation: Operation): boolean {
     return isUnknownOutcome(operation) || operation.requiresReconciliation;
@@ -286,6 +392,11 @@ export class ExecutionService {
     const now = this.clock.now();
     const leaseExpiresAt = addMillis(now, this.leaseTtlMs);
 
+    // The authoritative read is taken outside the claim transaction. A reader that is absent is
+    // reported as `not_read`, which the guard treats as a block for a booked change rather than
+    // as permission: the immutable ceiling below is enforced either way.
+    const freshness = await this.observeFreshness(request, now);
+
     const claimed = await this.store.transaction<DispatchOutcome | ClaimedDispatch>(request.companyId, async (scope) => {
       const loaded = await scope.loadDispatchContext({
         companyId: request.companyId,
@@ -297,6 +408,37 @@ export class ExecutionService {
         return this.missingContext(request.operationId, loaded.kind);
       }
       const context = loaded.context;
+
+      // The absolute platform ceiling is enforced here as well as at evaluation, because a
+      // direct dispatch or lease reclaim can reach this point with no platform guard port
+      // injected. Nothing above the ceiling can be written by any build.
+      const ceiling = bookingChangeCeilingRefusal(context.proposal);
+      if (ceiling !== null) {
+        await appendAudit(scope.audit, this.ids, this.clock, {
+          companyId: request.companyId,
+          caseId: context.serviceCase.caseId,
+          kind: 'operation_result_recorded',
+          occurredAt: now,
+          actorId: request.actorId,
+          operationId: context.operation.operationId,
+          details: {
+            outcome: 'blocked',
+            code: 'booking_ceiling_refused',
+            reason: 'policy_not_allowing',
+            dispatchAttempted: false,
+          },
+        });
+        await this.recordRefusal(scope, context, ceiling.reason, now);
+        return {
+          kind: 'blocked',
+          operationId: context.operation.operationId,
+          block: {
+            code: 'booking_ceiling_refused',
+            reason: 'policy_not_allowing',
+            detail: ceiling.detail,
+          },
+        };
+      }
 
       // The connector's live guarantee decides what a repeat can do. A provider that now
       // offers less than the operation was prepared with is a registry change: re-evaluate.
@@ -314,6 +456,7 @@ export class ExecutionService {
           operationId: context.operation.operationId,
           details: { outcome: 're_evaluate', code: 'policy_registry_changed', connectorId: connector.connectorId },
         });
+        await this.recordRefusal(scope, context, 'dispatch_connector_weakened', now);
         return {
           kind: 're_evaluate',
           operationId: context.operation.operationId,
@@ -351,6 +494,7 @@ export class ExecutionService {
             dispatchAttempted: false,
           },
         });
+        await this.recordRefusal(scope, context, dispatchRefusalReason(verdict.block.reason), now);
         return { kind: 'blocked', operationId: context.operation.operationId, block: verdict.block };
       }
       if (verdict.kind === 're_evaluate') {
@@ -363,12 +507,109 @@ export class ExecutionService {
           operationId: context.operation.operationId,
           details: { outcome: 're_evaluate', code: verdict.code, detail: verdict.detail, dispatchAttempted: false },
         });
+        const refusalReason = reEvaluationRefusalReason(verdict.code);
+        if (refusalReason !== null) await this.recordRefusal(scope, context, refusalReason, now);
         return {
           kind: 're_evaluate',
           operationId: context.operation.operationId,
           code: verdict.code,
           detail: verdict.detail,
         };
+      }
+
+      // The platform guard runs inside this transaction, after the business policy verdict
+      // and before any claim. Its decision commits with the claim.
+      let guardConditions: Readonly<Record<string, unknown>> | undefined;
+      // An allow is staged, not recorded: it is the evidence of the claim below, so it is
+      // appended after that claim is won, in this same transaction.
+      let guardAllow:
+        | { readonly scope: EffectGuardScope; readonly decision: GuardDecision }
+        | undefined;
+      if (this.effectGuard !== undefined) {
+        const guardScope = scope.guard;
+        if (guardScope === undefined) {
+          await appendAudit(scope.audit, this.ids, this.clock, {
+            companyId: request.companyId,
+            caseId: context.serviceCase.caseId,
+            kind: 'operation_result_recorded',
+            occurredAt: now,
+            actorId: request.actorId,
+            operationId: context.operation.operationId,
+            details: {
+              outcome: 'blocked',
+              code: 'guard_unavailable',
+              reason: 'guard_scope_missing',
+              dispatchAttempted: false,
+            },
+          });
+          return {
+            kind: 'blocked',
+            operationId: context.operation.operationId,
+            block: {
+              code: 'guard_unavailable',
+              reason: 'policy_not_allowing',
+              detail: 'the dispatch transaction has no guard records, so no write may be issued',
+            },
+          };
+        }
+        const guardVerdict = await this.effectGuard.authorize(
+          {
+            companyId: request.companyId,
+            caseId: context.serviceCase.caseId,
+            operationId: context.operation.operationId,
+            operationKey: context.operation.operationKey,
+            proposal: context.proposal,
+            ...(context.decision === null
+              ? {}
+              : { businessDecisionId: context.decision.decisionId }),
+            actorId: request.actorId,
+            now,
+            freshness,
+          },
+          guardScope,
+        );
+        if (guardVerdict.kind !== 'allow') {
+          await appendAudit(scope.audit, this.ids, this.clock, {
+            companyId: request.companyId,
+            caseId: context.serviceCase.caseId,
+            kind: 'operation_result_recorded',
+            occurredAt: now,
+            actorId: request.actorId,
+            operationId: context.operation.operationId,
+            details: {
+              outcome: guardVerdict.kind === 'block' ? 'blocked' : 're_evaluate',
+              code: guardVerdict.code,
+              ...(guardVerdict.decisionId === undefined
+                ? {}
+                : { guardDecisionId: guardVerdict.decisionId }),
+              dispatchAttempted: false,
+            },
+          });
+          if (guardVerdict.kind === 'block') {
+            return {
+              kind: 'blocked',
+              operationId: context.operation.operationId,
+              block: {
+                code: 'guard_blocked',
+                reason: 'policy_not_allowing',
+                detail: `platform guard ${guardVerdict.code}: ${guardVerdict.detail}`,
+              },
+            };
+          }
+          return {
+            kind: 're_evaluate',
+            operationId: context.operation.operationId,
+            // The guard's own code travels unchanged: a stopped claim that left no provider
+            // request behind is a different situation from a superseded decision, and the
+            // channel that reads this outcome has to be able to say which one it was.
+            code: guardVerdict.code,
+            detail: `platform guard ${guardVerdict.code}: ${guardVerdict.detail}`,
+          };
+        }
+        guardConditions = guardVerdict.conditions;
+        if (guardVerdict.pendingDecision !== undefined) {
+          guardAllow = { scope: guardScope, decision: guardVerdict.pendingDecision };
+        }
       }
 
       const claim =
@@ -417,11 +658,34 @@ export class ExecutionService {
         };
       }
       if (claim.kind === 'blocked') {
+        // The conditional claim itself refused the transition. That is a platform failure the
+        // transaction can still name, so it takes its own decision before the refusal.
+        await this.recordRefusal(scope, context, dispatchRefusalReason(claim.reason), now);
         return {
           kind: 'blocked',
           operationId: context.operation.operationId,
           block: { code: 'contract_guard', reason: claim.reason, detail: claim.detail },
         };
+      }
+
+      // The claim is won. Only now is the allow that admits it appended, so a claim the store
+      // refused leaves no admitted effect behind and a ledger fault rolls the claim back.
+      if (guardAllow !== undefined) {
+        let appended: 'appended' | 'duplicate' | 'conflict';
+        try {
+          appended = await guardAllow.scope.appendGuardDecision(guardAllow.decision);
+        } catch {
+          throw new ExecutionUnavailableError(
+            'the decision that admits this dispatch could not be recorded',
+          );
+        }
+        if (appended === 'conflict') {
+          // A different decision already holds this operation's effect slot: the ledger and this
+          // attempt disagree, so the claim is rolled back rather than issued unrecorded.
+          throw new ExecutionStateError(
+            'the guard decision for this dispatch is not the one the ledger holds',
+          );
+        }
       }
 
       const operation = claim.operation;
@@ -520,6 +784,9 @@ export class ExecutionService {
         connector,
         guaranteedIdempotent: context.operation.connector.idempotentWrite && connector.guarantees.idempotentWrite,
         lookupSupported: context.operation.connector.lookupSupported && connector.guarantees.lookupSupported,
+        // The provider re-checks these atomically with the write. They were produced by the
+        // guard from the fresh read, so the write is bound to a quote that is valid now.
+        ...(guardConditions === undefined ? {} : { conditions: guardConditions }),
       };
     });
 
@@ -548,6 +815,7 @@ export class ExecutionService {
       action: claimed.context.proposal.action,
       parameters: claimed.context.proposal.parameters,
       parametersDigest: claimed.context.proposal.parametersDigest,
+      ...(claimed.conditions === undefined ? {} : { conditions: claimed.conditions }),
     };
 
     let result: ConnectorExecutionResult<unknown>;
@@ -585,6 +853,46 @@ export class ExecutionService {
         detail: `the dispatch context is incomplete: ${kind}`,
       },
     };
+  }
+
+  /**
+   * Append the gate result for one refusal, before the caller is told about it.
+   *
+   * The trusted scope is already resolved at every call site — company, case, proposal and
+   * operation — so the record names them and the bounded reason, never the business detail or
+   * a provider answer. A build whose store exposes no decision ledger cannot record anything
+   * and keeps its previous behaviour; where the ledger exists, a refusal that cannot be
+   * recorded is not returned at all: the attempt fails retryably, nothing is claimed and
+   * nothing is written. A sequence that already holds another decision is a state fault, not a
+   * retry: the refusal is left unacknowledged for an operator.
+   */
+  private async recordRefusal(
+    scope: ExecutionScope,
+    context: DispatchContext,
+    reasonCode: GuardReasonCode,
+    occurredAt: string,
+  ): Promise<void> {
+    const guard = scope.guard;
+    if (guard === undefined) return;
+
+    let recorded;
+    try {
+      recorded = await guard.recordDispatchRefusal({
+        companyId: context.serviceCase.companyId,
+        caseId: context.serviceCase.caseId,
+        proposalId: context.proposal.proposalId,
+        operationId: context.operation.operationId,
+        action: context.proposal.action,
+        reasonCode,
+        ...(context.decision === null ? {} : { businessDecisionId: context.decision.decisionId }),
+        occurredAt,
+      });
+    } catch {
+      throw new ExecutionUnavailableError('the dispatch decision ledger is unavailable');
+    }
+    if (recorded.kind === 'conflict') {
+      throw new ExecutionStateError('another decision already holds this dispatch refusal');
+    }
   }
 
   private async recordInterruption(

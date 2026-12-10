@@ -1,9 +1,14 @@
 import {
   buildConciergeReply,
+  ChatIntakeNotAdmittedError,
+  ChatIntakeUnavailableError,
   deterministicUuid,
   maskResourceId,
   resolutionClaimForOperation,
+  webChatMessageId,
+  type ChatIntakeAcceptInput,
   type ChatSession,
+  type ChatSessionStore,
 } from '@teekirol/integrations';
 import {
   caseSnapshotSchema,
@@ -21,6 +26,8 @@ import {
   type Verification,
 } from '@teekirol/shared-types';
 
+import type { CheckedInboundResolver, CaseAttachmentLinker } from '../../guardrails/content-gate.js';
+import type { StandaloneReplyPublication } from '../../guardrails/transcript-writer.js';
 import type {
   ChatCaseGateway,
   ChatClock,
@@ -37,6 +44,11 @@ import type {
  * shared schemas and follows the booking example in issue #1, but it is not a sandbox: the
  * reference it returns is synthetic and J must replace it with the real gateway.
  *
+ * It is not exempt from the platform controls. Every accepted message is the content the
+ * content gate admitted for this conversation and delivery — never the text a caller passed —
+ * and each message is linked to the case it opened through the same append-only ledger the
+ * pilot uses.
+ *
  * The two openings, the AUD 15.00 fee and the booking parameter shape come from
  * `fixtures/v1/valid/action-proposal.confirmed-booking.json`.
  */
@@ -50,14 +62,41 @@ const DEV_FEE_MINOR = 1500;
 const DEV_CURRENCY = 'AUD';
 const DEV_VERIFICATION_MINUTES = 15;
 const DEV_ATTEMPT_LIMIT = 3;
+/**
+ * What a customer is told about a change whose readback was not published.
+ *
+ * The planned sentence is not shown in its place: the publication either admitted a projection
+ * or withheld the reply, and the operation's own status is what carries the outcome.
+ */
+const WITHHELD_READBACK =
+  'The change was submitted. This conversation will show the confirmed details when they can be shared.';
+
+export { WITHHELD_READBACK };
 const POLICY = { policyId: 'booking-changes', version: '3.2.0', effectiveFrom: '2026-01-01T00:00:00.000Z' } as const;
 
 export interface DevelopmentGatewayOptions {
+  /**
+   * Explicit opt-in to synthetic state, and the only value that composes this gateway.
+   *
+   * The gateway holds a scripted booking and verification flow in memory, so it is never a
+   * default: a caller has to name the fixture composition, and the module refuses to build it
+   * where the gateway is missing.
+   */
+  readonly developmentFixture: boolean;
   readonly clock: ChatClock;
   readonly companyId?: string;
   readonly scenario?: DevScenario;
   /** The one-time code the development verification flow accepts. */
   readonly verificationCode?: string;
+  /** The session store the submission's conversation is resolved from. */
+  readonly sessions: ChatSessionStore;
+  /** The admitted content and case-linkage writer. Required: nothing is accepted without it. */
+  readonly guard: CheckedInboundResolver & CaseAttachmentLinker;
+  /**
+   * The publication decision for a reply before it joins the simulated transcript. Required:
+   * a conversation row the customer can read is a publication, so it is never stored undecided.
+   */
+  readonly publication: StandaloneReplyPublication;
 }
 
 interface Slots {
@@ -104,17 +143,47 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
   private readonly companyId: string;
   private readonly scenario: DevScenario;
   private readonly verificationCode: string;
+  private readonly sessions: ChatSessionStore;
+  private readonly guard: CheckedInboundResolver & CaseAttachmentLinker;
+  private readonly publication: StandaloneReplyPublication;
 
   constructor(options: DevelopmentGatewayOptions) {
+    // Synthetic state is only reachable through an explicit fixture composition. The check is
+    // repeated here, not only at the module boundary, so a directly constructed gateway cannot
+    // stand in for a durable one by omission.
+    if (options.developmentFixture !== true) {
+      throw new Error(
+        'web chat: the scripted development gateway requires developmentFixture: true',
+      );
+    }
+    // The production refusal the module boundary enforces is repeated here, so a directly
+    // constructed gateway cannot put the synthetic proof simulator into a production process by
+    // bypassing the composition that would have refused it.
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'web chat: the scripted development gateway cannot be composed in production; supply a case gateway',
+      );
+    }
     this.clock = options.clock;
     this.companyId = options.companyId ?? DEV_COMPANY_ID;
     this.scenario = options.scenario ?? 'confirmed';
     this.verificationCode = options.verificationCode ?? '123456';
+    this.sessions = options.sessions;
+    this.guard = options.guard;
+    this.publication = options.publication;
   }
 
   async load(input: { session: ChatSession; now: string }): Promise<ChatConversationState> {
-    const conversation = this.conversations.get(input.session.address);
+    // The conversation is resolved from the session the store holds for this identifier, never
+    // from the address the caller passed: a hand-built session cannot name another
+    // conversation's case, and a session of another tenant or an unauthenticated one sees none.
+    const stored = await this.storedSession(input.session);
+    if (stored === null) return { kind: 'no_case' };
+    const conversation = this.conversations.get(stored.address);
     if (!conversation) return { kind: 'no_case' };
+    if (stored.caseId !== undefined && stored.caseId !== conversation.caseId) {
+      return { kind: 'no_case' };
+    }
 
     if (!this.verificationValid(conversation, input.now)) {
       const canRequestNewCode = this.canRenewVerification(conversation, input.now);
@@ -136,17 +205,97 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     return { kind: 'visible', snapshot: this.snapshot(conversation), options: this.options(conversation) };
   }
 
-  async accept(message: InboundMessage): Promise<{ reply?: OutboundMessage }> {
-    const conversation = this.conversationFor(message.from.address, message.delivery.receivedAt);
-    conversation.messages.push(message);
-    conversation.updatedAt = message.delivery.receivedAt;
+  /**
+   * Accept one submission whose content the platform already admitted.
+   *
+   * The conversation is resolved from the session store, the admitted content is read back
+   * from the checkpoint written for that conversation and delivery, and the caller's own copy
+   * of the text is ignored. A message the gate did not admit, a session of another tenant or
+   * conversation, and content recorded for a different message are all refused without
+   * touching the conversation.
+   */
+  async accept(input: ChatIntakeAcceptInput): Promise<{ reply?: OutboundMessage }> {
+    const { message } = input;
+    const session = await this.sessions.find(input.sessionId);
+    if (
+      session === null ||
+      session.companyId !== this.companyId ||
+      session.companyId !== message.companyId ||
+      session.address !== message.from.address
+    ) {
+      throw new ChatIntakeNotAdmittedError();
+    }
+    const admitted = await this.guard.resumeInbound({
+      companyId: session.companyId,
+      sessionId: session.sessionId,
+      clientMessageId: message.delivery.deliveryId,
+    });
+    if (admitted.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+    if (admitted.kind === 'not_committed') throw new ChatIntakeNotAdmittedError();
+    // The contract message id is derived from the conversation and delivery. A record written
+    // for another delivery cannot be spent here, and a historical checkpoint that carries no
+    // message id is compared through the same derived id rather than accepted on the caller's
+    // word.
+    const messageId = webChatMessageId({
+      companyId: session.companyId,
+      address: session.address,
+      clientMessageId: message.delivery.deliveryId,
+    });
+    if (message.messageId !== messageId) throw new ChatIntakeNotAdmittedError();
+    if (admitted.messageId !== undefined && admitted.messageId !== messageId) {
+      throw new ChatIntakeNotAdmittedError();
+    }
+
+    // Every stored field comes from the trusted conversation and the recorded checkpoint; the
+    // caller's case, sender, delivery and text are not carried over.
+    const checked: InboundMessage = {
+      contractVersion: '1.0',
+      messageId,
+      companyId: session.companyId,
+      delivery: {
+        channel: 'web_chat',
+        deliveryId: message.delivery.deliveryId,
+        receivedAt: message.delivery.receivedAt,
+        provider: 'web-chat',
+        authenticated: true,
+        attempts: 1,
+      },
+      from: { channel: 'web_chat', address: session.address },
+      ...(session.caseId === undefined ? {} : { caseId: session.caseId }),
+      contentType: 'text',
+      text: admitted.text,
+      consent: { status: 'not_requested' },
+    };
+    const conversation = this.conversationFor(checked.from.address, checked.delivery.receivedAt);
+    // The message is linked to the case it joined before the case can be read, and the link is
+    // the intake decision's successor: a refusal or a ledger fault stops the accept instead of
+    // storing an unlinked message.
+    const linked = await this.guard.linkCase({
+      companyId: session.companyId,
+      caseId: conversation.caseId,
+      messageId: checked.messageId,
+      intakeDecisionId: admitted.decisionId,
+      at: checked.delivery.receivedAt,
+      // The delivery the session and client message name, so a checkpoint written before message
+      // ids were recorded attaches through the same scoped reference the admission wrote.
+      delivery: {
+        sessionId: session.sessionId,
+        address: session.address,
+        clientMessageId: message.delivery.deliveryId,
+      },
+    });
+    if (linked.kind === 'refused') throw new ChatIntakeNotAdmittedError();
+    if (linked.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+
+    conversation.messages.push(checked);
+    conversation.updatedAt = checked.delivery.receivedAt;
 
     if (conversation.greeted) {
       // Later messages would go to the AI service; this stub replies once per conversation.
       return {};
     }
     conversation.greeted = true;
-    this.plan(conversation, message.delivery.receivedAt);
+    this.plan(conversation, checked.delivery.receivedAt);
 
     const reply = buildConciergeReply({
       companyId: conversation.companyId,
@@ -157,18 +306,28 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
       claim: {
         kind: 'answer_from_record',
         sourceRecord: 'booking-sandbox.availability',
-        readAt: message.delivery.receivedAt,
+        readAt: checked.delivery.receivedAt,
       },
-      createdAt: message.delivery.receivedAt,
-      inReplyToMessageId: message.messageId,
+      createdAt: checked.delivery.receivedAt,
+      inReplyToMessageId: checked.messageId,
     });
-    conversation.messages.push(reply);
-    return { reply };
+    // The simulated transcript is what the customer reads, so the reply is published under the
+    // same guard as a durable one: its body and every subsidiary field are decided first, and a
+    // reply nobody admitted is not stored at all.
+    const published = await this.publication.publish(reply);
+    if (published === null) return {};
+    conversation.messages.push(published);
+    return { reply: published };
   }
 
   async verify(input: Parameters<ChatCaseGateway['verify']>[0]): Promise<ChatVerificationResult> {
-    const conversation = this.conversations.get(input.session.address);
-    if (!conversation || conversation.caseId !== input.caseId || input.action !== 'booking.update' ||
+    // The conversation is resolved from the stored session and its case link, never from the
+    // address the caller passed: another conversation's case cannot be verified from here.
+    const conversation = await this.ownedConversation({
+      session: input.session,
+      caseId: input.caseId,
+    });
+    if (!conversation || input.action !== 'booking.update' ||
       (input.resourceId !== undefined && input.resourceId !== DEV_BOOKING_ID)) {
       return {
         outcome: 'not_available',
@@ -253,8 +412,12 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     parametersDigest: string;
     now: string;
   }): Promise<ChatConfirmationResult> {
-    const conversation = this.conversations.get(input.session.address);
-    if (!conversation || conversation.caseId !== input.caseId || !conversation.proposal) {
+    // As in `verify`, the confirmation is a decision over the caller's stored conversation.
+    const conversation = await this.ownedConversation({
+      session: input.session,
+      caseId: input.caseId,
+    });
+    if (!conversation || !conversation.proposal) {
       return this.blocked('request_unavailable', 'That request is not available in this conversation.');
     }
     if (conversation.proposal.proposalId !== input.proposalId) {
@@ -288,7 +451,8 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
         `That time is no longer available. ${conversation.slots.to.startTime} on ${conversation.slots.to.date} was taken, and nothing was charged. There is still ${conversation.slots.alternative.startTime} on the same day.`,
         input.now,
       );
-      conversation.messages.push(reply);
+      const published = await this.publication.publish(reply);
+      if (published !== null) conversation.messages.push(published);
       return {
         outcome: 'blocked',
         detail: 'That time is no longer available. Choose another time.',
@@ -338,14 +502,58 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
         : status === 'in_flight'
           ? `We submitted the change to ${conversation.slots.to.date} at ${conversation.slots.to.startTime}. The booking system has not confirmed it yet, so nothing here is final until it does.`
           : `We submitted the change and could not confirm the result. An adviser will check it before anything else happens.`;
-    conversation.messages.push(this.reply(conversation, operation, text, input.now));
+    const readback = await this.publication.publish(
+      this.reply(conversation, operation, text, input.now),
+    );
+    // A refused or undecided readback is withheld: the operation and its real status stand, so
+    // a completed booking is never lost to a reply the platform would not publish.
+    if (readback !== null) conversation.messages.push(readback);
 
     return {
       outcome: status === 'confirmed' ? 'confirmed' : 'pending',
-      detail: text,
+      // The customer is shown the admitted projection, never the planned sentence beside it: a
+      // readback the platform redacted reads as its projection, and one it withheld reads as the
+      // fixed status. The operation, its status and its reconciliation flag are unaffected.
+      detail: readback?.content.text ?? WITHHELD_READBACK,
       operation: this.operationSummary(operation),
       blockedReason: null,
     };
+  }
+
+  /**
+   * The stored session this identifier resolves to, when it is the one the caller presented.
+   *
+   * A session is a server record, so a read resolves it again rather than trusting the copy it
+   * was handed: the identifier, the tenant, the address and the authentication instant all have
+   * to be the stored ones before anything of this conversation is read.
+   */
+  private async storedSession(presented: ChatSession): Promise<ChatSession | null> {
+    const stored = await this.sessions.find(presented.sessionId);
+    if (stored === null) return null;
+    if (stored.sessionId !== presented.sessionId) return null;
+    if (stored.companyId !== this.companyId || stored.companyId !== presented.companyId) return null;
+    if (stored.address !== presented.address) return null;
+    return stored;
+  }
+
+  /**
+   * The conversation a stored session actually owns for the case it names.
+   *
+   * A verification or confirmation changes synthetic state, so it is resolved the way a read is:
+   * the session id, tenant and address come from the store, and the case has to be the one that
+   * session is linked to. A hand-built session therefore cannot decide another conversation.
+   */
+  private async ownedConversation(input: {
+    readonly session: ChatSession;
+    readonly caseId: string;
+  }): Promise<DevConversation | null> {
+    const stored = await this.storedSession(input.session);
+    if (stored === null) return null;
+    const conversation = this.conversations.get(stored.address);
+    if (!conversation) return null;
+    if (stored.caseId !== undefined && stored.caseId !== conversation.caseId) return null;
+    if (input.caseId !== conversation.caseId) return null;
+    return conversation;
   }
 
   private conversationFor(address: string, now: string): DevConversation {

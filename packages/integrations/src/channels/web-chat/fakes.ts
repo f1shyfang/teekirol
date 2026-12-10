@@ -6,7 +6,7 @@ import type {
   RecordInboundDeliveryInput,
 } from '@teekirol/shared-types';
 
-import type { ChatIntake } from './inbound.js';
+import type { ChatIntake, ChatIntakeAcceptInput } from './inbound.js';
 import type { OutboundChatTransport, OutboundReplyLedger, SendChatResult } from './outbound.js';
 import { chatSessionSchema, type ChatSession, type ChatSessionStore } from './session.js';
 
@@ -55,7 +55,7 @@ interface DeliveryRecord {
   readonly receivedAt: string;
 }
 
-/** Unique on company, channel, address and delivery id, like the PostgreSQL constraint. */
+/** Unique on company, channel, endpoint, address and delivery id, like the PostgreSQL constraint. */
 export class InMemoryDeliveryRepository implements InboundDeliveryRepository {
   private readonly records = new Map<string, DeliveryRecord>();
 
@@ -63,6 +63,7 @@ export class InMemoryDeliveryRepository implements InboundDeliveryRepository {
     const key = [
       input.companyId,
       input.subscription.channel,
+      input.endpointRef ?? '',
       input.subscription.address,
       input.subscription.deliveryId,
     ].join('|');
@@ -119,8 +120,8 @@ export class RecordingChatIntake implements ChatIntake {
 
   constructor(private readonly replyFor?: (message: InboundMessage) => OutboundMessage | undefined) {}
 
-  async accept(message: InboundMessage): Promise<{ reply?: OutboundMessage }> {
-    this.accepted.push(message);
-    return { reply: this.replyFor?.(message) };
+  async accept(input: ChatIntakeAcceptInput): Promise<{ reply?: OutboundMessage }> {
+    this.accepted.push(input.message);
+    return { reply: this.replyFor?.(input.message) };
   }
 }

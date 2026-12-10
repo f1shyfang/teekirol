@@ -3,6 +3,7 @@ export * from './adapter.js';
 export * from './authenticator.js';
 export * from './headers.js';
 export * from './identifiers.js';
+export * from '../intake.js';
 export * from './inbound.js';
 export * from './outbound.js';
 export * from './threading.js';

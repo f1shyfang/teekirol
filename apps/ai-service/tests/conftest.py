@@ -47,7 +47,14 @@ def service(runtime: ContractRuntime) -> ConversationService:
 
 @pytest.fixture()
 def client(service: ConversationService) -> TestClient:
-    with TestClient(create_app(service=service, settings=Settings())) as test_client:
+    """A client for the explicitly injected local mode.
+
+    A normal start of the service has no request-binding credential and refuses every `/v1/*`
+    call, so the many message-shape tests below inject the local mode deliberately. The signed
+    boundary itself is exercised in `test_boundary.py` with real fixtures.
+    """
+    settings = Settings(allow_unauthenticated_local=True)
+    with TestClient(create_app(service=service, settings=settings)) as test_client:
         yield test_client
 
 

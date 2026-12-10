@@ -6,6 +6,8 @@ import { claimsVerifiedResolution, outboundMessageSchema, type OutboundMessage }
 import { fixedClock } from '../clock.js';
 import { createInMemorySentLedger, createWhatsAppReplyService, type ReplyConversation } from '../outbound.js';
 import { createFixtureTransport, type WhatsAppSendRequest } from '../transport.js';
+import { createTemplateCatalog, type WhatsAppTemplateCatalog } from '../templates.js';
+import { createFixtureChannelGuard, type FixtureChannelGuard } from '../../../testing/guard.js';
 import { loadOutboundFixture, replyTo } from './support/fixtures.js';
 import {
   BUSINESS_NUMBER,
@@ -33,17 +35,25 @@ function queued(outbound: OutboundMessage): OutboundMessage {
 }
 
 function createHarness(
-  options: { readonly transport?: ReturnType<typeof createFixtureTransport>; readonly windowHours?: number } = {},
+  options: {
+    readonly transport?: ReturnType<typeof createFixtureTransport>;
+    readonly windowHours?: number;
+    readonly guard?: FixtureChannelGuard;
+    readonly templates?: WhatsAppTemplateCatalog;
+  } = {},
 ) {
   const transport = options.transport ?? createFixtureTransport({ clock: fixedClock([CALLBACK_RECEIVED_AT]) });
   const ledger = createInMemorySentLedger();
+  const guard = options.guard ?? createFixtureChannelGuard({ now: () => CALLBACK_RECEIVED_AT });
   const service = createWhatsAppReplyService({
     transport,
     ledger,
     clock: fixedClock([CALLBACK_RECEIVED_AT]),
+    guard: guard.guard,
+    ...(options.templates === undefined ? {} : { templates: options.templates }),
     windowHours: options.windowHours,
   });
-  return { transport, ledger, service };
+  return { transport, ledger, service, guard };
 }
 
 test('a confirmed booking reply is sent on the WhatsApp conversation it answers', async () => {
@@ -131,15 +141,19 @@ test('retrying the same reply reuses the recorded send instead of messaging twic
   const retry = await service.sendReply({ outbound: reply, conversation: CONVERSATION });
 
   assert.equal(first.kind, 'sent');
-  assert.equal(retry.kind, 'sent');
-  if (first.kind !== 'sent' || retry.kind !== 'sent') return;
-  assert.equal(retry.replayed, true);
+  // A retry is a recorded receipt, not a second send and not the caller's document again.
+  assert.equal(retry.kind, 'replayed');
+  if (first.kind !== 'sent' || retry.kind !== 'replayed') return;
   assert.equal(retry.providerMessageId, first.providerMessageId);
   assert.equal(transport.sent.length, 1);
 });
 
 test('a deployment with no transport configured sends nothing and says so', async () => {
-  const service = createWhatsAppReplyService({ clock: fixedClock([CALLBACK_RECEIVED_AT]) });
+  const guard = createFixtureChannelGuard({ now: () => CALLBACK_RECEIVED_AT });
+  const service = createWhatsAppReplyService({
+    clock: fixedClock([CALLBACK_RECEIVED_AT]),
+    guard: guard.guard,
+  });
   const reply = queued(replyTo(loadOutboundFixture('valid/outbound-message.action-confirmed.json'), CUSTOMER_ADDRESS));
 
   const outcome = await service.sendReply({ outbound: reply, conversation: CONVERSATION });
@@ -182,8 +196,17 @@ test('a reply from another company is refused', async () => {
 });
 
 test('a free-form reply after the service window requires an approved template', async () => {
-  const { transport, service } = createHarness();
   const reply = queued(replyTo(loadOutboundFixture('valid/outbound-message.action-confirmed.json'), CUSTOMER_ADDRESS));
+  const templates = createTemplateCatalog([
+    {
+      templateId: 'booking_update_v1',
+      version: 1,
+      language: 'en',
+      approved: true,
+      body: reply.content.text,
+    },
+  ]);
+  const { transport, service } = createHarness({ templates });
   const staleConversation: ReplyConversation = { ...CONVERSATION, lastInboundAt: '2026-03-01T00:00:00.000Z' };
 
   const refused = await service.sendReply({ outbound: reply, conversation: staleConversation });
@@ -198,10 +221,11 @@ test('a free-form reply after the service window requires an approved template',
   assert.equal(sent.kind, 'sent');
   assert.equal(transport.sent.length, 1);
   assert.equal(transport.sent[0].content.kind, 'template');
-  assert.equal(transport.sent[0].content.templateId, 'booking_update_v1');
+  // The approved version is bound into the send, not just the template name.
+  assert.equal(transport.sent[0].content.templateId, 'booking_update_v1@1');
 });
 
-test('a transport failure is reported and a retry can still send', async () => {
+test('a transport failure is reported, and the same message id is not resent automatically', async () => {
   const outcomes: Array<Awaited<ReturnType<ReturnType<typeof createFixtureTransport>['send']>>> = [
     { status: 'failed', code: 'provider_error', retryable: true, detail: 'upstream 503' },
     { status: 'sent', providerMessageId: 'wamid.RETRY0001', sentAt: CALLBACK_RECEIVED_AT },
@@ -214,10 +238,9 @@ test('a transport failure is reported and a retry can still send', async () => {
   assert.equal(failed.kind === 'rejected' && failed.reason, 'transport_failed');
   assert.match(failed.kind === 'rejected' ? failed.detail : '', /retryable/);
 
+  // One local dispatch attempt is claimed with the intent, so the transport is not asked again
+  // for the same effect: an unknown provider outcome is reconciled, not replayed.
   const retried = await service.sendReply({ outbound: reply, conversation: CONVERSATION });
-  assert.equal(retried.kind, 'sent');
-  assert.equal(retried.kind === 'sent' && retried.replayed, false);
-  assert.equal(retried.kind === 'sent' && retried.providerMessageId, 'wamid.RETRY0001');
-  assert.equal(transport.sent.length, 2);
-  assert.equal(transport.sent[0].correlationId, transport.sent[1].correlationId);
+  assert.equal(retried.kind === 'rejected' && retried.reason, 'already_dispatched');
+  assert.equal(transport.sent.length, 1);
 });

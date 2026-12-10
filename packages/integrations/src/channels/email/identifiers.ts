@@ -56,15 +56,31 @@ function uuidFromDigest(digest: string): string {
 }
 
 /**
+ * The identity one authenticated callback is derived from.
+ *
+ * A provider's message id is unique inside the mailbox that received it, not inside the company
+ * that owns several mailboxes: the same id delivered to two of that company's addresses is two
+ * deliveries. The scope is therefore part of what the ids are derived from, and the provider's
+ * own id stays a separate value that is reported as `delivery.provider` for provider semantics.
+ */
+export interface DeliveryIdentityInput {
+  readonly companyId: string;
+  readonly mailboxId: string;
+  readonly providerMessageId: string;
+}
+
+/**
  * Builds the delivery and message ids for one provider message.
  *
  * The readable part of `deliveryId` is the sanitised provider id so an operator can trace
  * a delivery back to the provider; the digest suffix keeps ids unique when sanitisation
  * would otherwise collapse two different provider ids into one.
  */
-export async function deriveDeliveryIdentity(providerMessageId: string): Promise<DeliveryIdentity> {
-  const digest = await sha256Hex(providerMessageId);
-  const readable = providerMessageId
+export async function deriveDeliveryIdentity(input: DeliveryIdentityInput): Promise<DeliveryIdentity> {
+  const digest = await sha256Hex(
+    ['email', input.companyId, input.mailboxId, input.providerMessageId].join('\u001f'),
+  );
+  const readable = input.providerMessageId
     .replace(/[^A-Za-z0-9_.:-]+/g, '-')
     .replace(/^[-.:]+|[-.:]+$/g, '')
     .slice(0, 120);

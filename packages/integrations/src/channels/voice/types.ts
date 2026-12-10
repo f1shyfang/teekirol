@@ -144,7 +144,8 @@ export class VoicePayloadError extends Error {
     | 'invalid_call_reference'
     | 'event_sequence_invalid'
     | 'invalid_consent'
-    | 'invalid_transcript';
+    | 'invalid_transcript'
+    | 'audio_too_large';
 
   constructor(reason: VoicePayloadError['reason'], detail: string) {
     super(detail);
@@ -284,6 +285,67 @@ export interface SpeechToTextPort {
   transcribe(request: SpeechTranscriptRequest): Promise<SpeechTranscriptResult>;
 }
 
+/** Recording formats this channel will hand to a transcriber. Anything else fails closed. */
+export const SUPPORTED_SPEECH_FORMATS = ['audio/wav', 'audio/mpeg', 'audio/ogg'] as const;
+
+export type SpeechAudioFormat = (typeof SUPPORTED_SPEECH_FORMATS)[number];
+
+export function isSupportedSpeechFormat(value: unknown): value is SpeechAudioFormat {
+  return (
+    typeof value === 'string' && (SUPPORTED_SPEECH_FORMATS as readonly string[]).includes(value)
+  );
+}
+
+/** Why a recording was not handed to speech-to-text. */
+export type VoiceAudioRejectionReason =
+  /** The recording is not on this deployment's explicit fixture allowlist. */
+  | 'audio_not_authorized'
+  /** The recording's format (or an absent format) is not one this channel transcribes. */
+  | 'unsupported_audio'
+  /** The recording is longer than this channel transcribes. */
+  | 'audio_too_large';
+
+/**
+ * Authorisation of one recording, decided before any speech-to-text call.
+ *
+ * The request carries what the provider *claimed* — an asset id, an offset and, if it sent
+ * them, a duration and a format — and the authorizer answers with the bounds this deployment
+ * trusts for that exact recording and call. A claimed duration is not a bound: it is
+ * replaceable by the same untrusted body that carried the asset id, so the trusted duration
+ * comes back from the allowlist and the adapter compares against that.
+ */
+export interface SpeechAudioAuthorizationRequest {
+  readonly companyId: string;
+  readonly numberId: string;
+  readonly callId: string;
+  readonly assetId: string;
+  readonly offsetMs: number;
+  /** The provider's own claim, for comparison only. Never used as a bound. */
+  readonly claimedDurationMs?: number;
+  /** The provider's own claim, checked against the supported formats. */
+  readonly claimedFormat?: string;
+}
+
+export type SpeechAudioAuthorization =
+  | {
+      readonly kind: 'authorized';
+      /** Trusted duration of the recording, from the deployment's own record. */
+      readonly durationMs: number;
+      readonly format: SpeechAudioFormat;
+    }
+  | { readonly kind: 'refused'; readonly reason: VoiceAudioRejectionReason; readonly detail: string };
+
+/**
+ * Authorises fixture and bounded speech for one routed call.
+ *
+ * A deployment supplies an allowlist authorizer (see `FixtureSpeechAudioAuthorizer`). The
+ * adapter refuses every recording when this port is absent, so a composition that omits it
+ * cannot transcribe unchecked audio by accident.
+ */
+export interface SpeechAudioAuthorizer {
+  authorize(request: SpeechAudioAuthorizationRequest): Promise<SpeechAudioAuthorization>;
+}
+
 export interface SpeechSynthesisRequest {
   readonly companyId: string;
   readonly callId: string;
@@ -414,6 +476,12 @@ export type VoiceSessionTransition =
   | { readonly kind: 'duplicate'; readonly session: VoiceCallSession }
   | { readonly kind: 'out_of_order'; readonly session: VoiceCallSession }
   | { readonly kind: 'ignored_after_disconnect'; readonly session: VoiceCallSession }
+  /**
+   * The event names another caller or another registered number than the call it belongs to.
+   * The persisted state is returned unchanged: a lifecycle event may not move a call's identity,
+   * and no caller can adopt another call by naming it.
+   */
+  | { readonly kind: 'scope_mismatch'; readonly session: VoiceCallSession }
   | { readonly kind: 'not_found' };
 
 export interface VoiceConsentInput {
@@ -440,6 +508,27 @@ export interface VerifiedCaseLink {
   readonly verificationId: string;
   readonly linkedAt: string;
 }
+
+/**
+ * The verified case and verification one call carries.
+ *
+ * It is the pair C's verification wrote with `linkVerifiedCase`, read back from the persisted
+ * session. Nothing else establishes it: a phone number, a transcript or the caller's own
+ * document never supplies one.
+ */
+export interface VoiceCaseAuthority {
+  readonly caseId: string;
+  readonly verificationId: string;
+}
+
+/**
+ * A fixed prompt this channel may speak before a call is linked to a case.
+ *
+ * A pre-case turn is one of these named instructions and nothing else: it carries no text, case,
+ * claim or record detail of its own, so it is a separate, narrower operation than a case-bearing
+ * reply rather than a reply with its case field left out.
+ */
+export type VoiceNeutralPrompt = 'greeting' | 'verification_instruction';
 
 /** The only place voice call state is written. */
 export interface VoiceCallSessionRepository {

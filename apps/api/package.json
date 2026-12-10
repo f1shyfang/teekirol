@@ -14,6 +14,7 @@
     "@nestjs/core": "^11.0.0",
     "@nestjs/platform-express": "^11.0.0",
     "@teekirol/db": "workspace:*",
+    "@teekirol/guardrails": "workspace:*",
     "@teekirol/integrations": "workspace:*",
     "@teekirol/shared-types": "workspace:*",
     "@teekirol/workflow-engine": "workspace:*",

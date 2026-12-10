@@ -14,8 +14,8 @@ import { createRepositoryDeliveryLedger } from '../dedupe.js';
  * A contract fake for assignment A's `TransactionalRepository`.
  *
  * It reproduces only the guarantee the ledger depends on: a delivery insert is unique on
- * (companyId, channel, address, deliveryId) and the whole decision happens inside one
- * company-scoped transaction. The race is two calls in flight at once, which is what B's
+ * (companyId, channel, endpointRef, address, deliveryId) and the whole decision happens inside
+ * one company-scoped transaction. The race is two calls in flight at once, which is what B's
  * unique index has to settle in PostgreSQL.
  */
 function createFakeRepository(): TransactionalRepository & { readonly deliveries: RecordInboundDeliveryInput[] } {
@@ -41,6 +41,7 @@ function createFakeRepository(): TransactionalRepository & { readonly deliveries
           const key = [
             input.companyId,
             input.subscription.channel,
+            input.endpointRef,
             input.subscription.address,
             input.subscription.deliveryId,
           ].join('|');
@@ -66,9 +67,15 @@ function createFakeRepository(): TransactionalRepository & { readonly deliveries
 const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
 const OTHER_COMPANY_ID = '5f3d2c1b-0a99-4b88-8776-655443322111';
 
-function delivery(messageId: string, address = '+61412345678', deliveryId = 'sms-2026-03-04-8891') {
+function delivery(
+  messageId: string,
+  address = '+61412345678',
+  deliveryId = 'sms-2026-03-04-8891',
+  endpointRef = 'sms-endpoint-au',
+) {
   return {
     companyId: COMPANY_ID,
+    endpointRef,
     messageId,
     channelAddress: { channel: 'sms' as const, address },
     deliveryId,
@@ -120,6 +127,30 @@ test('deliveries never cross a company boundary', async () => {
   assert.equal(repository.deliveries.length, 2);
 });
 
+test('the same provider id from the same sender on two endpoints is two deliveries', async () => {
+  const repository = createFakeRepository();
+  const ledger = createRepositoryDeliveryLedger(repository);
+
+  const first = await ledger.record(delivery('22222222-0000-4000-8000-000000000050'));
+  const second = await ledger.record(
+    delivery('22222222-0000-4000-8000-000000000051', '+61412345678', 'sms-2026-03-04-8891', 'sms-endpoint-nz'),
+  );
+
+  assert.equal(first.kind, 'accepted');
+  assert.equal(second.kind, 'accepted', 'a provider id is only unique for the endpoint that issued it');
+  assert.equal(repository.deliveries.length, 2);
+  assert.deepEqual(
+    repository.deliveries.map((recorded) => recorded.endpointRef),
+    ['sms-endpoint-au', 'sms-endpoint-nz'],
+  );
+
+  // A retry on either endpoint still deduplicates against its own scope only.
+  const retry = await ledger.record(
+    delivery('22222222-0000-4000-8000-000000000052', '+61412345678', 'sms-2026-03-04-8891', 'sms-endpoint-nz'),
+  );
+  assert.equal(retry.kind, 'duplicate');
+});
+
 test('the ledger writes the channel address and delivery id the contract expects', async () => {
   const repository = createFakeRepository();
   const ledger = createRepositoryDeliveryLedger(repository);
@@ -127,6 +158,7 @@ test('the ledger writes the channel address and delivery id the contract expects
 
   const recorded = repository.deliveries[0];
   assert.equal(recorded.companyId, COMPANY_ID);
+  assert.equal(recorded.endpointRef, 'sms-endpoint-au');
   assert.equal(recorded.messageId, '22222222-0000-4000-8000-000000000040');
   assert.deepEqual(recorded.subscription, {
     channel: 'sms',

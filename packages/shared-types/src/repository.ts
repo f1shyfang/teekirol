@@ -31,6 +31,17 @@ export interface UnitOfWorkContext {
 export interface RecordInboundDeliveryInput {
   readonly companyId: string;
   readonly messageId: string;
+  /**
+   * The authenticated endpoint the delivery arrived on: a provisioned number, a mailbox or a
+   * chat session.
+   *
+   * It is part of the deduplication identity because a provider id is only unique inside the
+   * endpoint that issued it. Two registered numbers of one company can legitimately deliver the
+   * same provider id from the same sender, and those are two deliveries, not one. Absent means
+   * the caller has no endpoint scope of its own; the store then records the delivery under the
+   * empty scope, which is what rows written before this field existed hold.
+   */
+  readonly endpointRef?: string;
   readonly subscription: {
     readonly channel: Channel;
     readonly address: string;
@@ -44,9 +55,15 @@ export type DeliveryOutcome =
   | { readonly kind: 'duplicate'; readonly messageId: string; readonly firstReceivedAt: string };
 
 /**
- * Deduplicates inbound delivery. The insert is unique on
- * (companyId, channel, address, deliveryId); a repeat returns `duplicate` and must not
- * append a case event or trigger a reply.
+ * Deduplicates inbound delivery. A delivery is identified by
+ * (companyId, channel, endpointRef, address, deliveryId); a repeat returns `duplicate` and must
+ * not append a case event or trigger a reply.
+ *
+ * The endpoint is part of the key because a provider's delivery id is scoped to the endpoint
+ * that issued it: the same id from the same sender to two configured endpoints is two
+ * deliveries. A row recorded before the endpoint was part of the identity keeps the empty
+ * scope, and a store may only answer a fresh record from such a row when that scoped lookup
+ * proves the row is the one delivery it is looking for.
  */
 export interface InboundDeliveryRepository {
   recordDelivery(input: RecordInboundDeliveryInput): Promise<DeliveryOutcome>;

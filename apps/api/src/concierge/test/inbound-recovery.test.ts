@@ -19,6 +19,8 @@ import { ConciergeModule } from '../module.js';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const originalText = 'Please move my booking to Friday at 10:00.';
+/** Text a browser sends when it reuses a delivery id for a submission that differs. */
+const changedText = 'Changed text on retry.';
 const verificationCode = '482013';
 const initialTime = '2026-03-01T00:00:00.000Z';
 const laterTime = '2026-03-01T00:00:01.000Z';
@@ -189,11 +191,32 @@ test('long chats resume the latest legacy held request and return the newest 200
       createdAt: new Date('2026-03-01T00:00:02.500Z'),
     },
   ] });
-  const verify = () => post(running.url, 'verification', { caseId, action: 'booking.update', code: verificationCode }, sessionId);
+  // One stable submission reference for the whole browser submission: the retry after the
+  // restart is that same submission, not a second one offered to a decided challenge.
+  const submissionId = randomUUID();
+  const verify = () => post(
+    running.url,
+    'verification',
+    { caseId, action: 'booking.update', code: verificationCode, submissionId },
+    sessionId,
+  );
+  // An identity retry that cannot read the tenant's challenge limits spends no slot: the
+  // browser is told the proof service is unavailable and the same submission is still open.
+  const reserveAttempt = running.composition.repositories.verifications.reserveAttempt;
+  running.composition.repositories.verifications.reserveAttempt = async () => ({
+    kind: 'settings_unavailable' as const,
+  });
+  assert.equal((await verify()).status, 503);
+  running.composition.repositories.verifications.reserveAttempt = reserveAttempt;
+  const untouched = await prisma.verificationRecord.findFirstOrThrow({ where: { companyId, caseId } });
+  assert.equal(untouched.status, 'pending');
+  assert.equal(untouched.attemptsUsed, 0, 'the unavailable identity read spends no attempt');
+
   running.composition.repositories.messages.findLegacyHeldInbound = async () => {
     throw new Error('interrupted after committing successful verification');
   };
-  assert.equal((await verify()).status, 500);
+  // A repository outage is a retryable service failure, not a verdict on the customer's answer.
+  assert.equal((await verify()).status, 503);
   const settled = await prisma.verificationRecord.findFirstOrThrow({ where: { companyId, caseId } });
   assert.equal(settled.status, 'succeeded');
   assert.equal(settled.attemptsUsed, 1);
@@ -230,6 +253,60 @@ test('long chats resume the latest legacy held request and return the newest 200
   ]);
   const earliest = await running.composition.repositories.messages.listForCase(companyId, caseId, 2);
   assert.ok(earliest.some((message) => message.messageId === original.messageId));
+
+  // A fresh submission of the same proof is not the submission that verified: it reaches a
+  // challenge that can no longer take an answer, so it is refused without taking a slot and
+  // without replaying the held turn.
+  const fresh = await post(
+    running.url,
+    'verification',
+    { caseId, action: 'booking.update', code: verificationCode, submissionId: randomUUID() },
+    sessionId,
+  );
+  assert.equal(fresh.status, 200);
+  const refused = (await fresh.json()) as VerificationResponse;
+  assert.equal(refused.outcome, 'failed');
+  assert.equal(refused.attemptsUsed, 1, 'a refused submission spends no attempt');
+  const refusals = await prisma.guardDecisionRecord.findMany({
+    where: { companyId, stage: 'verification_refuse' },
+  });
+  assert.equal(refusals.length, 1, 'the refused submission leaves one record');
+  const refusal = refusals[0];
+  assert.ok(refusal);
+  assert.equal(refusal.outcome, 'block');
+  assert.equal(refusal.winningRule, 'challenge_not_pending');
+  assert.equal(refusal.caseId, caseId);
+  assert.equal(JSON.stringify(refusal).includes(verificationCode), false, 'the refusal carries no proof');
+  assert.equal(
+    (await prisma.verificationRecord.findFirstOrThrow({ where: { companyId, caseId } })).attemptsUsed,
+    1,
+    'the challenge still spent one attempt',
+  );
+  assert.equal(await prisma.caseMessage.count({
+    where: { companyId, caseId, inReplyToMessageId: request.messageId, direction: 'outbound' },
+  }), 2, 'the refusal adds no reply');
+
+  // Past the stored expiry the same proof is refused as expired, and that later submission is
+  // its own record rather than a replay of the first refusal.
+  now = new Date(Date.parse(settled.expiresAt.toISOString()) + 1).toISOString();
+  const late = await post(
+    running.url,
+    'verification',
+    { caseId, action: 'booking.update', code: verificationCode, submissionId: randomUUID() },
+    sessionId,
+  );
+  assert.equal(late.status, 200);
+  const lateRefusal = (await late.json()) as VerificationResponse;
+  assert.equal(lateRefusal.outcome, 'expired');
+  assert.equal(lateRefusal.attemptsUsed, 1);
+  const lateRows = await prisma.guardDecisionRecord.findMany({
+    where: { companyId, stage: 'verification_refuse' },
+  });
+  assert.equal(lateRows.length, 2, 'the expired submission leaves its own record');
+  const expiredRow = lateRows.find((row) => row.winningRule === 'challenge_expired');
+  assert.ok(expiredRow, 'the later refusal is typed as an expiry');
+  assert.equal(expiredRow.outcome, 'block');
+  assert.equal(JSON.stringify(expiredRow).includes(verificationCode), false);
 });
 
 for (const cut of ['receipt', 'case', 'reply'] as const) {
@@ -268,18 +345,49 @@ for (const cut of ['receipt', 'case', 'reply'] as const) {
         where: { companyId, direction: 'inbound' },
       });
 
-      // Restart with the same DB and browser session. Race two retries against each other.
+      // Restart with the same DB and browser session. The retry is two separate attempts: the
+      // same delivery id carrying different text, and then the submission that was accepted.
       await running.close();
       now = laterTime;
       running = await startPilot(options);
-      const deliveries = await Promise.all([
-        send(running.url, session, clientMessageId, 'Changed text on retry'),
-        send(running.url, session, clientMessageId, originalText),
-      ]);
-      const results = await Promise.all(deliveries.map(readSendResponse));
-      assert.deepEqual(results.map((row) => row.outcome).sort(), [cut === 'reply' ? 'duplicate' : 'accepted', 'duplicate']);
-      assert.ok(results.every((row) => row.messageId === original.messageId));
       const prisma = running.composition.store.prisma;
+
+      // Reusing the delivery id with different text is refused on the entry point itself and
+      // never becomes work: the accepted message is not replaced and its recovery is not
+      // resumed from input the content decision never covered.
+      const changed = await send(running.url, session, clientMessageId, changedText);
+      assert.equal(changed.status, 400);
+      assert.equal(((await changed.json()) as { code: string }).code, 'replay_conflict');
+      const held = await prisma.caseMessage.findMany({ where: { companyId } });
+      assert.equal(held.some((row) => row.text === changedText), false);
+      const admitted = held.filter((row) => row.direction === 'inbound');
+      assert.equal(admitted.length, 1, 'the refused reuse admits no message');
+      assert.equal(admitted[0]?.messageId, original.messageId);
+      assert.equal(admitted[0]?.text, originalText);
+      assert.equal(admitted[0]?.receivedAt?.toISOString(), initialTime);
+      assert.equal(
+        held.filter((row) => row.direction === 'outbound').length,
+        cut === 'reply' ? 1 : 0,
+        'the refused reuse records no reply of its own',
+      );
+      // The refusal is durable, linked to the admission it replayed and free of any content.
+      const intake = await prisma.guardDecisionRecord.findMany({
+        where: { companyId, stage: 'intake' },
+        orderBy: [{ evaluationSequence: 'asc' }],
+      });
+      const accepted = intake.find((row) => row.outcome === 'allow' && row.caseId === null);
+      assert.ok(accepted);
+      const conflict = intake.find((row) => row.winningRule === 'replay_conflict');
+      assert.ok(conflict, 'the changed reuse leaves a typed refusal');
+      assert.equal(conflict.outcome, 'block');
+      assert.equal(conflict.previousDecisionId, accepted.decisionId);
+      assert.equal(JSON.stringify(conflict).includes(changedText), false);
+      assert.equal(JSON.stringify(conflict).includes(originalText), false);
+
+      // The exactly unchanged retry is the one that recovers.
+      const retried = await readSendResponse(await send(running.url, session, clientMessageId, originalText));
+      assert.equal(retried.outcome, cut === 'reply' ? 'duplicate' : 'accepted');
+      assert.equal(retried.messageId, original.messageId);
       const rows = await prisma.caseMessage.findMany({ where: { companyId } });
       const inbound = rows.find((row) => row.direction === 'inbound');
       const outbound = rows.find((row) => row.direction === 'outbound');
@@ -393,6 +501,11 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       singleConnection.searchParams.set('connection_limit', '1');
       options.config = { ...options.config, databaseUrl: singleConnection.toString() };
     }
+    if (scenario === 'verification expiry') {
+      // This case is about the challenge lifetime alone: the quote stays valid past it, so the
+      // escape is a new challenge rather than an expired quote.
+      options.config = { ...options.config, verification: { ...options.config.verification, ttlSeconds: 120 } };
+    }
     let running = await startPilot(options);
     try {
       const session = await startSession(running.url);
@@ -460,13 +573,41 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       assert.equal(assistantCalls, 2);
 
       await running.close();
-      if (scenario === 'verification expiry') now = '2026-03-01T00:16:00.000Z';
+      if (scenario === 'verification expiry') now = '2026-03-01T00:02:02.000Z';
       running = await startPilot(options);
-      const retry = await readSendResponse(await send(running.url, session, deliveryId, 'Changed text on retry'));
+      const prisma = running.composition.store.prisma;
+      // The same delivery id with different text is refused on the entry point and resumes
+      // nothing: the recorded confirmation is not replaced, no second answer is admitted and the
+      // assistant is not asked again.
+      const changed = await send(running.url, session, deliveryId, changedText);
+      assert.equal(changed.status, 400);
+      assert.equal(((await changed.json()) as { code: string }).code, 'replay_conflict');
+      const held = await prisma.caseMessage.findMany({
+        where: { companyId, caseId, direction: 'inbound', text: changedText },
+      });
+      assert.deepEqual(held, [], 'the changed reuse admits no message');
+      assert.equal(
+        await prisma.caseMessage.count({
+          where: { companyId, caseId, direction: 'inbound', text: 'Yes, move it.' },
+        }),
+        1,
+        'the recorded confirmation is not replaced',
+      );
+      const conflict = await prisma.guardDecisionRecord.findFirst({
+        where: { companyId, stage: 'intake', winningRule: 'replay_conflict' },
+        orderBy: { evaluationSequence: 'desc' },
+      });
+      assert.ok(conflict, 'the changed reuse leaves a typed refusal');
+      assert.equal(conflict.outcome, 'block');
+      assert.equal(JSON.stringify(conflict).includes(changedText), false);
+      assert.equal(assistantCalls, 2);
+
+      // The exactly unchanged submission is the one that recovers.
+      const retry = await readSendResponse(await send(running.url, session, deliveryId, 'Yes, move it.'));
       assert.equal(retry.outcome, 'accepted');
       if (scenario === 'verification expiry') {
         assert.deepEqual(await running.composition.repositories.operations.listForCase(companyId, caseId), []);
-        now = '2026-03-01T00:16:01.000Z';
+        now = '2026-03-01T00:02:03.000Z';
         const verified = await post(running.url, 'verification', { caseId, action: 'booking.update', code: verificationCode }, session);
         assert.equal(verified.status, 200);
         assert.equal(((await verified.json()) as VerificationResponse).outcome, 'verified');

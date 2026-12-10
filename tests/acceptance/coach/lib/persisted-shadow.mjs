@@ -366,6 +366,9 @@ async function freshResolution({
   const { createConciergeStore } = require('@teekirol/db');
   const { createActionProposal } = require('@teekirol/shared-types');
   const { createPolicyRegistry } = require(join(root, 'apps/api/dist/concierge/policy.js'));
+  const { GuardDecisionService } = require('@teekirol/guardrails');
+  const { createGuardUnitOfWork } = require(join(root, 'apps/api/dist/guardrails/unit-of-work.js'));
+  const { authoritativeQuoteFrom } = require(join(root, 'apps/api/dist/concierge/booking-facts.js'));
   const gateway = 'http://127.0.0.1:' + app.getHttpServer().address().port;
   const first = await client.caseMessage.findFirstOrThrow({
     where: { companyId, caseId, direction: 'inbound' }, orderBy: { createdAt: 'asc' },
@@ -493,9 +496,31 @@ async function freshResolution({
       feeMinor: quote.fee.amountMinor, currency: quote.fee.currency,
     },
   });
+  const authoritativeQuote = authoritativeQuoteFrom(quote, {
+    companyId, bookingId: booked.bookingId, serviceId: booked.serviceId,
+    currentSlot: booked.slot, fromSlot: booked.slot, toSlot: candidate.slot,
+    feeMinor: quote.fee.amountMinor, currency: quote.fee.currency, now: proofAt,
+  });
+  if (authoritativeQuote === null) throw new Error('The local connector quote is not an authoritative booking fact.');
   await composition.repositories.cases.recordProposal(proposal);
   const policy = createPolicyRegistry(composition.policyRepository);
   await composition.repositories.cases.recordDecision(await policy.evaluateProposal({ proposal, now: proofAt }));
+  const guards = new GuardDecisionService({
+    store: createGuardUnitOfWork(composition.store), clock: { now: () => proofAt }, ids: { next: () => randomUUID() },
+  });
+  const prepared = await guards.evaluateBooking({
+    proposal: {
+      companyId, caseId, proposalId: proposal.proposalId, action: proposal.action,
+      parameters: proposal.parameters, parametersDigest: proposal.parametersDigest,
+    },
+    quote: authoritativeQuote, tenantLimitMinor: composition.config.policy.feeLimitMinor,
+    now: proofAt, logicalRequestId: randomUUID(), actor: { kind: 'automation' },
+    channel: 'web_chat', stage: 'preparation',
+  });
+  if (prepared.result.outcome !== 'allow') {
+    throw new Error('The guard preparation returned ' + prepared.result.outcome + ':' +
+      prepared.result.reasonCodes.join(','));
+  }
   setClock(now() + 1_000);
   const confirmation = {
     caseId, proposalId: proposal.proposalId, parametersDigest: proposal.parametersDigest, acknowledgedEffects: true,

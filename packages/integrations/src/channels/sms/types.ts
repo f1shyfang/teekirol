@@ -1,6 +1,7 @@
 import type {
   AuthenticatedActor,
   Consent,
+  GuardReasonCode,
   HandoffReason,
   InboundMessage,
   OutboundMessage,
@@ -180,7 +181,11 @@ export type SmsOutboundBlock =
   | { readonly reason: 'recipient_not_sms_address'; readonly detail: string }
   | { readonly reason: 'recipient_is_endpoint'; readonly detail: string }
   | { readonly reason: 'empty_body'; readonly detail: string }
-  | { readonly reason: 'body_too_long'; readonly detail: string; readonly segments: number; readonly limit: number };
+  | { readonly reason: 'body_too_long'; readonly detail: string; readonly segments: number; readonly limit: number }
+  /** The platform refused the exact text, or the rendering changed after it was measured. */
+  | { readonly reason: 'content_refused'; readonly detail: string; readonly code: GuardReasonCode }
+  /** The durable intent exists but this attempt did not win the one local dispatch claim. */
+  | { readonly reason: 'dispatch_not_won'; readonly detail: string };
 
 /** Consent purposes an SMS reply can be sent for. */
 export const smsConsentPurposes = ['transactional_reply', 'sms_confirmation', 'channel_switch', 'marketing'] as const;
@@ -235,6 +240,7 @@ export interface SmsReceiptNotice {
 
 /** Reasons a callback is refused. Each maps to one HTTP status in `ack.ts`. */
 export type SmsRejectionReason =
+  | 'oversized_callback'
   | 'unknown_endpoint'
   | 'missing_signature'
   | 'unknown_secret'
@@ -284,4 +290,38 @@ export type SmsCallbackResult =
   | { readonly kind: 'blocked'; readonly inbound: InboundMessage; readonly block: SmsOutboundBlock }
   | { readonly kind: 'handoff'; readonly inbound: InboundMessage; readonly reason: HandoffReason; readonly summary: string }
   | { readonly kind: 'receipt_recorded'; readonly notice: SmsReceiptNotice }
+  | {
+      /**
+       * A durable platform refusal: the provider is acknowledged and nothing is processed.
+       *
+       * Content-free by construction. The delivery identity and the typed code are everything a
+       * caller needs to record and acknowledge the refusal, so this outcome never carries the
+       * rejected message: a refusal that echoed the body would be the leak the refusal exists
+       * to prevent.
+       */
+      readonly kind: 'guard_blocked';
+      readonly delivery: {
+        readonly channel: 'sms';
+        readonly deliveryId: string;
+        readonly receivedAt: string;
+      };
+      readonly code: GuardReasonCode;
+      readonly decisionId?: string;
+    }
+  | { readonly kind: 'guard_unavailable' }
+  | {
+      /**
+       * No durable outcome was committed: the provider must retry the same callback.
+       *
+       * The reason is a bounded code, never a sentence from the layer that failed. A retry
+       * resumes the same delivery: the intake is still pending, the downstream port is
+       * idempotent for the same delivery key, and the reply keeps its single dispatch attempt.
+       */
+      readonly kind: 'retry';
+      readonly reason:
+        | 'conversation_unavailable'
+        | 'intake_unavailable'
+        | 'refusal_unavailable'
+        | 'handoff_unavailable';
+    }
   | SmsRejection;

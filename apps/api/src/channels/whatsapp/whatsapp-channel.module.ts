@@ -1,10 +1,14 @@
 import { DynamicModule, Module } from '@nestjs/common';
 
+import type { ChannelContentGuard } from '@teekirol/guardrails';
+
 import type {
   CaseContinuityPort,
   Clock,
   InboundDeliveryRepository,
+  InboundIntakeConsumer,
   SentLedger,
+  WhatsAppTemplateCatalog,
   WhatsAppTransport,
 } from './channel-package.js';
 import {
@@ -51,12 +55,30 @@ export interface WhatsAppChannelModuleOptions {
   readonly deliveries: InboundDeliveryRepository;
   /** C's verified case-continuity lookup. Defaults to "every delivery starts a new request". */
   readonly continuity?: CaseContinuityPort;
+  /**
+   * The durable consumer of an admitted customer message, normally the case store's inbound
+   * message boundary.
+   *
+   * The channel records an intake as finished only after this consumer commits the message, and
+   * the commit is idempotent for the stable message identity, so a batch that fails part-way
+   * resumes without a second downstream effect. Without one, nothing is completed and a provider
+   * retry returns the same admitted message from the checkpoint: correct, but a deployment that
+   * composes this channel normally supplies the consumer.
+   */
+  readonly consumer?: InboundIntakeConsumer;
   /** Defaults to the transport the config mode selects (disabled unless `fixture`). */
   readonly transport?: WhatsAppTransport;
   readonly sentLedger?: SentLedger;
   readonly clock?: Clock;
   /** Provider reply window; WhatsApp allows free-form replies for 24 hours. */
   readonly replyWindowHours?: number;
+  /**
+   * The platform content guard. Without one the module still boots but refuses every item
+   * and every send, which is the fail-closed behaviour a deployment without a guard needs.
+   */
+  readonly guard?: ChannelContentGuard;
+  /** Approved template catalogue; a template reply is refused without one. */
+  readonly templates?: WhatsAppTemplateCatalog;
 }
 
 @Module({})
@@ -82,6 +104,8 @@ export class WhatsAppChannelModule {
               continuity: resolved.continuity,
               appSecret: resolved.config.appSecret,
               verifyToken: resolved.config.verifyToken,
+              ...(resolved.guard === undefined ? {} : { guard: resolved.guard }),
+              ...(resolved.consumer === undefined ? {} : { consumer: resolved.consumer }),
             }),
           inject: [WHATSAPP_CHANNEL_OPTIONS],
         },
@@ -93,6 +117,8 @@ export class WhatsAppChannelModule {
               ledger: resolved.sentLedger,
               clock: resolved.clock,
               windowHours: resolved.replyWindowHours,
+              ...(resolved.guard === undefined ? {} : { guard: resolved.guard }),
+              ...(resolved.templates === undefined ? {} : { templates: resolved.templates }),
             }),
           inject: [WHATSAPP_CHANNEL_OPTIONS],
         },

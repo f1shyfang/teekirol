@@ -2,6 +2,7 @@ import { consentSchema } from '@teekirol/shared-types';
 import type { DeliveryOutcome, InboundDeliveryRepository, RecordInboundDeliveryInput } from '@teekirol/shared-types';
 
 import { VoiceChannelAdapter } from './adapter.js';
+import { createFixtureChannelGuard, type FixtureChannelGuard } from '../../testing/guard.js';
 import type { VoiceChannelDependencies } from './adapter.js';
 import { HmacSha256SignatureVerifier, signCallbackBody } from './signature.js';
 import { applyVoiceSessionEvent } from './session.js';
@@ -9,6 +10,10 @@ import type {
   ProvisionedVoiceNumber,
   ProvisionedVoiceNumberDirectory,
   RecordSmsConsentInput,
+  SpeechAudioAuthorization,
+  SpeechAudioAuthorizationRequest,
+  SpeechAudioAuthorizer,
+  SpeechAudioFormat,
   SpeechOutputPort,
   SpeechSynthesisRequest,
   SpeechSynthesisResult,
@@ -16,6 +21,7 @@ import type {
   SpeechTranscriptRequest,
   SpeechTranscriptResult,
   VerifiedCaseLink,
+  VoiceAudioReference,
   VoiceCallSession,
   VoiceCallSessionRepository,
   VoiceCallbackRequest,
@@ -35,6 +41,7 @@ import {
   isE164,
   isProviderCallId,
   isProviderEventId,
+  isSupportedSpeechFormat,
 } from './types.js';
 
 /**
@@ -63,6 +70,7 @@ export class InMemoryInboundDeliveryRepository implements InboundDeliveryReposit
     const key = [
       input.companyId,
       input.subscription.channel,
+      input.endpointRef ?? '',
       input.subscription.address,
       input.subscription.deliveryId,
     ].join('|');
@@ -262,6 +270,12 @@ export class FixtureVoiceCodec implements VoiceProviderCodec {
           audio: {
             assetId,
             ...(typeof audioRecord['durationMs'] === 'number' ? { durationMs: audioRecord['durationMs'] } : {}),
+            // The claimed format travels with the event so the authorizer can refuse it; it is
+            // never trusted as a bound, and an unrecognised one is carried through so the
+            // authorizer can fail closed on it.
+            ...(typeof audioRecord['format'] === 'string'
+              ? { format: audioRecord['format'] as VoiceAudioReference['format'] }
+              : {}),
           },
           offsetMs,
         };
@@ -380,6 +394,70 @@ export class FixtureVoiceTransport {
     if (overrides.omitSignature !== true) headers['x-voice-signature'] = `v1=${signed.signature}`;
 
     return { rawBody, headers, receivedAt };
+  }
+}
+
+/** One recording this fixture deployment will hand to speech-to-text. */
+export interface FixtureRecording {
+  readonly assetId: string;
+  /** Trusted duration of the recording. This, not the provider's claim, is the bound. */
+  readonly durationMs: number;
+  readonly format: SpeechAudioFormat;
+  /** Optional exact-scope binding: only this company's call on this number may use it. */
+  readonly companyId?: string;
+  readonly callId?: string;
+  readonly numberId?: string;
+}
+
+/**
+ * The fixture allowlist for speech-to-text.
+ *
+ * Only a recording a test (or the fixture composition) registered by asset id is transcribed,
+ * and only for the call, number and company it was registered against. An unknown asset, an
+ * unsupported format or a mismatched scope is refused, so no fixture path can turn an
+ * arbitrary provider asset id into transcribed customer speech.
+ */
+export class FixtureSpeechAudioAuthorizer implements SpeechAudioAuthorizer {
+  private readonly recordings = new Map<string, FixtureRecording>();
+  readonly requests: SpeechAudioAuthorizationRequest[] = [];
+
+  constructor(recordings: readonly FixtureRecording[] = []) {
+    for (const recording of recordings) this.allow(recording);
+  }
+
+  allow(recording: FixtureRecording): void {
+    this.recordings.set(recording.assetId, recording);
+  }
+
+  async authorize(request: SpeechAudioAuthorizationRequest): Promise<SpeechAudioAuthorization> {
+    this.requests.push(request);
+    const known = this.recordings.get(request.assetId);
+    if (known === undefined) {
+      return {
+        kind: 'refused',
+        reason: 'audio_not_authorized',
+        detail: 'the recording is not on this deployment\'s fixture allowlist',
+      };
+    }
+    if (
+      (known.companyId !== undefined && known.companyId !== request.companyId) ||
+      (known.callId !== undefined && known.callId !== request.callId) ||
+      (known.numberId !== undefined && known.numberId !== request.numberId)
+    ) {
+      return {
+        kind: 'refused',
+        reason: 'audio_not_authorized',
+        detail: 'the recording is allowlisted for a different company, call or number',
+      };
+    }
+    if (!isSupportedSpeechFormat(known.format)) {
+      return {
+        kind: 'refused',
+        reason: 'unsupported_audio',
+        detail: 'the recording format is not one this channel transcribes',
+      };
+    }
+    return { kind: 'authorized', durationMs: known.durationMs, format: known.format };
   }
 }
 
@@ -509,9 +587,12 @@ export interface FixtureVoiceChannel {
   readonly deliveries: InMemoryInboundDeliveryRepository;
   readonly sessions: InMemoryVoiceCallSessionRepository;
   readonly speechToText: FixtureSpeechToText;
+  readonly speechAudio: FixtureSpeechAudioAuthorizer;
   readonly speechOutput: FixtureSpeechOutput;
   readonly gateway: FixtureVoiceGateway;
   readonly dependencies: VoiceChannelDependencies;
+  /** The guard every fixture transcript and spoken reply passes through. */
+  readonly guard: FixtureChannelGuard;
 }
 
 /**
@@ -525,6 +606,12 @@ export function createFixtureVoiceChannel(
     readonly numbers?: readonly ProvisionedVoiceNumber[];
     readonly clock?: () => string;
     readonly ids?: () => string;
+    readonly guard?: FixtureChannelGuard;
+    readonly withoutGuard?: boolean;
+    readonly maxAudioDurationMs?: number;
+    /** Recordings this fixture deployment may transcribe. Nothing else is authorised. */
+    readonly recordings?: readonly FixtureRecording[];
+    readonly withoutSpeechAudioAuthorizer?: boolean;
   } = {},
 ): FixtureVoiceChannel {
   const clock = options.clock ?? (() => FIXTURE_NOW);
@@ -532,8 +619,10 @@ export function createFixtureVoiceChannel(
   const deliveries = new InMemoryInboundDeliveryRepository();
   const sessions = new InMemoryVoiceCallSessionRepository();
   const speechToText = new FixtureSpeechToText(clock);
+  const speechAudio = new FixtureSpeechAudioAuthorizer(options.recordings ?? []);
   const speechOutput = new FixtureSpeechOutput(clock);
   const gateway = new FixtureVoiceGateway(clock);
+  const guard = options.guard ?? createFixtureChannelGuard({ now: clock });
   const dependencies: VoiceChannelDependencies = {
     directory,
     codec: new FixtureVoiceCodec(),
@@ -541,18 +630,23 @@ export function createFixtureVoiceChannel(
     deliveries,
     sessions,
     speechToText,
+    ...(options.withoutSpeechAudioAuthorizer === true ? {} : { speechAudio }),
     speechOutput,
     gateway,
     clock,
     ids: options.ids ?? fixtureIdGenerator(),
+    ...(options.withoutGuard === true ? {} : { guard: guard.guard }),
+    ...(options.maxAudioDurationMs === undefined ? {} : { maxAudioDurationMs: options.maxAudioDurationMs }),
   };
   return {
     adapter: new VoiceChannelAdapter(dependencies),
+    guard,
     transport: new FixtureVoiceTransport({ directory, clock }),
     directory,
     deliveries,
     sessions,
     speechToText,
+    speechAudio,
     speechOutput,
     gateway,
     dependencies,

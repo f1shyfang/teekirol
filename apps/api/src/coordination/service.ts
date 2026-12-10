@@ -8,6 +8,7 @@ import {
   type CoordinationView,
 } from '@teekirol/integrations';
 import type {
+  CoordinationCaseGateState,
   CoordinationCaseProjection,
   CoordinationRun,
   CoordinationScope,
@@ -21,7 +22,12 @@ import type {
   OutreachPublication,
   ServiceCase,
 } from '@teekirol/shared-types';
-import type { CoordinationCoordinator, MaintenanceReport } from '@teekirol/workflow-engine/coordination';
+import type {
+  CoordinationContentGuardPort,
+  CoordinationCoordinator,
+  CoordinationPublicationContentInput,
+  MaintenanceReport,
+} from '@teekirol/workflow-engine/coordination';
 
 import type { ConciergeConfig } from '../concierge/config.js';
 import type {
@@ -30,6 +36,7 @@ import type {
   CoordinationResumeResult,
   VerifiedCaseContext,
 } from './ports.js';
+import { renderedPublicationText } from './content-guard.js';
 
 /**
  * The API's coordination adapter.
@@ -58,12 +65,29 @@ export interface CoordinationServiceOptions {
   readonly coordinator: CoordinationCoordinator;
   /** The store the coordinator dispatches against: PostgreSQL only. */
   readonly store: CoordinationStore;
+  /**
+   * The platform content guard, the same port the coordinator's boundaries call.
+   *
+   * The engine decides what may become durable; this service asks the same port again about
+   * what is already stored, because the panel reads rows written by earlier revisions and
+   * before this boundary existed at all, and a revision published since can tighten. It is
+   * required, and it has no unchecked default: a panel with no guard to consult could only
+   * show the stored copy untested.
+   */
+  readonly contentGuard: CoordinationContentGuardPort;
   /** The versioned fixture directory release the proposal names. */
   readonly directory: OutreachDirectoryPort;
   /** The company-scoped case read: ownership, status and participants. */
   readonly cases: { readCase(companyId: string, caseId: string): Promise<ServiceCase | null> };
-  /** Appends the customer-visible answer to the case transcript; idempotent by message id. */
-  readonly publishMessage: (message: ReturnType<typeof buildConciergeReply>) => Promise<void>;
+  /**
+   * Appends the customer-visible answer to the case transcript, idempotent by message id.
+   *
+   * This is the transcript's own guarded writer, so it answers with the stored message or with
+   * null when the write was refused. Null is a refusal: nothing was posted.
+   */
+  readonly publishMessage: (
+    message: ReturnType<typeof buildConciergeReply>,
+  ) => Promise<unknown | null>;
   readonly clock: { now(): string };
   readonly log?: (line: string) => void;
 }
@@ -141,6 +165,21 @@ interface CaseRecords {
   readonly evidence: readonly OutreachEvidence[];
   readonly publication: OutreachPublication | null;
 }
+
+/**
+ * One stored result as the customer surface may show it.
+ *
+ * `publication` and `text` are both null when the result is suppressed: the guard withheld it,
+ * could not decide it, or the row no longer belongs to this case. A suppressed result is not
+ * deleted and not republished — it simply is not shown.
+ */
+interface PublicationDecision {
+  readonly publication: OutreachPublication | null;
+  /** The exact customer copy the guard admitted; the same string the transcript posts. */
+  readonly text: string | null;
+}
+
+const SUPPRESSED_PUBLICATION: PublicationDecision = { publication: null, text: null };
 
 /** Whether the console may offer the resume, and why it may not. */
 export interface CoordinationResumeReadiness {
@@ -265,11 +304,25 @@ export class CoordinationService {
     const projection = records.consent === null && records.run === null
       ? undefined
       : await this.coordinator().status({ companyId: this.companyId, caseId });
-    const answeredAt = this.answeredAt(records);
-
     // Repair the transcript projection if a publication happened while this process was
-    // down. It is keyed by the publication id, so a repeat writes nothing.
-    await this.projectResults(caseId, records);
+    // down, and decide the stored result while doing it: the guard's verdict is what the
+    // panel and the transcript may both show. It is keyed by the publication id, so a repeat
+    // writes nothing.
+    const projected = await this.projectResults(caseId, records);
+    // The guard's verdict decides what the panel may read, not only what the transcript posts.
+    // A denied result still exists in the records with its attribution, answer and question, so
+    // the projection that reached here is replaced rather than trusted field by field: what is
+    // left is the state a person now has to check, the case's outstanding effect read across
+    // every run exactly as the coordinator computes it, and a scope-only reason nothing shows.
+    const publicationSuppressed = projected?.publication === null;
+    const safeProjection: CoordinationCaseProjection | undefined = publicationSuppressed
+      ? {
+          caseState: 'needs_review',
+          reason: 'the stored result was not shown, so an operator has to check it',
+          pendingEffect: records.outstanding.length > 0,
+        }
+      : projection;
+    const answeredAt = this.answeredAt(records, projected);
 
     // A send this case left unresolved blocks a new question even when the invitation that
     // started it is closed: two disclosures to one merchant must never overlap because the
@@ -288,10 +341,12 @@ export class CoordinationService {
       ...(unresolved && records.publication === null
         ? { availableDetail: UNRESOLVED_SEND_DETAIL }
         : {}),
-      consent: records.consent,
-      recipient: await this.entry(),
+      // A denied result is not a live inquiry: neither the stored consent nor the directory
+      // release behind it may put a merchant's name back into the panel.
+      consent: publicationSuppressed ? null : records.consent,
+      recipient: publicationSuppressed ? null : await this.entry(),
       operatorOwnsCase: operatorOwnsCase || terminal,
-      ...(projection === undefined ? {} : { projection }),
+      ...(safeProjection === undefined ? {} : { projection: safeProjection }),
       ...(records.delivery?.acknowledgedAt === undefined
         ? {}
         : { sentAt: records.delivery.acknowledgedAt }),
@@ -750,8 +805,11 @@ export class CoordinationService {
    * the only authority left, and when it is gone the panel reports no time rather than taking
    * one from a different answer.
    */
-  private answeredAt(records: CaseRecords): string | null {
+  private answeredAt(records: CaseRecords, projected: PublicationDecision | null): string | null {
     const publication = records.publication;
+    // A suppressed result is not an answer the customer may read, so the panel reports no
+    // received time for it: the stored row stays, and the status claims nothing from it.
+    if (publication !== null && projected !== null && projected.publication === null) return null;
     if (publication !== null && publication.answeredAt !== undefined) return publication.answeredAt;
     return this.answeredEvidence(records)?.receivedAt ?? null;
   }
@@ -794,55 +852,156 @@ export class CoordinationService {
   }
 
   /**
-   * Project a published result into the case transcript, once.
+   * Decide one stored result, then project it into the case transcript once.
    *
-   * The publication is the record; the transcript line is its presentation. The message id
-   * is derived from the publication id, so the write is idempotent and a retried join, a
-   * restart or a panel refresh cannot post the answer twice.
+   * The publication is the record; the transcript line is its presentation. The guard decides
+   * first, under the case row lock the coordination writers take, in the same company-scoped
+   * transaction the readers use: the case is looked up for its association with this result,
+   * the current publication for that run is re-read (a row that moved or vanished is not
+   * shown), and the exact copy, its attribution and the case's ownership are what the
+   * decision covers. Only an allow reaches the panel and the transcript; a withhold or an
+   * unavailable guard suppresses the result without deleting it or inventing a substitute.
+   *
+   * The message id is derived from the publication id, so the write is idempotent and a
+   * retried join, a restart or a panel refresh cannot post the answer twice. The transcript
+   * writer is guarded in its own right and answers null when it refuses, which is reported
+   * rather than counted as a posted line.
    */
-  private async projectResults(caseId: string, records: CaseRecords): Promise<void> {
+  private async projectResults(
+    caseId: string,
+    records: CaseRecords,
+  ): Promise<PublicationDecision | null> {
     const publication = records.publication;
-    if (publication === null) return;
+    if (publication === null) return null;
+
+    const decision = await this.decidePublication(caseId, publication);
+    const admitted = decision.publication;
+    if (admitted === null || decision.text === null) return decision;
+
     const serviceCase = await this.options.cases.readCase(this.companyId, caseId);
-    if (serviceCase === null) return;
-    if (serviceCase.status === 'resolved' || serviceCase.status === 'closed') return;
+    if (serviceCase === null) return decision;
+    if (serviceCase.status === 'resolved' || serviceCase.status === 'closed') return decision;
+    // A case an operator holds, or whose automation is paused, gets no new transcript line: the
+    // result stays on the case for the person already reading it.
+    if (serviceCase.owner.kind === 'operator' || serviceCase.owner.automationPaused) return decision;
 
     const address = webChatAddressOf(serviceCase);
     if (address === null) {
       this.log(`coordination: case ${caseId} has no web chat address; the result stays on the case`);
-      return;
+      return decision;
     }
 
-    const displayName =
-      publication.attribution?.displayName ??
-      records.consent?.terms.merchantDisplayName ??
-      'the merchant';
-    const text =
-      publication.outcome === 'answered' && publication.answer !== undefined
-        ? `I asked ${displayName} whether they offer step-free entry. ${ANSWER_TEXT[publication.answer]}`
-        : publication.reason ??
-          `I could not get a clear answer from ${displayName}. An adviser will follow up.`;
-
-    await this.options.publishMessage(
+    const displayName = admitted.attribution?.displayName ?? 'the merchant';
+    const recorded = await this.options.publishMessage(
       buildConciergeReply({
         companyId: this.companyId,
         caseId,
         to: address,
-        text,
+        text: decision.text,
         claim: {
           kind: 'answer_from_record',
           sourceRecord:
-            publication.attribution === undefined
+            admitted.attribution === undefined
               ? 'the merchant reply record'
               : `${displayName} merchant reply`,
           readAt: this.now(),
         },
-        createdAt: publication.publishedAt,
+        createdAt: admitted.publishedAt,
         kind: 'template',
         templateId: 'outreach.merchant-answer/1.0.0',
-        messageId: deterministicUuid(`teekirol.outreach-publication:${publication.publicationId}`),
+        messageId: deterministicUuid(`teekirol.outreach-publication:${admitted.publicationId}`),
       }),
     );
+    if (recorded === null) {
+      // The transcript's own guard refused the line. Nothing was posted, so nothing is
+      // claimed: the result stays on the case for a person.
+      this.log(
+        `coordination: publication ${admitted.publicationId} was not recorded in the transcript of case ${caseId}`,
+      );
+    }
+    return decision;
+  }
+
+  /**
+   * The guard's independent re-check of one publication already in the records.
+   *
+   * The engine's guard decides what becomes durable. This one decides what is shown, because a
+   * stored row may have been written by an earlier revision, by a deployment where the guard
+   * could not reach its ledger, or before this boundary existed. It takes the case association
+   * under the case row lock, re-reads the publication the run holds now, and asks the port for
+   * a decision on that exact row: its outcome, answer, attribution and reason, under the
+   * ownership and automation state the lock read. Anything but an allow suppresses the result —
+   * the stored row is left exactly as it is, nothing is republished and nothing is removed — so
+   * there is never an unchecked copy beside a decided one.
+   */
+  private async decidePublication(
+    caseId: string,
+    publication: OutreachPublication,
+  ): Promise<PublicationDecision> {
+    try {
+      return await this.options.store.transaction(this.companyId, async (scope) => {
+        const caseState = await scope.coordination.cases.lock(this.companyId, caseId);
+        if (caseState === null) {
+          this.log(`coordination: case ${caseId} holds no coordination row; its result stays withheld`);
+          return SUPPRESSED_PUBLICATION;
+        }
+        const current = await scope.coordination.publications.findForRun(
+          this.companyId,
+          publication.runId,
+        );
+        if (current === null || current.caseId !== caseId) {
+          this.log(
+            `coordination: publication for run ${publication.runId} is not readable under case ${caseId}; its result stays withheld`,
+          );
+          return SUPPRESSED_PUBLICATION;
+        }
+        const input = this.publicationContent(caseId, current, caseState);
+        const verdict = await this.options.contentGuard.guardPublicationWithin(scope, input);
+        if (verdict.kind !== 'allow') {
+          this.log(
+            `coordination: publication ${current.publicationId} for case ${caseId} is not shown ` +
+              `(${verdict.kind}${'code' in verdict ? `:${verdict.code}` : ''})`,
+          );
+          return SUPPRESSED_PUBLICATION;
+        }
+        // The text the decision admitted is the text the transcript posts: one function
+        // renders the candidate for both, so a projection can never say more than was read.
+        return { publication: current, text: renderedPublicationText(input) };
+      });
+    } catch {
+      // A guard that cannot answer is not an approval: the result is withheld, not shown. The
+      // reason is a scope line, not the failure's own words, so nothing a guard says about the
+      // content it refused can reach a log or a panel.
+      this.log(
+        `coordination: publication ${publication.publicationId} for case ${caseId} could not be decided; ` +
+          `its result stays withheld`,
+      );
+      return SUPPRESSED_PUBLICATION;
+    }
+  }
+
+  /** The exact scope and source attribution one stored result is decided on. */
+  private publicationContent(
+    caseId: string,
+    publication: OutreachPublication,
+    caseState: CoordinationCaseGateState,
+  ): CoordinationPublicationContentInput {
+    return {
+      companyId: this.companyId,
+      caseId,
+      runId: publication.runId,
+      resultId: publication.resultId,
+      outcome: publication.outcome,
+      ...(publication.evidenceId === undefined ? {} : { evidenceId: publication.evidenceId }),
+      ...(publication.answer === undefined ? {} : { answer: publication.answer }),
+      ...(publication.attribution === undefined ? {} : { attribution: publication.attribution }),
+      reason: publication.reason ?? '',
+      // The ownership the lock just read: a result an operator took over is not shown by
+      // automation, exactly as at the durable boundary.
+      ownedBy: caseState.ownerKind,
+      automationPaused: caseState.automationPaused,
+      now: this.now(),
+    };
   }
 
   private async result(

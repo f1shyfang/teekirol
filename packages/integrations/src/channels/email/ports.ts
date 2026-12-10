@@ -1,10 +1,14 @@
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 import type {
   Channel,
   Consent,
+  GuardReasonCode,
   InboundDeliveryRepository,
   InboundMessage,
   OutboundMessage,
 } from '@teekirol/shared-types';
+
+import type { InboundIntakeConsumer } from '../intake.js';
 
 /**
  * Ports for the email channel adapter.
@@ -75,6 +79,11 @@ export interface EmailInboundEnvelope {
   /** Message-ID chain from the reply headers, kept as evidence only. */
   readonly references?: readonly string[];
   /**
+   * Content types of attachments the provider reports. The bodies are never fetched; a
+   * non-empty list is a scoped content refusal.
+   */
+  readonly attachments?: readonly string[];
+  /**
    * Structured consent captured upstream. The adapter never infers consent from message
    * text: a sentence such as "text me on 04..." is interpreted by the AI service and
    * returned as a consent record, or it is not consent at all.
@@ -84,6 +93,7 @@ export interface EmailInboundEnvelope {
 
 export type EmailInboundRejectionCode =
   | 'oversized_body'
+  | 'unsupported_encoding'
   | 'malformed_body'
   | 'missing_field'
   | 'field_out_of_range'
@@ -197,7 +207,15 @@ export type EmailOutboundBlockCode =
   | 'invalid_message'
   | 'not_email_channel'
   | 'company_mismatch'
-  | 'consent_required';
+  | 'consent_required'
+  /**
+   * The sending mailbox is not one this deployment's directory holds for this company.
+   *
+   * The command's `from` is a claim about identity; the mailbox registry is the authority. An
+   * unregistered address, or a record presented for another mailbox or another company, sends
+   * nothing.
+   */
+  | 'mailbox_not_authorised';
 
 export type EmailThreadingOutcome =
   | { readonly mode: 'reply'; readonly inReplyTo: string; readonly references: readonly string[] }
@@ -219,6 +237,12 @@ export type EmailOutboundResult =
       readonly recordedAt: string;
     }
   | { readonly kind: 'blocked'; readonly code: EmailOutboundBlockCode; readonly detail: string }
+  /** The platform refused this send; nothing reached the provider. */
+  | { readonly kind: 'withheld'; readonly code: GuardReasonCode; readonly decisionId?: string }
+  /** The exact intent exists but no dispatch attempt was won (unknown outcome: reconcile). */
+  | { readonly kind: 'already_dispatched'; readonly decisionId: string; readonly intentId: string }
+  /** No durable commit: do not send, report a retryable service failure. */
+  | { readonly kind: 'guard_unavailable' }
   | {
       readonly kind: 'rejected';
       readonly code: string;
@@ -243,8 +267,15 @@ export interface InboundThreadHints {
   /** Provider Message-ID this message replies to. Evidence only, never a case link. */
   readonly inReplyTo?: string;
   readonly references: readonly string[];
-  /** Threading values that were dropped because they are not valid Message-IDs. */
-  readonly rejected: readonly string[];
+  /**
+   * How many threading values were dropped, as a bounded count.
+   *
+   * The dropped values themselves are never returned. They are caller-supplied text — a
+   * malformed header, or a well-formed identifier belonging to a domain this mailbox does not
+   * thread — and carrying them into a handoff would present them as identifiers of this
+   * conversation.
+   */
+  readonly rejectedCount: number;
 }
 
 export type EmailInboundResult =
@@ -255,6 +286,17 @@ export type EmailInboundResult =
       readonly threading: InboundThreadHints;
       /** True when the body exceeded the shared contract limit and was cut. */
       readonly truncated: boolean;
+      /**
+       * True when this callback finished intake work a previous attempt left pending: the delivery
+       * was already recorded, and the message is the one its checkpoint admitted.
+       */
+      readonly resumed?: boolean;
+      /**
+       * True when no durable consumer was wired, so the admitted message was never handed on: the
+       * intake is still pending in the checkpoint and the caller must not acknowledge it as
+       * delivered. The route asks the provider to retry, and the retry reports the same message.
+       */
+      readonly pendingConsumer?: boolean;
     }
   | {
       readonly kind: 'duplicate';
@@ -263,7 +305,11 @@ export type EmailInboundResult =
       readonly firstReceivedAt: string;
     }
   | { readonly kind: 'unauthenticated'; readonly code: CallbackRejectionCode; readonly detail: string }
-  | { readonly kind: 'invalid'; readonly code: EmailInboundRejectionCode; readonly detail: string };
+  | { readonly kind: 'invalid'; readonly code: EmailInboundRejectionCode; readonly detail: string }
+  /** A durable, scoped platform refusal: acknowledge the provider, process nothing. */
+  | { readonly kind: 'guard_refused'; readonly code: GuardReasonCode; readonly decisionId?: string }
+  /** No durable commit: answer 503 and let the provider retry the same callback. */
+  | { readonly kind: 'guard_unavailable' };
 
 /** The single method the callback route depends on. */
 export interface EmailInboundHandler {
@@ -277,10 +323,33 @@ export interface EmailChannelAdapterDependencies {
   readonly mailboxes: EmailMailboxRegistry;
   /** Inbound deduplication. Backed by the database in production. */
   readonly deliveries: InboundDeliveryRepository;
+  /**
+   * The durable consumer of an admitted message.
+   *
+   * The adapter records a delivery's intake as finished only after this port commits the message,
+   * and the commit is idempotent for the message identity so a crash between the two is resumed
+   * without a second downstream effect. Without one, no intake is completed: the checkpoint stays
+   * pending and a repeat callback returns the same admitted message instead of a bare duplicate.
+   */
+  readonly consumer?: InboundIntakeConsumer;
   readonly threads: EmailThreadStore;
   readonly delivery: EmailDeliveryPort;
+  /**
+   * The platform content guard. It is required for enforcement: an adapter constructed
+   * without one refuses every inbound callback and every send rather than delivering
+   * unchecked content.
+   */
+  readonly guard?: ChannelContentGuard;
   /** RFC 3339 clock. Injected so tests and replays are deterministic. */
   readonly now?: () => string;
+  /**
+   * Domains this deployment sends its own mail from, besides the receiving mailbox's own.
+   *
+   * A threading Message-ID is retained only when it belongs to one of these domains: anything
+   * else is a caller's reference to someone else's mail system, not evidence about this
+   * conversation, so it is dropped and counted.
+   */
+  readonly threadingDomains?: readonly string[];
   /** Callback bodies larger than this are rejected before parsing. Default 262144. */
   readonly maxBodyBytes?: number;
   /** Subject used when a reply starts a new thread. */

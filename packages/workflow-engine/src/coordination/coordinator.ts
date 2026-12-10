@@ -63,6 +63,7 @@ import {
   runAllDueWork,
   runMaintenance,
 } from './dispatch.js';
+import type { CoordinationContentGuardPort } from './content-guard.js';
 import { assertOutreachPlan, instantiateOutreachTasks, OUTREACH_STEP_KEYS } from './plan.js';
 import type {
   CoordinationClock,
@@ -102,6 +103,13 @@ export interface CoordinationCoordinatorOptions {
   readonly transport: OutreachTransportPort;
   readonly outreach: OutreachSpecialistPort;
   readonly evidence: EvidenceSpecialistPort;
+  /**
+   * Content decisions at the reply, send and publication boundaries.
+   *
+   * Required: a coordinator that cannot decide the content of a durable effect must not run
+   * those boundaries. A guard that cannot answer fails closed at every one of them.
+   */
+  readonly contentGuard: CoordinationContentGuardPort;
   /** The configured provider account a send leaves from. Never an address. */
   readonly providerAccountRef: string;
   /** The directory this slice may use; one release at a time. */
@@ -164,6 +172,7 @@ export class CoordinationCoordinator {
       transport: options.transport,
       outreach: options.outreach,
       evidence: options.evidence,
+      contentGuard: options.contentGuard,
       providerAccountRef: options.providerAccountRef,
       directoryId: options.directoryId ?? DEFAULT_DIRECTORY_ID,
       replyHandleKey: options.replyHandleKey,
@@ -891,9 +900,21 @@ export class CoordinationCoordinator {
     return reconcileCaseEffects(this.deps, companyId, caseId);
   }
 
-  /** The narrow trusted callback the caller hands over after verifying raw bytes. */
-  async ingestReply(callback: TrustedOutreachCallback): Promise<ReplyIntakeResult> {
-    return ingestTrustedReply(this.deps, callback);
+  /**
+   * The narrow trusted callback the caller hands over after verifying raw bytes.
+   *
+   * `content` is the authenticated body as it arrived, together with the measured size of the
+   * signed envelope it arrived in. Both are passed only to the intake's content decision, which
+   * runs under the case row lock once the reply has been correlated to its account, thread,
+   * principal, case and window, and before any evidence or review row exists. They are dropped
+   * with the call: never stored, never logged and never returned. An unavailable guard throws,
+   * so the caller's transaction rolls back and the provider's redelivery stays retryable.
+   */
+  async ingestReply(
+    callback: TrustedOutreachCallback,
+    content?: { readonly text: string; readonly envelopeBytes: number },
+  ): Promise<ReplyIntakeResult> {
+    return ingestTrustedReply(this.deps, callback, content);
   }
 
   /** Operator release: cancel, or resume once every gate holds. */

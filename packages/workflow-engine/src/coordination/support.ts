@@ -19,6 +19,13 @@ import type {
   OutreachPublication,
 } from '@teekirol/shared-types';
 
+import { coordinationReviewCauses } from '@teekirol/shared-types';
+
+import {
+  UNATTRIBUTED_RESULT_REASON,
+  type CoordinationContentVerdict,
+  type CoordinationPublicationContentInput,
+} from './content-guard.js';
 import type { CoordinationDeps } from './deps.js';
 
 /** The run a write is about: the company and case it is scoped to, and its id. */
@@ -210,6 +217,71 @@ const PUBLISHED_STATUS: Readonly<Record<OutreachPublication['outcome'], Coordina
 };
 
 /**
+ * The last decision before a result becomes readable.
+ *
+ * A result is materialized for both the panel and the transcript from this one row, so this is
+ * where its public fields are decided: the answer, the merchant attribution and the reason copy
+ * the panel and the transcript fall back to. The case row is read under the lock the caller
+ * already holds, so ownership that moved while the join was resolving is not published by
+ * automation.
+ *
+ * Every failure to decide is a withhold: missing evidence, a revoked or unreadable scope, an
+ * operator who owns the case, or a refusal. There is no unchecked alternate projection, because
+ * a withheld result is not written at all: the caller holds the run for a person and the
+ * evidence it was decided on stays where it is.
+ */
+async function guardPublication(
+  deps: CoordinationDeps,
+  scope: CoordinationScope,
+  run: RunTarget,
+  current: { readonly runId: string; readonly caseId: string },
+  input: PublishInput,
+  answered: OutreachEvidence | null,
+  now: string,
+): Promise<CoordinationContentVerdict> {
+  if (input.outcome === 'answered' && answered === null) {
+    // An answered result with no evidence has no source to attribute, so it is not published.
+    return { kind: 'withhold', code: 'evidence_missing', detail: UNATTRIBUTED_RESULT_REASON };
+  }
+  const caseState = await scope.coordination.cases.gateState(run.companyId, current.caseId);
+  if (caseState === null) {
+    return { kind: 'withhold', code: 'scope_missing', detail: UNATTRIBUTED_RESULT_REASON };
+  }
+  const request: CoordinationPublicationContentInput = {
+    companyId: run.companyId,
+    caseId: current.caseId,
+    runId: current.runId,
+    resultId: `outreach.result-${current.runId}`,
+    outcome: input.outcome,
+    ...(input.evidence === null ? {} : { evidenceId: input.evidence.evidenceId }),
+    ...(answered === null ? {} : { answer: answered.answer }),
+    ...(answered === null
+      ? {}
+      : {
+          attribution: {
+            merchantRef: answered.source.merchantRef,
+            directoryVersion: answered.source.directoryVersion,
+            displayName: answered.source.merchantDisplayName,
+          },
+        }),
+    reason: input.reason,
+    ownedBy: caseState.ownerKind,
+    automationPaused: caseState.automationPaused,
+    now,
+  };
+  if (caseState.ownerKind !== 'automation' || caseState.automationPaused) {
+    // The customer accepted a question for automation to ask. Once a person owns the case the
+    // result is theirs to publish, so automation withholds rather than posting over them.
+    return { kind: 'withhold', code: 'ownership_handoff', detail: UNATTRIBUTED_RESULT_REASON };
+  }
+  try {
+    return await deps.contentGuard.guardPublicationWithin(scope, request);
+  } catch {
+    return { kind: 'unavailable', detail: 'the guard could not decide the result' };
+  }
+}
+
+/**
  * Write the one customer-facing result and close the step that produced it.
  *
  * One transaction under the case lock: the run must still be running or waiting, the
@@ -218,6 +290,11 @@ const PUBLISHED_STATUS: Readonly<Record<OutreachPublication['outcome'], Coordina
  * re-checked. A lost fence or a lost transition throws, so nothing is published against a
  * run that moved: a cancelled or terminal run cannot be re-opened by a late join, and a
  * retried join projects the stored update instead of posting a second answer.
+ *
+ * A result the content guard withholds is not published and does not fall back to an unchecked
+ * projection: a durable refusal opens review and fails the step in this transaction, an
+ * unavailable guard releases the step so an eligible restart can publish it, and a case a person
+ * owns is left to them. Each of those returns null, so no caller reports an effect.
  */
 export async function publishResult(
   deps: CoordinationDeps,
@@ -279,8 +356,69 @@ export async function publishResultInScope(
 
   const resultId = `outreach.result-${run.runId}`;
   // Only an answered result carries the merchant's answer, so only an answered result
-  // carries the time it was received.
-  const answered = input.outcome === 'answered' ? input.evidence : null;
+  // carries the time it was received. The source is re-read from this transaction rather than
+  // taken from the caller's projection: the row that exists under this lock is the one the
+  // result attributes, so a purge, an acceptance or a conflict committed since the caller read
+  // is what the customer sees, and a row that is gone or never accepted is not republished
+  // from a copy the caller happened to hold.
+  const requested = input.outcome === 'answered' ? input.evidence : null;
+  const source =
+    requested === null ? null : await scope.coordination.evidence.findById(run.companyId, requested.evidenceId);
+  const answered =
+    source !== null && source.runId === run.runId && source.state === 'accepted' && source.answer === requested?.answer
+      ? source
+      : null;
+
+  // The result is decided before it is written, in this transaction and under the case row the
+  // caller locked. Nothing the guard refused becomes a result: there is no unchecked fallback
+  // projection, no second publication and no answer smuggled in through a reason or a display
+  // name, so a refusal can only ever hold the run for a person.
+  const verdict = await guardPublication(deps, scope, run, current, input, answered, now);
+
+  if (verdict.kind === 'unavailable') {
+    // The guard could not answer, so there is no decision and nothing is published. Giving the
+    // claim back — not failing it — leaves the step eligible: the run stays where it is, the
+    // evidence is kept, and a restart publishes the same result once a guard answers. No review
+    // is opened, so an outage does not hand the case to a person.
+    if (fence !== undefined) await scope.coordination.tasks.release({ ...fence, updatedAt: now });
+    return null;
+  }
+
+  if (verdict.kind === 'withhold') {
+    if (verdict.code === 'ownership_handoff') {
+      // A person owns the case or automation is paused on it: automation must not publish over
+      // them, and must not open a review that would take the case back either. The step is
+      // given back and the run is left exactly as the ownership change left it.
+      if (fence !== undefined) await scope.coordination.tasks.release({ ...fence, updatedAt: now });
+      return null;
+    }
+    // A durable decision against this content: no publication row is written, the evidence it
+    // was decided on stays where it is, and the run is held for a person through the same
+    // review and step semantics every other review uses. The customer is never shown a result
+    // automation declined to state, and no fallback result reports an effect that never
+    // happened.
+    await openReviewInScope(
+      deps,
+      scope,
+      run,
+      coordinationReviewCauses.unsupportedReply,
+      verdict.code === 'evidence_missing'
+        ? UNATTRIBUTED_RESULT_REASON
+        : `the result could not be published: ${verdict.code}`,
+      now,
+    );
+    if (fence !== undefined) {
+      const failed = await scope.coordination.tasks.fail({ ...fence, updatedAt: now });
+      if (failed.kind !== 'recorded') {
+        throw new IllegalStateError('the step lost its claim while the result was withheld');
+      }
+    }
+    return null;
+  }
+
+  const resultOutcome = input.outcome;
+  const publicAnswer = answered;
+  const publicReason = input.reason;
   const publication: OutreachPublication = {
     contractVersion: '1.0',
     publicationId: deps.ids.uuid(),
@@ -288,22 +426,22 @@ export async function publishResultInScope(
     companyId: run.companyId,
     caseId: current.caseId,
     runId: current.runId,
-    outcome: input.outcome,
-    ...(answered === null ? {} : { answer: answered.answer }),
-    ...(answered === null
+    outcome: resultOutcome,
+    ...(publicAnswer === null ? {} : { answer: publicAnswer.answer }),
+    ...(publicAnswer === null
       ? {}
       : {
           attribution: {
-            merchantRef: answered.source.merchantRef,
-            directoryVersion: answered.source.directoryVersion,
-            displayName: answered.source.merchantDisplayName,
+            merchantRef: publicAnswer.source.merchantRef,
+            directoryVersion: publicAnswer.source.directoryVersion,
+            displayName: publicAnswer.source.merchantDisplayName,
           },
         }),
     ...(input.evidence === null ? {} : { evidenceId: input.evidence.evidenceId }),
     // The received time travels with the answer, so the result keeps it once retention
     // purges the evidence row this publication points at.
-    ...(answered === null ? {} : { answeredAt: answered.receivedAt }),
-    reason: input.reason.slice(0, 500),
+    ...(publicAnswer === null ? {} : { answeredAt: publicAnswer.receivedAt }),
+    reason: publicReason.slice(0, 500),
     publishedAt: now,
   };
 
@@ -313,7 +451,7 @@ export async function publishResultInScope(
     runId: current.runId,
     expectedStatus: ['running', 'waiting'],
     expectedRevision: current.revision,
-    status: PUBLISHED_STATUS[input.outcome],
+    status: PUBLISHED_STATUS[resultOutcome],
     updatedAt: now,
     publicationId: outcome.publication.publicationId,
   });
@@ -332,12 +470,32 @@ export async function publishResultInScope(
     caseId: current.caseId,
     runId: current.runId,
     occurredAt: now,
-    kind: input.outcome === 'inconclusive' ? 'run_inconclusive' : 'publication_recorded',
+    kind: resultOutcome === 'inconclusive' ? 'run_inconclusive' : 'publication_recorded',
     actorKind: 'service',
-    reason: input.reason,
-    detail: { outcome: input.outcome, publicationId: outcome.publication.publicationId, resultId },
+    reason: publicReason,
+    detail: {
+      outcome: resultOutcome,
+      publicationId: outcome.publication.publicationId,
+      resultId,
+      decisionId: verdict.decisionId,
+    },
   });
   return outcome.publication;
+}
+
+/**
+ * The content guard could not decide, so the caller's transaction must not commit.
+ *
+ * It is thrown rather than returned where a boundary has already written the rows a decision
+ * would have admitted: rolling the transaction back leaves no inbox event, no evidence and no
+ * consumed event key, so the provider's redelivery is a first delivery again. An unavailable
+ * guard is never an allow and never a durable refusal.
+ */
+export class ContentDecisionUnavailableError extends Error {
+  constructor(readonly detail: string) {
+    super(`the content guard could not decide: ${detail}`);
+    this.name = 'ContentDecisionUnavailableError';
+  }
 }
 
 /** A write lost against a concurrent transition; the surrounding transaction rolls back. */

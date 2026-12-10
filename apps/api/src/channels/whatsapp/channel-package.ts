@@ -36,6 +36,7 @@ export type {
   ContinuityDecision,
   IgnoredProviderEvent,
   InboundDeliveryRepository,
+  InboundIntakeConsumer,
   InMemoryDeliveryRepository,
   InboundMessage,
   InboundOutcome,
@@ -53,5 +54,6 @@ export type {
   WhatsAppReplyService,
   WhatsAppSendRequest,
   WhatsAppSendResult,
+  WhatsAppTemplateCatalog,
   WhatsAppTransport,
 } from '@teekirol/integrations/channels/whatsapp';

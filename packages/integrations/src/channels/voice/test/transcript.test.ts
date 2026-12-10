@@ -55,7 +55,7 @@ test('withholds a spoken verification response from the message and the call rec
   assert.equal(persisted.includes(REDACTED_SPEECH), true);
 });
 
-test('flags a turn that was entirely withheld so the conversation can ask again', async () => {
+test('never hands a verification-only turn to the assistant, and records the transform', async () => {
   const channel = fixtureChannel();
   const outcome = await channel.adapter.acceptCallback(
     await channel.transport.callback(
@@ -63,14 +63,23 @@ test('flags a turn that was entirely withheld so the conversation can ask again'
     ),
   );
 
-  assert.equal(outcome.kind, 'message_accepted');
-  if (outcome.kind !== 'message_accepted') return;
-  assert.equal(outcome.onlyWithheldSpans, true);
-  assert.equal(outcome.inbound.text, REDACTED_SPEECH);
+  // Nothing but the marker survived, so there is no customer intent to act on: the turn is
+  // withheld rather than handed to the assistant.
+  assert.equal(outcome.kind, 'withheld');
+  if (outcome.kind !== 'withheld') return;
+  assert.equal(outcome.code, 'verification_secret');
+  // The transform is still recorded, and the call record keeps only the marker.
+  assert.equal(outcome.session.transcript.length, 1);
+  assert.equal(outcome.session.transcript[0]?.text, REDACTED_SPEECH);
+  assert.ok(
+    channel.guard.decisions().some((decision) => decision.reasonCodes.includes('verification_secret')),
+  );
 });
 
 test('transcribes a recording the provider did not transcribe itself', async () => {
-  const channel = fixtureChannel();
+  const channel = fixtureChannel({
+    recordings: [{ assetId: 'rec-fixture-0001', durationMs: 4_200, format: 'audio/wav' }],
+  });
   channel.speechToText.queueTranscript('rec-fixture-0001', {
     status: 'ok',
     text: 'I need to move my booking to Friday please',
@@ -101,7 +110,9 @@ test('transcribes a recording the provider did not transcribe itself', async () 
 });
 
 test('reports an unheard recording instead of inventing text', async () => {
-  const channel = fixtureChannel();
+  const channel = fixtureChannel({
+    recordings: [{ assetId: 'rec-fixture-0002', durationMs: 3_100, format: 'audio/wav' }],
+  });
   const outcome = await channel.adapter.acceptCallback(
     await channel.transport.callback({
       kind: 'speech_audio',

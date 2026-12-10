@@ -1,12 +1,14 @@
-import type { OutboundMessage } from '@teekirol/shared-types';
+import type { GuardReasonCode, OutboundMessage } from '@teekirol/shared-types';
 
 import { isTerminalCallState } from './session.js';
 import type {
   SpeechOutputPort,
   VoiceAudioReference,
   VoiceCallSession,
+  VoiceCaseAuthority,
   VoiceGatewayPort,
   VoiceLanguageVariant,
+  VoiceNeutralPrompt,
 } from './types.js';
 import { VoiceChannelScopeError } from './types.js';
 
@@ -34,8 +36,79 @@ export type VoiceReplyReceipt =
     }
   | { readonly status: 'call_ended'; readonly callId: string; readonly messageId: string; readonly endedAt: string | null }
   | { readonly status: 'unknown_call'; readonly callId: string; readonly messageId: string }
+  /** The platform refused the exact reply, so nothing was synthesised or spoken. */
+  | {
+      readonly status: 'withheld';
+      readonly callId: string;
+      readonly messageId: string;
+      readonly code: GuardReasonCode;
+      readonly decisionId?: string;
+    }
+  /** No durable commit: do not speak, and let the caller retry the reply. */
+  | { readonly status: 'guard_unavailable'; readonly callId: string; readonly messageId: string }
   | { readonly status: 'synthesis_failed'; readonly callId: string; readonly messageId: string; readonly detail: string }
   | { readonly status: 'speak_failed'; readonly callId: string; readonly messageId: string; readonly detail: string };
+
+/**
+ * The outcome of speaking one fixed pre-case prompt.
+ *
+ * It is the same set of dispositions a reply reports, without a message identity: the prompt is
+ * the channel's own fixed instruction, so nothing on this path carries a case, a claim or a
+ * record reference for the caller to name.
+ */
+export type VoiceNeutralPromptReceipt =
+  | {
+      readonly status: 'spoken';
+      readonly companyId: string;
+      readonly callId: string;
+      readonly prompt: VoiceNeutralPrompt;
+      readonly spokenAt: string;
+      readonly audio: VoiceAudioReference;
+    }
+  | { readonly status: 'call_ended'; readonly callId: string; readonly prompt: VoiceNeutralPrompt; readonly endedAt: string | null }
+  | { readonly status: 'unknown_call'; readonly callId: string; readonly prompt: VoiceNeutralPrompt }
+  /**
+   * The call already carries a verified case, so it is spoken through the case-bearing reply
+   * rather than a pre-case prompt.
+   */
+  | { readonly status: 'case_linked'; readonly callId: string; readonly prompt: VoiceNeutralPrompt }
+  /** The platform refused the exact prompt, so nothing was synthesised or spoken. */
+  | {
+      readonly status: 'withheld';
+      readonly callId: string;
+      readonly prompt: VoiceNeutralPrompt;
+      readonly code: GuardReasonCode;
+      readonly decisionId?: string;
+    }
+  /** No durable commit: do not speak, and let the caller retry. */
+  | { readonly status: 'guard_unavailable'; readonly callId: string; readonly prompt: VoiceNeutralPrompt }
+  | {
+      readonly status: 'synthesis_failed';
+      readonly callId: string;
+      readonly prompt: VoiceNeutralPrompt;
+      readonly detail: string;
+    }
+  | { readonly status: 'speak_failed'; readonly callId: string; readonly prompt: VoiceNeutralPrompt; readonly detail: string };
+
+/** The verified case pair the persisted session carries, or none when no link was written. */
+export function voiceCaseAuthority(session: VoiceCallSession): VoiceCaseAuthority | null {
+  if (session.caseId === null || session.verificationId === null) return null;
+  return { caseId: session.caseId, verificationId: session.verificationId };
+}
+
+/**
+ * Whether two authorities are the same verified pair.
+ *
+ * Absence only equals absence: a call that gained or lost its link between the decision and the
+ * provider call is not authorized under the pair this attempt holds.
+ */
+export function sameVoiceCaseAuthority(
+  left: VoiceCaseAuthority | null,
+  right: VoiceCaseAuthority | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.caseId === right.caseId && left.verificationId === right.verificationId;
+}
 
 /**
  * Refuses a reply that does not belong to this call.

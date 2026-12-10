@@ -5,6 +5,8 @@ import {
   approvalSchema,
   caseSchema,
   caseSnapshotSchema,
+  CONTRACT_VERSION,
+  policyDecisionSchema,
 } from '@teekirol/shared-types';
 import type {
   ActionProposal,
@@ -159,14 +161,71 @@ async function buildWorld(records: WorldRecords, now: string): Promise<Execution
   };
 }
 
+export interface BookingWorldOptions {
+  /** The business disposition the recorded policy decision carries. Defaults to the fixture. */
+  readonly outcome?: PolicyDecision['outcome'];
+  /**
+   * How a decision that requires an approval was answered. Absent means no approval record at
+   * all, which is the refused case.
+   */
+  readonly approval?: 'approved' | 'pending';
+}
+
+/** The approval role a booking change above the free threshold asks for. */
+const BOOKING_APPROVER_ROLE = 'booking_supervisor';
+
 /**
  * The booking pilot, resumed just before dispatch: verified, quoted, confirmed by the
- * customer, allowed by policy, and not yet written.
+ * customer, and not yet written. The disposition is the only thing a caller changes, so a
+ * denial, an approval that is still missing and an approved release run the same workflow.
  */
-export async function bookingWorld(): Promise<ExecutionWorld> {
+export async function bookingWorld(options: BookingWorldOptions = {}): Promise<ExecutionWorld> {
   const snapshot = caseSnapshotSchema.parse(loadFixture('valid/case-snapshot.booking-confirmed.json'));
   const agent = required(snapshot.actors.find((actor) => actor.kind === 'customer'), 'customer actor');
   const operator = required(snapshot.actors.find((actor) => actor.kind === 'operator'), 'operator actor');
+  const proposal = required(snapshot.proposal, 'action proposal');
+  const recorded = required(snapshot.decision, 'policy decision');
+  const requiresApproval = options.outcome === 'require_approval';
+  const decision: PolicyDecision = policyDecisionSchema.parse({
+    ...recorded,
+    ...(options.outcome === undefined ? {} : { outcome: options.outcome }),
+    ...(requiresApproval
+      ? {
+          approvalRequirement: {
+            approverRole: BOOKING_APPROVER_ROLE,
+            threshold: { amountMinor: 1500, currency: 'AUD' },
+          },
+        }
+      : {}),
+  });
+  const approval: Approval | null =
+    requiresApproval && options.approval !== undefined
+      ? approvalSchema.parse({
+          contractVersion: CONTRACT_VERSION,
+          approvalId: 'eeeeeeee-0000-4000-8000-000000000021',
+          companyId: recorded.companyId,
+          caseId: recorded.caseId,
+          proposalId: proposal.proposalId,
+          decisionId: decision.decisionId,
+          parametersDigest: proposal.parametersDigest,
+          requestedAt: '2026-03-04T02:18:30.000Z',
+          requestedBy: { kind: 'automation' },
+          requirement: {
+            approverRole: BOOKING_APPROVER_ROLE,
+            threshold: { amountMinor: 1500, currency: 'AUD' },
+          },
+          status: options.approval,
+          ...(options.approval === 'approved'
+            ? {
+                decision: {
+                  decidedBy: { actorId: operator.actorId, role: BOOKING_APPROVER_ROLE },
+                  decidedAt: '2026-03-04T02:19:00.000Z',
+                },
+                authorization: { validUntil: '2026-03-04T03:15:00.000Z' },
+              }
+            : {}),
+        })
+      : null;
 
   const serviceCase = caseSchema.parse({
     ...snapshot.case,
@@ -187,10 +246,10 @@ export async function bookingWorld(): Promise<ExecutionWorld> {
       serviceCase,
       agent,
       operator,
-      proposal: required(snapshot.proposal, 'action proposal'),
+      proposal,
       verification: required(snapshot.verification, 'scoped verification'),
-      decision: required(snapshot.decision, 'policy decision'),
-      approval: null,
+      decision,
+      approval,
       policy: { policyId: 'booking-changes', version: '3.2.0' },
       guarantees: { idempotentWrite: true, lookupSupported: true },
     },

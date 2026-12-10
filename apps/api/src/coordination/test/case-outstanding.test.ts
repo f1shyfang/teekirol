@@ -14,6 +14,7 @@ import {
   outreachEvidenceSchema,
   outreachPublicationSchema,
   type CoordinationAuditEvent,
+  type CoordinationCaseGateState,
   type CoordinationReviewCause,
   type CoordinationRun,
   type CoordinationScope,
@@ -24,6 +25,7 @@ import {
   type OutreachPublication,
 } from '@teekirol/shared-types';
 import type {
+  CoordinationContentGuardPort,
   CoordinationCoordinator,
   OperatorReleaseResult,
   ProposeInquiryResult,
@@ -124,6 +126,45 @@ function legacyPublication(): OutreachPublication {
   return outreachPublicationSchema.parse(base);
 }
 
+/** The decision a benign guard records, as a deployment with a healthy ledger returns. */
+const BENIGN_DECISION_ID = '11111111-1111-4111-8111-111111111111';
+
+/**
+ * The case gate the coordination writers read under the case row lock.
+ *
+ * Deciding a stored result re-reads the case and the run's current publication under that
+ * lock, so the scoped fake answers it with an automation-owned, open case: the normal
+ * workflow these tests observe. Like the rest of the fake store it decides nothing; the
+ * guard decides the content.
+ */
+function coordinationCaseGate(): CoordinationCaseGateState {
+  return {
+    companyId: COMPANY_ID,
+    caseId: CASE_ID,
+    status: 'open',
+    ownerKind: 'automation',
+    automationPaused: false,
+    verificationId: 'bbbbbbbb-0000-4000-8000-000000000001',
+    verificationStatus: 'verified',
+    verificationExpiresAt: '2026-04-03T01:11:00.000Z',
+    handoffOwnsCase: false,
+  };
+}
+
+/**
+ * The guard of a deployment whose ledger answers and whose policy allows this content.
+ *
+ * The boundaries require a guard, so the fake supplies one that allows: a scenario about
+ * ownership, retention or a send is not a scenario about content policy.
+ */
+function benignContentGuard(): CoordinationContentGuardPort {
+  return {
+    guardReplyWithin: async () => ({ kind: 'allow', decisionId: BENIGN_DECISION_ID }),
+    guardSendWithin: async () => ({ kind: 'allow', decisionId: BENIGN_DECISION_ID }),
+    guardPublicationWithin: async () => ({ kind: 'allow', decisionId: BENIGN_DECISION_ID }),
+  };
+}
+
 interface Recorded {
   readonly consent: OutreachConsent | null;
   readonly run: CoordinationRun | null;
@@ -191,6 +232,10 @@ function serviceWith(
   let rows = recorded;
   const scope = {
     coordination: {
+      cases: {
+        gateState: async () => coordinationCaseGate(),
+        lock: async () => coordinationCaseGate(),
+      },
       consents: {
         findForCase: async () => rows.consent,
         findByProposal: async () => rows.consent,
@@ -278,6 +323,7 @@ function serviceWith(
     config,
     coordinator,
     store,
+    contentGuard: benignContentGuard(),
     directory: {
       current: async () => null,
       resolve: async () => null,
@@ -287,6 +333,7 @@ function serviceWith(
     cases: { readCase: async () => scripts.serviceCase ?? null },
     publishMessage: async (message) => {
       published.push(message.messageId);
+      return message;
     },
     clock: { now: () => NOW },
     log: () => undefined,
@@ -684,9 +731,10 @@ test('release stays guarded with new work switched off', async () => {
     store: {
       transaction: async (_companyId, work) => work(coordinationScopeWith([deliveryWith({ state: 'in_flight' })])),
     },
+    contentGuard: benignContentGuard(),
     directory: { current: async () => null, resolve: async () => null, destination: async () => null },
     cases: { readCase: async () => null },
-    publishMessage: async () => undefined,
+    publishMessage: async () => null,
     clock: { now: () => NOW },
     log: () => undefined,
   });

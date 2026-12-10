@@ -4,7 +4,12 @@ import {
   type InboundMessage,
 } from '@teekirol/shared-types';
 
-import { hasUnsafeHeaderCharacters, parseMessageIds } from './headers.js';
+import {
+  hasUnsafeHeaderCharacters,
+  isMailboxScopedMessageId,
+  isMessageId,
+  parseMessageIds,
+} from './headers.js';
 import { normaliseEmailAddress, type DeliveryIdentity } from './identifiers.js';
 import type {
   EmailInboundEnvelope,
@@ -55,15 +60,16 @@ export function validateEnvelope(envelope: EmailInboundEnvelope): EnvelopeValida
 
   const senderAddress = normaliseEmailAddress(envelope.sender);
   if (senderAddress === null) {
-    return invalid('address_not_email', `sender ${JSON.stringify(envelope.sender)} is not an email address`);
+    // The value is not echoed: a refusal must not carry an address.
+    return invalid('address_not_email', 'the sender is not an email address');
   }
   const recipientAddress = normaliseEmailAddress(envelope.recipient);
   if (recipientAddress === null) {
-    return invalid('address_not_email', `recipient ${JSON.stringify(envelope.recipient)} is not an email address`);
+    return invalid('address_not_email', 'the recipient is not an email address');
   }
 
   if (!timestampSchema.safeParse(envelope.receivedAt).success) {
-    return invalid('field_out_of_range', `receivedAt ${JSON.stringify(envelope.receivedAt)} is not RFC 3339`);
+    return invalid('field_out_of_range', 'the received timestamp is not RFC 3339');
   }
   if (envelope.deliveryAttempt !== undefined && (!Number.isInteger(envelope.deliveryAttempt) || envelope.deliveryAttempt < 1)) {
     return invalid('field_out_of_range', 'deliveryAttempt must be a positive integer');
@@ -93,6 +99,63 @@ export interface NormaliseInboundInput {
   readonly identity: DeliveryIdentity;
   readonly senderAddress: string;
   readonly receivedAt: string;
+  /**
+   * The threading hints this delivery may report, already checked and scoped to the mailbox.
+   *
+   * The adapter computes them before the intake decision, so the same hints are bound with the
+   * admission and a retry reports the ones the first attempt was admitted for.
+   */
+  readonly threading: InboundThreadHints;
+}
+
+/** The domains this mailbox threads: its own, plus the ones the deployment sends its own mail from. */
+export function threadingDomains(mailbox: EmailMailbox, configured: readonly string[] = []): readonly string[] {
+  const own = mailbox.address.slice(mailbox.address.lastIndexOf('@') + 1).trim().toLowerCase();
+  const domains = [own, ...configured.map((domain) => domain.trim().toLowerCase())];
+  return [...new Set(domains.filter((domain) => domain.length > 0))];
+}
+
+/**
+ * The threading hints one authenticated envelope may report, checked and mailbox-scoped.
+ *
+ * Only a well-formed Message-ID from a domain this mailbox threads is retained, and only the
+ * count of everything that was dropped is reported: an opaque caller string is never carried
+ * into a handoff, where it would look like an identifier this conversation issued. The reply
+ * target is checked exactly like a reference — it used to be passed through as trimmed text.
+ */
+export function retainedThreading(
+  envelope: EmailInboundEnvelope,
+  mailbox: EmailMailbox,
+  configuredDomains: readonly string[] = [],
+  limit = 10,
+): InboundThreadHints {
+  const domains = threadingDomains(mailbox, configuredDomains);
+  const replyCandidate = envelope.inReplyTo?.trim();
+  const replyTarget =
+    replyCandidate !== undefined && isMailboxScopedMessageId(replyCandidate, domains)
+      ? replyCandidate
+      : undefined;
+  const parsed = parseMessageIds((envelope.references ?? []).join(' '), 32);
+  const retained: string[] = [];
+  for (const candidate of parsed.valid) {
+    if (retained.length >= limit) break;
+    if (!isMailboxScopedMessageId(candidate, domains)) continue;
+    if (!retained.includes(candidate)) retained.push(candidate);
+  }
+  // The dropped count is a bounded number: structurally invalid values, and well-formed
+  // identifiers that belong to a domain this mailbox does not thread.
+  const outOfScope = parsed.valid.filter((candidate) => !isMailboxScopedMessageId(candidate, domains)).length;
+  const replyDropped = replyCandidate !== undefined && replyTarget === undefined ? 1 : 0;
+  return {
+    ...(replyTarget === undefined ? {} : { inReplyTo: replyTarget }),
+    references: retained,
+    rejectedCount: Math.min(parsed.rejected.length + outOfScope + replyDropped, 32),
+  };
+}
+
+/** True when a value is a well-formed Message-ID, for callers that only need the shape. */
+export function isThreadingIdentifier(value: string): boolean {
+  return isMessageId(value);
 }
 
 /** Collapses provider formatting without changing the customer's words. */
@@ -110,12 +173,8 @@ function normaliseBody(text: string): { text: string; truncated: boolean } {
  * counter, which stays at 1 for a provider that does not send one.
  */
 export function normaliseInbound(input: NormaliseInboundInput): NormalisedInbound {
-  const { envelope, mailbox, providerId, identity, senderAddress, receivedAt } = input;
+  const { envelope, mailbox, providerId, identity, senderAddress, receivedAt, threading } = input;
   const body = normaliseBody(envelope.text);
-  const replyTarget = envelope.inReplyTo !== undefined && envelope.inReplyTo.trim().length > 0
-    ? envelope.inReplyTo.trim()
-    : undefined;
-  const references = parseMessageIds((envelope.references ?? []).join(' '));
 
   return {
     message: {
@@ -136,11 +195,7 @@ export function normaliseInbound(input: NormaliseInboundInput): NormalisedInboun
       consent: envelope.consent ?? { status: 'not_requested' },
     },
     mailboxId: mailbox.mailboxId,
-    threading: {
-      ...(replyTarget !== undefined ? { inReplyTo: replyTarget } : {}),
-      references: references.valid,
-      rejected: references.rejected,
-    },
+    threading,
     truncated: body.truncated,
   };
 }

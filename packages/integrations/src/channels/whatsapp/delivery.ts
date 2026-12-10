@@ -4,8 +4,9 @@ import type { DeliveryOutcome, InboundDeliveryRepository, RecordInboundDeliveryI
  * In-memory implementation of the shared `InboundDeliveryRepository`.
  *
  * It mirrors the unique key the persistence assignment (B) enforces in PostgreSQL —
- * company, channel, address and delivery id — so the channel's duplicate handling can be
- * tested before the database lands. It lives in memory only: a restart forgets every
+ * company, channel, endpoint, address and delivery id — so the channel's duplicate handling can
+ * be tested before the database lands. The endpoint is part of the key because a provider id is
+ * only unique for the endpoint that issued it. It lives in memory only: a restart forgets every
  * recorded delivery, so the API composition must supply B's implementation. Use it for
  * fixtures, local development and tests, never as the production binding.
  */
@@ -13,6 +14,7 @@ import type { DeliveryOutcome, InboundDeliveryRepository, RecordInboundDeliveryI
 export interface DeliveryRecord {
   readonly companyId: string;
   readonly channel: string;
+  readonly endpointRef: string;
   readonly address: string;
   readonly deliveryId: string;
   readonly messageId: string;
@@ -25,7 +27,7 @@ export interface InMemoryDeliveryRepository extends InboundDeliveryRepository {
 
 function deliverySignature(input: RecordInboundDeliveryInput): string {
   const { channel, address, deliveryId } = input.subscription;
-  return `${input.companyId}:${channel}:${address}:${deliveryId}`;
+  return `${input.companyId}:${channel}:${input.endpointRef ?? ''}:${address}:${deliveryId}`;
 }
 
 export function createInMemoryDeliveryRepository(): InMemoryDeliveryRepository {
@@ -45,6 +47,7 @@ export function createInMemoryDeliveryRepository(): InMemoryDeliveryRepository {
       const record: DeliveryRecord = {
         companyId: input.companyId,
         channel: input.subscription.channel,
+        endpointRef: input.endpointRef ?? '',
         address: input.subscription.address,
         deliveryId: input.subscription.deliveryId,
         messageId: input.messageId,

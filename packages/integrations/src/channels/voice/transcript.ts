@@ -76,11 +76,89 @@ export const MAX_TRANSCRIPT_CHARS = 8000;
 
 export const TRUNCATION_MARKER = ' [transcript truncated]';
 
+/** The separator between the spans of one complete spoken candidate. */
+const CANDIDATE_SEPARATOR = '\n';
+
+/**
+ * The code-unit length of the complete spoken candidate, measured on the spans as transcribed.
+ *
+ * A withheld span is replaced by a fixed marker before joining, so the redacted turn is shorter
+ * than what the customer actually said. The cap has to be compared against the length that was
+ * spoken: only the count is returned, and nothing of the withheld span is retained or rebuilt.
+ */
+export function spokenCandidateCodeUnits(segments: readonly VoiceTranscriptSegment[]): number {
+  return segments
+    .map((segment) => segment.text)
+    .filter((text) => text.length > 0)
+    .reduce((total, text, index) => total + text.length + (index === 0 ? 0 : CANDIDATE_SEPARATOR.length), 0);
+}
+
 export interface ComposedTranscript {
   readonly text: string;
   readonly truncated: boolean;
   /** True when every span was withheld, so no customer intent survived redaction. */
   readonly onlyWithheldSpans: boolean;
+}
+
+/** The spans one spoken turn is composed from: finals when any exist, otherwise interims. */
+function spokenSegments(segments: readonly VoiceTranscriptSegment[]): readonly VoiceTranscriptSegment[] {
+  const finalSegments = segments.filter((segment) => segment.final);
+  return finalSegments.length > 0 ? finalSegments : segments;
+}
+
+/**
+ * The complete logical candidate of one spoken turn: every span that could be persisted or
+ * exposed, in order, with its original text.
+ *
+ * Interims and finals are both included, because both reach a record: a turn that carries a
+ * final recognition and the interim it replaced would otherwise persist whichever spans the
+ * message composer did not use, unchecked. Whitespace is preserved as transcribed; the spans
+ * are separated by a newline so two spans cannot be glued into one token.
+ *
+ * The platform guard decides *this* text. Only what it admits is persisted or forwarded, which
+ * is why nothing below recomposes a candidate from raw spans.
+ */
+export function joinSpokenCandidate(segments: readonly VoiceTranscriptSegment[]): string {
+  return segments
+    .map((segment) => segment.text)
+    .filter((text) => text.length > 0)
+    .join(CANDIDATE_SEPARATOR);
+}
+
+/** True when every span of the turn is the withheld marker, so no intent survived. */
+export function onlyWithheldSpans(segments: readonly VoiceTranscriptSegment[]): boolean {
+  return segments.length > 0 && segments.every((segment) => segment.text === REDACTED_SPEECH);
+}
+
+/**
+ * The withheld-marker count of an admitted candidate.
+ *
+ * A resumed turn keeps only the sanitized candidate an earlier attempt had admitted, so the
+ * number of spans it reports withheld is read back from that text rather than from the
+ * recording: the markers are all that survived.
+ */
+export function withheldSpanCount(admitted: string): number {
+  return admitted.split(CANDIDATE_SEPARATOR).filter((part) => part === REDACTED_SPEECH).length;
+}
+
+/** True when an admitted candidate is nothing but withheld markers, so no intent survived. */
+export function onlyWithheldText(admitted: string): boolean {
+  const parts = admitted.split(CANDIDATE_SEPARATOR).filter((part) => part.length > 0);
+  return parts.length > 0 && parts.every((part) => part === REDACTED_SPEECH);
+}
+
+/**
+ * The complete joined text of one spoken turn, before any truncation.
+ *
+ * The platform guard measures the complete candidate; this is the message-facing projection of
+ * the spans it admitted, so an admission is decided on everything the customer said rather
+ * than on the part that fits the contract.
+ */
+export function joinSpokenText(segments: readonly VoiceTranscriptSegment[]): string {
+  return spokenSegments(segments)
+    .map((segment) => segment.text.trim())
+    .filter((text) => text.length > 0)
+    .join(' ');
 }
 
 /**
@@ -91,17 +169,13 @@ export interface ComposedTranscript {
  * nothing is final yet, the interim spans are used because they are all that exists.
  */
 export function composeTranscriptText(segments: readonly VoiceTranscriptSegment[]): ComposedTranscript {
-  const finalSegments = segments.filter((segment) => segment.final);
-  const used = finalSegments.length > 0 ? finalSegments : segments;
-  const joined = used
-    .map((segment) => segment.text.trim())
-    .filter((text) => text.length > 0)
-    .join(' ');
-  const onlyWithheldSpans = used.length > 0 && used.every((segment) => segment.text === REDACTED_SPEECH);
+  const used = spokenSegments(segments);
+  const joined = joinSpokenText(segments);
+  const allWithheld = onlyWithheldSpans(used);
 
   if (joined.length <= MAX_TRANSCRIPT_CHARS) {
-    return { text: joined, truncated: false, onlyWithheldSpans };
+    return { text: joined, truncated: false, onlyWithheldSpans: allWithheld };
   }
   const keep = MAX_TRANSCRIPT_CHARS - TRUNCATION_MARKER.length;
-  return { text: `${joined.slice(0, keep).trimEnd()}${TRUNCATION_MARKER}`, truncated: true, onlyWithheldSpans };
+  return { text: `${joined.slice(0, keep).trimEnd()}${TRUNCATION_MARKER}`, truncated: true, onlyWithheldSpans: allWithheld };
 }

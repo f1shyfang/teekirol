@@ -3,10 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { isConciergePersistenceError } from '@teekirol/db';
 import {
   buildConciergeReply,
+  ChatIntakeNotAdmittedError,
+  ChatIntakeUnavailableError,
   deterministicUuid,
   maskResourceId,
   resolutionClaimForOperation,
+  webChatMessageId,
+  type BookingChangeQuote,
   type BookingConnector,
+  type ChatIntakeAcceptInput,
   type ChatIntakeResult,
   type ChatSession,
   type ChatOption,
@@ -15,6 +20,7 @@ import type {
   ActionKind,
   ActionProposal,
   AuthenticatedActor,
+  AuthoritativeQuote,
   CaseSnapshot,
   ChannelAddress,
   Confirmation,
@@ -28,23 +34,37 @@ import type {
   Verification,
 } from '@teekirol/shared-types';
 import { createActionProposal, isVerifiedParticipant, observeOperation, parametersDigest } from '@teekirol/shared-types';
-import { createApprovalRequest, ExecutionConflictError, ExecutionStateError, type PolicyRegistry } from '@teekirol/workflow-engine';
+import {
+  createApprovalRequest,
+  ExecutionConflictError,
+  ExecutionStateError,
+  ExecutionUnavailableError,
+  type PolicyRegistry,
+} from '@teekirol/workflow-engine';
 
 import { mintVerifiedActor } from '../cases/authorization.js';
 import { sessionBindingFor } from '../coordination/hmac.js';
 import type { VerifiedCaseContext } from '../coordination/ports.js';
 import type { CaseIdentityService } from '../cases/identity-service.js';
 import type { VerificationRecord } from '../cases/ports.js';
+import type { CheckedInboundResolver } from '../guardrails/content-gate.js';
 import type { HandoffIntakeService, RequestHandoffInput } from '../handoffs/handoff-intake.service.js';
-import type {
-  ChatCaseGateway,
-  ChatConfirmationResult,
-  ChatConversationState,
-  ChatVerificationResult,
+import {
+  ChatConversationUnavailableError,
+  type ChatCaseGateway,
+  type ChatConfirmationResult,
+  type ChatConversationState,
+  type ChatRetryVerification,
+  type ChatVerificationResult,
 } from '../channels/web-chat/ports.js';
 import { AssistantRejectedError, AssistantUnavailableError, type AssistantClient, type AssistantTurnResult } from './assistant.js';
-import { availabilityWindow, readBookingFacts, type LiveBookingFacts } from './booking-facts.js';
-import type { DurableChatSessionStore } from './chat-session-store.js';
+import {
+  authoritativeQuoteFrom,
+  availabilityWindow,
+  readBookingFacts,
+  type LiveBookingFacts,
+} from './booking-facts.js';
+import type { DurableChatSessionStore, PendingProofRetry } from './chat-session-store.js';
 import type { ConciergeConfig } from './config.js';
 import { currentProposalForCase, type ConciergeRepositories } from './repositories.js';
 import type { ExecutionWiring } from './execution.js';
@@ -73,6 +93,48 @@ import type { ExecutionWiring } from './execution.js';
  * cites exists: a confirmation reply always cites the operation the database holds.
  */
 
+/**
+ * The platform booking gate, called after the business policy allows a proposal.
+ *
+ * It records the authoritative fixture quote bound to the proposal and appends the platform
+ * decision; a refusal means the proposal must not be confirmed or dispatched.
+ */
+export interface ProposalQuoteGuard {
+  recordQuote(input: {
+    readonly proposal: ActionProposal;
+    readonly quote: AuthoritativeQuote | null;
+    readonly now: string;
+    readonly correlationId: string;
+  }): Promise<{ readonly allowed: boolean; readonly reasonCodes: readonly string[] }>;
+}
+
+/**
+ * A held inbound message about to be processed after verification.
+ *
+ * A conversation resumed after verification can carry a message the application stored when
+ * no revision governed it at all, or under a revision that has since been tightened. Its text
+ * never reaches the model as recorded: it is decided first, under the revision in force, and
+ * only the admitted projection is used.
+ */
+export interface HeldInboundReviewInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly messageId: string;
+  readonly address: string;
+  readonly text: string;
+  readonly at: string;
+}
+
+export type HeldInboundVerdict =
+  | { readonly kind: 'keep'; readonly text: string }
+  | { readonly kind: 'withhold'; readonly detail: string }
+  /** The guard could not decide just now; the message is not processed. */
+  | { readonly kind: 'unavailable' };
+
+export interface HeldInboundGuard {
+  reviewHeldInbound(input: HeldInboundReviewInput): Promise<HeldInboundVerdict>;
+}
+
 export interface ConciergeChatGatewayOptions {
   readonly config: ConciergeConfig;
   readonly repositories: ConciergeRepositories;
@@ -85,6 +147,20 @@ export interface ConciergeChatGatewayOptions {
   readonly handoffs: HandoffIntakeService;
   readonly clock: { now(): string };
   readonly log?: (line: string) => void;
+  /**
+   * The server-only read of the content admitted for one conversation and delivery. The pilot
+   * always supplies it: intake writes a message only from the checkpoint this resolver returns,
+   * so no caller-supplied text is ever accepted.
+   */
+  readonly guard: CheckedInboundResolver;
+  /** The platform booking gate. The pilot always supplies it. */
+  readonly proposalGuard?: ProposalQuoteGuard;
+  /**
+   * The guard for a held message, legacy or previously checkpointed. Absent means no held
+   * turn is processed: the gateway never hands stored text to the model on the strength of
+   * an older revision.
+   */
+  readonly heldInbound?: HeldInboundGuard;
 }
 
 const WORKFLOW = 'update_booking' as const;
@@ -122,6 +198,17 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   // ---------------------------------------------------------------- conversation state
 
   async load(input: { session: ChatSession; now: string }): Promise<ChatConversationState> {
+    try {
+      return await this.loadConversation(input);
+    } catch (error) {
+      if (error instanceof ChatConversationUnavailableError) throw error;
+      throw new ChatConversationUnavailableError(
+        error instanceof Error ? { cause: error } : undefined,
+      );
+    }
+  }
+
+  private async loadConversation(input: { session: ChatSession; now: string }): Promise<ChatConversationState> {
     const caseId = await this.caseIdFor(input.session);
     if (caseId === null) return { kind: 'no_case' };
 
@@ -129,9 +216,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (serviceCase === null) return { kind: 'no_case' };
 
     const resumed = await this.resume(input.session, caseId, input.now, 'read');
+    const storedRetry = await this.options.sessions.pendingProofRetry(input.session.sessionId);
     if (resumed.kind !== 'resumed') {
       const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
       const canRequestNewCode = this.canRenewVerification(latest, input.session, serviceCase, input.now);
+      const retryVerification = storedRetry === null
+        ? null
+        : await this.pendingRetryFor(input.session, serviceCase, storedRetry, latest, false, input.now);
       return {
         kind: 'locked',
         caseId,
@@ -142,6 +233,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           actions: [ACTION],
         },
         ...(canRequestNewCode ? { canRequestNewCode } : {}),
+        ...(retryVerification === null ? {} : { retryVerification }),
         detail: canRequestNewCode
           ? 'Your verification expired. Request a new code to see your conversation.'
           : resumed.kind === 'verification_required'
@@ -152,30 +244,143 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
     const snapshot = await this.repositories.readCaseSnapshot(this.config.companyId, caseId, input.now, 'latest');
     if (snapshot === null) return { kind: 'no_case' };
+    const retryVerification = storedRetry === null
+      ? null
+      : await this.pendingRetryFor(
+        input.session,
+        serviceCase,
+        storedRetry,
+        await this.repositories.latestVerification(this.config.companyId, caseId),
+        true,
+        input.now,
+      );
     return {
       kind: 'visible',
       snapshot,
       options: this.optionsFor(snapshot),
+      ...(retryVerification === null ? {} : { retryVerification }),
     };
+  }
+
+  /**
+   * The customer's own retry this conversation may still be offered, or nothing.
+   *
+   * The record is a routing reference, never authority: it is offered only while the session,
+   * the address, the case and the challenge it was written for are the ones in force, and only
+   * before the challenge deadline and the recorded one pass. A pending challenge is offered
+   * without resource authority because nothing has settled — the retry only re-presents the
+   * customer's own submission for the open challenge. A settled one is offered only while this
+   * session still reads the case, the exact submission that settled is still the recorded
+   * success, and the held turn it resumed has not been dealt with: once the reply exists the
+   * held link is cleared, so completion, expiry, another challenge, another session and lost
+   * scope all answer nothing.
+   */
+  private async pendingRetryFor(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    stored: PendingProofRetry,
+    latest: VerificationRecord | null,
+    readAuthorized: boolean,
+    now: string,
+  ): Promise<ChatRetryVerification | null> {
+    if (stored.caseId !== serviceCase.caseId || stored.address !== session.address || stored.action !== ACTION) return null;
+    if (latest === null || latest.verification.verificationId !== stored.verificationId) return null;
+    if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== session.address) {
+      return null;
+    }
+    if (Date.parse(now) >= Date.parse(stored.expiresAt)) return null;
+    if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) return null;
+    const offer: ChatRetryVerification = {
+      caseId: serviceCase.caseId,
+      action: ACTION,
+      submissionId: stored.submissionId,
+    };
+
+    if (latest.verification.status === 'pending') {
+      // The challenge is still open, so the offer turns on this submission's own slot. With no
+      // slot, a slot still waiting or a recorded mismatch whose typed acknowledgement is still
+      // owed, the durable offer stands: it only re-presents the customer's submission for the
+      // open challenge. A slot this submission durably settled without a verdict is the one case
+      // that retires it — repeating that reference can never decide anything — so the normal
+      // healthy verification form presents a fresh reference instead.
+      const slot = await this.repositories.verifications.attemptOutcomeForSubmission({
+        companyId: this.config.companyId,
+        verificationId: latest.verification.verificationId,
+        submissionId: stored.submissionId,
+      });
+      const settledWithoutVerdict = slot !== null && slot.outcome !== 'pending' && slot.outcome !== 'mismatched';
+      return settledWithoutVerdict ? null : offer;
+    }
+    if (latest.verification.status !== 'succeeded' || !readAuthorized) return null;
+
+    const exact = await this.repositories.hasSuccessfulProofSubmission({
+      companyId: this.config.companyId,
+      verificationId: latest.verification.verificationId,
+      submissionId: stored.submissionId,
+    });
+    if (!exact) return null;
+    const held = await this.repositories.messages.findHeldInbound(
+      this.config.companyId,
+      session.address,
+      latest.verification.verificationId,
+    );
+    if (held?.caseId === serviceCase.caseId) return offer;
+    const completedAt = latest.verification.completedAt;
+    if (completedAt === undefined) return null;
+    if (!this.legacyHeldApplies(session, serviceCase, latest.verification)) return null;
+    const legacy = await this.repositories.messages.findLegacyHeldInbound(
+      this.config.companyId,
+      serviceCase.caseId,
+      session.address,
+      completedAt,
+    );
+    return legacy === null ? null : offer;
   }
 
   // ------------------------------------------------------------------------ inbound
 
-  async accept(input: InboundMessage): Promise<ChatIntakeResult> {
-    return this.repositories.messages.withChatSession(input.companyId, input.from.address, async () => {
-      const session = await this.options.sessions.findByAddress(input.from.address);
-      if (session === null || session.companyId !== input.companyId || session.companyId !== this.config.companyId) {
-        throw new Error('The inbound message has no matching chat session');
+  /**
+   * Accept one submission under the content the platform already admitted for it.
+   *
+   * The submission names the conversation it was resolved to, and that name is only a lookup
+   * key: the session record is re-read from the store, and the message, the tenant and the
+   * conversation address must all agree with it. The text is taken from the checkpoint the
+   * intake decision wrote for exactly this conversation and delivery — never from the caller's
+   * copy — so a direct caller, a hand-built message or content admitted for another delivery
+   * cannot become an accepted message. This is the only evaluation point: the guard has
+   * already decided, and nothing is decided a second time here.
+   */
+  async accept(input: ChatIntakeAcceptInput): Promise<ChatIntakeResult> {
+    const { message } = input;
+    return this.repositories.messages.withChatSession(message.companyId, message.from.address, async () => {
+      const session = await this.options.sessions.find(input.sessionId);
+      if (
+        session === null ||
+        session.sessionId !== input.sessionId ||
+        session.companyId !== message.companyId ||
+        session.companyId !== this.config.companyId ||
+        session.address !== message.from.address
+      ) {
+        throw new ChatIntakeNotAdmittedError();
       }
 
-      const delivery = await this.repositories.messages.recordInbound(input);
-      const message = await this.repositories.messages.findInbound(input.companyId, delivery.messageId);
-      if (message === null) throw new Error('The inbound message could not be read back');
-      if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(message)) {
-        const held = await this.repositories.messages.findInboundVerificationId(message);
+      const admitted = await this.resolveCheckedInbound(session, message);
+      // Intake hands the writer a conversation, a delivery and an instant. The tenant, the
+      // contract message id, the sender, the case and the text are resolved from the session
+      // record and the recorded checkpoint inside the repository, so nothing the caller
+      // assembled is carried into the stored message.
+      const delivery = await this.repositories.messages.recordInbound({
+        sessionId: session.sessionId,
+        clientMessageId: message.delivery.deliveryId,
+        receivedAt: this.options.clock.now(),
+      });
+      const stored = await this.repositories.messages.findInbound(session.companyId, delivery.messageId);
+      if (stored === null) throw new Error('The inbound message could not be read back');
+      if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(stored)) {
+        const held = await this.repositories.messages.findInboundVerificationId(stored);
         if (held === null) return delivery;
-        if (message.caseId !== undefined) {
-          const latest = await this.repositories.latestVerification(message.companyId, message.caseId);
+        if (stored.caseId !== undefined) {
+          const latest = await this.repositories.latestVerification(stored.companyId, stored.caseId);
           if (latest?.verification.verificationId === held && latest.verification.status === 'pending' &&
             Date.parse(latest.verification.expiresAt) >= Date.parse(this.options.clock.now())) {
             return delivery;
@@ -183,16 +388,69 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         }
       }
 
-      const caseId = message.caseId ?? await this.caseIdFor(session);
+      const caseId = stored.caseId ?? await this.caseIdFor(session);
       const serviceCase = caseId === null
-        ? await this.openCase(message, session)
-        : await this.repositories.readCase(input.companyId, caseId);
+        ? await this.openCase(stored, session)
+        : await this.repositories.readCase(session.companyId, caseId);
       if (serviceCase === null) throw new Error('The inbound message has no matching case');
 
-      await this.repositories.messages.attachToCase(input.companyId, serviceCase.caseId, message.messageId);
-      const reply = await this.processInbound(session, serviceCase, message);
-      return { messageId: message.messageId, reply };
+      // The message joins its case and the attachment decision that records the join commits in
+      // one transaction, linked to the intake decision that admitted the content. A fault
+      // leaves the message unattached, and a retry appends nothing a second time.
+      const attached = await this.repositories.messages.attachToCase({
+        companyId: session.companyId,
+        caseId: serviceCase.caseId,
+        messageId: stored.messageId,
+        intakeDecisionId: admitted.decisionId,
+        at: this.options.clock.now(),
+        // The delivery is named by the session this gateway resolved and the client delivery it
+        // accepted, not by anything the submission asserted: that is what lets an admission
+        // written before message ids were recorded be attached by its exact scoped delivery.
+        delivery: {
+          sessionId: session.sessionId,
+          address: session.address,
+          clientMessageId: message.delivery.deliveryId,
+        },
+      });
+      if (attached.kind === 'refused') throw new ChatIntakeNotAdmittedError();
+      if (attached.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+
+      const reply = await this.processInbound(session, serviceCase, stored);
+      return { messageId: stored.messageId, reply };
     });
+  }
+
+  /**
+   * The admitted content for this conversation and delivery.
+   *
+   * A missing checkpoint is a delivery nothing decided, and an unreadable ledger is a
+   * retryable fault; neither is an acceptance. The message the submission is about is derived
+   * from the trusted conversation and delivery, and a recorded message id must agree with it,
+   * so content admitted for another delivery cannot be spent here. A historical checkpoint
+   * written before message ids were recorded carries none; it is compared through the same
+   * derived id, so it is either this exact message or it is withheld.
+   */
+  private async resolveCheckedInbound(
+    session: ChatSession,
+    message: InboundMessage,
+  ): Promise<{ readonly text: string; readonly decisionId: string }> {
+    const deliveredMessageId = webChatMessageId({
+      companyId: session.companyId,
+      address: session.address,
+      clientMessageId: message.delivery.deliveryId,
+    });
+    if (message.messageId !== deliveredMessageId) throw new ChatIntakeNotAdmittedError();
+    const admitted = await this.options.guard.resumeInbound({
+      companyId: session.companyId,
+      sessionId: session.sessionId,
+      clientMessageId: message.delivery.deliveryId,
+    });
+    if (admitted.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+    if (admitted.kind === 'not_committed') throw new ChatIntakeNotAdmittedError();
+    if (admitted.messageId !== undefined && admitted.messageId !== deliveredMessageId) {
+      throw new ChatIntakeNotAdmittedError();
+    }
+    return { text: admitted.text, decisionId: admitted.decisionId };
   }
 
   private async processInbound(
@@ -253,9 +511,17 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   async verify(input: VerifyChatInput): Promise<ChatVerificationResult> {
     if (input.session.companyId !== this.config.companyId) return this.notAvailable();
-    return this.repositories.messages.withChatSession(this.config.companyId, input.session.address, () =>
-      this.verifySession(input),
-    );
+    // The verification read, the held request and the settlement commit share one session
+    // scope. A failure anywhere in that scope is a retryable service failure, never a verdict
+    // about the customer's answer and never an error detail the browser can read. The refusal
+    // outcomes this path decides are returned, so they pass through untouched.
+    try {
+      return await this.repositories.messages.withChatSession(this.config.companyId, input.session.address, () =>
+        this.verifySession(input),
+      );
+    } catch {
+      throw new ChatIntakeUnavailableError();
+    }
   }
 
   private async verifySession(input: VerifyChatInput): Promise<ChatVerificationResult> {
@@ -287,16 +553,35 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== input.session.address) {
         return this.notAvailable();
       }
+      let exact: boolean;
+      try {
+        exact = await this.repositories.hasSuccessfulProofSubmission({
+          companyId: this.config.companyId,
+          verificationId: latest.verification.verificationId,
+          ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
+        });
+      } catch {
+        throw new ChatIntakeUnavailableError();
+      }
       const now = this.options.clock.now();
-      if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) {
-        return this.verificationFailure('expired', 'Request a new code to continue.', latest.verification);
+      if (exact && Date.parse(now) < Date.parse(latest.verification.expiresAt)) {
+        const authorized = await this.resume(input.session, caseId, now, 'read');
+        if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
+          return this.notAvailable();
+        }
+        const verified = await this.finishVerification(input.session, authorized.serviceCase, latest.verification);
+        // The attempt this retry names is the one that settled, so the record it came from is
+        // done with. A distinct submission never reaches here, and a fault above leaves the
+        // record in place for the next authorized try.
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return verified;
       }
-      const authorized = await this.resume(input.session, caseId, now, 'read');
-      if (authorized.kind !== 'resumed' || authorized.verification.verificationId !== latest.verification.verificationId) {
-        return this.notAvailable();
-      }
-      return this.finishVerification(input.session, authorized.serviceCase, latest.verification);
     }
+
+    // A pending challenge this authorized same-address browser is about to answer is the only
+    // attempt whose retry is remembered. Nothing about a renewal, a settled challenge or another
+    // conversation's challenge can strand a held turn, so none of them records anything.
+    await this.rememberPendingProofRetry(input, serviceCase, latest);
 
     const result = await this.options.identity.submitVerificationResult({
       companyId: this.config.companyId,
@@ -304,18 +589,32 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       response: input.code,
       presentedAddress: this.address(input.session),
       correlationId: `chat-verify-${caseId}`,
+      // The browser's own opaque reference, when it sent one: it names this submission for the
+      // terminal refusal the identity service may record, so a resend of the same form reads
+      // the disposition already on record instead of appending a second one. A caller without
+      // a reference gets a fresh one from the identity service.
+      ...(input.submissionId === undefined ? {} : { submissionId: input.submissionId }),
     });
 
     switch (result.kind) {
-      case 'verified':
-        return this.finishVerification(input.session, serviceCase, {
+      case 'verified': {
+        const verified = await this.finishVerification(input.session, serviceCase, {
           ...latest.verification,
           status: 'succeeded',
           completedAt: result.verification.completedAt,
           attempts: { ...latest.verification.attempts, used: result.verification.attemptsUsed },
+          // The stored grant carries the deadline it was actually applied against, which the
+          // tenant's current lifetime may have narrowed. Reading back the pre-settlement instant
+          // would show a deadline this verification no longer has.
+          expiresAt: result.verification.expiresAt,
         });
-      case 'incorrect_response':
-        return {
+        // The held turn is dealt with, so the retry has nothing left to finish. A fault above
+        // is an outage, not an outcome: the record stays for the next authorized try.
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return verified;
+      }
+      case 'incorrect_response': {
+        const failed: ChatVerificationResult = {
           outcome: result.attemptsRemaining <= 0 ? 'locked' : 'failed',
           detail: result.recovery,
           verification: latest.verification,
@@ -323,18 +622,77 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           attemptsLimit: this.config.verification.attemptLimit,
           expiresAt: result.verification.expiresAt,
         };
+        // A decision about this exact submission is terminal, so its record is dropped. A retry
+        // of an earlier or later submission matches nothing and clears nothing.
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return failed;
+      }
       case 'retry':
-        return {
-          outcome: 'not_available',
-          detail: result.recovery,
-          verification: latest.verification,
-          attemptsUsed: result.verification.attemptsUsed,
-          attemptsLimit: this.config.verification.attemptLimit,
-          expiresAt: result.verification.expiresAt,
-        };
-      case 'denied':
-        return this.verificationFailure(result.reason, result.recovery, latest.verification);
+        throw new ChatIntakeUnavailableError();
+      case 'denied': {
+        const refusal = this.verificationFailure(result.reason, result.recovery, latest.verification);
+        await this.forgetPendingProofRetry(input.session, latest.verification.verificationId, input.submissionId);
+        return refusal;
+      }
     }
+  }
+
+  /**
+   * Remember the attempt about to be presented, when it can leave a held turn behind.
+   *
+   * Only a code submission against this conversation's own pending, unexpired challenge is
+   * recorded, and only when the browser named its submission: a renewal starts a new challenge
+   * instead of answering one, an already settled challenge is decided without a new attempt, and
+   * a challenge addressed elsewhere is not this conversation's to retry. The reference is
+   * routing metadata — never the proof — and carries no case, verification or resource grant.
+   */
+  private async rememberPendingProofRetry(
+    input: VerifyChatInput,
+    serviceCase: ServiceCase,
+    latest: VerificationRecord,
+  ): Promise<PendingProofRetry | null> {
+    if (!('code' in input) || input.submissionId === undefined) return null;
+    if (latest.verification.status !== 'pending') return null;
+    if (latest.channelAddress.channel !== 'web_chat' || latest.channelAddress.address !== input.session.address) {
+      return null;
+    }
+    const now = this.options.clock.now();
+    if (Date.parse(now) >= Date.parse(latest.verification.expiresAt)) return null;
+    try {
+      return await this.options.sessions.recordPendingProofRetry({
+        sessionId: input.session.sessionId,
+        address: input.session.address,
+        caseId: serviceCase.caseId,
+        action: ACTION,
+        submissionId: input.submissionId,
+        verificationId: latest.verification.verificationId,
+        expiresAt: latest.verification.expiresAt,
+        recordedAt: now,
+      });
+    } catch {
+      // Without the record the settled attempt could strand its held turn, so the attempt is not
+      // presented at all: the customer gets the same fixed retryable outage.
+      throw new ChatIntakeUnavailableError();
+    }
+  }
+
+  /**
+   * Drop the remembered retry once its exact attempt reached a deterministic end.
+   *
+   * Both references must match: a decision about a different submission or a different
+   * challenge never clears the attempt still in progress.
+   */
+  private async forgetPendingProofRetry(
+    session: ChatSession,
+    verificationId: string,
+    submissionId: string | undefined,
+  ): Promise<void> {
+    if (submissionId === undefined) return;
+    await this.options.sessions.settlePendingProofRetry({
+      sessionId: session.sessionId,
+      verificationId,
+      submissionId,
+    });
   }
 
   private async finishVerification(
@@ -346,16 +704,28 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     await this.options.sessions.attachCase(session.sessionId, caseId);
     const held = await this.repositories.messages.findHeldInbound(companyId, session.address, verification.verificationId);
     if (held?.caseId === caseId) {
-      await this.processInbound(session, serviceCase, held);
+      // The held text was decided at intake, under the revision that was active then. It is
+      // decided again here, before the model is given the turn: a tightened revision that now
+      // refuses it withholds it, and an unchanged revision replays the one recorded decision.
+      const admitted = await this.reviewHeldInbound(serviceCase, session, held);
+      if (admitted === null) {
+        await this.withholdHeldTurn(session, serviceCase, held);
+      } else {
+        await this.processInbound(session, serviceCase, admitted);
+      }
     } else if (serviceCase.status !== 'resolved' && serviceCase.status !== 'closed' && verification.completedAt) {
       // The original channel link keeps the first challenge ID across renewals. It
       // identifies first-verification retries even after the participant was linked.
-      const firstLink = serviceCase.linkedChannels.find((link) =>
-        link.channelAddress.channel === 'web_chat' && link.channelAddress.address === session.address,
-      );
-      if (firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase)) {
+      if (this.legacyHeldApplies(session, serviceCase, verification)) {
         const legacy = await this.repositories.messages.findLegacyHeldInbound(companyId, caseId, session.address, verification.completedAt);
-        if (legacy !== null) await this.processInbound(session, serviceCase, legacy);
+        if (legacy !== null) {
+          const admitted = await this.reviewHeldInbound(serviceCase, session, legacy);
+          if (admitted === null) {
+            await this.withholdHeldTurn(session, serviceCase, legacy);
+          } else {
+            await this.processInbound(session, serviceCase, admitted);
+          }
+        }
       }
     }
     return {
@@ -368,12 +738,87 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     };
   }
 
+  /**
+   * Decide a held message under the revision in force, before a turn reads it.
+   *
+   * Both held shapes reach here: a legacy row that predates intake decisions entirely, and a
+   * message the guarded intake recorded under the revision of that moment. Neither carries
+   * authority now. The review is keyed by the message's own identity, so an unchanged
+   * revision replays the decision it recorded and a tightened one decides the text again.
+   * A refusal means the stored text is not given to the model; the caller tells the customer
+   * instead, without repeating what they wrote. A guard fault (`unavailable`) is different: it
+   * says nothing about the text, so it is raised as a retryable intake fault and the held turn
+   * is left untouched for a later attempt. Without a configured guard the message is withheld.
+   */
+  private async reviewHeldInbound(
+    serviceCase: ServiceCase,
+    session: ChatSession,
+    message: InboundMessage,
+  ): Promise<InboundMessage | null> {
+    const review = this.options.heldInbound;
+    if (review === undefined) {
+      this.log(
+        `concierge chat: no held-inbound guard is configured, so the held message in case ${serviceCase.caseId} was not processed`,
+      );
+      return null;
+    }
+    const verdict = await review.reviewHeldInbound({
+      companyId: serviceCase.companyId,
+      caseId: serviceCase.caseId,
+      messageId: message.messageId,
+      address: session.address,
+      text: message.text,
+      at: this.options.clock.now(),
+    });
+    if (verdict.kind === 'keep') return { ...message, text: verdict.text };
+    // A fault while deciding the held turn is retryable: surfacing it keeps the turn held, so a
+    // temporary ledger problem neither publishes a replacement turn nor finishes the held one.
+    if (verdict.kind === 'unavailable') throw new ChatIntakeUnavailableError();
+    // The reason code is a bounded contract value; the message text is never logged.
+    this.log(
+      `concierge chat: the held message in case ${serviceCase.caseId} was not processed (${verdict.kind})`,
+    );
+    return null;
+  }
+
+  /**
+   * Tell the customer, in fixed copy, that a held message could not be checked.
+   *
+   * The sentence is the gateway's own and carries no part of the stored text; it is published
+   * through the same reply path as every other message, so it passes the current revision.
+   */
+  private async withholdHeldTurn(
+    session: ChatSession,
+    serviceCase: ServiceCase,
+    message: InboundMessage,
+  ): Promise<void> {
+    await this.reply(serviceCase.caseId, session, message, {
+      text: 'I could not check your earlier message under the current privacy policy. Please send your request again.',
+      claim: { kind: 'next_step', summary: 'An earlier message was withheld under the current content policy.' },
+      kind: 'text',
+      heldVerificationId: serviceCase.verification?.verificationId ?? undefined,
+    });
+  }
+
   private hasVerifiedParticipant(session: ChatSession, serviceCase: ServiceCase): boolean {
     return serviceCase.participants.some((participant) =>
       participant.channelAddress.channel === 'web_chat' &&
       participant.channelAddress.address === session.address &&
       isVerifiedParticipant(participant),
     );
+  }
+
+  /**
+   * Whether this session may still be offered a legacy held turn for this verification.
+   *
+   * The original channel link keeps the first challenge ID across renewals. It identifies
+   * first-verification retries even after the participant was linked.
+   */
+  private legacyHeldApplies(session: ChatSession, serviceCase: ServiceCase, verification: Verification): boolean {
+    const firstLink = serviceCase.linkedChannels.find((link) =>
+      link.channelAddress.channel === 'web_chat' && link.channelAddress.address === session.address,
+    );
+    return firstLink?.verificationId === verification.verificationId || !this.hasVerifiedParticipant(session, serviceCase);
   }
 
   private canRenewVerification(
@@ -406,7 +851,15 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       presentedAddress: this.address(session),
       correlationId: `chat-verify-${serviceCase.caseId}`,
     });
-    if (started.kind !== 'started') return this.verificationFailure(started.reason, started.recovery);
+    if (started.kind !== 'started') {
+      // An unavailable verification provider or an unreadable tenant verification setting is a
+      // retryable outage, not a refusal the customer can act on: the adapter names it so the
+      // caller can tell the customer to try again shortly instead of record a failed decision.
+      if (started.reason === 'provider_unavailable' || started.reason === 'settings_unavailable') {
+        throw new ChatIntakeUnavailableError();
+      }
+      return this.verificationFailure(started.reason, started.recovery);
+    }
     return {
       outcome,
       detail: started.deliveryHint
@@ -764,6 +1217,32 @@ export class ConciergeChatGateway implements ChatCaseGateway {
           kind: 'text',
         });
       }
+
+      // Business policy allowed the change, so the platform gate binds its authoritative
+      // per-slot quote. A proposal with no live slot quote, a changed fee or a fee above the
+      // ceiling cannot be confirmed or dispatched afterwards.
+      if (this.options.proposalGuard !== undefined) {
+        const admitted = await this.options.proposalGuard.recordQuote({
+          proposal,
+          // The provider's own quote for exactly this destination, or `null` so the gate
+          // refuses. Nothing here is derived, guessed or given a made-up validity.
+          quote: this.authoritativeQuote(proposal, read.quotes, read.facts, now),
+          now,
+          correlationId: `chat-proposal-${proposal.proposalId}`,
+        });
+        if (!admitted.allowed) {
+          this.log(
+            `concierge chat: the platform booking gate refused proposal ${proposal.proposalId} (${admitted.reasonCodes.join(',')})`,
+          );
+          return this.blockedReply(
+            session,
+            message,
+            serviceCase,
+            now,
+            'This change is no longer available. Check the current details before confirming.',
+          );
+        }
+      }
     }
 
     // The service records an explicit confirmation only when the customer affirmed or the
@@ -802,7 +1281,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     proposal: ActionProposal,
     confirmation: Confirmation,
     recovering = false,
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     const { companyId, caseId } = proposal;
     const now = this.options.clock.now();
     if (recovering) {
@@ -983,12 +1462,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       return this.blocked('operation_refused', 'The change could not be recorded. Reload and confirm again.');
     }
 
-    const outcome = await this.options.execution.execution.dispatch({
-      companyId: this.config.companyId,
-      operationId: operation.operationId,
-      actorId: resumed.actor.actorId,
-      correlationId: `chat-confirm-${operation.operationId}`,
-    });
+    let outcome;
+    try {
+      outcome = await this.options.execution.execution.dispatch({
+        companyId: this.config.companyId,
+        operationId: operation.operationId,
+        actorId: resumed.actor.actorId,
+        correlationId: `chat-confirm-${operation.operationId}`,
+      });
+    } catch (error) {
+      // A dispatch whose refusal could not be recorded is not a refusal: nothing was claimed
+      // and no provider was called, so the same confirmation may be retried. The service
+      // failure is reported as retryable rather than acknowledged as a terminal answer.
+      if (error instanceof ExecutionUnavailableError) throw new ChatIntakeUnavailableError();
+      throw error;
+    }
 
     return this.outcomeForOperation(session, resumed, outcome, operation, proposal, now);
   }
@@ -1060,10 +1548,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
             blockedReason: null,
           };
         }
-        const detail =
-          outcome.kind === 'blocked'
-            ? `I have not changed the booking: ${outcome.block.detail}`
-            : 'The company rules changed while you were confirming. Check the current details and confirm again.';
+        this.log(`concierge chat: dispatch stopped the claim (${outcome.kind === 'blocked' ? outcome.block.code : outcome.code})`);
+        let detail: string;
+        if (outcome.kind === 'blocked') {
+          detail = `I have not changed the booking: ${outcome.block.detail}`;
+        } else if (
+          outcome.code === 'quote_changed_before_claim' ||
+          outcome.code === 'quote_unreadable_before_claim'
+        ) {
+          // The claim was stopped inside the dispatch transaction, before the provider was
+          // asked for anything. Nothing was sent, so the reply says that and offers the terms
+          // that are current now instead of asking the customer to repeat the request.
+          detail = await this.quoteNotSentReply(resumed, proposal, current, outcome.code);
+        } else {
+          detail = 'The company rules changed while you were confirming. Check the current details and confirm again.';
+        }
         await this.repositories.cases.updateStatus(this.config.companyId, caseId, 'awaiting_customer', now);
         return {
           outcome: 'blocked',
@@ -1144,15 +1643,21 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   private materialEffects(proposal: ActionProposal): string[] {
     const parameters = proposal.parameters as Record<string, unknown>;
-    const feeMinor = typeof parameters.feeMinor === 'number' ? parameters.feeMinor : 0;
-    const currency = typeof parameters.currency === 'string' ? parameters.currency : 'AUD';
+    const feeMinor = parameters.feeMinor;
+    const currency = parameters.currency;
     const from = parameters.fromSlot as { date?: string; startTime?: string } | undefined;
     const to = parameters.toSlot as { date?: string; startTime?: string } | undefined;
-    const effects = [
-      feeMinor > 0
-        ? `A change fee of ${currency} ${(feeMinor / 100).toFixed(2)} applies.`
-        : 'No change fee applies.',
-    ];
+    // Only an exact amount the provider quoted is explained as a fee. A missing amount is not
+    // zero, and a missing currency is not this process's default: with nothing authoritative
+    // to state, the customer is given the effects that do hold and no invented fee at all.
+    const effects: string[] = [];
+    if (typeof feeMinor === 'number' && Number.isInteger(feeMinor) && typeof currency === 'string') {
+      effects.push(
+        feeMinor > 0
+          ? `A change fee of ${currency} ${(feeMinor / 100).toFixed(2)} applies.`
+          : 'No change fee applies.',
+      );
+    }
     if (from?.date !== undefined && from.startTime !== undefined) {
       effects.push(`The current slot on ${from.date} at ${from.startTime} is released.`);
     }
@@ -1185,23 +1690,137 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
     // Rejected or failed: read the live options again so the customer can choose without
     // repeating the request, and say plainly that nothing was charged.
+    const alternatives = await this.freshAlternatives(
+      resumed,
+      proposal,
+      `chat-outcome-${operation.operationId}`,
+    );
+    if (alternatives.kind === 'read') {
+      if (alternatives.offered.length > 0) {
+        return `That time is no longer available, and nothing was charged. The times I can still move you to are ${alternatives.offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
+      }
+      return 'That time is no longer available and there is nothing else in the next week. Nothing was charged. I can pass this to an adviser to find another option.';
+    }
+    return 'The booking system refused the change and nothing was charged. I can pass this to an adviser to check the current times.';
+  }
+
+  /**
+   * The times the customer can still move to, read live from the connector.
+   *
+   * A refusal that offers no fresh option sends the customer back to repeat the whole request,
+   * so the provider-refusal reply and the not-sent reply render the same read. A read that fails
+   * is reported as such rather than as "there is nothing free": the two are different facts.
+   */
+  private async freshAlternatives(
+    resumed: Resumed,
+    proposal: ActionProposal,
+    correlationId: string,
+  ): Promise<{ kind: 'read'; offered: readonly string[] } | { kind: 'unavailable' }> {
     const alternatives = await readBookingFacts(this.options.connector, {
       companyId: this.config.companyId,
       caseId: proposal.caseId,
       bookingId: this.bookingIdOf(resumed.serviceCase),
       ...availabilityWindow(await this.bookingDate(resumed.serviceCase)),
-      correlationId: `chat-outcome-${operation.operationId}`,
+      correlationId,
     });
-    if (alternatives.kind === 'read') {
-      const offered = alternatives.facts.availability
+    if (alternatives.kind !== 'read') return { kind: 'unavailable' };
+    return {
+      kind: 'read',
+      offered: alternatives.facts.availability
         .slice(0, 3)
-        .map((slot) => `${slot.slot.date} at ${slot.slot.startTime} (${slot.currency} ${(slot.feeMinor / 100).toFixed(2)})`);
-      if (offered.length > 0) {
-        return `That time is no longer available, and nothing was charged. The times I can still move you to are ${offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
-      }
-      return 'That time is no longer available and there is nothing else in the next week. Nothing was charged. I can pass this to an adviser to find another option.';
+        .map(
+          (slot) =>
+            `${slot.slot.date} at ${slot.slot.startTime} (${slot.currency} ${(slot.feeMinor / 100).toFixed(2)})`,
+        ),
+    };
+  }
+
+  /**
+   * The reply for a claim the platform guard stopped before any provider request existed.
+   *
+   * The guard runs inside the claim transaction, so its decision commits and the claim does
+   * not: the booking was never asked to change and nothing can have been charged. The operation
+   * record is left exactly as it was, so a later confirmation still owns one operation and one
+   * write. The reason is the gateway's own copy for the guard's code; no provider text is
+   * returned.
+   */
+  private async quoteNotSentReply(
+    resumed: Resumed,
+    proposal: ActionProposal,
+    operation: Operation,
+    code: 'quote_changed_before_claim' | 'quote_unreadable_before_claim',
+  ): Promise<string> {
+    const reason =
+      code === 'quote_changed_before_claim'
+        ? 'The time or price you confirmed is no longer current'
+        : 'I could not re-check the current times';
+    const notSent = `${reason}, so I have not sent the change, and nothing was charged.`;
+    const alternatives = await this.freshAlternatives(
+      resumed,
+      proposal,
+      `chat-effect-${operation.operationId}`,
+    );
+    if (alternatives.kind !== 'read') {
+      return `${notSent} I can pass this to an adviser to check the current times.`;
     }
-    return 'The booking system refused the change and nothing was charged. I can pass this to an adviser to check the current times.';
+    if (alternatives.offered.length === 0) {
+      return `${notSent} There is nothing else free in the next week. I can pass this to an adviser to find another option.`;
+    }
+    return `${notSent} The times I can still move you to are ${alternatives.offered.join(', ')}. Tell me which one you want and I will check it again before changing anything.`;
+  }
+
+  /**
+   * The provider's authoritative quote for exactly this proposal.
+   *
+   * The document comes from the read taken for this turn and is returned unchanged: its quote
+   * id, current slot, both provider revisions, issue instant and expiry are the provider's, not
+   * this process's. A destination the read did not quote, a quote for another booking or
+   * company, a slot that moved, a fee or currency that disagrees with the proposal, a quote
+   * that is no longer available and an already-expired quote all return `null` so the platform
+   * gate refuses the proposal. There is no fallback and no synthesised quote.
+   */
+  private authoritativeQuote(
+    proposal: ActionProposal,
+    quotes: readonly BookingChangeQuote[],
+    facts: LiveBookingFacts,
+    now: string,
+  ): AuthoritativeQuote | null {
+    const parameters = proposal.parameters as {
+      fromSlot?: { date?: unknown; startTime?: unknown };
+      toSlot?: { date?: unknown; startTime?: unknown };
+      feeMinor?: unknown;
+      currency?: unknown;
+    };
+    const from = parameters.fromSlot;
+    const to = parameters.toSlot;
+    if (
+      from === undefined ||
+      to === undefined ||
+      typeof from.date !== 'string' ||
+      typeof from.startTime !== 'string' ||
+      typeof to.date !== 'string' ||
+      typeof to.startTime !== 'string' ||
+      typeof parameters.feeMinor !== 'number' ||
+      typeof parameters.currency !== 'string'
+    ) {
+      return null;
+    }
+    const quote = quotes.find(
+      (entry) =>
+        entry.toSlot.date === to.date && entry.toSlot.startTime === to.startTime,
+    );
+    if (quote === undefined) return null;
+    return authoritativeQuoteFrom(quote, {
+      companyId: proposal.companyId,
+      bookingId: facts.booking.bookingId,
+      serviceId: facts.booking.serviceId,
+      currentSlot: facts.booking.currentSlot,
+      fromSlot: { date: from.date, startTime: from.startTime },
+      toSlot: { date: to.date, startTime: to.startTime },
+      feeMinor: parameters.feeMinor,
+      currency: parameters.currency,
+      now,
+    });
   }
 
   private async bookingDate(serviceCase: ServiceCase): Promise<string> {
@@ -1262,9 +1881,8 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       observedProposal?: ActionProposal;
       operationObservedAt?: string;
       expectedNextStep?: NonNullable<OutboundProducer['expectedNextStep']>;
-
     },
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     const sentAt = this.options.clock.now();
     const reply = buildConciergeReply({
       companyId: this.config.companyId,
@@ -1278,7 +1896,20 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     });
     // The gateway is the assistant: it declares itself, and states the operation revision
     // it read when it composed this turn. Anything else about the turn stays unknown.
-    const observed = input.observedOperation;
+    // The operation this turn states is the one its own draft claim names: a failed or
+    // rejected write reports the next step instead, which cites no operation, and a claim about
+    // another operation describes something this turn did not read. The author and a step the
+    // turn states on its own survive either way.
+    const claimed = reply.resolutionClaim;
+    const claimedOperationId =
+      claimed.kind === 'action_confirmed' || claimed.kind === 'pending_update'
+        ? claimed.operationId
+        : undefined;
+    const observed =
+      input.observedOperation !== undefined &&
+      input.observedOperation.operationId === claimedOperationId
+        ? input.observedOperation
+        : undefined;
     const proposal = input.observedProposal;
     const parameters = proposal?.parameters as { toSlot?: { date?: string; startTime?: string } } | undefined;
     const target = proposal?.proposalId === observed?.proposalId &&
@@ -1292,19 +1923,23 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         : undefined);
     const producer: OutboundProducer = {
       authorKind: 'automation',
-      ...(input.observedOperation === undefined
+      ...(observed === undefined
         ? {}
-        : { observedOperation: observeOperation(input.observedOperation, input.operationObservedAt ?? sentAt, slot) }),
+        : { observedOperation: observeOperation(observed, input.operationObservedAt ?? sentAt, slot) }),
       ...(step === undefined ? {} : { expectedNextStep: step }),
     };
-    return this.repositories.messages.recordOutbound(reply, input.heldVerificationId, producer);
+    // A refused reply and its refused fallback save nothing: the customer keeps the operation
+    // status they already had, and the conversation continues without a published reply. The
+    // producer's claims are written with the admitted row, in the reply's own transaction.
+    const saved = await this.repositories.messages.recordOutbound(reply, input.heldVerificationId, producer);
+    return saved ?? undefined;
   }
 
   private async ensureVerification(
     session: ChatSession,
     serviceCase: ServiceCase,
     message: InboundMessage,
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     const caseId = serviceCase.caseId;
     const latest = await this.repositories.latestVerification(this.config.companyId, caseId);
     if (latest !== null && latest.verification.status === 'pending' &&
@@ -1438,7 +2073,7 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     serviceCase: ServiceCase,
     _now: string,
     text: string,
-  ): Promise<OutboundMessage> {
+  ): Promise<OutboundMessage | undefined> {
     return this.reply(serviceCase.caseId, session, message, {
       text,
       claim: { kind: 'next_step', summary: text },
@@ -1477,19 +2112,31 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (proposal?.status !== 'awaiting_confirmation' && proposal?.status !== 'proposed') return [];
     const parameters = proposal.parameters as {
       toSlot?: { date?: string; startTime?: string };
-      feeMinor?: number;
-      currency?: string;
+      feeMinor?: unknown;
+      currency?: unknown;
     };
     if (parameters.toSlot?.date === undefined || parameters.toSlot.startTime === undefined) return [];
-    const feeMinor = parameters.feeMinor ?? 0;
-    const currency = parameters.currency ?? 'AUD';
+    // The option shows a fee only when the proposal holds the exact amount that was quoted. A
+    // missing amount is not zero and a missing currency is not a default: the option is offered
+    // without a price rather than with one nobody quoted.
+    const fee =
+      typeof parameters.feeMinor === 'number' &&
+      Number.isInteger(parameters.feeMinor) &&
+      parameters.feeMinor > 0 &&
+      typeof parameters.currency === 'string'
+        ? {
+            fee: {
+              amountMinor: parameters.feeMinor,
+              currency: parameters.currency,
+              text: `${parameters.currency} ${(parameters.feeMinor / 100).toFixed(2)}`,
+            },
+          }
+        : {};
     return [
       {
         optionId: proposal.proposalId,
         label: `${parameters.toSlot.date} at ${parameters.toSlot.startTime}`,
-        ...(feeMinor > 0
-          ? { fee: { amountMinor: feeMinor, currency, text: `${currency} ${(feeMinor / 100).toFixed(2)}` } }
-          : {}),
+        ...fee,
         slot: { date: parameters.toSlot.date, startTime: parameters.toSlot.startTime },
       },
     ];

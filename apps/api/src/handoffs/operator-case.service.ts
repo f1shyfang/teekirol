@@ -15,8 +15,10 @@ import {
   buildCaseDetail,
   buildHandoffView,
   buildOperationView,
+  guardCaseDetail,
   type ApprovalView,
   type CaseDetailView,
+  type DetailFieldReview,
   type HandoffView,
   type OperationView,
   type OperatorCapabilities,
@@ -34,6 +36,8 @@ import type {
   OperatorCaseStore,
   OperatorOwnershipPort,
   OperatorRuntime,
+  OperatorTextGuard,
+  OperatorTextVerdict,
   OperationReviewPort,
 } from './domain/ports.js';
 import type { CoordinationOperatorView, CoordinationReconciledView } from '../coordination/ports.js';
@@ -63,6 +67,11 @@ export interface OperatorCaseServicePorts {
   readonly approvals: OperatorApprovalPort;
   readonly operations: OperationReviewPort;
   readonly audit: OperatorAuditPort;
+  /**
+   * The guard for operator free text. Without it no note is written and no detail is shown:
+   * the service refuses rather than storing or projecting unchecked text.
+   */
+  readonly textGuard?: OperatorTextGuard;
   /** Absent on a deployment without the team flow: the detail carries no coordination. */
   readonly coordination?: CoordinationOperatorPort;
 }
@@ -130,6 +139,7 @@ export class OperatorCaseService {
   private readonly approvals: OperatorApprovalPort;
   private readonly operations: OperationReviewPort;
   private readonly audit: OperatorAuditPort;
+  private readonly textGuard: OperatorTextGuard | null;
   private readonly coordination: CoordinationOperatorPort | null;
   private readonly runtime: OperatorRuntime;
 
@@ -139,6 +149,7 @@ export class OperatorCaseService {
     this.approvals = ports.approvals;
     this.operations = ports.operations;
     this.audit = ports.audit;
+    this.textGuard = ports.textGuard ?? null;
     this.coordination = ports.coordination ?? null;
     this.runtime = runtime;
   }
@@ -172,6 +183,8 @@ export class OperatorCaseService {
     return this.run(async () => {
       const snapshot = await this.loadSnapshot(principal, caseId);
       if (!snapshot.ok) return snapshot;
+      // The operator's access is decided first: a reader who may not see the case learns
+      // nothing from the view, including which of its values the current policy withholds.
       if (!operatorHasPermission(principal, caseId, 'read')) {
         return forbidden('You do not have access to this case.');
       }
@@ -179,18 +192,20 @@ export class OperatorCaseService {
       const audit = await this.caseStore.listAudit(principal.companyId, caseId);
       const coordination = await this.readCoordination(principal, snapshot.value, caseId);
       const coordinationReleaseBlocker = await this.readReleaseBlocker(caseId);
-      return ok(
-        buildCaseDetail({
-          snapshot: snapshot.value,
-          approvals: approvals.filter((approval) => approval.companyId === principal.companyId),
-          audit: audit.filter((event) => event.companyId === principal.companyId),
-          operatorId: principal.actor.actorId,
-          capabilities: this.capabilities(principal, snapshot.value, coordinationReleaseBlocker),
-          now: this.runtime.now(),
-          coordination,
-          coordinationReleaseBlocker,
-        }),
-      );
+      const now = this.runtime.now();
+      const view = buildCaseDetail({
+        snapshot: snapshot.value,
+        approvals: approvals.filter((approval) => approval.companyId === principal.companyId),
+        audit: audit.filter((event) => event.companyId === principal.companyId),
+        operatorId: principal.actor.actorId,
+        capabilities: this.capabilities(principal, snapshot.value, coordinationReleaseBlocker),
+        now,
+        coordination,
+        coordinationReleaseBlocker,
+      });
+      // The records were written under earlier revisions and can carry text from a connector.
+      // Each displayed value is decided again now, and nothing stored is rewritten.
+      return ok(await guardCaseDetail(view, this.detailReview(principal.companyId, caseId, now)));
     });
   }
 
@@ -343,6 +358,18 @@ export class OperatorCaseService {
 
       const now = this.runtime.now();
       const handoff = snapshot.value.handoff ?? null;
+      // The note is decided before the release runs, so a refused note leaves the case with
+      // the operator and the audit without a raw line. The operator retries without it.
+      const note = await this.guardNote(
+        principal.companyId,
+        caseId,
+        'handoff.releaseNote',
+        command.note,
+        now,
+        'The note could not be stored.',
+      );
+      if (note.kind === 'refuse') return fail(note.failure);
+
       const result = await this.ownership.release({
         companyId: principal.companyId,
         caseId,
@@ -379,7 +406,7 @@ export class OperatorCaseService {
         details: {
           operatorId,
           claimVersion: result.owner.claimVersion,
-          note: command.note ?? null,
+          note: note.text,
           handoffId: result.handoff?.handoffId ?? null,
         },
       });
@@ -437,6 +464,18 @@ export class OperatorCaseService {
       }
 
       const decidedAt = this.runtime.now();
+      // A refused note leaves the approval pending: the decision and its text are recorded
+      // together, so the operator revises the note instead of deciding without it.
+      const note = await this.guardNote(
+        principal.companyId,
+        caseId,
+        `approval.note:${approvalId}`,
+        command.note,
+        decidedAt,
+        'The note could not be stored. Revise it and decide again.',
+      );
+      if (note.kind === 'refuse') return fail(note.failure);
+
       const result = await this.approvals.decide({
         companyId: principal.companyId,
         caseId,
@@ -445,7 +484,7 @@ export class OperatorCaseService {
         parametersDigest: proposal.parametersDigest,
         actor: principal.actor,
         decision: command.decision,
-        ...(command.note === undefined ? {} : { note: command.note }),
+        ...(note.text === null ? {} : { note: note.text }),
         decidedAt,
       });
 
@@ -553,15 +592,42 @@ export class OperatorCaseService {
         });
       }
 
+      const reviewedAt = this.runtime.now();
+      // What the operator checked is free text, and the backend reference is quoted exactly:
+      // neither is recorded until it is decided, and a refusal records nothing at all.
+      const reviewed = await this.guardText({
+        companyId: principal.companyId,
+        caseId,
+        fieldKey: `operation.reviewNote:${operationId}`,
+        text: command.note,
+        at: reviewedAt,
+      });
+      if (reviewed.kind === 'refuse') {
+        return fail({
+          code: 'invalid_request',
+          message: 'The review note could not be stored. Revise it and record the outcome again.',
+          detail: reviewed.detail,
+        });
+      }
+      const reference = await this.guardReference(
+        principal.companyId,
+        caseId,
+        `operation.externalReference:${operationId}`,
+        command.externalReference,
+        reviewedAt,
+        'The backend reference could not be stored. Enter the reference the backend returns.',
+      );
+      if (reference.kind === 'refuse') return fail(reference.failure);
+
       const result = await this.operations.recordManualOutcome({
         companyId: principal.companyId,
         caseId,
         operationId,
         outcome: command.outcome,
-        ...(command.externalReference === undefined ? {} : { externalReference: command.externalReference }),
-        note: command.note,
+        ...(reference.text === null ? {} : { externalReference: reference.text }),
+        note: reviewed.text,
         actorId: principal.actor.actorId,
-        reviewedAt: this.runtime.now(),
+        reviewedAt,
       });
 
       return this.applyOperationReview(principal, caseId, result, 'operation_reconciled');
@@ -585,6 +651,17 @@ export class OperatorCaseService {
         if (result.operation.companyId !== principal.companyId || result.operation.caseId !== caseId) {
           return conflict('The reviewed operation is outside this company.', 'Nothing was recorded.');
         }
+        // The backend reference and status detail reach the audit from a connector. The
+        // reference is decided before it is appended; a refusal leaves it out rather than
+        // recording a value the current policy would not show.
+        const reference = await this.guardReference(
+          principal.companyId,
+          caseId,
+          `operation.externalReference:${result.operation.operationId}`,
+          result.operation.externalReference,
+          this.runtime.now(),
+          'The backend reference could not be recorded.',
+        );
         await this.recordAudit({
           companyId: principal.companyId,
           caseId,
@@ -595,12 +672,90 @@ export class OperatorCaseService {
             operationKey: result.operation.operationKey,
             status: result.operation.status,
             statusDetail: result.operation.statusDetail,
-            externalReference: result.operation.externalReference ?? null,
+            externalReference: reference.kind === 'keep' ? reference.text : null,
           },
         });
         return ok(buildOperationView(result.operation));
       }
     }
+  }
+
+  /** How one displayed value is decided: its safe text, or `null` to withhold it. */
+  private detailReview(companyId: string, caseId: string, at: string): DetailFieldReview {
+    return async (fieldKey, text) => {
+      const verdict = await this.guardText({ companyId, caseId, fieldKey, text, at });
+      return verdict.kind === 'keep' ? verdict.text : null;
+    };
+  }
+
+  /**
+   * Decide one free-text value under the company's current revision.
+   *
+   * The service refuses rather than keeping a value it cannot check: a composition without
+   * the guard stores no operator note and projects no free text. A refusal carries the
+   * guard's fixed copy, never the value that was refused.
+   */
+  private async guardText(input: {
+    readonly companyId: string;
+    readonly caseId: string;
+    readonly fieldKey: string;
+    readonly text: string;
+    readonly at: string;
+    readonly exact?: boolean;
+  }): Promise<OperatorTextVerdict> {
+    if (this.textGuard === null) {
+      return {
+        kind: 'refuse',
+        code: 'guard_decision_unavailable',
+        detail: 'That value could not be checked just now. Try again.',
+      };
+    }
+    return this.textGuard.review(input);
+  }
+
+  /**
+   * Decide an optional note an operator wrote, before anything durable holds it.
+   *
+   * An absent or empty note is no note and needs no decision; anything else is checked under
+   * the current revision. A refusal is reported as a failed request with the guard's fixed
+   * copy, so the caller never stores the text it could not check.
+   */
+  private async guardNote(
+    companyId: string,
+    caseId: string,
+    fieldKey: string,
+    note: string | undefined,
+    at: string,
+    message: string,
+  ): Promise<{ readonly kind: 'keep'; readonly text: string | null } | { readonly kind: 'refuse'; readonly failure: OperatorFailure }> {
+    if (note === undefined || note.length === 0) return { kind: 'keep', text: null };
+    const verdict = await this.guardText({ companyId, caseId, fieldKey, text: note, at });
+    if (verdict.kind === 'refuse') {
+      return { kind: 'refuse', failure: { code: 'invalid_request', message, detail: verdict.detail } };
+    }
+    return { kind: 'keep', text: verdict.text };
+  }
+
+  /**
+   * Decide a reference an operator quoted from a backend.
+   *
+   * A reference names one record: masking part of it would name a different record, so it is
+   * decided as exact. A redaction therefore refuses instead of storing an altered value.
+   */
+  private async guardReference(
+    companyId: string,
+    caseId: string,
+    fieldKey: string,
+    reference: string | undefined,
+    at: string,
+    message: string,
+  ): Promise<{ readonly kind: 'keep'; readonly text: string | null } | { readonly kind: 'refuse'; readonly failure: OperatorFailure }> {
+    if (reference === undefined) return { kind: 'keep', text: null };
+    const verdict = await this.guardText({ companyId, caseId, fieldKey, text: reference, at, exact: true });
+    if (verdict.kind === 'refuse') {
+      return { kind: 'refuse', failure: { code: 'invalid_request', message, detail: verdict.detail } };
+    }
+    return { kind: 'keep', text: verdict.text };
   }
 
   private capabilities(
@@ -656,10 +811,24 @@ export class OperatorCaseService {
       if (this.coordination === null) {
         return conflict('No merchant inquiry is configured on this deployment.', 'Nothing was cancelled.');
       }
+      // The reason is operator free text that becomes part of the coordination record, so it
+      // is decided under the current revision after the authorization above and before
+      // anything durable holds it. The fixed default stays: an empty reason is the platform's
+      // own copy, not something an operator wrote.
+      const written = reason.trim().slice(0, 500);
+      const note = await this.guardNote(
+        principal.companyId,
+        caseId,
+        'coordination.cancelReason',
+        written.length === 0 ? undefined : written,
+        this.runtime.now(),
+        'The cancellation reason could not be stored. Cancel again without it.',
+      );
+      if (note.kind === 'refuse') return fail(note.failure);
       const view = await this.coordination.cancel({
         caseId,
         actorId: principal.actor.actorId,
-        reason: reason.trim().length === 0 ? 'an operator cancelled the inquiry' : reason.slice(0, 500),
+        reason: note.text ?? 'an operator cancelled the inquiry',
       });
       if (view === null) return notFound('No merchant inquiry is recorded for this case.');
       // The cancellation is recorded in the coordination audit trail with the operator as the

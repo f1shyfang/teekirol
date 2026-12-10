@@ -22,11 +22,14 @@ import {
   type OutreachPolicyPort,
 } from '@teekirol/workflow-engine/coordination';
 
+import type { GuardDecisionService } from '@teekirol/guardrails';
+
 import type { ConciergeRepositories } from '../concierge/repositories.js';
 import type { ConciergeConfig } from '../concierge/config.js';
 import type { CoordinationOperatorPort } from '../handoffs/domain/ports.js';
 import { createOutreachAuthority } from './authority.js';
 import { createMerchantCallbackHandler, type MerchantCallbackHandler } from './callback-handler.js';
+import { createCoordinationContentGuard } from './content-guard.js';
 import { createFailpointGate, type FailpointGate } from './failpoint.js';
 import { CoordinationService } from './service.js';
 
@@ -63,6 +66,17 @@ export interface CoordinationWiringOptions {
   readonly sessions: ChatSessionStore & { forCase(caseId: string): Promise<readonly ChatSession[]> };
   readonly clock: { now(): string };
   readonly log: (line: string) => void;
+  /**
+   * The platform content guard the coordination boundaries call.
+   *
+   * It is the same decision service the chat transcript uses, so a reply, a send and a result
+   * are decided by one platform under one active revision. There is no optional form: a
+   * deployment that cannot decide content must not compose coordination at all.
+   */
+  readonly guard: {
+    readonly service: GuardDecisionService;
+    readonly configuredProofs: readonly string[];
+  };
 }
 
 /** The store adapter: the coordinator sees the shared transaction scope, nothing more. */
@@ -171,6 +185,14 @@ export function createCoordinationWiring(options: CoordinationWiringOptions): Co
   const store = coordinationStoreOf(options.store);
   const directory = directoryOf(config);
 
+  // One guard, two boundaries: the coordinator decides what becomes durable and the panel
+  // decides what an already stored result may show. Sharing the instance keeps both under the
+  // same decision service and configured proofs, so there is no second content path.
+  const contentGuard = createCoordinationContentGuard({
+    service: options.guard.service,
+    configuredProofs: options.guard.configuredProofs,
+  });
+
   const coordinator = new CoordinationCoordinator({
     store,
     clock,
@@ -194,6 +216,7 @@ export function createCoordinationWiring(options: CoordinationWiringOptions): Co
     replyHandleKey: config.team.replyHandleKey,
     // One lease for this process: the same value the booking dispatch uses.
     leaseMs: config.claimLeaseMs,
+    contentGuard,
     consentTtlMs: fixture.consentTtlSeconds * 1000,
   });
 
@@ -201,10 +224,12 @@ export function createCoordinationWiring(options: CoordinationWiringOptions): Co
     config,
     coordinator,
     store,
+    contentGuard,
     directory,
     cases: { readCase: (companyId, caseId) => options.repositories.readCase(companyId, caseId) },
-    publishMessage: (message) =>
-      options.repositories.messages.recordOutbound(message).then(() => undefined),
+    // The transcript writer is guarded in its own right and answers null when it refuses the
+    // line, so the service sees the refusal instead of an assumed success.
+    publishMessage: (message) => options.repositories.messages.recordOutbound(message),
     clock,
     log,
   });
@@ -222,7 +247,7 @@ export function createCoordinationWiring(options: CoordinationWiringOptions): Co
             toleranceSeconds: fixture.callbackToleranceSeconds,
           },
           companyId: config.companyId,
-          ingest: (input) => coordinator.ingestReply(input),
+          ingest: (input, content) => coordinator.ingestReply(input, content),
           afterReply: (evidenceId) => service.afterReply(evidenceId),
           failpoint,
           now: clock.now,

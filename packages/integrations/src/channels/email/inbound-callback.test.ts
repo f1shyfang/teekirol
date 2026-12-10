@@ -64,7 +64,7 @@ test('a reply reports the thread it answers without linking a case', async () =>
 
   assert.equal(result.threading.inReplyTo, '<out-0001@fixture.email.test>');
   assert.deepEqual(result.threading.references, ['<out-0001@fixture.email.test>']);
-  assert.deepEqual(result.threading.rejected, []);
+  assert.equal(result.threading.rejectedCount, 0);
   assert.equal(result.message.caseId, undefined);
 });
 
@@ -219,16 +219,35 @@ test('an oversized callback is refused before authentication', async () => {
   assert.equal(result.code, 'oversized_body');
 });
 
-test('a body longer than the shared contract limit is truncated and reported', async () => {
+test('a body over the platform ceiling is refused before truncation and before the ledger', async () => {
   const bundle = createFixtureAdapter();
   const callback = await bundle.provider.createCallback({
     ...FIXTURE_INBOUND_BOOKING_CHANGE,
     text: 'x'.repeat(9000),
   });
 
+  const result = rejected(await bundle.adapter.receive(callback));
+
+  assert.equal(result.kind, 'guard_refused');
+  if (result.kind !== 'guard_refused') return;
+  assert.equal(result.code, 'body_too_large');
+  // Nothing was admitted: no delivery claim, no checkpoint, one block decision.
+  assert.equal(bundle.deliveryRepository.size, 0);
+  assert.equal(bundle.guard.checkpoints().length, 0);
+  assert.equal(bundle.guard.decisions().length, 1);
+  assert.equal(bundle.guard.decisions()[0]?.outcome, 'block');
+});
+
+test('a body exactly at the platform ceiling is admitted without truncation', async () => {
+  const bundle = createFixtureAdapter();
+  const callback = await bundle.provider.createCallback({
+    ...FIXTURE_INBOUND_BOOKING_CHANGE,
+    text: 'x'.repeat(8000),
+  });
+
   const result = accepted(await bundle.adapter.receive(callback));
 
-  assert.equal(result.truncated, true);
+  assert.equal(result.truncated, false);
   assert.equal(result.message.text.length, 8000);
 });
 

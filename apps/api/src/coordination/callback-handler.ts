@@ -47,23 +47,50 @@ export interface MerchantCallbackHandler {
  * 5xx, which is the only answer that asks a provider to retry.
  */
 async function ingestWithConflictHandling(
-  ingest: (callback: TrustedOutreachCallback) => Promise<ReplyIntakeResult>,
+  ingest: ReplyIngest,
   callback: TrustedOutreachCallback,
+  content: ReplyContent,
 ): Promise<ReplyIntakeResult | { readonly kind: 'conflict' }> {
   try {
-    return await ingest(callback);
+    return await ingest(callback, content);
   } catch (error) {
     const code = (error as { readonly code?: unknown }).code;
     if (code === 'conflict') return { kind: 'conflict' };
+    // A guard that could not decide is not a permanent refusal: nothing was recorded, so the
+    // error propagates and the route answers 5xx, which is what asks the provider to retry.
     throw error;
   }
+}
+
+/**
+ * The authenticated body and the measured envelope it was signed over.
+ *
+ * `envelopeBytes` is the real byte length of the exact bytes the signature covered, so the
+ * guard refuses an oversized or padded delivery on its true size while the decision covers
+ * only the text admitted. `text` is ephemeral: the coordinator decides it and drops it.
+ */
+interface ReplyContent {
+  readonly text: string;
+  readonly envelopeBytes: number;
+}
+
+/** Intake, with the authenticated body handed to the guard and nothing else. */
+type ReplyIngest = (
+  callback: TrustedOutreachCallback,
+  content: ReplyContent,
+) => Promise<ReplyIntakeResult>;
+
+/** The measured size of the exact bytes received, which is what the signature covered. */
+function envelopeBytesOf(rawBody: Uint8Array | string | undefined): number {
+  if (rawBody === undefined) return 0;
+  return typeof rawBody === 'string' ? new TextEncoder().encode(rawBody).length : rawBody.length;
 }
 
 export function createMerchantCallbackHandler(options: {
   readonly config: MerchantCallbackConfig;
   /** The configured company: the tenant is this deployment's, never the caller's. */
   readonly companyId: string;
-  readonly ingest: (callback: TrustedOutreachCallback) => Promise<ReplyIntakeResult>;
+  readonly ingest: ReplyIngest;
   /** Wake due work and project the result; called only after a recorded reply. */
   readonly afterReply: (evidenceId: string | undefined) => Promise<void>;
   readonly failpoint: FailpointGate;
@@ -105,19 +132,26 @@ export function createMerchantCallbackHandler(options: {
       if (trusted.kind === 'unsupported') {
         // The authenticated callback could not be normalised, so no field of it can be
         // correlated with a send. The provider is acknowledged so it stops retrying.
-        log(`coordination: merchant callback ${verified.payload.eventId} could not be normalised: ${trusted.reason}`);
+        // The event id is an opaque provider key: it is not written to the log.
+        log('coordination: a merchant callback could not be normalised');
         return {
           kind: 'handled',
           outcome: { status: 'quarantined', detail: 'The reply could not be read as an answer, so an adviser will check it.' },
         };
       }
 
-      const result = await ingestWithConflictHandling(options.ingest, trusted.callback);
+      // The exact authenticated body and the measured envelope it was signed over. The guard
+      // decides the text inside the coordinator's case-lock transaction and keeps only its
+      // verdict; this handler never logs the event id or the body.
+      const result = await ingestWithConflictHandling(options.ingest, trusted.callback, {
+        text: verified.payload.body,
+        envelopeBytes: envelopeBytesOf(request.rawBody),
+      });
       if (result.kind === 'conflict') {
         // The provider event id is already recorded with different bytes. That is a
         // permanent refusal, not a transient failure: answering 5xx would ask the provider
         // to retry a message that can never be accepted under this id.
-        log(`coordination: callback ${verified.payload.eventId} reuses a provider event id for other bytes`);
+        log('coordination: a callback reuses a provider event id for other bytes');
         return {
           kind: 'rejected',
           status: 400,

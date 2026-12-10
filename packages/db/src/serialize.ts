@@ -52,6 +52,8 @@ import type {
   Verification,
 } from '@teekirol/shared-types';
 
+import { projectStoredResolutionClaim } from '@teekirol/guardrails';
+
 import { actionKindFromDb, actionKindToDb, parseContract, toDate, toDateOrNull, toIso, toIsoOrNull } from './contract.js';
 import { contractViolation } from './errors.js';
 
@@ -87,6 +89,20 @@ export function toCaseOwner(row: ServiceCaseRow): CaseOwner {
   };
 }
 
+/**
+ * The stored request details, when they are the object map the case contract carries.
+ *
+ * A legacy row can hold the sanitation pass's fixed marker string in this column, which is not
+ * a details map. The case, its participants and its operations are real, so the unreadable
+ * details are omitted — exactly as a quarantined audit detail is — instead of failing the whole
+ * case read. The stored row and its quarantine record are untouched.
+ */
+function safeCaseDetails(details: ServiceCaseRow['requestDetails']): Record<string, unknown> | undefined {
+  if (details === null || details === undefined) return undefined;
+  if (typeof details !== 'object' || Array.isArray(details)) return undefined;
+  return details as Record<string, unknown>;
+}
+
 export function toServiceCase(row: ServiceCaseRow, children: CaseChildren): ServiceCase {
   // Every operation the case holds, oldest first. Callers that only care about
   // unresolved work filter on `status`; the contract's `pendingActions` example
@@ -114,7 +130,9 @@ export function toServiceCase(row: ServiceCaseRow, children: CaseChildren): Serv
       workflow: row.workflow,
       request: {
         summary: row.requestSummary,
-        ...(row.requestDetails === null ? {} : { details: row.requestDetails }),
+        ...(safeCaseDetails(row.requestDetails) === undefined
+          ? {}
+          : { details: safeCaseDetails(row.requestDetails) }),
       },
       primaryChannel: row.primaryChannel,
       owner: toCaseOwner(row),
@@ -465,7 +483,10 @@ export function toOutboundMessage(row: CaseMessage): OutboundMessage {
         text: row.text,
         ...(row.templateId === null ? {} : { templateId: row.templateId }),
       },
-      resolutionClaim: row.resolutionClaim,
+      // A legacy claim the guard cannot publish — quarantined, or never the contract's shape —
+      // is served as the neutral claim rather than making the whole reply unreadable. The
+      // stored row and its quarantine record keep the history; the reader sees no assertion.
+      resolutionClaim: projectStoredResolutionClaim(row.resolutionClaim, row.resolutionClaimKind),
     },
     'outbound message',
   );

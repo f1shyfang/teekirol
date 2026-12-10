@@ -1,3 +1,4 @@
+import type { ChannelContentGuard } from '@teekirol/guardrails';
 import type {
   SmsConsentPurpose,
   SmsEndpoint,
@@ -19,11 +20,6 @@ import type {
 export interface SmsClock {
   /** Current instant, RFC 3339 with an explicit offset. */
   now(): string;
-}
-
-/** Identifier source. A fixed or counting implementation keeps tests reproducible. */
-export interface SmsIdGenerator {
-  messageId(): string;
 }
 
 /**
@@ -78,8 +74,23 @@ export interface SmsReplayGuard {
  * message — case lookup or creation, identity, AI proposal, policy, execution and the
  * reply text.
  *
- * `respond` is called once per accepted delivery, never for a duplicate. It may write to
- * the case; it must not send an SMS itself, because sending is the channel's job.
+ * `respond` is idempotent for the delivery identity it is given, and that is a required part
+ * of this contract rather than an optimisation:
+ *
+ * - `turn.deliveryKey` (derived from the authenticated company, number and provider message
+ *   id) names one accepted delivery, and `turn.message.messageId` is derived from that same
+ *   scope, so a retry of the same callback presents the same identity rather than a new one.
+ * - A callback that is retried after the delivery was recorded but before the work was
+ *   finished — a restart, a worker crash, an exception inside this method — calls `respond`
+ *   again with that same identity. An implementation must therefore return the same
+ *   instruction it returned before, or resume the same pending step, instead of creating a
+ *   second case event, proposal or reply instruction.
+ * - It may write to the case; it must not send an SMS itself, because sending is the
+ *   channel's job and the channel owns the single dispatch attempt.
+ *
+ * A port that cannot be idempotent cannot be composed here: the intake is completed only
+ * after `respond` returns, so a completed intake is what stops the retry, and a crash in
+ * between is exactly the case this contract covers.
  */
 export interface SmsConversationPort {
   respond(turn: SmsInboundTurn): Promise<SmsReplyInstruction>;
@@ -110,6 +121,12 @@ export interface SmsDeliveryLedger {
 
 export interface SmsDeliveryRecordInput {
   readonly companyId: string;
+  /**
+   * The provisioned endpoint the provider id was issued for. A provider id is only unique per
+   * endpoint, so it is part of the delivery identity: the same id from the same sender to two of
+   * our numbers is two deliveries.
+   */
+  readonly endpointRef: string;
   readonly messageId: string;
   readonly channelAddress: { readonly channel: 'sms'; readonly address: string };
   readonly deliveryId: string;
@@ -123,7 +140,6 @@ export type SmsDeliveryRecordResult =
 /** Everything one workflow instance is given. */
 export interface SmsChannelDependencies {
   readonly clock: SmsClock;
-  readonly ids: SmsIdGenerator;
   readonly endpoints: SmsEndpointDirectory;
   readonly secrets: SmsSigningSecretResolver;
   readonly hmac: SmsHmac;
@@ -131,4 +147,9 @@ export interface SmsChannelDependencies {
   readonly conversation: SmsConversationPort;
   readonly transport: SmsOutboundTransport;
   readonly ledger: SmsDeliveryLedger;
+  /**
+   * The platform content guard. An adapter without one refuses every inbound message and
+   * every reply rather than processing or sending unchecked content.
+   */
+  readonly guard?: ChannelContentGuard;
 }

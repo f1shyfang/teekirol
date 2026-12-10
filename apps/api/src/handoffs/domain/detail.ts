@@ -256,6 +256,99 @@ export interface BuildCaseDetailInput {
   readonly auditLimit?: number;
 }
 
+/** Fixed copy for a value the guard refuses to project. It carries no case content. */
+export const WITHHELD_DETAIL_TEXT = 'Withheld under the current content policy.';
+
+/** Decides one displayed value: the safe text, or `null` when it must not be shown. */
+export type DetailFieldReview = (fieldKey: string, text: string) => Promise<string | null>;
+
+/**
+ * Re-decide every free-text value an operator reads before the view is returned.
+ *
+ * The detail view shows text that was written under earlier revisions and text that came from
+ * a connector: the case's request summary, the handoff next step and request, the derived
+ * instruction, an approval note, an operation's status detail and backend reference. Each is
+ * projected under the current revision here — after the operator's authorization, before the
+ * console renders it — and a value that is refused becomes fixed copy. Nothing stored is
+ * rewritten, and a refusal never repeats the value it withheld.
+ */
+export async function guardCaseDetail(
+  view: CaseDetailView,
+  review: DetailFieldReview,
+): Promise<CaseDetailView> {
+  const keep = async (fieldKey: string, text: string): Promise<string> => {
+    const guarded = await review(fieldKey, text);
+    return guarded ?? WITHHELD_DETAIL_TEXT;
+  };
+  const keepOptional = async (fieldKey: string, text: string): Promise<string | null> => {
+    // An absent value stays absent: withholding is not an invitation to invent one.
+    if (text.length === 0) return text;
+    return review(fieldKey, text);
+  };
+
+  // The request summary is the customer's own wording, captured before the current
+  // revision. It is shown as a legacy projection here; the stored case is untouched.
+  const serviceCase = {
+    ...view.case,
+    request: {
+      ...view.case.request,
+      summary: await keep('case.request.summary', view.case.request.summary),
+    },
+  };
+
+  const handoff =
+    view.handoff === null
+      ? null
+      : {
+          ...view.handoff,
+          summary: {
+            ...view.handoff.summary,
+            request: await keep(`handoff.request:${view.handoff.handoffId}`, view.handoff.summary.request),
+            nextStep: await keep(
+              `handoff.nextStep:${view.handoff.handoffId}`,
+              view.handoff.summary.nextStep,
+            ),
+          },
+        };
+
+  const approvals = [];
+  for (const approval of view.approvals) {
+    if (approval.note === undefined) {
+      approvals.push(approval);
+      continue;
+    }
+    const note = await keepOptional(`approval.note:${approval.approvalId}`, approval.note);
+    approvals.push({ ...approval, ...(note === null ? {} : { note }) });
+  }
+
+  // `statusDetail` is a closed set validated by the operation schema, so it is reported as
+  // recorded; the backend reference is free text from a connector and is projected here.
+  const operations = [];
+  for (const operation of view.operations) {
+    const externalReference =
+      operation.externalReference === undefined
+        ? null
+        : await keepOptional(
+            `operation.externalReference:${operation.operationId}`,
+            operation.externalReference,
+          );
+    operations.push({
+      ...operation,
+      ...(externalReference === null ? {} : { externalReference }),
+    });
+  }
+
+  return {
+    ...view,
+    case: serviceCase,
+    nextStep: await keep('case.nextStep', view.nextStep),
+    handoff,
+    approvals,
+    operations,
+    uncertainOperations: operations.filter((operation) => operation.uncertain),
+  };
+}
+
 function toVerificationView(verification: Verification, now: string): VerificationView {
   return {
     verificationId: verification.verificationId,

@@ -13,6 +13,7 @@ import {
   type VoiceProviderEvent,
 } from '@teekirol/integrations/channels/voice';
 
+import { hostCallbackRequest } from '../../test/support/fixture-callback-host.js';
 import { VoiceCallbackController } from '../voice-callback.controller.js';
 import { VoiceChannelService } from '../voice-channel.service.js';
 import { VOICE_CHANNEL_ADAPTER, VoiceChannelModule } from '../voice-channel.module.js';
@@ -53,12 +54,13 @@ function buildService(options: { logger?: VoiceChannelLogger; adapter?: VoiceCha
   return { channel, service };
 }
 
-function httpRequest(callback: VoiceCallbackRequest): VoiceHttpRequest {
-  return {
-    headers: callback.headers,
-    rawBody: callback.rawBody,
-    body: JSON.parse(callback.rawBody) as unknown,
-  };
+/** The request the composed callback host hands the route: a bounded read of the signed bytes. */
+function httpRequest(callback: VoiceCallbackRequest): Promise<VoiceHttpRequest> {
+  // The parsed `body` is present on purpose: it must never stand in for the signed bytes.
+  return hostCallbackRequest(
+    { headers: callback.headers, body: JSON.parse(callback.rawBody) as unknown },
+    callback.rawBody,
+  );
 }
 
 function recorder(): { logger: VoiceChannelLogger; events: string[] } {
@@ -75,7 +77,7 @@ function recorder(): { logger: VoiceChannelLogger; events: string[] } {
 
 test('accepts a signed callback and answers 202 with the message id', async () => {
   const { channel, service } = buildService();
-  const result = await service.handleCallback(httpRequest(await channel.transport.callback(transcriptEvent())));
+  const result = await service.handleCallback(await httpRequest(await channel.transport.callback(transcriptEvent())));
 
   assert.equal(result.statusCode, 202);
   assert.equal(result.body['status'], 'accepted');
@@ -89,11 +91,9 @@ test('answers an unauthenticated callback with 401 and no detail', async () => {
   const callback = await channel.transport.callback(transcriptEvent({ eventId: 'voice-event-0500' }));
 
   // A well-formed body for a provisioned number, with no signature at all.
-  const result = await service.handleCallback({
-    headers: {},
-    rawBody: callback.rawBody,
-    body: JSON.parse(callback.rawBody) as unknown,
-  });
+  const result = await service.handleCallback(
+    await hostCallbackRequest({ headers: {} }, callback.rawBody),
+  );
 
   assert.equal(result.statusCode, 401);
   assert.deepEqual(result.body, { status: 'unauthorized' });
@@ -105,8 +105,8 @@ test('acknowledges a repeated delivery with 200 and processes it once', async ()
   const { channel, service } = buildService();
   const callback = await channel.transport.callback(transcriptEvent({ eventId: 'voice-event-0501' }));
 
-  const first = await service.handleCallback(httpRequest(callback));
-  const second = await service.handleCallback(httpRequest(callback));
+  const first = await service.handleCallback(await httpRequest(callback));
+  const second = await service.handleCallback(await httpRequest(callback));
 
   assert.equal(first.statusCode, 202);
   assert.equal(second.statusCode, 200);
@@ -125,40 +125,44 @@ test('rejects an authenticated body it cannot use with 422', async () => {
     rawBody: body,
   });
 
-  const result = await service.handleCallback({
-    headers: {
-      'x-voice-key-id': KEY_ID,
-      'x-voice-timestamp': String(signed.timestamp),
-      [SIGNATURE_HEADER]: `v1=${signed.signature}`,
-    },
-    rawBody: body,
-    body: JSON.parse(body) as unknown,
-  });
+  const result = await service.handleCallback(
+    await hostCallbackRequest(
+      {
+        headers: {
+          'x-voice-key-id': KEY_ID,
+          'x-voice-timestamp': String(signed.timestamp),
+          [SIGNATURE_HEADER]: `v1=${signed.signature}`,
+        },
+      },
+      body,
+    ),
+  );
 
   assert.equal(result.statusCode, 422);
   assert.equal(result.body['status'], 'invalid_event');
 });
 
-test('answers 400 when the request carries no body at all', async () => {
+test('answers 503 when the callback host did not bound the body', async () => {
   const { service } = buildService();
-  const result = await service.handleCallback({ headers: {} });
-  assert.equal(result.statusCode, 400);
-  assert.deepEqual(result.body, { status: 'invalid_request' });
+  // A parsed document and no bounded read: re-encoding it would not be the bytes that were
+  // signed, so the route refuses instead of authenticating a stand-in.
+  const result = await service.handleCallback({ headers: {}, body: { hello: 'world' } });
+  assert.equal(result.statusCode, 503);
+  assert.equal(result.body['code'], 'callback_reader_unavailable');
 });
 
-test('falls back to the parsed body and warns that raw bytes were unavailable', async () => {
-  const { channel } = buildService();
-  const logged = recorder();
-  const service = new VoiceChannelService(channel.adapter, { clock: CLOCK, logger: logged.logger });
+test('refuses an over-cap body before it is parsed or authenticated', async () => {
+  const { channel, service } = buildService();
   const callback = await channel.transport.callback(transcriptEvent({ eventId: 'voice-event-0502' }));
+  const padded = `${callback.rawBody}${' '.repeat(300_000)}`;
 
-  const result = await service.handleCallback({
-    headers: callback.headers,
-    body: JSON.parse(callback.rawBody) as unknown,
-  });
+  const result = await service.handleCallback(
+    await hostCallbackRequest({ headers: callback.headers }, padded),
+  );
 
-  assert.equal(result.statusCode, 202);
-  assert.equal(logged.events.includes('warn:voice.callback_without_raw_body'), true);
+  assert.equal(result.statusCode, 413);
+  assert.equal(result.body['code'], 'callback_body_too_large');
+  assert.equal(channel.deliveries.acceptedDeliveries, 0);
 });
 
 test('answers 500 and logs when the handler fails unexpectedly', async () => {
@@ -170,7 +174,7 @@ test('answers 500 and logs when the handler fails unexpectedly', async () => {
   } as unknown as VoiceChannelAdapter;
   const service = new VoiceChannelService(failing, { clock: CLOCK, logger: logged.logger });
 
-  const result = await service.handleCallback({ headers: {}, rawBody: '{}', body: {} });
+  const result = await service.handleCallback(await hostCallbackRequest({ headers: {} }, '{}'));
 
   assert.equal(result.statusCode, 500);
   assert.deepEqual(result.body, { status: 'error' });
@@ -195,7 +199,7 @@ test('the controller writes the service status and body straight through', async
     },
   };
 
-  await controller.callback(httpRequest(callback), response);
+  await controller.callback(await httpRequest(callback), response);
   assert.equal(written.status, 202);
   assert.equal((written.body as Record<string, unknown>)['status'], 'accepted');
 });

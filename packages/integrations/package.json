@@ -37,6 +37,10 @@
       "types": "./dist/channels/whatsapp/index.d.ts",
       "default": "./dist/channels/whatsapp/index.js"
     },
+    "./http": {
+      "types": "./dist/http/index.d.ts",
+      "default": "./dist/http/index.js"
+    },
     "./identity": {
       "types": "./dist/identity/index.d.ts",
       "default": "./dist/identity/index.js"
@@ -59,6 +63,7 @@
     "test": "tsc -p tsconfig.test.json && tsc -p test/tsconfig.json && node --test dist-test node_modules/.verify/test"
   },
   "dependencies": {
+    "@teekirol/guardrails": "workspace:*",
     "@teekirol/shared-types": "workspace:*",
     "zod": "^3.24.0"
   },

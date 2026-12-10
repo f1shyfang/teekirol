@@ -28,7 +28,9 @@ export const OPERATOR_APPROVALS = 'TEEKIROL_OPERATOR_APPROVALS';
 export const OPERATION_REVIEW = 'TEEKIROL_OPERATION_REVIEW';
 export const OPERATOR_AUDIT = 'TEEKIROL_OPERATOR_AUDIT';
 export const OPERATOR_RUNTIME = 'TEEKIROL_OPERATOR_RUNTIME';
+export const OPERATOR_TEXT_GUARD = 'TEEKIROL_OPERATOR_TEXT_GUARD';
 export const OPERATOR_COORDINATION = 'TEEKIROL_OPERATOR_COORDINATION';
+
 
 /**
  * Turns a bearer session token into an SSO-verified operator principal, or `null`.
@@ -211,6 +213,51 @@ export interface OperatorRuntime {
   now(): string;
   newId(): string;
 }
+
+/** A free-text value an operator wrote or is about to read. */
+export interface OperatorTextInput {
+  readonly companyId: string;
+  readonly caseId: string;
+  /** Stable name of the field, for example `approval.note:<approvalId>`. */
+  readonly fieldKey: string;
+  readonly text: string;
+  /** The instant the value belongs to: the write time, or the read time. */
+  readonly at: string;
+  /**
+   * True when masking any part of the value would change what it names. A reference or a
+   * status is exact; a note is not.
+   */
+  readonly exact?: boolean;
+}
+
+export type OperatorTextVerdict =
+  | {
+      /** The value may be stored or shown, exactly as returned. */
+      readonly kind: 'keep';
+      readonly text: string;
+      readonly redacted: boolean;
+    }
+  | {
+      /** The value must not be stored or shown. The refusal carries fixed copy, never the text. */
+      readonly kind: 'refuse';
+      readonly code: string;
+      readonly detail: string;
+    };
+
+/**
+ * The guard for operator free text.
+ *
+ * Every note is decided under the company's current revision after the operator's
+ * authorization and before anything durable holds it, and every projected value is decided
+ * again before it is shown. A case can carry text written under an earlier revision, so a
+ * stored value never speaks for the policy in force; nothing historical is rewritten.
+ *
+ * A service composed without it keeps no note and projects no free text.
+ */
+export interface OperatorTextGuard {
+  review(input: OperatorTextInput): Promise<OperatorTextVerdict>;
+}
+
 
 /**
  * The outreach inquiry, as the operator console sees it.

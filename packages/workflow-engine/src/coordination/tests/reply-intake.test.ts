@@ -28,6 +28,7 @@ import {
 } from '@teekirol/shared-types';
 
 import { CoordinationCoordinator } from '../coordinator.js';
+import type { CoordinationContentGuardPort } from '../content-guard.js';
 import { outreachReplyHandleDigest } from '../specialists.js';
 import {
   CASE_ID,
@@ -44,6 +45,9 @@ import {
   reviewOpenedAudit,
   runDocument,
   taskDocuments,
+  allowingGuard,
+  benignReplyContent,
+  scriptedGuard,
   testTransport,
   type World,
 } from './support.js';
@@ -157,7 +161,11 @@ function heldSubject(input: {
   return { world, run, tasks, delivery };
 }
 
-function coordinatorFor(world: World, makeStore?: (world: World, ids: SequentialIds) => FakeCoordinationStore) {
+function coordinatorFor(
+  world: World,
+  makeStore?: (world: World, ids: SequentialIds) => FakeCoordinationStore,
+  guard: CoordinationContentGuardPort = allowingGuard(),
+) {
   const clock = new FixedClock();
   const ids = new SequentialIds();
   const store = makeStore === undefined ? new FakeCoordinationStore(world, ids) : makeStore(world, ids);
@@ -173,6 +181,7 @@ function coordinatorFor(world: World, makeStore?: (world: World, ids: Sequential
     transport,
     outreach: deps.outreach,
     evidence: deps.evidence,
+    contentGuard: guard,
     providerAccountRef: deps.providerAccountRef,
     directoryId: deps.directoryId,
     replyHandleKey: deps.replyHandleKey,
@@ -201,7 +210,7 @@ test('an answer for a run held on an unsettled send is kept, and nothing about t
   const subject = heldSubject({ cause: coordinationReviewCauses.sendUnsettled });
   const { coordinator } = coordinatorFor(subject.world);
 
-  const result = await coordinator.ingestReply(trustedReply());
+  const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(result.kind, 'recorded');
   if (result.kind !== 'recorded') return;
   assert.equal(result.state, 'pending_acknowledgement', 'the send has no receipt yet, so the answer waits');
@@ -235,7 +244,7 @@ test('an answer the receipt already settled is accepted, and the review still ho
   });
   const { coordinator } = coordinatorFor(subject.world);
 
-  const result = await coordinator.ingestReply(trustedReply());
+  const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(result.kind, 'recorded');
   if (result.kind !== 'recorded') return;
   assert.equal(result.state, 'accepted', 'the acknowledged send accepts the answer immediately');
@@ -255,7 +264,7 @@ test('the later authoritative acceptance promotes the answer held for it', async
   const subject = heldSubject({ cause: coordinationReviewCauses.sendUnsettled });
   const { coordinator } = coordinatorFor(subject.world);
 
-  const held = await coordinator.ingestReply(trustedReply());
+  const held = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(held.kind, 'recorded');
   if (held.kind !== 'recorded') return;
   assert.equal(held.state, 'pending_acknowledgement');
@@ -291,9 +300,9 @@ test('a replay of the same callback records one answer and nothing else', async 
   const subject = heldSubject({ cause: coordinationReviewCauses.sendUnsettled });
   const { coordinator } = coordinatorFor(subject.world);
 
-  const first = await coordinator.ingestReply(trustedReply());
+  const first = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(first.kind, 'recorded');
-  const replay = await coordinator.ingestReply(trustedReply());
+  const replay = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(replay.kind, 'duplicate', 'the provider event is deduplicated before anything is written');
   if (first.kind !== 'recorded' || replay.kind !== 'duplicate') return;
   assert.equal(replay.evidenceId, first.evidenceId);
@@ -314,7 +323,7 @@ test('a review a settled send cannot answer keeps the conservative quarantine', 
   ] as const) {
     const subject = heldSubject(review);
     const { coordinator } = coordinatorFor(subject.world);
-    const result = await coordinator.ingestReply(trustedReply());
+    const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
     assert.equal(result.kind, 'quarantined', `${'cause' in review ? review.cause : review.legacyReason} is not an answer`);
     assert.equal(subject.world.inbox[0]?.state, 'quarantined');
     assert.equal(subject.world.inbox[0]?.evidenceId, undefined, 'a quarantine attaches no evidence');
@@ -336,7 +345,7 @@ test('the send-only sentences written before causes existed are read the same wa
   ]) {
     const subject = heldSubject({ legacyReason: legacy.reason });
     const { coordinator } = coordinatorFor(subject.world);
-    const result = await coordinator.ingestReply(trustedReply());
+    const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
     assert.equal(result.kind, legacy.held ? 'recorded' : 'quarantined', legacy.reason);
     assert.equal(subject.world.inbox[0]?.state, legacy.held ? 'attached' : 'quarantined', legacy.reason);
   }
@@ -344,12 +353,12 @@ test('the send-only sentences written before causes existed are read the same wa
 
 test('a closed case and a published run keep the conservative disposition', async () => {
   const closed = heldSubject({ cause: coordinationReviewCauses.sendUnsettled, caseStatus: 'closed' });
-  const closedIntake = await coordinatorFor(closed.world).coordinator.ingestReply(trustedReply());
+  const closedIntake = await coordinatorFor(closed.world).coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(closedIntake.kind, 'quarantined', 'a closed case accepts no new answer');
   assert.equal(closed.world.inbox[0]?.state, 'quarantined');
 
   const published = heldSubject({ cause: coordinationReviewCauses.sendUnsettled, published: true });
-  const publishedIntake = await coordinatorFor(published.world).coordinator.ingestReply(trustedReply());
+  const publishedIntake = await coordinatorFor(published.world).coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(publishedIntake.kind, 'quarantined', 'a run that published its result is finished');
   assert.equal(published.world.inbox[0]?.state, 'quarantined');
 });
@@ -391,7 +400,7 @@ test('a quarantine the store reports is never attached, timely or woken', async 
   const subject = heldSubject({ cause: coordinationReviewCauses.sendUnsettled });
   const { coordinator } = coordinatorFor(subject.world, (world, ids) => new QuarantiningEvidenceStore(world, ids));
 
-  const result = await coordinator.ingestReply(trustedReply());
+  const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(result.kind, 'quarantined', 'the store answered for the answer, not the caller');
   assert.equal(subject.world.inbox[0]?.state, 'quarantined', 'the event is not an attached answer');
   assert.equal(subject.world.inbox[0]?.evidenceId, undefined);
@@ -435,7 +444,7 @@ test('a send that never left or is already settled keeps the conservative quaran
     const subject = heldSubject({ cause: coordinationReviewCauses.sendUnsettled, ...row });
     const { coordinator } = coordinatorFor(subject.world);
 
-    const result = await coordinator.ingestReply(trustedReply());
+    const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
     assert.equal(result.kind, 'quarantined', label);
     assert.equal(subject.world.inbox[0]?.state, 'quarantined', label);
     assert.deepEqual(subject.world.evidence, [], `${label} is not an answer`);
@@ -474,7 +483,7 @@ test('an ambiguity already on the record refuses the hold, whichever review row 
     );
     const { coordinator } = coordinatorFor(subject.world);
 
-    const result = await coordinator.ingestReply(trustedReply());
+    const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
     assert.equal(result.kind, 'quarantined', 'a person already has to read this run');
     assert.equal(subject.world.inbox[0]?.state, 'quarantined');
     assert.deepEqual(subject.world.evidence, [], 'an ambiguous run keeps no second answer');
@@ -513,7 +522,10 @@ test('a new conflict during an eligible intake is recorded and stays held for a 
   });
   const { coordinator } = coordinatorFor(subject.world);
 
-  const result = await coordinator.ingestReply(trustedReply({ answer: { kind: 'answer', answer: 'no' } }));
+  const result = await coordinator.ingestReply(
+    trustedReply({ answer: { kind: 'answer', answer: 'no' } }),
+    benignReplyContent('No, that is not possible.'),
+  );
   assert.equal(result.kind, 'recorded');
   if (result.kind !== 'recorded') return;
   assert.equal(result.state, 'conflicting', 'the second answer is recorded against the first');
@@ -546,7 +558,7 @@ test('a receipt that arrives after the inquiry closed promotes no work', async (
   const subject = heldSubject({ cause: coordinationReviewCauses.sendUnsettled });
   const { coordinator, store } = coordinatorFor(subject.world);
 
-  const held = await coordinator.ingestReply(trustedReply());
+  const held = await coordinator.ingestReply(trustedReply(), benignReplyContent());
   assert.equal(held.kind, 'recorded');
   if (held.kind !== 'recorded') return;
   assert.equal(held.state, 'pending_acknowledgement');
@@ -584,4 +596,34 @@ test('a receipt that arrives after the inquiry closed promotes no work', async (
   );
   assert.equal(await coordinator.runDueWork(COMPANY), 0, 'nothing interprets for a closed run');
   assert.deepEqual(subject.world.publications, [], 'nothing is published for a closed run');
+});
+
+test('a withheld body for an accepted send is one quarantine and never an answer', async () => {
+  const subject = heldSubject({
+    cause: coordinationReviewCauses.sendUnsettled,
+    deliveryState: 'accepted',
+    acknowledgedAt: '2026-04-02T01:15:00.000Z',
+    requiresReconciliation: false,
+  });
+  const guard = scriptedGuard({ reply: 'withhold' });
+  const { coordinator } = coordinatorFor(subject.world, undefined, guard);
+
+  const result = await coordinator.ingestReply(trustedReply(), benignReplyContent());
+  assert.equal(result.kind, 'quarantined', 'a refused body is never an answer');
+  assert.equal(guard.replyCalls.length, 1, 'the authenticated body reached the boundary once');
+  assert.equal(guard.replyCalls[0]?.text, benignReplyContent().text, 'the guard decided the body it was given');
+
+  assert.equal(subject.world.inbox.length, 1, 'one durable event identity is written');
+  const inbox = subject.world.inbox[0];
+  assert.equal(inbox?.state, 'quarantined', 'the event is kept as the quarantine it is');
+  assert.equal(inbox?.evidenceId, undefined, 'a quarantine attaches no answer');
+  assert.equal(inbox?.intentId, subject.delivery.intentId, 'the event stays bound to the send it answered');
+  assert.deepEqual(subject.world.evidence, [], 'the refused body records no evidence row');
+  assert.deepEqual(subject.world.publications, [], 'a withheld reply publishes nothing');
+
+  const replay = await coordinator.ingestReply(trustedReply(), benignReplyContent());
+  assert.equal(replay.kind, 'duplicate', 'the same provider event is deduplicated, not re-decided');
+  assert.equal(guard.replyCalls.length, 1, 'a duplicate never reaches the boundary again');
+  assert.equal(subject.world.inbox.length, 1, 'a replay adds no second event identity');
+  assert.deepEqual(subject.world.evidence, []);
 });

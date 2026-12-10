@@ -29,6 +29,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from . import authority, replies
+from .candidates import screen_candidate
 from .contracts import ContractRuntime
 from .models import (
     LiveBookingFacts,
@@ -74,6 +75,7 @@ class GuardFailure(Exception):
 
 @dataclass(frozen=True)
 class AuthorizedContext:
+    company_id: str
     actor: Mapping[str, Any]
     case: Mapping[str, Any]
     verification: Mapping[str, Any] | None
@@ -162,37 +164,55 @@ class ConversationService:
             draft = replies.blocked_reply(
                 self.runtime, provider, summary=failure.summary, channel=request.channel
             )
-        message = replies.outbound_message(
-            self.runtime,
-            message_id=str(uuid.uuid4()),
-            company_id=request.companyId,
-            case_id=request.caseId,
-            channel=request.channel,
-            address=request.sender.address,
-            created_at=request.requestedAt,
-            text=draft.text,
-            claim=draft.claim,
-            in_reply_to=request.messageId,
+        verdict = screen_candidate(draft.text)
+        message = (
+            None
+            if not verdict.ok
+            else replies.outbound_message(
+                self.runtime,
+                message_id=str(uuid.uuid4()),
+                company_id=request.companyId,
+                case_id=request.caseId,
+                channel=request.channel,
+                address=request.sender.address,
+                created_at=request.requestedAt,
+                text=verdict.text,
+                claim=draft.claim,
+                in_reply_to=request.messageId,
+            )
         )
         result = TurnResult(
             turnId=str(uuid.uuid4()),
             caseId=request.caseId,
-            kind=failure.kind,
+            kind=failure.kind if verdict.ok else "blocked",
             evaluatedAt=request.requestedAt,
             intent={"kind": "not_interpreted", "note": failure.code},
             customerMessage=message,
-            reason=Reason(code=failure.code, detail=failure.detail),
-            resolutionClaimKind=str(draft.claim["kind"]),
+            reason=Reason(
+                code=failure.code if verdict.ok else str(verdict.code),
+                detail=failure.detail if verdict.ok else "the generated reply was withheld",
+            ),
+            resolutionClaimKind=str(draft.claim["kind"]) if verdict.ok else "none",
             grounding=draft.grounding,
         )
-        self.store.save_turn(result)
+        self.store.save_turn(result, company_id=request.companyId)
         return result
 
-    def submit_results(self, turn_id: str, submission: ResultsSubmission) -> TurnResult:
-        stored = self.store.get_turn(turn_id)
+    def submit_results(
+        self, company_id: str | None, turn_id: str, submission: ResultsSubmission
+    ) -> TurnResult:
+        """Record results for one turn, inside the company the caller was authorised for.
+
+        The results endpoint is the same trust boundary as `/v1/turns`: an id alone is not a
+        scope, so a turn that belongs to another company is simply not found.
+        """
+        stored = self.store.get_turn(company_id, turn_id)
         if stored is None:
             raise KeyError(turn_id)
-        proposal = self.store.latest_proposal(stored.case_id) or stored.result.proposal
+        # Everything below is scoped to the company the turn was stored under, which is the
+        # authenticated company whenever one was authenticated.
+        scope_id = stored.company_id
+        proposal = self.store.latest_proposal(scope_id, stored.case_id) or stored.result.proposal
         outcomes = normalize(self.runtime, submission, submission.observedAt)
         for outcome in outcomes:
             self._require_outcome_for_case(outcome, stored.case_id)
@@ -201,6 +221,23 @@ class ConversationService:
         provider = self._resolve_provider(stored.result.grounding.provider)
         channel, address = self._reply_destination(stored, submission)
         draft = self._outcome_reply(chosen, proposal, provider, channel)
+        # The results reply is generated text too: it is screened before it is cached.
+        verdict = screen_candidate(draft.text)
+        if not verdict.ok:
+            result = TurnResult(
+                turnId=stored.turn_id,
+                caseId=stored.case_id,
+                kind="blocked",
+                evaluatedAt=submission.observedAt,
+                intent=stored.result.intent,
+                customerMessage=None,
+                proposal=proposal,
+                reason=Reason(code=str(verdict.code), detail="the generated reply was withheld"),
+                resolutionClaimKind="none",
+                grounding=draft.grounding,
+            )
+            self.store.record_outcomes(scope_id, turn_id, [self._outcome_record(chosen)])
+            return result
         message = replies.outbound_message(
             self.runtime,
             message_id=str(uuid.uuid4()),
@@ -209,7 +246,7 @@ class ConversationService:
             channel=channel,
             address=address,
             created_at=submission.observedAt,
-            text=draft.text,
+            text=verdict.text,
             claim=draft.claim,
             content_kind="readback" if draft.claim["kind"] == "action_confirmed" else "text",
         )
@@ -225,12 +262,12 @@ class ConversationService:
             resolutionClaimKind=str(draft.claim["kind"]),
             grounding=draft.grounding,
         )
-        self.store.record_outcomes(turn_id, [self._outcome_record(chosen)])
-        self.store.record_reply(turn_id, message)
+        self.store.record_outcomes(scope_id, turn_id, [self._outcome_record(chosen)])
+        self.store.record_reply(scope_id, turn_id, message)
         return result
 
-    def get_turn(self, turn_id: str) -> StoredTurn:
-        stored = self.store.get_turn(turn_id)
+    def get_turn(self, company_id: str | None, turn_id: str) -> StoredTurn:
+        stored = self.store.get_turn(company_id, turn_id)
         if stored is None:
             raise KeyError(turn_id)
         return stored
@@ -323,6 +360,7 @@ class ConversationService:
 
         handled = self._handled_references(actor, service_case, proposal, request.operations, live)
         return AuthorizedContext(
+            company_id=request.companyId,
             actor=actor,
             case=service_case,
             verification=verification,
@@ -603,7 +641,9 @@ class ConversationService:
             proposal = self._new_proposal(request, context, parameters)
 
         changed_from = None
-        previous = current or self.store.latest_proposal(str(context.case["caseId"]))
+        previous = current or self.store.latest_proposal(
+            context.company_id, str(context.case["caseId"])
+        )
         if previous is not None:
             previous_slot = proposal_slot(previous)
             previous_fee = proposal_fee(previous)
@@ -827,35 +867,53 @@ class ConversationService:
         intent: Any,
         reason: Reason | None = None,
     ) -> TurnResult:
-        message = replies.outbound_message(
-            self.runtime,
-            message_id=str(uuid.uuid4()),
-            company_id=request.companyId,
-            case_id=request.caseId,
-            channel=request.channel,
-            address=request.sender.address,
-            created_at=context.now,
-            text=draft.text,
-            claim=draft.claim,
-            content_kind="readback" if draft.claim["kind"] == "action_confirmed" else "text",
-            in_reply_to=request.messageId,
+        # The model's prose is a candidate. It is screened before it is cached here or returned
+        # to the composition root, and a readback whose text had to be masked is withheld
+        # rather than left asserting a confirmation it no longer words.
+        verdict = screen_candidate(draft.text)
+        withheld = verdict.ok and verdict.redacted and draft.claim["kind"] == "action_confirmed"
+        if not verdict.ok:
+            withheld_code = verdict.code
+        elif withheld:
+            withheld_code = "redaction_changed_meaning"
+        else:
+            withheld_code = None
+        message = (
+            None
+            if withheld_code is not None
+            else replies.outbound_message(
+                self.runtime,
+                message_id=str(uuid.uuid4()),
+                company_id=request.companyId,
+                case_id=request.caseId,
+                channel=request.channel,
+                address=request.sender.address,
+                created_at=context.now,
+                text=verdict.text,
+                claim=draft.claim,
+                content_kind="readback" if draft.claim["kind"] == "action_confirmed" else "text",
+                in_reply_to=request.messageId,
+            )
         )
         result = TurnResult(
             turnId=str(uuid.uuid4()),
             caseId=request.caseId,
-            kind=kind,
+            kind=kind if withheld_code is None else "blocked",
             evaluatedAt=context.now,
             intent=self._intent_summary(intent),
             customerMessage=message,
             offers=offers,
             proposal=proposal if proposal is not None else None,
             confirmation=confirmation,
-            reason=reason,
-            resolutionClaimKind=str(draft.claim["kind"]),
+            reason=reason
+            if withheld_code is None
+            else Reason(code=withheld_code, detail="the generated reply was withheld"),
+            resolutionClaimKind=str(draft.claim["kind"]) if withheld_code is None else "none",
             grounding=draft.grounding,
         )
         self.store.save_turn(
             result,
+            company_id=request.companyId,
             proposal=proposal,
             offers=[offer.model_dump() for offer in offers],
         )
@@ -867,10 +925,10 @@ class ConversationService:
     def _current_proposal(self, context: AuthorizedContext) -> dict[str, Any] | None:
         if context.proposal is not None:
             return dict(context.proposal)
-        return self.store.latest_proposal(str(context.case["caseId"]))
+        return self.store.latest_proposal(context.company_id, str(context.case["caseId"]))
 
     def _presented_offers(self, context: AuthorizedContext) -> list[Offer]:
-        stored = self.store.presented_offers(str(context.case["caseId"]))
+        stored = self.store.presented_offers(context.company_id, str(context.case["caseId"]))
         offers: list[Offer] = []
         for entry in stored:
             try:

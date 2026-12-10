@@ -12,6 +12,7 @@ import {
   createFixtureAdapter,
   outboundReply,
 } from './fixtures.js';
+import { createFixtureChannelGuard } from '../../testing/guard.js';
 
 /**
  * Outbound email and channel consent.
@@ -84,6 +85,64 @@ test('withheld or unrequested consent is not consent', async () => {
   assert.equal(withheld.code, 'consent_required');
   assert.equal(unrequested.code, 'consent_required');
   assert.equal(bundle.deliveries.dispatches.length, 0);
+});
+
+test('a consent refusal is a linked, typed guard decision before the terminal answer', async () => {
+  const bundle = createFixtureAdapter();
+  const message = outboundReply();
+
+  const result = blocked(
+    await bundle.adapter.send({ message, caseOriginChannel: 'voice', from: FIXTURE_MAILBOX }),
+  );
+
+  assert.equal(result.code, 'consent_required');
+  assert.equal(bundle.deliveries.dispatches.length, 0);
+  const [refusal] = bundle.guard.decisions();
+  assert.equal(refusal?.outcome, 'block');
+  assert.deepEqual(refusal?.reasonCodes, ['consent_missing']);
+  assert.equal(refusal?.channel, 'email');
+  assert.equal(refusal?.direction, 'outbound');
+  assert.equal(refusal?.companyId, FIXTURE_COMPANY_ID);
+  assert.equal(refusal?.caseId, message.caseId);
+  assert.equal(refusal?.messageId, undefined);
+  // Nothing about the refusal names the destination or the body.
+  const dump = JSON.stringify(bundle.guard.decisions());
+  assert.equal(dump.includes('priya@example.test'), false);
+  assert.equal(dump.includes(message.content.text), false);
+
+  // An unchanged retry is the same refusal, not a second decision.
+  const retry = blocked(
+    await bundle.adapter.send({ message, caseOriginChannel: 'voice', from: FIXTURE_MAILBOX }),
+  );
+  assert.equal(retry.code, 'consent_required');
+  assert.equal(bundle.guard.decisions().length, 1);
+});
+
+test('a consent refusal that cannot be recorded asks the sender to retry', async () => {
+  const guard = createFixtureChannelGuard({ now: () => FIXTURE_NOW });
+  const bundle = createFixtureAdapter({ guard });
+  guard.faults.fail(new Error('the decision ledger is down'));
+
+  const result = await bundle.adapter.send({
+    message: outboundReply(),
+    caseOriginChannel: 'voice',
+    from: FIXTURE_MAILBOX,
+  });
+
+  // No durable outcome was recorded, so nothing is acknowledged as refused.
+  assert.equal(result.kind, 'guard_unavailable');
+  assert.equal(bundle.deliveries.dispatches.length, 0);
+
+  guard.faults.clear();
+  const retried = blocked(
+    await bundle.adapter.send({
+      message: outboundReply(),
+      caseOriginChannel: 'voice',
+      from: FIXTURE_MAILBOX,
+    }),
+  );
+  assert.equal(retried.code, 'consent_required');
+  assert.equal(bundle.guard.decisions().length, 1);
 });
 
 test('granted consent allows the channel change', async () => {
@@ -179,7 +238,7 @@ test('a provider rejection is reported and records no sent message', async () =>
   assert.equal(bundle.channel.threads.listForCase(message.companyId, message.caseId).length, 0);
 });
 
-test('an unknown provider outcome is not a duplicate, so the retry carries the same message id', async () => {
+test('an unknown provider outcome is never auto-resent: the intent is already claimed', async () => {
   const bundle = createFixtureAdapter();
   const message = outboundReply();
   bundle.deliveries.queueResponse({
@@ -195,11 +254,13 @@ test('an unknown provider outcome is not a duplicate, so the retry carries the s
   assert.equal(first.reason, 'timeout');
   assert.equal(bundle.channel.threads.listForCase(message.companyId, message.caseId).length, 0);
 
-  const retry = sent(await bundle.adapter.send({ message, caseOriginChannel: 'email', from: FIXTURE_MAILBOX }));
-
-  assert.equal(retry.messageId, message.messageId);
-  assert.equal(bundle.deliveries.dispatches.length, 2);
-  assert.equal(bundle.deliveries.dispatches[0]?.messageId, bundle.deliveries.dispatches[1]?.messageId);
+  // One local dispatch attempt was claimed with the intent, so a retry does not send again;
+  // the caller reconciles the provider's own message id instead of risking a second email.
+  const retry = await bundle.adapter.send({ message, caseOriginChannel: 'email', from: FIXTURE_MAILBOX });
+  assert.equal(retry.kind, 'already_dispatched');
+  if (retry.kind !== 'already_dispatched') return;
+  assert.equal(bundle.deliveries.dispatches.length, 1);
+  assert.ok(bundle.guard.intents().some((intent) => intent.logicalRequestId.length > 0));
 });
 
 test('sending the same outbound message twice asks the provider once', async () => {

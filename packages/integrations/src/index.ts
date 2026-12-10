@@ -17,3 +17,6 @@
 export * from './booking/index.js';
 export * from './identity/index.js';
 export * from './channels/web-chat/index.js';
+// Transport helpers every channel shares. The bounded callback reader has no provider types
+// and no colliding names, so it belongs on the root rather than a channel subpath.
+export * from './http/index.js';

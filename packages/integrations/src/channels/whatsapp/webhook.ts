@@ -32,6 +32,8 @@ export interface NormalizationProblem {
   readonly detail: string;
   readonly providerMessageId?: string;
   readonly phoneNumberId?: string;
+  /** Present when the business number resolved, so the refusal belongs to a company. */
+  readonly companyId?: string;
 }
 
 export type IgnoredEventReason =
@@ -44,6 +46,10 @@ export interface IgnoredProviderEvent {
   readonly reason: IgnoredEventReason;
   readonly detail: string;
   readonly providerMessageId?: string;
+  /** Present when the business number resolved and the item carried customer content. */
+  readonly companyId?: string;
+  /** The authenticated business number the item arrived on, when it resolved. */
+  readonly phoneNumberId?: string;
 }
 
 export interface NormalizedInbound {
@@ -164,6 +170,11 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
           reason: 'status_update',
           detail: `delivery receipt ${asText(status.status) ?? 'unknown'} for a message this service sent`,
           providerMessageId: asText(status.id),
+          // A receipt is an authenticated item too. When the business number resolved, the
+          // tenant and the number it belongs to travel with it, so anything recorded about the
+          // item names the real scope instead of a placeholder.
+          ...(number === undefined ? {} : { companyId: number.companyId }),
+          ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
         });
       }
 
@@ -194,6 +205,8 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'unsupported_message_type',
             detail: `message type ${messageType} has no text body this adapter can normalise`,
             providerMessageId,
+            ...(number === undefined ? {} : { companyId: number.companyId }),
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -205,6 +218,8 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'invalid_sender',
             detail: 'the message carried no usable sender number',
             providerMessageId,
+            companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -216,16 +231,25 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'invalid_timestamp',
             detail: 'the message carried no parseable timestamp',
             providerMessageId,
+            companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
 
-        const body = asText(asRecord(rawMessage.text).body)?.trim();
-        if (body === undefined || body === '') {
+        // The complete logical body, exactly as the provider sent it. A body is never trimmed
+        // before it is measured or decided: whitespace is part of the candidate the platform
+        // has to account for, and only the projection the guard admits is forwarded or stored.
+        const body = asText(asRecord(rawMessage.text).body);
+        if (body === undefined || body.trim() === '') {
           problems.push({
             reason: 'empty_text',
             detail: 'the message had no text to interpret',
             providerMessageId,
+            companyId: number.companyId,
+            // The business number resolved, so the refusal belongs to that number: a known
+            // tenant's refusal is never audited against a placeholder endpoint.
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -234,6 +258,8 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
             reason: 'contract_violation',
             detail: `text longer than the contract's ${MAX_BODY_LENGTH} character limit`,
             providerMessageId,
+            companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }
@@ -241,7 +267,10 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
         const deliveryId = toContractDeliveryId(providerMessageId);
         const candidate = {
           contractVersion: CONTRACT_VERSION,
-          messageId: inboundMessageId(`whatsapp:${from}:${deliveryId}`),
+          // Scoped to the registered number that issued the provider id, so the same legitimate
+          // id delivered to two of a company's numbers produces two messages rather than one
+          // message that collides with itself.
+          messageId: inboundMessageId(`whatsapp:${number.phoneNumberId}:${from}:${deliveryId}`),
           companyId: number.companyId,
           delivery: {
             channel: 'whatsapp' as const,
@@ -264,6 +293,8 @@ export function normalizeCallbackPayload(payload: unknown, options: NormalizeOpt
               .map((issue) => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
               .join('; '),
             providerMessageId,
+            companyId: number.companyId,
+            ...(phoneNumberId === undefined ? {} : { phoneNumberId }),
           });
           continue;
         }

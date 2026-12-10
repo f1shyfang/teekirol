@@ -54,7 +54,23 @@ export function createAuditRepository(context: RepositoryContext): AuditReposito
         where: { companyId, caseId },
         orderBy: [{ occurredAt: 'asc' }, { eventId: 'asc' }],
       });
-      return rows.map(toAuditEvent);
+      if (rows.length === 0) return [];
+      // A legacy event whose unstructured detail was withheld by the sanitation pass keeps its
+      // row, its order and its kind, and is served without the detail. The history stays
+      // append-only: nothing is deleted and nothing is rewritten, and the quarantine record
+      // holds the reason rather than the content.
+      const quarantined = await tx.legacyContentQuarantine.findMany({
+        where: {
+          companyId,
+          entity: 'audit_event',
+          targetId: { in: rows.map((row) => row.eventId) },
+        },
+        select: { targetId: true },
+      });
+      const withheld = new Set(quarantined.map((row) => row.targetId));
+      return rows.map((row) =>
+        toAuditEvent(withheld.has(row.eventId) ? { ...row, details: null } : row),
+      );
     },
   };
 }
