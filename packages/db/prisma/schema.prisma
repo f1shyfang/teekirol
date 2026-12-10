@@ -107,6 +107,9 @@ model Company {
   analyticsDeletionEpochs  AnalyticsDeletionEpoch[]
   analyticsDeletionClock   AnalyticsDeletionClock?
   analyticsDeletionFences  AnalyticsDeletionFence[]
+  /// Conversations API ownership roots. These relations add no column.
+  conversationPrincipals ConversationPrincipal[]
+  conversations          Conversation[]
 }
 
 enum Channel {
@@ -349,6 +352,9 @@ model ServiceCase {
   /// The mandatory trusted origin, written with the case and never widened.
   origin         CaseOriginRecord?
   originQuarantines CaseOriginQuarantine[]
+  /// The partner conversation bound to this case. One at most, by a unique index on
+  /// `Conversation(companyId, caseId)`; this relation adds no column.
+  conversation Conversation?
   /// Team of Agents coordination. These relations add no column to ServiceCase.
   coordinationRuns      CoordinationRun[]
   outreachConsents      OutreachConsent[]
@@ -953,6 +959,8 @@ model GuardDecisionRecord {
   inboxCheckpoints  GuardInboxCheckpoint[]    @relation("GuardInboxDecision")
   outboxIntents     GuardOutboxIntent[]       @relation("GuardOutboxDecision")
   legacyQuarantines LegacyContentQuarantine[] @relation("LegacyQuarantineDecision")
+  /// Admissions authorized by this decision; deleted payloads null the link, never the receipt.
+  conversationReceipts ConversationReceipt[]
 
   // Explicit short names: the generated names for the scope unique index exceed the
   // 63-character PostgreSQL identifier limit and would be silently truncated.
@@ -994,7 +1002,13 @@ model GuardInboxCheckpoint {
   completionToken  String?             @db.VarChar(80)
 
   @@unique([companyId, channel, deliveryRef], map: "GuardInbox_company_channel_delivery_key")
+  /// Tenant-scoped checkpoint identity, so a conversation receipt can bind its checkpoint by
+  /// `(companyId, checkpointId)` and cannot cite another company's payload.
+  @@unique([companyId, checkpointId], map: "GuardInbox_company_checkpoint_key")
   @@index([companyId, logicalRequestId], map: "GuardInbox_company_request_idx")
+  /// Admissions whose sanitized payload this checkpoint holds; retention deletes the
+  /// checkpoint and nulls the link on the retained receipt. This relation adds no column.
+  conversationReceipts ConversationReceipt[]
 }
 
 model GuardOutboxIntent {
@@ -2720,4 +2734,318 @@ model CaseOriginQuarantine {
 
   @@unique([companyId, caseId, purpose, targetKey])
   @@index([companyId, caseId, detectedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Conversations API: credential ownership and durable intake (phase 2).
+//
+// These rows are additive. They hold the offline fixture's partner credentials, the
+// conversation that a verified partner started, and the receipt and turn that make one
+// intake attempt durable. No public route, challenge or provider row is defined here.
+//
+// Scoping is structural, as elsewhere in this schema, and it carries the *principal*, not just
+// the company: a kid can only reference its own principal's company and endpoint, an owner only
+// its own principal, a subject alias only its own owner *and* that owner's principal, a
+// conversation only its owner's principal, and a receipt only its own conversation's principal.
+// An alias for one principal cannot be hung off the owner of another principal in the same
+// company, and an admitting or reauthorized kid cannot come from a sibling principal, because the
+// foreign keys overlap on `(companyId, principalId)`. A binding for another tenant or another
+// principal is refused by the database, not by review.
+//
+// The admitted evidence is bound, not just referenced. The receipt's checkpoint is a
+// tenant-scoped composite foreign key, and a deferred check requires that checkpoint to carry the
+// receipt's own delivery, message and decision, and that decision to be the bound intake verdict.
+// Retention therefore has to clear the receipt's payload, witness and retry binding first and
+// delete the checkpoint afterwards; the foreign key refuses the other order.
+//
+// Secrets, subjects, text and proofs are never stored. A kid keeps a keyed digest of its
+// secret, a subject alias keeps a versioned keyed HMAC, and a receipt keeps a keyed witness of
+// the exact submitted text: three domains with distinct keys, all rotated by version rather than
+// rehashed in place.
+// ---------------------------------------------------------------------------
+
+/// The four scopes a partner credential can hold. Handoff requests use send plus read.
+enum ConversationScope {
+  conversations_start
+  conversations_send
+  conversations_read
+  conversations_verify
+}
+
+/// The durable outcome of one admitted message id.
+///
+/// `accepted` is the receipt for admitted work. `negative` is the content-free tombstone that
+/// answers a bodyless retry for a message id that never committed: it is only an occupied key, so
+/// it carries no acceptance time, message id, admitting kid, decision, checkpoint, replay
+/// deadline, work or turn slot. `spent` is the admitted receipt once replay access has expired: it
+/// keeps its identity, decision and disposition, loses payload, witness and the retry binding, and
+/// remains answerable as `409 replay_unavailable`.
+enum ConversationReceiptState {
+  accepted
+  negative
+  spent
+}
+
+/// One provisioned partner principal: a permanent random UUID pinned to one company and one
+/// configured endpoint, with the widest scope ceiling it may ever present.
+///
+/// `companyId`, `endpoint` and `scopeCeiling` are immutable, so changing company or endpoint
+/// requires a new principal. `retiredAt` is one-way: a retired principal fences every outstanding
+/// conversation and work row it owns.
+model ConversationPrincipal {
+  principalId  String            @id @db.Uuid
+  companyId    String            @db.Uuid
+  company      Company           @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  /// The fixture composition this principal belongs to.
+  endpoint     String            @db.VarChar(120)
+  scopeCeiling ConversationScope[]
+  createdAt    DateTime          @db.Timestamptz(3)
+  retiredAt    DateTime?         @db.Timestamptz(3)
+
+  kids           ConversationKid[]
+  owners         ConversationOwner[]
+  subjectAliases ConversationSubjectAlias[]
+
+  /// Tenant-scoped principal identity for the owner and kid foreign keys.
+  @@unique([companyId, principalId], map: "ConversationPrincipal_company_key")
+  /// The exact scope tuple an owner, kid or alias has to agree with.
+  @@unique([companyId, principalId, endpoint], map: "ConversationPrincipal_scope_key")
+  @@index([companyId, retiredAt], map: "ConversationPrincipal_company_retired_idx")
+}
+
+/// One bearer credential of a principal, keyed by its canonical lowercase UUID kid.
+///
+/// The secret is compared in constant time against `keyDigest`, which is a keyed digest under
+/// `digestKeyVersion`; the secret itself is never persisted. `scopes` is this kid's grant and may
+/// be narrower than the principal's ceiling. Effective scopes are the intersection. An overlapping
+/// old kid carries `expiresAt`, which a later write may only tighten — never clear, never push
+/// later — and `revokedAt`, which takes effect at the next authority check and is never lifted.
+model ConversationKid {
+  kidId            String                @id @db.Uuid
+  companyId        String                @db.Uuid
+  principalId      String                @db.Uuid
+  endpoint         String                @db.VarChar(120)
+  principal        ConversationPrincipal @relation(fields: [companyId, principalId, endpoint], references: [companyId, principalId, endpoint], onDelete: Restrict, map: "ConversationKid_principal_fkey")
+  keyDigest        String                @db.VarChar(80)
+  digestKeyVersion String                @db.VarChar(32)
+  scopes           ConversationScope[]
+  createdAt        DateTime              @db.Timestamptz(3)
+  expiresAt        DateTime?             @db.Timestamptz(3)
+  revokedAt        DateTime?             @db.Timestamptz(3)
+
+  admittingReceipts ConversationReceipt[]          @relation("ReceiptAdmittingKid")
+  eligibleReceipts  ConversationReceipt[]          @relation("ReceiptEligibleKid")
+  authorities       ConversationReceiptAuthority[]
+
+  @@unique([companyId, kidId], map: "ConversationKid_company_key")
+  /// The key a receipt and a reauthorization row must match to prove the kid is this principal's,
+  /// not merely this company's.
+  @@unique([companyId, principalId, kidId], map: "ConversationKid_principal_kid_key")
+  @@index([companyId, revokedAt], map: "ConversationKid_company_revoked_idx")
+}
+
+/// One durable subject owner of a principal.
+///
+/// The owner is what a conversation belongs to, so credential rotation and subject-key rotation
+/// keep the same owner row. The subject is not stored: see the alias below. The owner's principal
+/// is part of its own identity key, so nothing may attach an alias or a conversation to this owner
+/// while naming a different principal of the same company.
+model ConversationOwner {
+  ownerId     String                @id @db.Uuid
+  companyId   String                @db.Uuid
+  principalId String                @db.Uuid
+  principal   ConversationPrincipal @relation(fields: [companyId, principalId], references: [companyId, principalId], onDelete: Restrict, map: "ConversationOwner_principal_fkey")
+  createdAt   DateTime              @db.Timestamptz(3)
+
+  aliases       ConversationSubjectAlias[]
+  conversations Conversation[]
+
+  /// The owner together with its exact principal, for the alias and conversation foreign keys.
+  @@unique([companyId, principalId, ownerId], map: "ConversationOwner_principal_owner_key")
+}
+
+/// One versioned keyed HMAC of a partner subject, scoped to its exact principal, company, owner
+/// and endpoint.
+///
+/// The raw subject never reaches the database. Lookup hashes the presented subject under the
+/// current `hmacKeyVersion` and matches this tuple. Rotation writes a new versioned alias for the
+/// same durable owner; an alias is never rewritten, so a request cannot re-point an existing
+/// binding at another subject, another owner or another principal.
+model ConversationSubjectAlias {
+  aliasId         String                @id @db.Uuid
+  companyId       String                @db.Uuid
+  ownerId         String                @db.Uuid
+  principalId     String                @db.Uuid
+  endpoint        String                @db.VarChar(120)
+  /// The owner and the principal are one binding: the tuple has to be an owner of *this*
+  /// principal, so an alias can never be hung off a sibling principal's owner.
+  owner           ConversationOwner     @relation(fields: [companyId, principalId, ownerId], references: [companyId, principalId, ownerId], onDelete: Restrict, map: "ConversationAlias_owner_fkey")
+  principal       ConversationPrincipal @relation(fields: [companyId, principalId, endpoint], references: [companyId, principalId, endpoint], onDelete: Restrict, map: "ConversationAlias_principal_fkey")
+  hmacKeyVersion  String                @db.VarChar(32)
+  subjectHmac     String                @db.VarChar(80)
+  createdAt       DateTime              @db.Timestamptz(3)
+
+  @@unique([companyId, principalId, endpoint, hmacKeyVersion, subjectHmac], map: "ConversationAlias_scope_key")
+}
+
+/// One partner conversation: the durable public C, its per-owner start key K and its private
+/// internal session and address.
+///
+/// `conversationId` is the only public identifier and is globally unique. The internal session and
+/// the address are *separately generated* random UUIDv4 values inside the reserved
+/// `conversations-session_` and `conversations-address_` namespaces, so neither has the shape of a
+/// legacy session or address and neither can be derived from C; the migration refuses a value
+/// whose suffix is C itself. The legacy resolver never stores or resolves them, so a client-chosen
+/// address can never name, adopt or be mistaken for an API conversation, and there is no address
+/// alias to a case. Both are never returned to the caller.
+///
+/// `(companyId, ownerId, startKey)` is unique for the owner's lifetime and the row is retained
+/// after retirement as the start-key tombstone. `(companyId, caseId)` is unique, so an API case has
+/// exactly one conversation and a conversation has at most one case; the case link is written once,
+/// after the case, its origin, its evidence and the original customer address are proven in one
+/// commit, and is immutable afterwards.
+///
+/// `admissionCounter` is the committed admission order. A service takes the conversation row lock,
+/// advances this counter, and only then writes the receipt that cites the new value, so draining
+/// outstanding work follows the order the admissions actually committed in.
+model Conversation {
+  conversationId   String            @id @db.Uuid
+  companyId        String            @db.Uuid
+  company          Company           @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  ownerId          String            @db.Uuid
+  principalId      String            @db.Uuid
+  owner            ConversationOwner @relation(fields: [companyId, principalId, ownerId], references: [companyId, principalId, ownerId], onDelete: Restrict, map: "Conversation_owner_fkey")
+  /// K: the partner's UUIDv4 idempotency key for starting this conversation.
+  startKey         String            @db.Uuid
+  /// The internal session id: `conversations-session_` plus an independently generated UUIDv4.
+  sessionId        String            @unique @db.VarChar(64)
+  /// `conversations-address_` plus an independently generated UUIDv4, never derived from C.
+  address          String            @unique @db.VarChar(64)
+  caseId           String?           @db.Uuid
+  serviceCase      ServiceCase?      @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict, map: "Conversation_company_case_fkey")
+  /// Committed admissions so far. Monotonic, advanced under the conversation row lock.
+  admissionCounter BigInt            @default(0)
+  createdAt        DateTime          @db.Timestamptz(3)
+  /// Creation plus the retention window: services stop work and retire by this deadline.
+  retireAt         DateTime          @db.Timestamptz(3)
+  retiredAt        DateTime?         @db.Timestamptz(3)
+  updatedAt        DateTime          @updatedAt @db.Timestamptz(3)
+
+  receipts    ConversationReceipt[]
+  authorities ConversationReceiptAuthority[]
+  turns       ConversationTurn[]
+
+  /// One conversation per owner and start key, kept as a tombstone across retirement.
+  @@unique([companyId, ownerId, startKey], map: "Conversation_owner_start_key")
+  @@unique([companyId, conversationId], map: "Conversation_company_key")
+  /// The conversation's exact principal, for the receipt and reauthorization foreign keys.
+  @@unique([companyId, principalId, conversationId], map: "Conversation_company_principal_key")
+  /// One API conversation per API case.
+  @@unique([companyId, caseId], map: "Conversation_company_case_key")
+  @@index([retireAt], map: "Conversation_retire_idx")
+}
+
+/// One admitted message id of one conversation: the 202 receipt and the durable work row.
+///
+/// `(conversationId, clientMessageId)` is the unique (C, M) identity, shared by the admitted
+/// receipt and by the content-free negative tombstone; the two are told apart by `state` and by an
+/// exact shape check. An admitted row carries the derived `messageId`, the stable `inboundRef`
+/// delivery the worker and an explicit retry resolve the work by, `acceptedAt`, the admitting kid,
+/// the admission ordinal, the replay deadline and the decision; a negative row carries none of
+/// them, so a missing retry identity can never be answered from a fabricated admission. Identity,
+/// admitting kid, decision, witness lifetime and the replay deadline are immutable.
+///
+/// The exact-text witness is a keyed HMAC under `witnessKeyVersion`, written at admission and only
+/// ever cleared, and never valid past the gate's 24-hour window. `checkpointId` is the sanitized
+/// checkpoint, tenant-scoped by its foreign key and matched to this receipt's delivery, message and
+/// decision by a deferred check; retention clears the pointer, the witness and the retry binding
+/// before the checkpoint row may be deleted. The receipt outlives all three, as the spent identity.
+model ConversationReceipt {
+  conversationId    String                   @db.Uuid
+  clientMessageId   String                   @db.Uuid
+  companyId         String                   @db.Uuid
+  principalId       String                   @db.Uuid
+  conversation      Conversation             @relation(fields: [companyId, principalId, conversationId], references: [companyId, principalId, conversationId], onDelete: Restrict, map: "ConversationReceipt_conversation_fkey")
+  /// Null only for a `negative` tombstone: nothing was admitted, so no identity is derived.
+  messageId         String?                  @db.Uuid
+  inboundRef        String?                  @db.VarChar(200)
+  acceptedAt        DateTime?                @db.Timestamptz(3)
+  /// The committed admission order allocated from `Conversation.admissionCounter`.
+  admissionOrdinal  BigInt?
+  admittingKidId    String?                  @db.Uuid
+  admittingKid      ConversationKid?         @relation("ReceiptAdmittingKid", fields: [companyId, principalId, admittingKidId], references: [companyId, principalId, kidId], onDelete: Restrict, map: "ConversationReceipt_admitting_kid_fkey")
+  /// The kid an authorized bodyless retry bound to this exact receipt, if any; cleared when spent.
+  eligibleKidId     String?                  @db.Uuid
+  eligibleKid       ConversationKid?         @relation("ReceiptEligibleKid", fields: [companyId, principalId, eligibleKidId], references: [companyId, principalId, kidId], onDelete: Restrict, map: "ConversationReceipt_eligible_kid_fkey")
+  witnessDigest     String?                  @db.VarChar(80)
+  witnessKeyVersion String?                  @db.VarChar(32)
+  witnessExpiresAt  DateTime?                @db.Timestamptz(3)
+  checkpointId      String?                  @db.Uuid
+  checkpoint        GuardInboxCheckpoint?    @relation(fields: [companyId, checkpointId], references: [companyId, checkpointId], onDelete: Restrict, map: "ConversationReceipt_checkpoint_fkey")
+  /// The bound intake verdict. Null only for a `negative` tombstone.
+  decisionId        String?                  @db.Uuid
+  decision          GuardDecisionRecord?     @relation(fields: [companyId, decisionId], references: [companyId, decisionId], onDelete: Restrict, map: "ConversationReceipt_decision_fkey")
+  state             ConversationReceiptState @default(accepted)
+  /// The gate's replay window, at most 24 hours after acceptance; at or after it the receipt is
+  /// spent.
+  replayExpiresAt   DateTime?                @db.Timestamptz(3)
+  disposedAt        DateTime?                @db.Timestamptz(3)
+
+  authorities ConversationReceiptAuthority[]
+  turns       ConversationTurn[]
+
+  @@id([conversationId, clientMessageId], map: "ConversationReceipt_pkey")
+  @@unique([companyId, messageId], map: "ConversationReceipt_company_message_key")
+  @@unique([conversationId, inboundRef], map: "ConversationReceipt_inbound_key")
+  @@unique([conversationId, admissionOrdinal], map: "ConversationReceipt_admission_order_key")
+  /// The key the sole turn slot uses, so only an `accepted` receipt can occupy the slot.
+  @@unique([conversationId, clientMessageId, state], map: "ConversationReceipt_state_key")
+  @@index([companyId, replayExpiresAt], map: "ConversationReceipt_company_expires_idx")
+}
+
+/// The append-only history of every explicit retry binding one kid to one receipt.
+///
+/// A row is one binding event with its own identity and its place in the sequence, so A→B→A keeps
+/// all three events rather than one row per kid. Only `ConversationReceipt.eligibleKidId` moves; a
+/// deferred check requires it to be the kid of the highest `sequence` in this table, which makes
+/// the latest authorization the transactional one. The kid is bound to the conversation's exact
+/// principal by the overlapping foreign keys.
+model ConversationReceiptAuthority {
+  authorityId     String              @id @db.Uuid
+  conversationId  String              @db.Uuid
+  clientMessageId String              @db.Uuid
+  companyId       String              @db.Uuid
+  principalId     String              @db.Uuid
+  receipt         ConversationReceipt @relation(fields: [conversationId, clientMessageId], references: [conversationId, clientMessageId], onDelete: Restrict, map: "ConversationAuthority_receipt_fkey")
+  conversation    Conversation        @relation(fields: [companyId, principalId, conversationId], references: [companyId, principalId, conversationId], onDelete: Restrict, map: "ConversationAuthority_conversation_fkey")
+  /// Binding order within the receipt: 1, 2, 3 ... and never reused, even for a repeated kid.
+  sequence        Int
+  kidId           String              @db.Uuid
+  kid             ConversationKid     @relation(fields: [companyId, principalId, kidId], references: [companyId, principalId, kidId], onDelete: Restrict, map: "ConversationAuthority_kid_fkey")
+  boundAt         DateTime            @db.Timestamptz(3)
+
+  @@unique([conversationId, clientMessageId, sequence], map: "ConversationAuthority_sequence_key")
+  @@index([companyId, kidId], map: "ConversationAuthority_company_kid_idx")
+}
+
+/// The conversation's sole unresolved turn, including the wait before a case exists.
+///
+/// The primary key is the conversation, so the database holds at most one occupying message per C;
+/// a competing message is refused as `409 turn_pending` without consuming a key. The occupying
+/// receipt must be admitted: the foreign key carries the receipt's `state` and this row only ever
+/// holds `accepted`, so a negative tombstone can neither claim nor hold a slot, and spending a
+/// receipt is refused until its slot is released. Release is a conditional delete for the
+/// occupying M only, on a durable final reply, audited withholding, negative disposition or
+/// retirement.
+model ConversationTurn {
+  conversationId  String                   @db.Uuid
+  companyId       String                   @db.Uuid
+  conversation    Conversation             @relation(fields: [companyId, conversationId], references: [companyId, conversationId], onDelete: Restrict, map: "ConversationTurn_conversation_fkey")
+  clientMessageId String                   @db.Uuid
+  /// Always `accepted`; the check constraint in the migration refuses anything else.
+  state           ConversationReceiptState @default(accepted)
+  receipt         ConversationReceipt      @relation(fields: [conversationId, clientMessageId, state], references: [conversationId, clientMessageId, state], onDelete: Restrict, onUpdate: Restrict, map: "ConversationTurn_receipt_fkey")
+  reservedAt      DateTime                 @db.Timestamptz(3)
+
+  @@id([conversationId], map: "ConversationTurn_pkey")
 }
