@@ -208,6 +208,20 @@ function applyTextChoice() {
   CUSTOMER_TEXT = TEXT_CHOICES[raw];
 }
 
+/**
+ * A child selects the held reply this run expects from the parent's own trusted name for it.
+ *
+ * `WORKER_HELD_MODEL` names which model drafted the held turn, never the sentence: this process then
+ * compares against the one literal that model's reply is fixed to, so a page child reports the same
+ * expected text the parent compares its own reads against. Unset or `model` keeps this file's in-process
+ * reply, which is what every mode that drafts with its own model expects.
+ */
+function applyHeldModel() {
+  const raw = process.env.WORKER_HELD_MODEL?.trim() || 'model';
+  if (raw !== 'model' && raw !== 'assistant') fatal('WORKER_HELD_MODEL must name `model` or `assistant`.');
+  HELD_REPLY_TEXT = raw === 'assistant' ? ASSISTANT_DECLINE_REPLY : MODEL_REPLY_TEXT;
+}
+
 /** The fixture handle key material the two provider ports of one composition share. */
 const HANDLE_KEY = {
   keyVersion: 'fixture-issuance-handle.v1',
@@ -473,6 +487,7 @@ async function runStateChild() {
   const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
   const conversationId = expectedConversation();
   applyTextChoice();
+  applyHeldModel();
   const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-read-'));
 
   try {
@@ -517,6 +532,7 @@ async function runPageChild() {
   const clock = clockFromEnv();
   const conversationId = expectedConversation();
   applyTextChoice();
+  applyHeldModel();
   const cursor = process.env.WORKER_CURSOR?.trim() || null;
   const rawLimit = process.env.WORKER_PAGE_LIMIT?.trim() ?? '';
   const limit = rawLimit === '' ? null : Number(rawLimit);
@@ -1933,6 +1949,9 @@ async function main() {
     : runReadRole('--page', application.url, ledger.url, SECOND_REPLY_CLOCK, {
         conversationId,
         cursor: thirdCursor,
+        // The trusted name of the model that drafted the reply, so this page child compares the stored
+        // text against the sentence that model was configured to write.
+        heldModel,
       });
   check(
     'the next step of that walk is the guarded reply, the assistant turn stamped after the prompt',

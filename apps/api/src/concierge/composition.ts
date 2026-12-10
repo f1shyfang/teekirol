@@ -865,10 +865,29 @@ export async function createConciergeComposition(
               projection: transcriptProjection,
             },
     });
+    // The line reports the composition that exists on this checkpoint, not the surfaces of an earlier one:
+    // each fixture surface is named only when its own explicit option composed it, the case-attached read
+    // and the audited handoff request are named because this foundation mounts them, and the one public
+    // surface that is still absent is the /v1/conversations API route.
+    const fixtureSurfaces = [
+      proofFixtureConfig === null ? null : 'the fixture proof seam',
+      attachedReadFixtureConfig === null ? null : 'the attached-case projection',
+      heldReplyFixtureConfig === null ? null : 'the held-turn reply',
+    ].filter((surface) => surface !== null);
     log(
-      issuanceFixtureConfig === null
-        ? `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}); the maintenance cadence drains admitted turns through the first-case bind into one prepared issuance intent and contacts no provider, and no /v1/conversations route, proof, attached-case projection, handoff or transport exists on this checkpoint`
-        : `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture}) with the explicit fixture issuance lifecycle; the maintenance cadence claims one fixture issue call under the committed issue key, activates the pending verification and publishes one fixed verification prompt through Guardrails, and no /v1/conversations route, proof submission, attached-case projection, handoff or external transport exists on this checkpoint`,
+      [
+        `concierge conversations: foundation composed for company ${conversationsConfig.companyId} (posture ${conversationsConfig.posture})`,
+        issuanceFixtureConfig === null
+          ? 'the maintenance cadence drains admitted turns through the first-case bind into one prepared issuance intent and contacts no provider'
+          : 'the explicit fixture issuance lifecycle is composed: the maintenance cadence claims one fixture issue call under the committed issue key, activates the pending verification and publishes one fixed verification prompt through Guardrails',
+        fixtureSurfaces.length === 0
+          ? 'no fixture proof seam, attached-case projection or held-turn reply is composed'
+          : `the fixture surfaces composed are ${fixtureSurfaces.join(', ')}`,
+        attachedReadFixtureConfig === null
+          ? 'no case-attached read, handoff request or external transport exists'
+          : 'the case-attached read is served and the audited operator handoff request is mounted beside it, and no external transport exists',
+        'the public /v1/conversations API route remains disabled on this checkpoint',
+      ].join('; '),
     );
   }
 
@@ -1269,7 +1288,10 @@ export async function createConciergeComposition(
     // held-reply fixture it authorizes the candidate and leaves it queued, and with one it drafts the
     // held turn's reply with the local model and publishes it through the guard — stamped, finished and
     // released in one transaction — or withholds the turn terminally when the reply may not be published.
-    // No booking, proposal, handoff or placeholder outcome is reached either way.
+    // The one other write this pass can reach is the customer's own request for an adviser: a
+    // `request_handoff` draft is queued by the ordinary handoff intake inside that same fenced
+    // transaction and answered with the app's fixed copy. No booking, proposal or placeholder outcome is
+    // reached either way.
     let conversationsProof: ConversationContinuationSummary | null = null;
     if (conversations !== null && conversations.proof !== null) {
       try {
