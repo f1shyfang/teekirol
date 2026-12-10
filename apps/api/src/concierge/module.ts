@@ -18,6 +18,8 @@ import { OperationsController } from '../operations/operations.controller.js';
 import { OPERATIONS_SERVICE } from '../operations/operations.service.js';
 import { WebChatModule } from '../channels/web-chat/module.js';
 import { GuardrailsModule } from '../guardrails/module.js';
+import { COORDINATION_CALLBACK_HANDLER } from '../coordination/ports.js';
+import { MerchantCallbackController } from '../coordination/merchant-callback.controller.js';
 import type { ConciergeComposition } from './composition.js';
 
 /**
@@ -30,6 +32,8 @@ import type { ConciergeComposition } from './composition.js';
  * | --- | --- | --- |
  * | `GET /health` | starter, preserved | none |
  * | `/channels/web-chat/*` | H-chat | session header, resolved server-side |
+ * | `/channels/web-chat/coordination/*` | team inquiry | session header plus scoped verification |
+ * | `/coordination/merchant-callback` | fixture merchant | provider and merchant proofs over raw bytes |
  * | `/operator/cases/*` | I | operator bearer session, company-scoped |
  * | `/approvals/*`, `/policies/*` | D | operator bearer session |
  * | `/operations/*` | E | operator bearer session (this module) |
@@ -141,6 +145,15 @@ export class ConciergeModule {
           // The transport boundary uses the same decision service and key, so a reply can
           // only be sent under a current exact recipient and content claim.
           claimGuard: composition.channelGuard,
+          ...(composition.coordination === null
+            ? {}
+            : {
+                coordination: {
+                  panel: composition.coordination.panel,
+                  service: composition.coordination.service,
+                  customer: composition.coordination.customer,
+                },
+              }),
         }),
         ApprovalsModule.forRoot({
           policies: composition.policyRepository,
@@ -159,13 +172,19 @@ export class ConciergeModule {
           sessions: composition.operator.sessions,
         }),
       ],
-      controllers: [HealthController, OperationsController],
+      controllers:
+        composition.coordination?.callback === null || composition.coordination === null
+          ? [HealthController, OperationsController]
+          : [HealthController, OperationsController, MerchantCallbackController],
       providers: [
         { provide: OPERATIONS_SERVICE, useValue: composition.operator.operations },
         {
           provide: CONCIERGE_OPERATIONS_ACTOR,
           useValue: (token: string | null) => composition.operator.operationsActorFor(token),
         },
+        ...(composition.coordination?.callback === null || composition.coordination === null
+          ? []
+          : [{ provide: COORDINATION_CALLBACK_HANDLER, useValue: composition.coordination.callback }]),
         { provide: APP_GUARD, useClass: OperationsActorGuard },
         { provide: ConciergeMaintenance, useValue: maintenance },
         { provide: 'TEEKIROL_CONCIERGE_SHUTDOWN', useValue: () => composition.stop() },

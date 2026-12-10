@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "catalog": "booking-v1",
+  "cases": [
+    {
+      "source": "sanitized_history",
+      "profile": "verified_booking",
+      "turns": [
+        { "text": "Hi, could you shift my appointment to Friday please?", "expect": "two_friday_options" },
+        { "text": "Let's do the ten o'clock one.", "expect": "ten_at_1500" },
+        { "text": "Okay, go ahead.", "expect": "confirmed_selection" }
+      ]
+    },
+    {
+      "source": "synthetic_ticket",
+      "profile": "verified_booking",
+      "turns": [
+        { "text": "Hi, could you shift my appointment to Friday please?", "expect": "two_friday_options" },
+        { "text": "Let's do the ten o'clock one.", "expect": "ten_at_1500" },
+        { "text": "Okay, go ahead.", "expect": "confirmed_selection" }
+      ]
+    },
+    {
+      "source": "sanitized_history",
+      "profile": "verified_booking",
+      "turns": [
+        { "text": "Could you move it to Friday afternoon?", "expect": "two_friday_options" },
+        { "text": "Could you move it to Friday afternoon?", "expect": "two_friday_options" }
+      ]
+    },
+    { "source": "defensive_fixture", "scenario": "expired_verification" },
+    { "source": "defensive_fixture", "scenario": "unsupported_request" },
+    { "source": "sanitized_history", "unsupported": true }
+  ]
+}

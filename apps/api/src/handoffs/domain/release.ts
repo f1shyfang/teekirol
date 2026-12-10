@@ -7,7 +7,11 @@ import { isUnknownOutcome, type CaseOwner, type Handoff, type Operation } from '
  * may still change the backend: an in-flight dispatch would otherwise finish after the
  * concierge regained control, and an uncertain outcome must be reconciled first.
  */
-export type ReleaseBlockReason = 'not_case_owner' | 'operation_in_flight' | 'uncertain_operation';
+export type ReleaseBlockReason =
+  | 'not_case_owner'
+  | 'operation_in_flight'
+  | 'uncertain_operation'
+  | 'coordination_pending';
 
 export interface ReleaseInterlock {
   readonly allowed: boolean;
@@ -20,6 +24,13 @@ export interface ReleaseInterlockInput {
   readonly handoff: Handoff | null;
   readonly operations: readonly Operation[];
   readonly operatorId: string;
+  /**
+   * Why an outreach send must be resolved first, from the coordination records.
+   *
+   * A claim fences future sends but cannot recall a message that may already have left, so
+   * release waits until that effect is reconciled.
+   */
+  readonly coordinationReleaseBlocker?: string | null;
 }
 
 /** True for an operation that has already been sent to a backend and may still finish. */
@@ -61,6 +72,10 @@ export function evaluateReleaseInterlock(input: ReleaseInterlockInput): ReleaseI
       reason: 'operation_in_flight',
       detail: `Operation ${dispatched[0].operationKey} is still in progress. Return the case once its outcome is recorded.`,
     };
+  }
+  const coordination = input.coordinationReleaseBlocker ?? null;
+  if (coordination !== null && coordination !== '') {
+    return { allowed: false, reason: 'coordination_pending', detail: coordination };
   }
   return { allowed: true };
 }

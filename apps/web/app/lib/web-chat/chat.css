@@ -453,3 +453,58 @@
     transition: none;
   }
 }
+
+/* The merchant inquiry: a review of exact outbound text, then its attributed answer. */
+.chat-coordination {
+  margin-top: var(--teekirol-space-6);
+  padding-top: var(--teekirol-space-5);
+  border-top: 1px solid var(--teekirol-color-divider);
+  display: flex;
+  flex-direction: column;
+  gap: var(--teekirol-space-3);
+}
+
+.chat-proposal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--teekirol-space-3);
+}
+
+.chat-exact {
+  border: 1px solid var(--teekirol-color-divider);
+  border-radius: var(--teekirol-radius-control);
+  background: var(--teekirol-color-field);
+  padding: var(--teekirol-space-3);
+}
+
+.chat-exact-label {
+  margin: 0 0 var(--teekirol-space-2);
+  font-size: 0.75rem;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--teekirol-color-muted);
+}
+
+.chat-exact-subject {
+  margin: 0 0 var(--teekirol-space-2);
+  font-weight: 500;
+}
+
+.chat-exact-body {
+  margin: 0;
+}
+
+.chat-answer {
+  border-left: 3px solid var(--teekirol-color-success);
+  padding-left: var(--teekirol-space-3);
+}
+
+.chat-answer-text {
+  margin: 0 0 var(--teekirol-space-1);
+}
+
+.chat-coordination-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--teekirol-space-2);
+}

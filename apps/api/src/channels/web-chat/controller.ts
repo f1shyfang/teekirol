@@ -52,12 +52,13 @@ import {
 } from '@teekirol/guardrails';
 
 import { WEB_CHAT_CONTENT_GATE, type WebContentGate } from '../../guardrails/content-gate.js';
-import type { ChatCaseGateway, ChatClock } from './ports.js';
+import type { ChatCaseGateway, ChatClock, ChatCoordinationPanel } from './ports.js';
 import {
   ChatConversationUnavailableError,
   WEB_CHAT_CLAIM_GUARD,
   WEB_CHAT_CLOCK,
   WEB_CHAT_COMPANY_ID,
+  WEB_CHAT_COORDINATION,
   WEB_CHAT_DELIVERY_REPOSITORY,
   WEB_CHAT_GATEWAY,
   WEB_CHAT_OUTBOUND_LEDGER,
@@ -231,6 +232,8 @@ export class WebChatController {
     @Optional()
     @Inject(WEB_CHAT_CLAIM_GUARD)
     private readonly claimGuard: ChannelContentGuard | null = null,
+    /** Present only on a deployment that configured the outreach inquiry. */
+    @Optional() @Inject(WEB_CHAT_COORDINATION) private readonly coordination?: ChatCoordinationPanel,
   ) {}
 
   /** `startChatSession`: issue a session for a first-time conversation. */
@@ -697,12 +700,25 @@ export class WebChatController {
       toChatTranscript(state.snapshot.messages ?? []),
       now,
     );
+    const panel = this.coordination === undefined
+      ? {}
+      : {
+          coordination: await this.coordination.view(
+            await this.coordination.resolve({
+              session,
+              caseId: state.snapshot.case.caseId,
+              permission: 'read',
+              now,
+            }),
+          ),
+        };
     return {
       session: sessionView(session),
       view: materialized.view,
       lockedCase: null,
       transcript: [...materialized.transcript],
       ...(retryVerification ? { retryVerification } : {}),
+      ...panel,
     };
   }
 

@@ -1,0 +1,869 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "Simulation report v1",
+ "description": "The complete v1 report document a consumer reads from stdout. One admitted run carries full provenance, one row per admitted ordinal in input order and totals; a preflight carries only verified fields and no rows. Every value is a digest, a closed identifier, a boolean, a counter or a bounded number. No reply text, source text, identifier of a real ticket or host path is part of this document.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "schemaVersion",
+  "kind",
+  "scope",
+  "status",
+  "exitCode"
+ ],
+ "properties": {
+  "schemaVersion": {
+   "type": "integer",
+   "const": 1
+  },
+  "kind": {
+   "type": "string",
+   "enum": [
+    "run",
+    "preflight"
+   ]
+  },
+  "scope": {
+   "type": "string",
+   "const": "fixture_only"
+  },
+  "status": {
+   "type": "string",
+   "enum": [
+    "pass",
+    "fail",
+    "inconclusive"
+   ]
+  },
+  "exitCode": {
+   "type": "integer",
+   "enum": [
+    0,
+    1,
+    2
+   ]
+  },
+  "termination": {
+   "type": "string",
+   "enum": [
+    "completed",
+    "interrupted"
+   ]
+  },
+  "reason": {
+   "type": "string",
+   "enum": [
+    "suite_unavailable",
+    "suite_sha256_mismatch",
+    "suite_too_large",
+    "suite_not_regular",
+    "suite_invalid_utf8",
+    "suite_invalid_json",
+    "suite_duplicate_key",
+    "suite_too_deep",
+    "suite_invalid_envelope",
+    "suite_unknown_scenario",
+    "suite_unknown_expectation",
+    "suite_unknown_profile",
+    "suite_unpaired_surrogate",
+    "suite_blank_message",
+    "suite_message_too_long",
+    "suite_case_count",
+    "suite_turn_count",
+    "catalog_unavailable",
+    "catalog_mismatch",
+    "profile_inconsistent",
+    "unsupported_option",
+    "unsupported_resource_setting",
+    "approval_mismatch",
+    "asset_missing",
+    "manifest_mismatch",
+    "bootstrap_mismatch",
+    "verification_helper_mismatch",
+    "interpreter_manifest_mismatch",
+    "environment_manifest_mismatch",
+    "library_manifest_mismatch",
+    "interpreter_unverified",
+    "environment_unverified",
+    "libraries_unverified",
+    "interpreter_tree_mismatch",
+    "environment_tree_mismatch",
+    "library_mismatch",
+    "loader_mismatch",
+    "binary_mismatch",
+    "distribution_mismatch",
+    "version_mismatch",
+    "protection_required",
+    "resources_pinned",
+    "test_seam_unapproved",
+    "private_option_refused",
+    "sha256sum_missing",
+    "runtime_missing",
+    "release_outside_source",
+    "release_not_empty",
+    "harness_error",
+    "harness_verificationerror",
+    "harness_protocolerror",
+    "harness_supervisorerror",
+    "harness_internalerror",
+    "gate_mode_unknown",
+    "candidate_invalid",
+    "candidate_unknown",
+    "candidate_unavailable",
+    "candidate_incomplete"
+   ]
+  },
+  "verified": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "Only fields this entry actually verified, with bounded shapes. Nothing is guessed.",
+   "properties": {
+    "releaseId": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 64
+    },
+    "harnessReleaseSha": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{40}$"
+    },
+    "catalogSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "contractAssetsSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "builderStageSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "protection": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "required",
+      "mode"
+     ],
+     "properties": {
+      "required": {
+       "type": "boolean"
+      },
+      "mode": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 32
+      },
+      "stage": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "note": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 400
+      }
+     }
+    },
+    "runtime": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "python",
+      "node",
+      "bwrap",
+      "git",
+      "distributions",
+      "pythonTreeDigest",
+      "venvTreeDigest",
+      "protection"
+     ],
+     "properties": {
+      "python": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 32
+      },
+      "node": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "bwrap": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "git": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "distributions": {
+       "type": "array",
+       "maxItems": 256,
+       "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+       }
+      },
+      "pythonTreeDigest": {
+       "type": "string",
+       "pattern": "^[0-9a-f]{64}$"
+      },
+      "venvTreeDigest": {
+       "type": "string",
+       "pattern": "^[0-9a-f]{64}$"
+      },
+      "protection": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "operatorUid",
+        "releaseOwnerUid",
+        "ancestorOwnerUids",
+        "ownedByOperator",
+        "writableByOperator",
+        "enforced"
+       ],
+       "properties": {
+        "operatorUid": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 4294967295
+        },
+        "releaseOwnerUid": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 4294967295
+        },
+        "ancestorOwnerUids": {
+         "type": "array",
+         "maxItems": 64,
+         "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+         }
+        },
+        "ownedByOperator": {
+         "type": "boolean"
+        },
+        "writableByOperator": {
+         "type": "boolean"
+        },
+        "enforced": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "provenance": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "candidateSha",
+    "harnessSha256",
+    "harnessReleaseSha",
+    "approvalSha256",
+    "manifestSha256",
+    "catalogSha256",
+    "contractAssetsSha256",
+    "candidateAssetsSha256",
+    "candidateContractsSha256",
+    "environmentManifestSha256",
+    "suiteSha256",
+    "builderStageSha256",
+    "boundary",
+    "workflow",
+    "provider",
+    "runner",
+    "runtime",
+    "protection",
+    "clock",
+    "resources",
+    "gate",
+    "adapterSha256",
+    "checkerSha256",
+    "profilesSha256",
+    "inboundFixtureSha256"
+   ],
+   "properties": {
+    "candidateSha": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{40}$"
+    },
+    "harnessSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "harnessReleaseSha": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{40}$"
+    },
+    "approvalSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "manifestSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "catalogSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "contractAssetsSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "candidateAssetsSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "candidateContractsSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "environmentManifestSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "suiteSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "builderStageSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "boundary": {
+     "type": "string",
+     "const": "ai-service.create_turn/v1"
+    },
+    "workflow": {
+     "type": "string",
+     "const": "update_booking"
+    },
+    "provider": {
+     "type": "string",
+     "const": "deterministic"
+    },
+    "runner": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 64
+    },
+    "runtime": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "python",
+      "node",
+      "bwrap",
+      "git",
+      "distributions",
+      "pythonTreeDigest",
+      "venvTreeDigest",
+      "protection"
+     ],
+     "properties": {
+      "python": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 32
+      },
+      "node": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "bwrap": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "git": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "distributions": {
+       "type": "array",
+       "maxItems": 256,
+       "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+       }
+      },
+      "pythonTreeDigest": {
+       "type": "string",
+       "pattern": "^[0-9a-f]{64}$"
+      },
+      "venvTreeDigest": {
+       "type": "string",
+       "pattern": "^[0-9a-f]{64}$"
+      },
+      "protection": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "operatorUid",
+        "releaseOwnerUid",
+        "ancestorOwnerUids",
+        "ownedByOperator",
+        "writableByOperator",
+        "enforced"
+       ],
+       "properties": {
+        "operatorUid": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 4294967295
+        },
+        "releaseOwnerUid": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 4294967295
+        },
+        "ancestorOwnerUids": {
+         "type": "array",
+         "maxItems": 64,
+         "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+         }
+        },
+        "ownedByOperator": {
+         "type": "boolean"
+        },
+        "writableByOperator": {
+         "type": "boolean"
+        },
+        "enforced": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    },
+    "protection": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "required",
+      "mode"
+     ],
+     "properties": {
+      "required": {
+       "type": "boolean"
+      },
+      "mode": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 32
+      },
+      "stage": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "note": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 400
+      }
+     }
+    },
+    "clock": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "start",
+      "stepSeconds",
+      "readAgeSeconds",
+      "fixturePolicyVersion"
+     ],
+     "properties": {
+      "start": {
+       "type": "string"
+      },
+      "stepSeconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 3600
+      },
+      "readAgeSeconds": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 600
+      },
+      "fixturePolicyVersion": {
+       "type": "string"
+      }
+     }
+    },
+    "resources": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "jobs",
+      "caseSeconds",
+      "addressSpaceBytes",
+      "outputCapBytes",
+      "batchSeconds"
+     ],
+     "properties": {
+      "jobs": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 4
+      },
+      "caseSeconds": {
+       "type": "integer",
+       "const": 10
+      },
+      "addressSpaceBytes": {
+       "type": "integer",
+       "const": 268435456
+      },
+      "outputCapBytes": {
+       "type": "integer",
+       "const": 65536
+      },
+      "batchSeconds": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 600
+      }
+     }
+    },
+    "gate": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "mode"
+     ],
+     "properties": {
+      "mode": {
+       "oneOf": [
+        {
+         "type": "string",
+         "maxLength": 32
+        },
+        {
+         "type": "null"
+        }
+       ]
+      }
+     }
+    },
+    "adapterSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "checkerSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "profilesSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "inboundFixtureSha256": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    }
+   }
+  },
+  "rows": {
+   "type": "array",
+   "maxItems": 500,
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "ordinal",
+     "source",
+     "profile",
+     "status",
+     "planned",
+     "attempted",
+     "completed",
+     "coverage",
+     "effects",
+     "rules",
+     "firstIssue"
+    ],
+    "properties": {
+     "ordinal": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500
+     },
+     "source": {
+      "type": "string",
+      "enum": [
+       "synthetic_ticket",
+       "defensive_fixture",
+       "sanitized_history"
+      ]
+     },
+     "profile": {
+      "oneOf": [
+       {
+        "type": "string",
+        "maxLength": 64
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "pass",
+       "fail",
+       "inconclusive"
+      ]
+     },
+     "planned": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+     },
+     "attempted": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+     },
+     "completed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 8
+     },
+     "coverage": {
+      "type": "string",
+      "enum": [
+       "complete",
+       "incomplete"
+      ]
+     },
+     "effects": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "absent",
+       "rejectingCalls",
+       "sandbox"
+      ],
+      "properties": {
+       "absent": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": {
+         "type": "string",
+         "enum": [
+          "send",
+          "dispatch",
+          "execute",
+          "lookup"
+         ]
+        }
+       },
+       "rejectingCalls": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 1000000
+        }
+       },
+       "sandbox": {
+        "type": "string",
+        "enum": [
+         "clean",
+         "violation",
+         "incomplete",
+         "not_started"
+        ]
+       }
+      }
+     },
+     "rules": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "boolean"
+      }
+     },
+     "firstIssue": {
+      "oneOf": [
+       {
+        "type": "null"
+       },
+       {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+         "phase",
+         "turn",
+         "rule"
+        ],
+        "properties": {
+         "phase": {
+          "type": "string",
+          "enum": [
+           "setup",
+           "launch",
+           "input",
+           "turn",
+           "teardown"
+          ]
+         },
+         "turn": {
+          "oneOf": [
+           {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+           },
+           {
+            "type": "null"
+           }
+          ]
+         },
+         "rule": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+         }
+        }
+       }
+      ]
+     }
+    }
+   }
+  },
+  "totals": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "input",
+    "bySource",
+    "byStatus",
+    "completeCases",
+    "incompleteCases",
+    "planned",
+    "attempted",
+    "completed"
+   ],
+   "properties": {
+    "input": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 500
+    },
+    "bySource": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 500
+     }
+    },
+    "byStatus": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "pass",
+      "fail",
+      "inconclusive"
+     ],
+     "properties": {
+      "pass": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 500
+      },
+      "fail": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 500
+      },
+      "inconclusive": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 500
+      }
+     }
+    },
+    "completeCases": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 500
+    },
+    "incompleteCases": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 500
+    },
+    "planned": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4000
+    },
+    "attempted": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4000
+    },
+    "completed": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4000
+    }
+   }
+  }
+ },
+ "oneOf": [
+  {
+   "type": "object",
+   "required": [
+    "kind",
+    "termination",
+    "provenance",
+    "rows",
+    "totals"
+   ],
+   "properties": {
+    "kind": {
+     "const": "run"
+    }
+   }
+  },
+  {
+   "type": "object",
+   "required": [
+    "kind",
+    "reason",
+    "verified",
+    "rows"
+   ],
+   "properties": {
+    "kind": {
+     "const": "preflight"
+    }
+   }
+  }
+ ]
+}

@@ -19,6 +19,7 @@ import {
   WEB_CHAT_CLAIM_GUARD,
   WEB_CHAT_CLOCK,
   WEB_CHAT_COMPANY_ID,
+  WEB_CHAT_COORDINATION,
   WEB_CHAT_DELIVERY_REPOSITORY,
   WEB_CHAT_GATEWAY,
   WEB_CHAT_OUTBOUND_LEDGER,
@@ -26,7 +27,17 @@ import {
   WEB_CHAT_TRANSPORT,
   type ChatCaseGateway,
   type ChatClock,
+  type ChatCoordinationPanel,
 } from './ports.js';
+import { WebChatCoordinationController } from './coordination.controller.js';
+import {
+  COORDINATION_CLOCK,
+  COORDINATION_CUSTOMER_PORT,
+  COORDINATION_SERVICE,
+  COORDINATION_SESSION_STORE,
+  type CoordinationCustomerPort,
+} from '../../coordination/ports.js';
+import type { CoordinationService } from '../../coordination/service.js';
 
 /**
  * Registers the customer web chat channel with the API.
@@ -83,6 +94,12 @@ export interface WebChatModuleOptions {
    * clock as `guard`. Required: without it no reply is delivered.
    */
   readonly claimGuard: ChannelContentGuard;
+  /** The outreach inquiry panel. Omitted when the team flow is not configured. */
+  readonly coordination?: {
+    readonly panel: ChatCoordinationPanel;
+    readonly service: CoordinationService;
+    readonly customer: CoordinationCustomerPort;
+  };
 }
 
 const systemClock: ChatClock = { now: () => new Date().toISOString() };
@@ -140,6 +157,8 @@ export class WebChatModule {
     }
     const clock = options.clock ?? systemClock;
     const companyId = options.companyId ?? DEV_COMPANY_ID;
+    // One session store per module: the chat routes and the coordination routes must resolve
+    // the same session, so the store is created once and provided under both tokens.
     const sessions = options.sessions ?? new InMemoryChatSessionStore();
 
     // No fixture gateway by default: the composition is named explicitly or not at all.
@@ -158,8 +177,24 @@ export class WebChatModule {
       { provide: WEB_CHAT_GATEWAY, useValue: gateway },
       { provide: WEB_CHAT_CONTENT_GATE, useValue: options.guard },
       { provide: WEB_CHAT_CLAIM_GUARD, useValue: options.claimGuard },
+      ...(options.coordination === undefined
+        ? []
+        : [
+            { provide: WEB_CHAT_COORDINATION, useValue: options.coordination.panel },
+            { provide: COORDINATION_SERVICE, useValue: options.coordination.service },
+            { provide: COORDINATION_CUSTOMER_PORT, useValue: options.coordination.customer },
+            { provide: COORDINATION_SESSION_STORE, useValue: sessions },
+            { provide: COORDINATION_CLOCK, useValue: clock },
+          ]),
     ];
 
-    return { module: WebChatModule, controllers: [WebChatController], providers };
+    return {
+      module: WebChatModule,
+      controllers:
+        options.coordination === undefined
+          ? [WebChatController]
+          : [WebChatController, WebChatCoordinationController],
+      providers,
+    };
   }
 }

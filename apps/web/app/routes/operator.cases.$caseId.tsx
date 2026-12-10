@@ -3,15 +3,18 @@ import { json } from '@remix-run/node';
 import { Form, Link, useActionData, useLoaderData, useNavigation } from '@remix-run/react';
 import type { ReactNode } from 'react';
 
-import type { ApprovalView } from '../operator/api';
+import type { ApprovalView, CoordinationOperatorView, CoordinationReconciliation } from '../operator/api';
 import {
+  cancelCoordination,
   claimCase,
   decideApproval,
   loadCase,
+  reconcileCoordination,
   reconcileOperation,
   recordManualOutcome,
   releaseCase,
   requestTransfer,
+  resumeCoordination,
   type ApiResult,
 } from '../operator/api';
 import {
@@ -30,6 +33,10 @@ import {
   CASE_STATUS_LABELS,
   CASE_STATUS_TONES,
   CHANNEL_LABELS,
+  COORDINATION_CONSENT_LABELS,
+  COORDINATION_DELIVERY_LABELS,
+  COORDINATION_LABELS,
+  COORDINATION_TONES,
   HANDOFF_REASON_LABELS,
   OPERATION_STATUS_LABELS,
   OPERATION_STATUS_TONES,
@@ -42,6 +49,7 @@ import {
   parameterValue,
   shortDigest,
   titleCase,
+  type Tone,
 } from '../operator/format';
 import { readOperatorSession } from '../operator/session';
 
@@ -148,6 +156,33 @@ export async function action({ request, params }: ActionFunctionArgs) {
         'Review recorded. The operation is no longer uncertain.',
       );
     }
+    case 'coordination-cancel': {
+      const reason = optionalText(form, 'reason');
+      return respond(
+        await cancelCoordination(token, caseId, reason),
+        'The merchant inquiry is cancelled. No further message will be sent; a send that may already have left stays listed until it is reconciled.',
+      );
+    }
+    case 'coordination-reconcile': {
+      // The check names one case and reports what its own pass settled. A click that found
+      // nothing outstanding says so, and one whose send was settled elsewhere says that
+      // instead of claiming the send was resolved here.
+      const result = await reconcileCoordination(token, caseId);
+      if (!result.ok) return actionFailure(result);
+      return json(reconciliationNotice(result.data.reconciliation));
+    }
+    case 'coordination-resume': {
+      // The one act that re-opens held work. The answer is the inquiry as it now stands, so
+      // the notice says what the resumed run did rather than assuming it published anything.
+      const result = await resumeCoordination(token, caseId);
+      if (!result.ok) {
+        if (result.status === 401) return json({ state: 'signed_out' as const });
+        // A refusal names what still holds the case, which is the part the operator can act
+        // on; the generic message alone would leave them without a next step.
+        return json({ problem: result.detail ?? result.message });
+      }
+      return json(resumeNotice(result.data));
+    }
     case 'transfer': {
       const reason = text(form, 'reason');
       if (reason.length === 0) return json({ problem: 'Choose why the case is being transferred.' });
@@ -167,6 +202,85 @@ export async function action({ request, params }: ActionFunctionArgs) {
 
 function respond(result: ApiResult<unknown>, notice: string) {
   if (result.ok) return json({ notice });
+  return actionFailure(result);
+}
+
+/**
+ * What the check actually settled, in the operator's words.
+ *
+ * The settlement count decides what the notice claims: a send another check or the background
+ * sweep settled first leaves the count at zero, so the notice says the send was already
+ * settled instead of taking the change in the case's own counts as this click's work. A send
+ * that stays unresolved is a warning, because the case is still held.
+ *
+ * The count is the coordinator's, and it is scoped across every run of the case, so the send it
+ * settled is not necessarily the one the panel displays. The notice reports the count alone and
+ * leaves the separate send field to show its own result.
+ */
+function reconciliationNotice(reconciliation: CoordinationReconciliation): {
+  readonly notice: string;
+  readonly tone: Tone;
+} {
+  if (reconciliation.reconciled > 0) {
+    const settled =
+      reconciliation.reconciled === 1
+        ? 'The transport settled one merchant send.'
+        : `The transport settled ${reconciliation.reconciled} merchant sends.`;
+    return reconciliation.outstandingAfter === 0
+      ? { notice: `${settled} Nothing is outstanding on this case.`, tone: 'success' }
+      : {
+          notice: `${settled} ${reconciliation.outstandingAfter} still unresolved on this case.`,
+          tone: 'warning',
+        };
+  }
+  if (reconciliation.outstandingAfter > 0) {
+    return {
+      notice: 'The merchant send is still unresolved. It stays listed as pending on this case.',
+      tone: 'warning',
+    };
+  }
+  if (reconciliation.outstandingBefore > 0) {
+    return {
+      notice: 'The merchant send was settled before this check. Nothing is outstanding now.',
+      tone: 'success',
+    };
+  }
+  return { notice: 'No merchant send was outstanding, so nothing changed.', tone: 'success' };
+}
+
+/**
+ * What re-opening the inquiry did, read from the inquiry as it now stands.
+ *
+ * Re-opening the run is the whole of the act, so the resume publishes nothing itself: the
+ * answer it was holding is interpreted by the next maintenance pass or the merchant's next
+ * reply. Nothing here predicts which of those lands first, so the notice repeats the state the
+ * server returned, with the next step it derived.
+ */
+function resumeNotice(view: CoordinationOperatorView): { readonly notice: string; readonly tone: Tone } {
+  if (view.state === 'answered') {
+    return {
+      notice:
+        'The inquiry resumed and the merchant’s answer is already recorded. The customer chat shows it with its source the next time the request is opened.',
+      tone: 'success',
+    };
+  }
+  if (view.state === 'needs_review') {
+    return {
+      notice: 'The inquiry resumed but still needs a person. Check what the coordinator recorded before acting.',
+      tone: 'warning',
+    };
+  }
+  if (view.state === 'cancelled') {
+    return {
+      notice: 'The inquiry is cancelled, so nothing resumed. The customer can ask a fresh question.',
+      tone: 'warning',
+    };
+  }
+  return { notice: `The inquiry resumed. ${view.nextStep}`, tone: 'success' };
+}
+
+/** The failure the operator console renders for a refused action. */
+function actionFailure(result: Extract<ApiResult<unknown>, { readonly ok: false }>) {
   if (result.status === 401) return json({ state: 'signed_out' as const });
   return json({ problem: result.message });
 }
@@ -270,12 +384,116 @@ export default function CaseDetailRoute() {
         </Alert>
       ) : null}
       {actionData !== undefined && 'notice' in actionData ? (
-        <Alert tone="success" title={actionData.notice} />
+        <Alert
+          tone={'tone' in actionData ? actionData.tone : 'success'}
+          title={actionData.notice}
+        />
       ) : null}
 
       <Panel id="next-step" title="Next step">
         <p className="operator-next-step">{detail.nextStep}</p>
       </Panel>
+
+      {detail.coordination !== null ? (
+        <Panel
+          id="coordination"
+          title="Merchant inquiry"
+          description={detail.coordination.source}
+        >
+          <div className="operator-actions">
+            <StatusBadge tone={COORDINATION_TONES[detail.coordination.state]}>
+              {COORDINATION_LABELS[detail.coordination.state]}
+            </StatusBadge>
+            {detail.coordination.pendingEffect ? (
+              <StatusBadge tone="warning">Message may be in flight</StatusBadge>
+            ) : null}
+            {detail.coordination.releaseBlockedReason !== null ? (
+              <StatusBadge tone="warning">Release blocked</StatusBadge>
+            ) : null}
+          </div>
+
+          <DataList
+            items={[
+              { label: 'Merchant', value: detail.coordination.merchantDisplayName ?? 'Not chosen' },
+              { label: 'Question', value: detail.coordination.question ?? 'Not recorded' },
+              {
+                label: 'Customer decision',
+                value:
+                  detail.coordination.consentStatus === null
+                    ? 'None recorded'
+                    : COORDINATION_CONSENT_LABELS[detail.coordination.consentStatus] ??
+                      titleCase(detail.coordination.consentStatus),
+              },
+              {
+                label: 'Approval expires',
+                value:
+                  detail.coordination.consentExpiresAt === null
+                    ? 'Not applicable'
+                    : formatTimestamp(detail.coordination.consentExpiresAt),
+              },
+              {
+                label: 'Send',
+                value:
+                  detail.coordination.deliveryState === null
+                    ? 'No message prepared'
+                    : (COORDINATION_DELIVERY_LABELS[detail.coordination.deliveryState] ??
+                      titleCase(detail.coordination.deliveryState)),
+              },
+              {
+                label: 'Answer',
+                value:
+                  detail.coordination.answer === null
+                    ? detail.coordination.publication ?? 'No answer recorded'
+                    : `${titleCase(detail.coordination.answer)} · ${detail.coordination.evidenceState ?? 'recorded'}`,
+              },
+              { label: 'What to do', value: detail.coordination.nextStep },
+            ]}
+          />
+
+          {detail.coordination.pendingEffect ? (
+            <Alert tone="warning" title="A merchant message may already have left">
+              <p>
+                A claim stops new sends but cannot recall this one. Reconcile the send before returning the case to
+                automation.
+              </p>
+            </Alert>
+          ) : null}
+
+          <div className="operator-actions">
+            {detail.coordination.canReconcile ? (
+              <Form method="post">
+                <input type="hidden" name="intent" value="coordination-reconcile" />
+                <SubmitButton variant="secondary">Check the send</SubmitButton>
+              </Form>
+            ) : null}
+            {detail.coordination.canCancel ? (
+              <Form method="post" className="operator-form">
+                <input type="hidden" name="intent" value="coordination-cancel" />
+                <div className="operator-field">
+                  <label htmlFor="coordination-cancel-reason">Why cancel</label>
+                  <input id="coordination-cancel-reason" name="reason" maxLength={500} />
+                </div>
+                <SubmitButton variant="secondary">Cancel the inquiry</SubmitButton>
+              </Form>
+            ) : null}
+          </div>
+
+          {detail.coordination.canResume ? (
+            <Form method="post" className="operator-form">
+              <input type="hidden" name="intent" value="coordination-resume" />
+              <p className="operator-field-help">
+                The inquiry is held for review and nothing it sent is still in flight. This control resumes this
+                inquiry only: automation can process an answer already received once the case is handed back, and
+                otherwise the inquiry waits for the reply again. Returning the case to automation stays a separate
+                decision.
+              </p>
+              <SubmitButton variant="secondary">Resume the inquiry</SubmitButton>
+            </Form>
+          ) : detail.coordination.state === 'needs_review' && detail.coordination.resumeBlockedReason !== null ? (
+            <p className="operator-field-help">{detail.coordination.resumeBlockedReason}</p>
+          ) : null}
+        </Panel>
+      ) : null}
 
       {detail.uncertainOperations.length > 0 ? (
         <Panel

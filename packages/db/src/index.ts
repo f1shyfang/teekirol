@@ -47,3 +47,5 @@ export type {
   SanitationOptions,
   SanitationProgress,
 } from './maintenance/legacy-sanitation.js';
+export type { CoordinationRepositories } from './coordination/scope.js';
+export { createCoordinationRepositories } from './coordination/scope.js';

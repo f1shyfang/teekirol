@@ -15,6 +15,13 @@ import {
 } from '@teekirol/guardrails';
 
 import { createCaseIdentityService } from '../cases/identity-service.js';
+import type { ChatCoordinationPanel } from '../channels/web-chat/ports.js';
+import type { MerchantCallbackHandler } from '../coordination/callback-handler.js';
+import type { CoordinationCustomerPort } from '../coordination/ports.js';
+import type { CoordinationService } from '../coordination/service.js';
+import { createCoordinationWiring } from '../coordination/wiring.js';
+import type { CoordinationOperatorPort } from '../handoffs/domain/ports.js';
+import type { MaintenanceReport as CoordinationMaintenanceReport } from '@teekirol/workflow-engine/coordination';
 import type { IdGenerator } from '../cases/ports.js';
 import { createLocalBookingFixtureStore } from './booking-fixture-store.js';
 import { ConciergeChatGateway } from './chat-gateway.js';
@@ -99,6 +106,21 @@ export interface ConciergeComposition {
     /** Parked-dispatch review: claimed attempts whose provider outcome is unknown. */
     readonly dispatches: GuardDispatchReviewService;
   };
+  /**
+   * The outreach inquiry, or null when no fixture merchant is configured.
+   *
+   * Absent by default, so an unchanged pilot starts exactly as it did and needs no merchant
+   * configuration or credentials.
+   */
+  readonly coordination: {
+    /** The API adapter over the workflow coordinator: PostgreSQL only. */
+    readonly service: CoordinationService;
+    readonly panel: ChatCoordinationPanel;
+    readonly customer: CoordinationCustomerPort;
+    readonly operator: CoordinationOperatorPort;
+    /** Present only when both callback proofs are configured. */
+    readonly callback: MerchantCallbackHandler | null;
+  } | null;
   /** One pass of the expiry and recovery sweeps; also run at startup. */
   runMaintenance(): Promise<MaintenanceReport>;
   stop(): Promise<void>;
@@ -107,6 +129,12 @@ export interface ConciergeComposition {
 export interface MaintenanceReport {
   readonly expiredVerifications: number;
   readonly recoveredOperations: readonly string[];
+  /**
+   * The outreach reconciliation pass, kept separate from approval and from new dispatch.
+   *
+   * Null when no fixture merchant is configured.
+   */
+  readonly coordination: CoordinationMaintenanceReport | null;
   readonly errors: readonly string[];
 }
 
@@ -333,6 +361,28 @@ export async function createConciergeComposition(
     );
   }
 
+  // The team inquiry: one coordinator over the PostgreSQL coordination repositories, one
+  // fixture directory release, one synthetic transport over the durable merchant ledger.
+  // Null when no fixture merchant is configured, so an unchanged pilot starts exactly as it
+  // did and needs no merchant configuration or credentials.
+  const coordinationWiring = createCoordinationWiring({
+    config,
+    store,
+    repositories,
+    sessions,
+    clock,
+    log,
+    // The one platform guard: the same decision service the chat transcript uses. Coordination
+    // cannot be composed without it, so a reply, a send and a published result are decided under
+    // the same active revision as every other message.
+    guard: {
+      service: guardService,
+      configuredProofs: [config.verification.code],
+    },
+  });
+  const coordinationService = coordinationWiring?.service ?? null;
+  const coordinationOperator: CoordinationOperatorPort | null = coordinationWiring?.operator ?? null;
+
   const operator = createOperatorWiring({
     config,
     repositories,
@@ -342,6 +392,7 @@ export async function createConciergeComposition(
     // Operator notes and every free-text value the console shows are decided under the
     // company's current revision through the same gate as customer content.
     textGuard: createOperatorTextGuard({ gate: contentGate }),
+    ...(coordinationOperator === null ? {} : { coordination: coordinationOperator }),
   });
 
   const gateway = new ConciergeChatGateway({
@@ -422,6 +473,28 @@ export async function createConciergeComposition(
     },
   });
 
+  // The panel reuses the chat gateway's own resume/authorise path, so the case, actor and
+  // verification behind every customer action are the ones a chat turn would use.
+  const coordinationCustomer: CoordinationCustomerPort = {
+    resolve: (input) => gateway.resolveCoordinationContext(input),
+  };
+  const coordinationPanel: ChatCoordinationPanel | null =
+    coordinationService === null
+      ? null
+      : {
+          resolve: (input) => coordinationCustomer.resolve(input),
+          view: (context) => coordinationService.view(context),
+        };
+  const coordinationCallback: MerchantCallbackHandler | null = coordinationWiring?.callback ?? null;
+
+  if (coordinationService !== null) {
+    // The merchant's own identity and the ledger path stay out of the log: the release version
+    // and the policy version are enough to say which deployment started.
+    log(
+      `concierge team: ${config.team.enabled ? 'enabled' : 'disabled'} (directory ${config.team.fixture?.directoryVersion ?? 'none'}, policy ${config.team.policyVersion}, callback ${coordinationCallback === null ? 'not registered' : 'registered'}${coordinationWiring?.failpoint.point === null || coordinationWiring?.failpoint.point === undefined ? '' : `, PAUSED at ${coordinationWiring.failpoint.point} (test only)`})`,
+    );
+  }
+
   let stopped = false;
 
   async function runMaintenance(): Promise<MaintenanceReport> {
@@ -457,7 +530,28 @@ export async function createConciergeComposition(
     } catch (error) {
       errors.push(`operation recovery: ${error instanceof Error ? error.message : String(error)}`);
     }
-    return { expiredVerifications, recoveredOperations, errors };
+
+    // Reconciling a merchant effect is not an approval and not a new dispatch: it expires
+    // stale approvals and resolves sends that may already have left. It runs while the
+    // feature is off, as long as the fixture is configured.
+    let coordination: CoordinationMaintenanceReport | null = null;
+    if (coordinationService !== null) {
+      try {
+        coordination = await coordinationService.maintenance();
+        if (coordination.reconciled > 0) {
+          log(`concierge team: reconciled ${coordination.reconciled} merchant send(s) by their original key`);
+        }
+        if (coordination.overdueRuns > 0) {
+          log(`concierge team: ${coordination.overdueRuns} inquiry(s) passed their deadline and need a person`);
+        }
+        if (coordination.dispatched > 0) {
+          log(`concierge team: ${coordination.dispatched} due step(s) ran`);
+        }
+      } catch (error) {
+        errors.push(`coordination: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return { expiredVerifications, recoveredOperations, coordination, errors };
   }
 
   const chat = {
@@ -507,6 +601,16 @@ export async function createConciergeComposition(
     booking: connector,
     policyRepository,
     chat,
+    coordination:
+      coordinationService === null || coordinationPanel === null || coordinationOperator === null
+        ? null
+        : {
+            service: coordinationService,
+            panel: coordinationPanel,
+            customer: coordinationCustomer,
+            operator: coordinationOperator,
+            callback: coordinationCallback,
+          },
     clock,
     contentGate,
     channelGuard,

@@ -1,0 +1,42 @@
+{
+  "contractVersion": "1.0",
+  "grantId": "cccccccc-0000-4000-8000-000000000102",
+  "proposalId": "cccccccc-0000-4000-8000-000000000101",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "requestId": "coordination.request.step-free-entry.0001",
+  "terms": {
+    "templateId": "outreach.merchant-question",
+    "templateVersion": "1.0.0",
+    "questionId": "step-free-entry",
+    "questionVersion": "1.0.0",
+    "question": "Do you offer step-free entry?",
+    "subject": "Step-free entry question",
+    "channel": "email",
+    "purpose": "merchant.inquiry.step-free-entry",
+    "directoryId": "fixture-directory",
+    "directoryVersion": "2026-04-01.1",
+    "merchantRef": "merchant.step-free.alpha",
+    "merchantDisplayName": "Alpha Community Hall",
+    "merchantPrincipalRef": "principal.merchant.alpha",
+    "destinationRef": "dest.fixture.alpha.inbox",
+    "destinationDigest": "sha256:58ab154a94df09c932785d203ed788066e1d24653090979f39da32718f1a465c",
+    "permittedFields": [
+      "subject",
+      "question",
+      "reply_handle"
+    ],
+    "policyVersion": "2.0.0",
+    "expiresAt": "2026-04-03T01:10:00.000Z"
+  },
+  "consentDigest": "sha256:7562e7f5740c8655a0224afde7a4054772fad3fdfe79a3061e6c2d19eab8bcce",
+  "proposedAt": "2026-04-02T01:10:00.000Z",
+  "status": "active",
+  "grantedBy": {
+    "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+    "kind": "customer"
+  },
+  "sessionBinding": "sb:4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+  "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+  "consentedAt": "2026-04-02T01:12:00.000Z"
+}

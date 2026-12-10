@@ -14,6 +14,7 @@ export * from './session.js';
 export * from './inbound.js';
 export * from './outbound.js';
 export * from './view.js';
+export * from './coordination.js';
 export * from './http.js';
 export * from './fakes.js';
 

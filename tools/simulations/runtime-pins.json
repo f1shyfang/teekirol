@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "python": {
+    "version": "3.12.16",
+    "relativeBinary": "bin/python3.12"
+  },
+  "lock": "runtime.lock",
+  "lockInput": "runtime.in",
+  "node": {
+    "version": "v26.13.1",
+    "minimumMajor": 22
+  },
+  "bwrap": {
+    "path": "/usr/bin/bwrap",
+    "version": "bubblewrap 0.11.1"
+  },
+  "git": {
+    "path": "/usr/bin/git",
+    "version": "git version"
+  },
+  "prlimit": {
+    "path": "/usr/bin/prlimit",
+    "version": "prlimit from util-linux"
+  },
+  "loader": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+  "libraries": [
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib/x86_64-linux-gnu/libm.so.6",
+    "/usr/lib/x86_64-linux-gnu/libpthread.so.0",
+    "/usr/lib/x86_64-linux-gnu/librt.so.1",
+    "/usr/lib/x86_64-linux-gnu/libdl.so.2",
+    "/usr/lib/x86_64-linux-gnu/libutil.so.1",
+    "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"
+  ],
+  "candidatePaths": [
+    "apps/ai-service/app/__init__.py",
+    "apps/ai-service/app/authority.py",
+    "apps/ai-service/app/contracts.py",
+    "apps/ai-service/app/intent.py",
+    "apps/ai-service/app/models.py",
+    "apps/ai-service/app/offers.py",
+    "apps/ai-service/app/proposals.py",
+    "apps/ai-service/app/provider.py",
+    "apps/ai-service/app/replies.py",
+    "apps/ai-service/app/results.py",
+    "apps/ai-service/app/service.py",
+    "apps/ai-service/app/store.py"
+  ],
+  "candidatePrefix": "apps/ai-service/",
+  "contractsPrefix": "packages/shared-types/"
+}

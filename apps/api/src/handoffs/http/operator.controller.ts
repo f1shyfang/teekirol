@@ -4,6 +4,7 @@ import { handoffReasonSchema, type HandoffReason } from '@teekirol/shared-types'
 import type { OperatorPrincipal } from '../domain/operator.js';
 import type { CaseQueueView } from '../domain/queue.js';
 import type { CaseDetailView, ApprovalView, OperationView } from '../domain/detail.js';
+import type { CoordinationOperatorView, CoordinationReconciledView } from '../../coordination/ports.js';
 import { HandoffIntakeService, type HandoffRequestOutcome } from '../handoff-intake.service.js';
 import { OperatorCaseService, type CaseOwnershipState } from '../operator-case.service.js';
 import { Operator, OperatorSessionGuard } from './operator-session.js';
@@ -137,6 +138,58 @@ export class OperatorCasesController {
         ...(externalReference === undefined ? {} : { externalReference }),
       }),
     );
+  }
+
+  /**
+   * Cancel the merchant inquiry.
+   *
+   * Serialised with dispatch: a cancellation stops future sends under the same claim that a
+   * send would need, and a send that may already have left stays visible as a pending effect
+   * rather than disappearing.
+   */
+  @Post(':caseId/coordination/cancel')
+  @HttpCode(200)
+  async cancelCoordination(
+    @Operator() principal: OperatorPrincipal,
+    @Param('caseId') caseId: string,
+    @Body() body: unknown,
+  ): Promise<ApiEnvelope<CoordinationOperatorView>> {
+    const request = readObject(body);
+    const reason = readOptionalString(request, 'reason', 500);
+    return unwrap(await this.cases.cancelCoordination(principal, caseId, reason ?? ''));
+  }
+
+  /**
+   * Check this case's merchant send against the transport.
+   *
+   * `data` is the case's own updated inquiry view, flattened as every other action answers,
+   * with `data.reconciliation` beside it naming the settlement the coordinator counted. The
+   * console can then say what was settled rather than only what is left.
+   */
+  @Post(':caseId/coordination/reconcile')
+  @HttpCode(200)
+  async reconcileCoordination(
+    @Operator() principal: OperatorPrincipal,
+    @Param('caseId') caseId: string,
+  ): Promise<ApiEnvelope<CoordinationReconciledView>> {
+    return unwrap(await this.cases.reconcileCoordination(principal, caseId));
+  }
+
+  /**
+   * Re-open this case's held merchant inquiry.
+   *
+   * A deliberate operator act, serialised with dispatch: the coordinator moves the run under
+   * the case lock only when nothing this case left may still be in flight, so a message that
+   * might land is reconciled before any work re-opens. `data` is the case's updated inquiry
+   * view, flattened as every other action answers.
+   */
+  @Post(':caseId/coordination/resume')
+  @HttpCode(200)
+  async resumeCoordination(
+    @Operator() principal: OperatorPrincipal,
+    @Param('caseId') caseId: string,
+  ): Promise<ApiEnvelope<CoordinationOperatorView>> {
+    return unwrap(await this.cases.resumeCoordination(principal, caseId));
   }
 
   /**

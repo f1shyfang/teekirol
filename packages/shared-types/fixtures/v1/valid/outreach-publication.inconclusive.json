@@ -1,0 +1,11 @@
+{
+  "contractVersion": "1.0",
+  "publicationId": "eeeeeeee-0000-4000-8000-000000000104",
+  "resultId": "outreach.result-team-20260402-2",
+  "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+  "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+  "runId": "dddddddd-0000-4000-8000-000000000101",
+  "outcome": "inconclusive",
+  "reason": "The merchant did not reply before the consent expired.",
+  "publishedAt": "2026-04-02T02:40:05.000Z"
+}

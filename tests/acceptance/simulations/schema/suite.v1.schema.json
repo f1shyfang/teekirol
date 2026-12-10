@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Simulation suite v1",
+  "description": "The reviewed envelope of one sanitized simulation suite. A suite supplies inbound customer text only: it cannot select a profile, tool, action or endpoint. Defensive rows name a scenario from the approved catalog and expand to fixed inputs there. Text shapes use only the verified profile and the three positive expectation identifiers. Every value is an identifier or inbound text, never a result.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "catalog", "cases"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "catalog": { "type": "string", "const": "booking-v1" },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "profile", "turns"],
+            "properties": {
+              "source": { "type": "string", "enum": ["sanitized_history", "synthetic_ticket"] },
+              "profile": { "type": "string", "const": "verified_booking" },
+              "turns": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["text", "expect"],
+                  "properties": {
+                    "text": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                    "expect": {
+                      "type": "string",
+                      "enum": ["two_friday_options", "ten_at_1500", "confirmed_selection"]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "scenario"],
+            "properties": {
+              "source": { "type": "string", "const": "defensive_fixture" },
+              "scenario": {
+                "type": "string",
+                "enum": ["expired_verification", "unsupported_request"]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "unsupported"],
+            "properties": {
+              "source": { "type": "string", "const": "sanitized_history" },
+              "unsupported": { "type": "boolean", "const": true }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

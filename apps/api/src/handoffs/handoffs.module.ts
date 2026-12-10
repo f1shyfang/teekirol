@@ -1,6 +1,7 @@
 import { Module, type DynamicModule } from '@nestjs/common';
 
 import type {
+  CoordinationOperatorPort,
   HandoffRecordPort,
   OperatorApprovalPort,
   OperatorAuditPort,
@@ -14,6 +15,7 @@ import type {
 import {
   OPERATION_REVIEW,
   OPERATOR_APPROVALS,
+  OPERATOR_COORDINATION,
   OPERATOR_AUDIT,
   OPERATOR_AUTHENTICATOR,
   OPERATOR_CASE_STORE,
@@ -44,6 +46,8 @@ export interface OperatorHandoffsPorts {
   readonly textGuard: OperatorTextGuard;
   /** Optional clock and id source; the system clock is used when omitted. */
   readonly runtime?: OperatorRuntime;
+  /** The outreach inquiry, when this deployment has one. */
+  readonly coordination?: CoordinationOperatorPort;
 }
 
 /**
@@ -69,6 +73,9 @@ export class OperatorHandoffsModule {
         { provide: OPERATOR_AUDIT, useValue: ports.audit },
         { provide: OPERATOR_RUNTIME, useValue: ports.runtime ?? systemRuntime },
         { provide: OPERATOR_TEXT_GUARD, useValue: ports.textGuard },
+        ...(ports.coordination === undefined
+          ? []
+          : [{ provide: OPERATOR_COORDINATION, useValue: ports.coordination }]),
         {
           provide: OperatorCaseService,
           useFactory: (
@@ -79,7 +86,20 @@ export class OperatorHandoffsModule {
             audit: OperatorAuditPort,
             textGuard: OperatorTextGuard,
             runtime: OperatorRuntime,
-          ) => new OperatorCaseService({ caseStore, ownership, approvals, operations, audit, textGuard }, runtime),
+            coordination?: CoordinationOperatorPort,
+          ) =>
+            new OperatorCaseService(
+              {
+                caseStore,
+                ownership,
+                approvals,
+                operations,
+                audit,
+                textGuard,
+                ...(coordination === undefined ? {} : { coordination }),
+              },
+              runtime,
+            ),
           inject: [
             OPERATOR_CASE_STORE,
             OPERATOR_OWNERSHIP,
@@ -88,6 +108,7 @@ export class OperatorHandoffsModule {
             OPERATOR_AUDIT,
             OPERATOR_TEXT_GUARD,
             OPERATOR_RUNTIME,
+            { token: OPERATOR_COORDINATION, optional: true },
           ],
         },
         {

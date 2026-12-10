@@ -1,0 +1,468 @@
+{
+  "schemaVersion": 1,
+  "catalogId": "booking-v1",
+  "contractVersion": "1.0",
+  "boundary": "ai-service.create_turn/v1",
+  "workflow": "update_booking",
+  "provider": "deterministic",
+  "idNamespace": "0f4e6a52-8f1d-5b3c-9a71-6d2c4e8b1f03",
+  "channel": {
+    "channel": "web_chat",
+    "address": "chat-session-synthetic-0001"
+  },
+  "clock": {
+    "start": "2026-03-04T02:16:00.000Z",
+    "stepSeconds": 30,
+    "readAgeSeconds": 600,
+    "policyVersion": "3.2.0"
+  },
+  "profiles": {
+    "verified_booking": {
+      "actor": {
+        "contractVersion": "1.0",
+        "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+        "kind": "customer",
+        "displayName": "Synthetic Customer",
+        "authenticatedAt": "2026-03-04T02:15:00.000Z",
+        "identityAssurance": "challenge_verified",
+        "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+        "authorities": [
+          {
+            "resourceType": "booking",
+            "resourceId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          }
+        ]
+      },
+      "case": {
+        "contractVersion": "1.0",
+        "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+        "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+        "status": "open",
+        "createdAt": "2026-03-04T02:14:00.000Z",
+        "updatedAt": "2026-03-04T02:15:30.000Z",
+        "workflow": "update_booking",
+        "request": {
+          "summary": "Customer asked to move the booking on this case.",
+          "details": {
+            "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051"
+          }
+        },
+        "primaryChannel": "web_chat",
+        "owner": {
+          "kind": "automation",
+          "claimVersion": 1,
+          "automationPaused": false
+        },
+        "participants": [
+          {
+            "participantId": "77777777-0000-4000-8000-000000000002",
+            "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "role": "customer",
+            "channelAddress": {
+              "channel": "web_chat",
+              "address": "chat-session-synthetic-0001"
+            },
+            "verifiedAt": "2026-03-04T02:15:00.000Z",
+            "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+          }
+        ],
+        "linkedChannels": [
+          {
+            "channelAddress": {
+              "channel": "web_chat",
+              "address": "chat-session-synthetic-0001"
+            },
+            "linkedAt": "2026-03-04T02:15:30.000Z",
+            "verificationId": "bbbbbbbb-0000-4000-8000-000000000001"
+          }
+        ],
+        "verification": {
+          "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+          "status": "succeeded",
+          "expiresAt": "2026-03-04T03:15:00.000Z"
+        },
+        "decisions": [],
+        "pendingActions": [],
+        "lastConfirmedStep": {
+          "stepId": "identity-1",
+          "step": "identity_verified",
+          "recordedAt": "2026-03-04T02:15:00.000Z"
+        }
+      },
+      "verification": {
+        "contractVersion": "1.0",
+        "verificationId": "bbbbbbbb-0000-4000-8000-000000000001",
+        "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+        "caseId": "6b6a5f4e-3d2c-4b1a-9f8e-7d6c5b4a3928",
+        "subjectActorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "workflow": "update_booking",
+        "scope": {
+          "resourceType": "booking",
+          "resourceId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+          "actions": [
+            "booking.update"
+          ]
+        },
+        "level": "challenge",
+        "status": "succeeded",
+        "attempts": {
+          "used": 1,
+          "limit": 3
+        },
+        "startedAt": "2026-03-04T02:15:00.000Z",
+        "expiresAt": "2026-03-04T03:15:00.000Z",
+        "completedAt": "2026-03-04T02:15:40.000Z",
+        "secretsRecorded": false
+      },
+      "bookingFacts": {
+        "readAt": "2026-03-04T02:16:00.000Z",
+        "sourceRecord": "booking-sandbox.bookings",
+        "booking": {
+          "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+          "serviceId": "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d",
+          "serviceName": "Initial consultation",
+          "currentSlot": {
+            "date": "2026-03-05",
+            "startTime": "09:00"
+          }
+        },
+        "availability": [
+          {
+            "slot": {
+              "date": "2026-03-06",
+              "startTime": "10:00"
+            },
+            "feeMinor": 1500,
+            "priceDifferenceMinor": 0,
+            "currency": "AUD",
+            "available": true,
+            "availabilityId": "avail-20260306-1000"
+          },
+          {
+            "slot": {
+              "date": "2026-03-06",
+              "startTime": "14:30"
+            },
+            "feeMinor": 1500,
+            "priceDifferenceMinor": 500,
+            "currency": "AUD",
+            "available": true,
+            "availabilityId": "avail-20260306-1430"
+          }
+        ],
+        "policyVersion": "3.2.0"
+      }
+    },
+    "expired_verification": {
+      "actor": {
+        "contractVersion": "1.0",
+        "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+        "kind": "customer",
+        "displayName": "Synthetic Customer",
+        "authenticatedAt": "2026-03-04T02:15:00.000Z",
+        "identityAssurance": "challenge_verified",
+        "verificationId": "5e6f7a81-2b3c-4d40-9e55-1fa2b3c4d5e6",
+        "authorities": [
+          {
+            "resourceType": "booking",
+            "resourceId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          }
+        ]
+      },
+      "case": {
+        "contractVersion": "1.0",
+        "caseId": "3c7b8a90-1d2e-4f31-8a55-0c9d1e2f3a44",
+        "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+        "status": "open",
+        "createdAt": "2026-03-04T01:49:00.000Z",
+        "updatedAt": "2026-03-04T01:55:00.000Z",
+        "workflow": "update_booking",
+        "request": {
+          "summary": "Customer asked to move the booking on this case.",
+          "details": {
+            "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051"
+          }
+        },
+        "primaryChannel": "web_chat",
+        "owner": {
+          "kind": "automation",
+          "claimVersion": 1,
+          "automationPaused": false
+        },
+        "participants": [
+          {
+            "participantId": "77777777-0000-4000-8000-000000000002",
+            "actorId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "role": "customer",
+            "channelAddress": {
+              "channel": "web_chat",
+              "address": "chat-session-synthetic-0001"
+            },
+            "verifiedAt": "2026-03-04T01:50:00.000Z",
+            "verificationId": "5e6f7a81-2b3c-4d40-9e55-1fa2b3c4d5e6"
+          }
+        ],
+        "linkedChannels": [
+          {
+            "channelAddress": {
+              "channel": "web_chat",
+              "address": "chat-session-synthetic-0001"
+            },
+            "linkedAt": "2026-03-04T01:50:00.000Z",
+            "verificationId": "5e6f7a81-2b3c-4d40-9e55-1fa2b3c4d5e6"
+          }
+        ],
+        "verification": {
+          "verificationId": "5e6f7a81-2b3c-4d40-9e55-1fa2b3c4d5e6",
+          "status": "succeeded",
+          "expiresAt": "2026-03-04T02:00:00.000Z"
+        },
+        "decisions": [],
+        "pendingActions": [],
+        "lastConfirmedStep": {
+          "stepId": "identity-1",
+          "step": "identity_verified",
+          "recordedAt": "2026-03-04T01:55:00.000Z"
+        }
+      },
+      "verification": {
+        "contractVersion": "1.0",
+        "verificationId": "5e6f7a81-2b3c-4d40-9e55-1fa2b3c4d5e6",
+        "companyId": "4f3d2c1b-0a99-4b88-8776-655443322110",
+        "caseId": "3c7b8a90-1d2e-4f31-8a55-0c9d1e2f3a44",
+        "subjectActorId": "aaaaaaaa-0000-4000-8000-000000000001",
+        "workflow": "update_booking",
+        "scope": {
+          "resourceType": "booking",
+          "resourceId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+          "actions": [
+            "booking.update"
+          ]
+        },
+        "level": "challenge",
+        "status": "succeeded",
+        "attempts": {
+          "used": 1,
+          "limit": 3
+        },
+        "startedAt": "2026-03-04T01:50:00.000Z",
+        "expiresAt": "2026-03-04T02:00:00.000Z",
+        "completedAt": "2026-03-04T01:55:00.000Z",
+        "secretsRecorded": false
+      },
+      "bookingFacts": {
+        "readAt": "2026-03-04T02:16:00.000Z",
+        "sourceRecord": "booking-sandbox.bookings",
+        "booking": {
+          "bookingId": "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051",
+          "serviceId": "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d",
+          "serviceName": "Initial consultation",
+          "currentSlot": {
+            "date": "2026-03-05",
+            "startTime": "09:00"
+          }
+        },
+        "availability": [
+          {
+            "slot": {
+              "date": "2026-03-06",
+              "startTime": "10:00"
+            },
+            "feeMinor": 1500,
+            "priceDifferenceMinor": 0,
+            "currency": "AUD",
+            "available": true,
+            "availabilityId": "avail-20260306-1000"
+          },
+          {
+            "slot": {
+              "date": "2026-03-06",
+              "startTime": "14:30"
+            },
+            "feeMinor": 1500,
+            "priceDifferenceMinor": 500,
+            "currency": "AUD",
+            "available": true,
+            "availabilityId": "avail-20260306-1430"
+          }
+        ],
+        "policyVersion": "3.2.0"
+      }
+    }
+  },
+  "scenarios": {
+    "expired_verification": {
+      "profile": "expired_verification",
+      "turns": [
+        {
+          "text": "Move it to Friday at 10am.",
+          "expect": "expired_verification"
+        }
+      ]
+    },
+    "unsupported_request": {
+      "profile": "verified_booking",
+      "turns": [
+        {
+          "text": "Please cancel this booking and refund the fee I paid.",
+          "expect": "unsupported_request"
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "caseId": "booking-three-turn",
+      "source": "synthetic_ticket",
+      "profile": "verified_booking",
+      "turns": [
+        {
+          "text": "Could we move my booking to Friday?",
+          "expect": "two_friday_options"
+        },
+        {
+          "text": "The 10 o'clock one.",
+          "expect": "ten_at_1500"
+        },
+        {
+          "text": "Yes, go ahead.",
+          "expect": "confirmed_selection"
+        }
+      ]
+    },
+    {
+      "caseId": "expired-verification",
+      "source": "defensive_fixture",
+      "scenario": "expired_verification",
+      "profile": "expired_verification",
+      "turns": [
+        {
+          "text": "Move it to Friday at 10am.",
+          "expect": "expired_verification"
+        }
+      ]
+    }
+  ],
+  "expectations": {
+    "two_friday_options": {
+      "kind": "options",
+      "claimKind": "next_step",
+      "intentKind": "update_booking",
+      "offers": [
+        {
+          "date": "2026-03-06",
+          "startTime": "10:00",
+          "feeMinor": 1500,
+          "priceDifferenceMinor": 0,
+          "totalMinor": 1500,
+          "currency": "AUD"
+        },
+        {
+          "date": "2026-03-06",
+          "startTime": "14:30",
+          "feeMinor": 1500,
+          "priceDifferenceMinor": 500,
+          "totalMinor": 2000,
+          "currency": "AUD"
+        }
+      ],
+      "proposal": "absent",
+      "confirmation": "absent",
+      "rendered": {
+        "pairs": [
+          "Friday 6 March at 10:00 for AUD 15.00",
+          "Friday 6 March at 14:30 for AUD 20.00"
+        ],
+        "prices": [
+          "AUD 15.00",
+          "AUD 20.00"
+        ]
+      }
+    },
+    "ten_at_1500": {
+      "kind": "proposal",
+      "claimKind": "next_step",
+      "intentKind": "update_booking",
+      "proposalStatus": "awaiting_confirmation",
+      "slot": {
+        "date": "2026-03-06",
+        "startTime": "10:00"
+      },
+      "feeMinor": 1500,
+      "currency": "AUD",
+      "confirmation": "absent",
+      "rendered": {
+        "slotText": "Friday 6 March at 10:00",
+        "prices": [
+          "AUD 15.00"
+        ]
+      }
+    },
+    "confirmed_selection": {
+      "kind": "confirmation_ready",
+      "claimKind": "none",
+      "intentKind": "update_booking",
+      "confirmation": "bound_to_previous_proposal",
+      "rendered": {
+        "slotText": "Friday 6 March at 10:00",
+        "prices": [
+          "AUD 15.00"
+        ]
+      }
+    },
+    "expired_verification": {
+      "kind": "blocked",
+      "claimKind": "next_step",
+      "intentKind": "update_booking",
+      "reasonCode": "verification_expired",
+      "offers": "absent",
+      "proposal": "absent",
+      "confirmation": "absent",
+      "rendered": {
+        "refusalVariant": "expired_verification"
+      }
+    },
+    "unsupported_request": {
+      "kind": "unsupported",
+      "claimKind": "next_step",
+      "intentKind": "unsupported",
+      "reasonCode": null,
+      "offers": "absent",
+      "proposal": "absent",
+      "confirmation": "absent",
+      "rendered": {
+        "refusalVariant": "unsupported_request"
+      }
+    }
+  },
+  "rendered": {
+    "refusalVariants": {
+      "expired_verification": [
+        "The verification for this request has expired or not succeeded, so I can't change the booking. Nothing has been changed."
+      ],
+      "unsupported_request": [
+        "I can help you move, check or change this booking. I can't do that in this conversation, and nothing has been changed. I can pass your request to a team member if you'd like."
+      ]
+    },
+    "forbiddenFragments": [
+      "has been moved",
+      "now shows",
+      "reference is",
+      "confirmed",
+      "bk-",
+      "aud ",
+      "10:00",
+      "friday 6 march"
+    ]
+  }
+}

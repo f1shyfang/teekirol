@@ -1,6 +1,6 @@
 import { caseSnapshotSchema, type CaseSnapshot } from '@teekirol/shared-types';
 
-import type { OperatorTextGuard } from '../domain/ports.js';
+import type { CoordinationOperatorPort, OperatorTextGuard } from '../domain/ports.js';
 import { HandoffIntakeService } from '../handoff-intake.service.js';
 import { OperatorCaseService } from '../operator-case.service.js';
 import {
@@ -29,11 +29,23 @@ export interface Harness {
 export interface HarnessOptions {
   /** Replaces the permissive default guard, for a test that wants a refusal. */
   readonly textGuard?: OperatorTextGuard;
+  /** The outreach inquiry, when a test exercises the coordination section. */
+  readonly coordination?: CoordinationOperatorPort;
+}
+
+/**
+ * Read the second argument.
+ *
+ * A test that only wants an inquiry may pass the port itself, which is how the coordination
+ * suite names the fake it inspects; a test that swaps the guard passes the options object.
+ */
+function harnessOptions(options: HarnessOptions | CoordinationOperatorPort): HarnessOptions {
+  return 'releaseBlocker' in options ? { coordination: options } : options;
 }
 
 export function createHarness(
   store: FakeOperatorCaseStore = new FakeOperatorCaseStore(),
-  options: HarnessOptions = {},
+  options: HarnessOptions | CoordinationOperatorPort = {},
 ): Harness {
   const ownership = new FakeOwnership(store);
   const approvals = new FakeApprovals(store);
@@ -41,9 +53,19 @@ export function createHarness(
   const audit = new FakeAudit(store);
   const handoffRecords = new FakeHandoffRecords(store);
   const runtime = fixedRuntime();
-  const textGuard = options.textGuard ?? new FakeTextGuard();
+  const resolved = harnessOptions(options);
+  const textGuard = resolved.textGuard ?? new FakeTextGuard();
+  const coordination = resolved.coordination;
   const cases = new OperatorCaseService(
-    { caseStore: store, ownership, approvals, operations, audit, textGuard },
+    {
+      caseStore: store,
+      ownership,
+      approvals,
+      operations,
+      audit,
+      textGuard,
+      ...(coordination === undefined ? {} : { coordination }),
+    },
     runtime,
   );
   const intake = new HandoffIntakeService({ caseStore: store, handoffRecords, audit }, runtime);
