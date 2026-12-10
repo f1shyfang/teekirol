@@ -33,6 +33,21 @@
  * rows and the provider's own ledger on its own connections and compares bounded facts. No page text,
  * token, DSN, proof or key is printed: children report counts, enum members, digests and booleans only.
  *
+ * Three opt-in modes run one trusted handoff journey each, on their own fresh pair, instead of the read
+ * journey above:
+ *
+ *  * `--assistant` — the read journey with the real signed loopback assistant as the held model;
+ *  * `--text-first` — the customer asks for a person; the continuation pass is made genuinely
+ *    unavailable once (a temporary audit-write refusal on this test database), the retry queues the
+ *    request and publishes the fixed sentence, and a fresh direct replay and an ordinary operator
+ *    session follow;
+ *  * `--explicit-first` — a direct request first, then a restart, an ordinary operator session, and the
+ *    held turn's own fixed terminal sentence through the real assistant.
+ *
+ * All three read `CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`: the
+ * already running assistant's loopback port and its synthetic bearer. Those two values, and no other
+ * host or service setting, are forwarded to the children that draft a reply.
+ *
  * Usage (a reviewer provisions and migrates the scratch application database and applies
  * `fixture-issuance-ledger.sql` to the existing ledger):
  *
@@ -91,6 +106,10 @@ function compact(outcome) {
   }
   const report = { ok: true, kind: outcome.kind ?? null };
   if (typeof outcome.status === 'number') report.status = outcome.status;
+  // The one field a queued handoff request reports: the persisted status of the row it wrote.
+  if (outcome.handoff !== null && typeof outcome.handoff === 'object') {
+    report.handoffStatus = outcome.handoff.status ?? null;
+  }
   return report;
 }
 
@@ -151,12 +170,43 @@ const SECOND_REPLY_CLOCK = at(390);
 /** The first walk's absolute deadline: its own encoding instant plus the fixed fifteen minutes. */
 const CURSOR_DEADLINE_CLOCK = new Date(Date.parse(SECOND_WALK_CLOCK) + 15 * 60 * 1000).toISOString();
 
+/** The handoff journeys' own instants, all after the proof settled: nothing here reads a wall clock. */
+const UNAVAILABLE_CLOCK = at(210);
+const REQUESTED_CLOCK = at(240);
+const HANDOFF_REPLAY_CLOCK = at(270);
+const OPERATOR_CLOCK = at(300);
+const TERMINAL_CLOCK = at(330);
+const ENDED_CLOCK = at(360);
+
 /** Two fixed submission identities: the mismatching one is not part of this run. */
 const SUBMISSION_MATCH = '44444444-4444-4444-8444-444444444444';
 
-/** The admitted text the smoke sends, and the short reply this run's acceptance model drafts. */
-const CUSTOMER_TEXT = 'Synthetic smoke message: I would like to move my appointment.';
-const HELD_REPLY_TEXT = 'Synthetic acceptance reply: thank you, your request has been recorded here.';
+/** The two texts the admission smoke may admit, named: a name selects one of these literals. */
+const TEXT_CHOICES = {
+  standard: 'Synthetic smoke message: I would like to move my appointment.',
+  handoff: 'Could I speak to a real person, please?',
+};
+
+/** The short reply this file's own in-process acceptance model drafts. */
+const MODEL_REPLY_TEXT = 'Synthetic acceptance reply: thank you, your request has been recorded here.';
+
+/** The deterministic assistant's own denial, and the two fixed sentences of the request-for-a-person path. */
+const ASSISTANT_DECLINE_REPLY =
+  "I can't change a booking from this conversation, and nothing has been changed.";
+const HANDOFF_REQUESTED_REPLY = 'Your request for an adviser is in the queue.';
+const HANDOFF_ENDED_REPLY = 'This adviser request has ended.';
+
+/** The admitted text and the reply sentence this process compares against; each mode sets its own. */
+let CUSTOMER_TEXT = TEXT_CHOICES.standard;
+let HELD_REPLY_TEXT = MODEL_REPLY_TEXT;
+
+/** A child names one of the two fixed texts: the literal itself never travels as an argument. */
+function applyTextChoice() {
+  const raw = process.env.WORKER_TEXT_CHOICE?.trim() ?? '';
+  if (raw === '') return;
+  if (!Object.hasOwn(TEXT_CHOICES, raw)) fatal('WORKER_TEXT_CHOICE must name one of the two admitted texts.');
+  CUSTOMER_TEXT = TEXT_CHOICES[raw];
+}
 
 /** The fixture handle key material the two provider ports of one composition share. */
 const HANDLE_KEY = {
@@ -188,17 +238,36 @@ const CURSOR_KEY = createHash('sha256')
   .digest();
 
 /**
+ * The already running synthetic assistant, from the owner's two fixture values.
+ *
+ * Nothing is started, waited for or probed here: a missing value is a precondition, and the port and its
+ * bearer are the only two values forwarded to a child that drafts a reply.
+ */
+function assistantEndpoint() {
+  const port = process.env.CONVERSATIONS_LOCAL_ASSISTANT_PORT?.trim() ?? '';
+  const token = process.env.CONVERSATIONS_LOCAL_ASSISTANT_TOKEN?.trim() ?? '';
+  if (!/^\d{2,5}$/u.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    fatal('CONVERSATIONS_LOCAL_ASSISTANT_PORT must be the loopback port the assistant listens on.');
+  }
+  if (!/^[A-Za-z0-9._~+-]{16,200}$/u.test(token)) {
+    fatal('CONVERSATIONS_LOCAL_ASSISTANT_TOKEN must be the synthetic bearer that assistant was started with.');
+  }
+  return { port: `${Number(port)}`, baseUrl: `http://127.0.0.1:${Number(port)}`, token };
+}
+
+/**
  * One explicit, local, synthetic environment for this process's own composition.
  *
  * Nothing of the caller's environment is carried into it: the only values taken from the process are
  * the two checked DSNs and the offline consumer directory the admission step needs.
  */
-function fixtureEnv(databaseUrl, fixtureDir) {
+function fixtureEnv(databaseUrl, fixtureDir, assistant = null) {
   return {
     CONCIERGE_MODE: 'fixture',
     CONCIERGE_PILOT_COMPANY_ID: COMPANY_ID,
     DATABASE_URL: databaseUrl,
-    CONCIERGE_AI_URL: AI_ORIGIN,
+    CONCIERGE_AI_URL: assistant === null ? AI_ORIGIN : assistant.baseUrl,
+    ...(assistant === null ? {} : { CONCIERGE_AI_SERVICE_TOKEN: assistant.token }),
     CONCIERGE_VERIFICATION_CODE: '246813',
     CONCIERGE_VERIFICATION_CONTACT: '+61412345678',
     CONCIERGE_OPERATOR_TOKEN: 'synthetic-smoke-operator-token-0001',
@@ -221,8 +290,16 @@ function fixtureEnv(databaseUrl, fixtureDir) {
 
 const argv = process.argv.slice(2);
 
-/** The read roles this file also serves as its own children. Each one is one ordinary process. */
-const ROLE = ['--state', '--page', '--maintain'].find((flag) => argv.includes(flag)) ?? null;
+/**
+ * The opt-in parent modes: one trusted handoff journey each, in place of the read journey.
+ *
+ * A run names at most one, and every mode composes the same ordinary processes this file already
+ * spawns; nothing here is a child role.
+ */
+const MODE = ['--assistant', '--text-first', '--explicit-first'].find((flag) => argv.includes(flag)) ?? null;
+
+/** The roles this file also serves as its own children. Each one is one ordinary process. */
+const ROLE = ['--state', '--page', '--maintain', '--handoff', '--operator'].find((flag) => argv.includes(flag)) ?? null;
 const isChild = ROLE !== null;
 
 /**
@@ -241,6 +318,7 @@ if (isChild) {
     'concierge/module.js',
     'conversations/config.js',
     'conversations/foundation.js',
+    'handoffs/operator-case.service.js',
   ]) {
     if (!existsSync(join(API_DIR, 'dist', artifact))) fatal(`${artifact} is missing. Run \`pnpm build\` first.`);
   }
@@ -286,9 +364,10 @@ function expectedConversation() {
  *
  * The attached read is the composition's own explicit option and carries only this run's independent
  * cursor key: the shared case authority, the current-revision projection and the guard are composed by
- * the composition itself. `--maintain` additionally passes the explicit held-reply option, which
- * carries only the model port — the guarded writer, the projection and the trusted directory stay the
- * composition's own. No route is mounted and no listener is opened in either case.
+ * the composition itself. A role that drafts additionally passes the explicit held-reply option, which
+ * names either one in-process model port or the real signed loopback assistant — never an address, a key
+ * or a token; the guarded writer, the projection and the trusted directory stay the composition's own. No
+ * route is mounted and no listener is opened in any case.
  */
 async function composeReadFoundation({ databaseUrl, ledgerDsn, clock, fixtureDir, heldReply }) {
   const { createConciergeComposition } = apiRequire('./dist/concierge/composition.js');
@@ -298,7 +377,8 @@ async function composeReadFoundation({ databaseUrl, ledgerDsn, clock, fixtureDir
   const localConfig = apiRequire('./dist/concierge/config.js');
   const { NestFactory } = apiRequire('@nestjs/core');
 
-  const env = fixtureEnv(databaseUrl, fixtureDir);
+  const assistant = heldReply?.assistant === true ? assistantEndpoint() : null;
+  const env = fixtureEnv(databaseUrl, fixtureDir, assistant);
   const config = { ...localConfig.loadConciergeConfig(env), recoveryIntervalMs: 0 };
   const conversationsConfig = loadConversationFixtureConfig(env);
   const provider = { ledgerDsn, handleKey: HANDLE_KEY };
@@ -309,7 +389,14 @@ async function composeReadFoundation({ databaseUrl, ledgerDsn, clock, fixtureDir
     conversationsProof: provider,
     // The attached read's whole option: one independent 32-byte cursor key.
     conversationsAttachedRead: { cursorKey: CURSOR_KEY },
-    ...(heldReply === null ? {} : { conversationsHeldReply: { model: heldReply } }),
+    ...(heldReply === null
+      ? {}
+      : {
+          conversationsHeldReply:
+            heldReply.assistant === true
+              ? { assistant: { companyId: COMPANY_ID } }
+              : { model: heldReply.model },
+        }),
     clock: { now: () => clock },
     log: () => {},
   });
@@ -340,6 +427,7 @@ function stateReport(outcome, conversationId) {
     // so the field is present and null on every one of them.
     retrySubmissionIdPresent: state.retrySubmissionId !== null,
     handoffPresent: state.handoff !== null,
+    handoffStatus: state.handoff === null ? null : state.handoff.status,
   };
 }
 
@@ -384,6 +472,7 @@ async function runStateChild() {
   const clock = clockFromEnv();
   const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
   const conversationId = expectedConversation();
+  applyTextChoice();
   const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-read-'));
 
   try {
@@ -427,6 +516,7 @@ async function runPageChild() {
   distinctStores(application, ledger);
   const clock = clockFromEnv();
   const conversationId = expectedConversation();
+  applyTextChoice();
   const cursor = process.env.WORKER_CURSOR?.trim() || null;
   const rawLimit = process.env.WORKER_PAGE_LIMIT?.trim() ?? '';
   const limit = rawLimit === '' ? null : Number(rawLimit);
@@ -474,11 +564,11 @@ async function runPageChild() {
 /**
  * `--maintain`: one ordinary maintenance pass of the same composition, with the held reply composed.
  *
- * The model port is this acceptance run's own short deterministic in-process function: it is handed one
- * proved view, it records the exact fields it was given (names and bounded comparisons only, never the
- * text), and it returns one bounded reply that names no booking, handoff, adviser, release or claim. The
- * guard still decides the text at publication, and the writer, the stamp, the finished continuation and
- * the released hold all remain the composition's own.
+ * The model is either this acceptance run's own short deterministic in-process function — handed one
+ * proved view, recording the exact fields it was given (names and bounded comparisons only, never the
+ * text) — or, named by `WORKER_HELD_MODEL=assistant`, the composition's own adapter over the real signed
+ * loopback assistant. The guard still decides the text at publication, and the writer, the stamp, the
+ * finished continuation and the released hold all remain the composition's own.
  */
 async function runMaintenanceChild() {
   apiRequire('reflect-metadata');
@@ -487,6 +577,11 @@ async function runMaintenanceChild() {
   distinctStores(application, ledger);
   const clock = clockFromEnv();
   const conversationId = expectedConversation();
+  applyTextChoice();
+  const heldModel = process.env.WORKER_HELD_MODEL?.trim() || 'model';
+  if (heldModel !== 'model' && heldModel !== 'assistant') {
+    fatal('WORKER_HELD_MODEL must name `model` or `assistant`.');
+  }
   const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-held-'));
 
   /** What the model was handed, reduced to the facts this run compares. No text is kept or printed. */
@@ -516,7 +611,7 @@ async function runMaintenanceChild() {
       ledgerDsn: ledger.url,
       clock,
       fixtureDir,
-      heldReply: model,
+      heldReply: heldModel === 'assistant' ? { assistant: true } : { model },
     });
     try {
       // This process's own booking fixture: a fresh directory means any effect would be this run's.
@@ -531,18 +626,156 @@ async function runMaintenanceChild() {
           bookings: Array.isArray(snapshot?.bookings) ? snapshot.bookings.length : null,
         };
       }
-      console.log(`HELD_VIEW ${JSON.stringify({ clock, ...view })}`);
+      console.log(`HELD_VIEW ${JSON.stringify({ clock, heldModel, ...view })}`);
       console.log(
         `MAINTENANCE_REPORT ${JSON.stringify({
           role: ROLE,
           clock,
+          heldModel,
           proof: maintenance.conversationsProof,
           expiry: maintenance.conversationsProofExpiry,
           repair: maintenance.conversationsProofRepair,
           booking,
-          errors: maintenance.errors,
+          // A count: a stage's own message can quote an upstream value and this log is bounded facts.
+          errors: maintenance.errors.length,
         })}`,
       );
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
+/** `--handoff`: one direct request through the foundation's own programmatic handoff service. */
+async function runHandoffChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
+  const conversationId = expectedConversation();
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-handoff-'));
+
+  try {
+    const composed = await composeReadFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      fixtureDir,
+      heldReply: null,
+    });
+    try {
+      const handoff = composed.foundation?.handoff ?? null;
+      if (handoff === null || typeof handoff.requestHandoff !== 'function') {
+        throw new Error('the handoff service did not resolve from DI');
+      }
+      const outcome = await handoff.requestHandoff(readRequest(conversationId));
+      console.log(`HANDOFF_REPORT ${JSON.stringify({ clock, phase, request: compact(outcome) })}`);
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
+/** One ownership answer, reduced to the facts this run compares: no text, no identity. */
+function ownershipReport(result) {
+  if (result.ok === true) {
+    return {
+      ok: true,
+      ownerKind: result.value.owner.kind,
+      claimVersion: result.value.claimVersion,
+      handoffStatus: result.value.handoff?.status ?? null,
+      blocked: false,
+    };
+  }
+  return { ok: false, code: result.error.code, reason: result.error.blockedReason ?? null };
+}
+
+/**
+ * `--operator`: one ordinary operator session over the same composition, its own DI use case and the
+ * deployment's configured operator principal — discover, claim, read, then release.
+ *
+ * This process is the restart: it composes the ordinary module again from nothing but the same
+ * environment, and every answer is reported as enum members, counts and booleans only.
+ */
+async function runOperatorChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-operator-'));
+
+  try {
+    const composed = await composeReadFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      fixtureDir,
+      heldReply: null,
+    });
+    try {
+      const { OperatorCaseService } = apiRequire('./dist/handoffs/operator-case.service.js');
+      const cases = composed.app.get(OperatorCaseService);
+      const principal = await composed.composition.operator.authenticator.authenticate(
+        composed.config.operator.token,
+      );
+      const report = {
+        clock,
+        session: principal === null ? 'none' : 'authenticated',
+        discovered: 0,
+        handoffStatus: null,
+        ownerKind: null,
+        claim: null,
+        read: null,
+        release: null,
+      };
+      if (principal === null) {
+        console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+        return;
+      }
+      const queue = await cases.listQueue(principal, { statuses: ['awaiting_operator'], limit: 5 });
+      if (queue.ok !== true) {
+        report.queueFailure = queue.error.code;
+        console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+        return;
+      }
+      const entry = queue.value.entries[0] ?? null;
+      report.discovered = queue.value.entries.length;
+      report.handoffStatus = entry?.handoff?.status ?? null;
+      report.ownerKind = entry?.owner?.kind ?? null;
+      if (entry === null) {
+        console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+        return;
+      }
+      report.claim = ownershipReport(
+        await cases.claimCase(principal, entry.caseId, { expectedClaimVersion: entry.owner.claimVersion }),
+      );
+      const detail = await cases.getCase(principal, entry.caseId);
+      report.read =
+        detail.ok === true
+          ? {
+              ok: true,
+              status: detail.value.status,
+              ownerKind: detail.value.ownership.owner.kind,
+              handoffStatus: detail.value.handoff?.status ?? null,
+            }
+          : { ok: false, code: detail.error.code };
+      if (report.claim.ok === true) {
+        report.release = ownershipReport(
+          await cases.releaseCase(principal, entry.caseId, {
+            expectedClaimVersion: report.claim.claimVersion,
+          }),
+        );
+      }
+      console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
     } finally {
       await composed.app.close().catch(() => undefined);
       await composed.composition.stop().catch(() => undefined);
@@ -592,14 +825,15 @@ function runNode(script, args, env) {
 }
 
 /** The previous executable smoke, run as its own process to admit the conversation with `--verify`. */
-function runAdmission(databaseUrl) {
+function runAdmission(databaseUrl, textChoice = null) {
   const consumerDir = process.env.CONVERSATIONS_OFFLINE_CONSUMER_DIR?.trim() ?? '';
   if (consumerDir === '') {
     fatal('CONVERSATIONS_OFFLINE_CONSUMER_DIR is required: it is the provisioner the admission smoke installs.');
   }
+  const args = textChoice === null ? ['--verify'] : ['--verify', '--text', textChoice];
   const run = runNode(
     ADMISSION_SMOKE,
-    ['--verify'],
+    args,
     childEnv({ DATABASE_URL: databaseUrl, CONVERSATIONS_OFFLINE_CONSUMER_DIR: consumerDir }),
   );
   const admitted = /synthetic C=([0-9a-f-]{36})/.exec(`${run.output}`);
@@ -646,8 +880,9 @@ function runProofRole(operation, databaseUrl, ledgerDsn, clock, extra = {}) {
   };
 }
 
-/** One read role of this file, on the same pair, with this run's explicit inputs. */
+/** One role of this file, on the same pair, with this run's explicit inputs. */
 function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
+  const assistant = extra.heldModel === 'assistant' ? assistantEndpoint() : null;
   const run = runNode(
     SELF,
     [role],
@@ -659,6 +894,10 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
       WORKER_PHASE: extra.phase ?? null,
       WORKER_CURSOR: extra.cursor ?? null,
       WORKER_PAGE_LIMIT: extra.limit === undefined || extra.limit === null ? null : `${extra.limit}`,
+      WORKER_TEXT_CHOICE: extra.textChoice ?? null,
+      WORKER_HELD_MODEL: extra.heldModel ?? null,
+      CONVERSATIONS_LOCAL_ASSISTANT_PORT: assistant === null ? null : assistant.port,
+      CONVERSATIONS_LOCAL_ASSISTANT_TOKEN: assistant === null ? null : assistant.token,
     }),
   );
   const prefix = role === '--page' ? 'READ_PAGE ' : 'READ_STATE ';
@@ -667,8 +906,20 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
     report: run.json(prefix),
     heldView: run.json('HELD_VIEW '),
     maintenance: run.json('MAINTENANCE_REPORT '),
+    handoff: run.json('HANDOFF_REPORT '),
+    operator: run.json('OPERATOR_REPORT '),
     output: boundedOutput(run.output, run.status),
   };
+}
+
+/** One direct handoff request of the foundation's own service, in a process of its own. */
+function runHandoff(databaseUrl, ledgerDsn, clock, extra = {}) {
+  return runReadRole('--handoff', databaseUrl, ledgerDsn, clock, extra);
+}
+
+/** One ordinary operator session, in a process of its own: this is the restart. */
+function runOperator(databaseUrl, ledgerDsn, clock) {
+  return runReadRole('--operator', databaseUrl, ledgerDsn, clock, {});
 }
 
 // ------------------------------------------------------------------- parent: independent readback
@@ -723,6 +974,19 @@ async function readApplicationFacts(databaseUrl, challenge, conversationId) {
     const heldLink = challenge === null
       ? deliveries.filter((delivery) => delivery.heldVerificationId !== null)
       : deliveries.filter((delivery) => delivery.heldVerificationId === challenge.verificationId);
+    // The handoff transfer, the case it moved and the audits beside them: statuses and counts only.
+    const handoffs = await prisma.handoffRecord.findMany({
+      where: { companyId: COMPANY_ID },
+      orderBy: { createdAt: 'asc' },
+    });
+    const serviceCase = await prisma.serviceCase.findFirst({
+      where: { companyId: COMPANY_ID },
+      orderBy: { createdAt: 'asc' },
+    });
+    const auditRows = await prisma.auditEventRecord.findMany({
+      where: { companyId: COMPANY_ID },
+      select: { kind: true },
+    });
 
     return {
       conversation:
@@ -778,6 +1042,28 @@ async function readApplicationFacts(databaseUrl, challenge, conversationId) {
       withheldEvents: await prisma.auditEventRecord.count({
         where: { companyId: COMPANY_ID, kind: 'verification_withheld' },
       }),
+      /** The case this conversation was bound to, and the transfer rows its requests wrote. */
+      case:
+        serviceCase === null
+          ? null
+          : {
+              status: serviceCase.status,
+              ownerKind: serviceCase.ownerKind,
+              claimVersion: serviceCase.claimVersion,
+              automationPaused: serviceCase.automationPaused,
+            },
+      handoffs: handoffs.map((row) => ({
+        status: row.status,
+        reason: row.reason,
+        requestedByKind: row.requestedByKind,
+        accepted: row.acceptedAt !== null,
+        completed: row.completedAt !== null,
+        automationPaused: row.automationPaused,
+      })),
+      auditByKind: auditRows.reduce((counts, row) => {
+        counts[row.kind] = (counts[row.kind] ?? 0) + 1;
+        return counts;
+      }, {}),
       /** The booking-shaped writes this conversation's turn would leave behind: none is expected. */
       quoteBindings: await prisma.guardQuoteBinding.count({ where: { companyId: COMPANY_ID } }),
       caseQuarantines: await prisma.caseOriginQuarantine.count({ where: { companyId: COMPANY_ID } }),
@@ -818,15 +1104,496 @@ async function readProviderLedger(ledgerDsn, challenge) {
   }
 }
 
+// ------------------------------------------------------------------------- trusted handoff journeys
+
+/**
+ * One temporary, test-local refusal of every audit write of this database.
+ *
+ * A `NOT VALID` check constraint is enforced for the next insert and never re-judged for a row already
+ * written, so the dependency fails exactly while it is installed and no product row is touched. It is
+ * removed again in the same call, whatever the work did.
+ */
+async function withAuditWriteUnavailable(databaseUrl, work) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  const constraint = 'synthetic_acceptance_audit_write_unavailable';
+  try {
+    await prisma.$executeRawUnsafe(
+      `ALTER TABLE "AuditEventRecord" ADD CONSTRAINT "${constraint}" CHECK (false) NOT VALID`,
+    );
+    try {
+      return await work();
+    } finally {
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE "AuditEventRecord" DROP CONSTRAINT IF EXISTS "${constraint}"`,
+      );
+    }
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The one verified case every handoff journey starts from: the trusted smoke's own admission, the
+ * existing issuance driver's two stages, and the existing proof driver's settle and completion.
+ */
+async function verifiedCase(application, ledger, { textChoice }) {
+  CUSTOMER_TEXT = TEXT_CHOICES[textChoice];
+  const admission = runAdmission(application.url, textChoice);
+  check('the trusted smoke admitted one conversation with the proof scope', admission.ok, admission.output);
+  if (!admission.ok || admission.conversationId === null) return null;
+  const conversationId = admission.conversationId;
+  console.log(`synthetic C=${conversationId}`);
+
+  const prepared = runIssuanceRole('--prepare', application.url, ledger.url, PREPARE_CLOCK);
+  check(
+    'a preparation-only process drained that turn into one prepared intent',
+    prepared.ok && prepared.report?.work?.prepared === 1,
+    prepared.output,
+  );
+  if (!prepared.ok) return null;
+
+  const issued = runIssuanceRole('--issue', application.url, ledger.url, ISSUE_CLOCK);
+  check(
+    'one lifecycle process accepted the issue and activated the challenge',
+    issued.ok && (issued.report?.issuance?.activated ?? 0) >= 1,
+    issued.output,
+  );
+  if (!issued.ok) return null;
+
+  const tuple = runProofRole('--tuple', application.url, ledger.url, ADMISSION_CLOCK);
+  const challenge = tuple.tuple?.challenge ?? null;
+  check(
+    'the issued challenge is active and answerable, so its public H is available before any proof',
+    tuple.ok && challenge !== null && typeof challenge.expiresAt === 'string',
+    tuple.output,
+  );
+  if (challenge === null) return null;
+
+  const matched = runProofRole('--submit', application.url, ledger.url, MATCH_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the matching submission is a typed verified verdict and grants the case',
+    matched.ok && matched.report?.ok === true && matched.report.outcome === 'verified',
+    matched.output,
+  );
+  if (matched.report?.outcome !== 'verified') return null;
+
+  const completed = runProofRole('--complete', application.url, ledger.url, COMPLETE_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the completer finishes the grant and queues the one held continuation',
+    completed.ok &&
+      completed.report?.ok === true &&
+      completed.report.kind === 'completed' &&
+      completed.report.continuationQueued === true,
+    completed.output,
+  );
+  return { conversationId, challenge };
+}
+
+/** The application's own facts of one trusted request-for-a-person case, as this driver reads them. */
+const handoffFacts = (facts) =>
+  JSON.stringify({ case: facts.case, handoffs: facts.handoffs, audit: facts.auditByKind, members: facts.members.length });
+
+/**
+ * `--text-first`: the customer asks for a person, the continuation pass is genuinely unavailable once and
+ * then publishes the fixed sentence, and a fresh direct replay and an ordinary operator session follow.
+ */
+async function textFirstJourney(application, ledger) {
+  HELD_REPLY_TEXT = HANDOFF_REQUESTED_REPLY;
+  const verified = await verifiedCase(application, ledger, { textChoice: 'handoff' });
+  if (verified === null) return;
+  const { conversationId, challenge } = verified;
+
+  const before = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the verified case holds the adviser request and one queued continuation, and no transfer yet',
+    JSON.stringify(before.members.map((member) => `${member.sequence}:${member.role}:${member.provenance}`)) ===
+      JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
+      before.continuations.length === 1 &&
+      before.continuations[0].state === 'queued' &&
+      before.handoffs.length === 0 &&
+      before.case?.status === 'open' &&
+      before.auditByKind['handoff_started'] === undefined,
+    handoffFacts(before),
+  );
+
+  // 1. The audit dependency is genuinely unavailable for exactly one pass: the queue item this pass would
+  // write must not commit, and the continuation has to stay exactly where it was.
+  const unavailable = await withAuditWriteUnavailable(application.url, async () =>
+    runReadRole('--maintain', application.url, ledger.url, UNAVAILABLE_CLOCK, {
+      conversationId,
+      heldModel: 'assistant',
+    }),
+  );
+  check(
+    'with the audit dependency unavailable the pass published nothing and paused the held turn',
+    unavailable.ok &&
+      unavailable.maintenance?.proof?.scanned === 1 &&
+      unavailable.maintenance.proof.replied === 0 &&
+      unavailable.maintenance.proof.withheld === 0 &&
+      unavailable.maintenance.proof.paused === 1,
+    unavailable.output,
+  );
+
+  const afterFailure = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the unavailable pass rolled back its queue item, its audit event and the case transition',
+    afterFailure.handoffs.length === 0 &&
+      afterFailure.auditByKind['handoff_started'] === undefined &&
+      afterFailure.case?.status === 'open' &&
+      afterFailure.case?.ownerKind === 'automation' &&
+      afterFailure.replyDigestPresent === false &&
+      afterFailure.members.length === 2 &&
+      afterFailure.continuations.length === 1 &&
+      afterFailure.continuations[0].state === 'queued',
+    handoffFacts(afterFailure),
+  );
+
+  // 2. The same pass, with the dependency available again: the queue item, its audit event and the
+  // awaiting_operator status commit beside the app's own fixed sentence about that row.
+  const maintained = runReadRole('--maintain', application.url, ledger.url, REQUESTED_CLOCK, {
+    conversationId,
+    heldModel: 'assistant',
+  });
+  check(
+    'the repeated pass replies when the dependency is available: one guarded reply, nothing paused or withheld',
+    maintained.ok &&
+      maintained.heldView?.heldModel === 'assistant' &&
+      maintained.maintenance?.errors === 0 &&
+      maintained.maintenance.proof?.scanned === 1 &&
+      maintained.maintenance.proof.replied === 1 &&
+      maintained.maintenance.proof.withheld === 0 &&
+      maintained.maintenance.proof.paused === 0 &&
+      maintained.maintenance.booking?.operations === 0 &&
+      maintained.maintenance.booking?.bookings === 0,
+    maintained.output,
+  );
+
+  const requested = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the text-triggered request is one requested queue item, its one request audit and the awaiting_operator case',
+    requested.handoffs.length === 1 &&
+      requested.handoffs[0].status === 'requested' &&
+      requested.handoffs[0].reason === 'customer_request' &&
+      requested.handoffs[0].requestedByKind === 'customer' &&
+      requested.handoffs[0].accepted === false &&
+      requested.handoffs[0].completed === false &&
+      requested.case?.status === 'awaiting_operator' &&
+      requested.case?.ownerKind === 'automation' &&
+      requested.case?.automationPaused === false &&
+      requested.auditByKind['handoff_started'] === 1,
+    handoffFacts(requested),
+  );
+  check(
+    'the published reply is the product\'s own fixed sentence, one assistant turn answering the held request',
+    JSON.stringify(requested.members.map((member) => `${member.sequence}:${member.role}:${member.provenance}`)) ===
+      JSON.stringify([
+        '1:customer:receipt_linked_inbound',
+        '2:assistant:issued_prompt',
+        '3:assistant:model_reply',
+      ]) &&
+      requested.reply?.textIsExpected === true &&
+      requested.reply.direction === 'outbound' &&
+      requested.reply.createdAt === REQUESTED_CLOCK &&
+      requested.reply.inReplyToMemberDigest === requested.customerDigest &&
+      requested.continuations.length === 1 &&
+      requested.continuations[0].state === 'completed' &&
+      requested.completions.length === 1 &&
+      requested.heldLinks === 0 &&
+      requested.openTurns === 0,
+    handoffFacts(requested),
+  );
+  check(
+    'the request wrote no operation, no proposal, no booking binding and no quarantine',
+    requested.operations === 0 &&
+      requested.proposals === 0 &&
+      requested.quoteBindings === 0 &&
+      requested.caseQuarantines === 0 &&
+      JSON.stringify(requested.verdicts) === JSON.stringify(['verified']) &&
+      requested.withheldEvents === 0,
+    handoffFacts(requested),
+  );
+
+  const state = runReadRole('--state', application.url, ledger.url, HANDOFF_REPLAY_CLOCK, {
+    conversationId,
+    phase: 'handoff-requested',
+    textChoice: 'handoff',
+  });
+  check(
+    'the attached State reports the persisted handoff status of the verified case',
+    state.ok &&
+      state.report?.state?.ok === true &&
+      state.report.state.access === 'verified' &&
+      state.report.state.handoffPresent === true &&
+      state.report.state.handoffStatus === 'requested',
+    state.output,
+  );
+
+  // 3. A fresh process replays the same request directly: the row the text wrote answers it, unchanged.
+  const replay = runHandoff(application.url, ledger.url, HANDOFF_REPLAY_CLOCK, {
+    conversationId,
+    phase: 'text-first-replay',
+    textChoice: 'handoff',
+  });
+  check(
+    'a fresh direct request replays the request the text already queued',
+    replay.ok &&
+      replay.handoff?.request?.ok === true &&
+      replay.handoff.request.kind === 'handoff' &&
+      replay.handoff.request.status === 200 &&
+      replay.handoff.request.handoffStatus === 'requested',
+    replay.output,
+  );
+  const afterReplay = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the replay wrote no second queue item and no second request audit',
+    afterReplay.handoffs.length === 1 && afterReplay.auditByKind['handoff_started'] === 1,
+    handoffFacts(afterReplay),
+  );
+
+  // 4. The ordinary operator: a fresh process, the deployment's own operator session and DI use case.
+  const operator = runOperator(application.url, ledger.url, OPERATOR_CLOCK);
+  check(
+    'an ordinary operator session discovers exactly the one waiting case and its requested item',
+    operator.ok &&
+      operator.operator?.session === 'authenticated' &&
+      operator.operator.discovered === 1 &&
+      operator.operator.handoffStatus === 'requested' &&
+      operator.operator.ownerKind === 'automation',
+    operator.output,
+  );
+  check(
+    'that session claims the case, which accepts exactly that queue item',
+    operator.operator?.claim?.ok === true &&
+      operator.operator.claim.ownerKind === 'operator' &&
+      operator.operator.claim.handoffStatus === 'accepted',
+    operator.output,
+  );
+  check(
+    'the claimed case reads back as the operator\'s own, still the same open case',
+    operator.operator?.read?.ok === true &&
+      operator.operator.read.status === 'awaiting_operator' &&
+      operator.operator.read.ownerKind === 'operator' &&
+      operator.operator.read.handoffStatus === 'accepted',
+    operator.output,
+  );
+  check(
+    'the same session releases it, which completes exactly that handoff',
+    operator.operator?.release?.ok === true &&
+      operator.operator.release.ownerKind === 'automation' &&
+      operator.operator.release.handoffStatus === 'completed',
+    operator.output,
+  );
+
+  const afterOperator = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the operator wrote its own claim and release audits beside the request, on one transfer row only',
+    afterOperator.handoffs.length === 1 &&
+      afterOperator.handoffs[0].status === 'completed' &&
+      afterOperator.handoffs[0].accepted === true &&
+      afterOperator.handoffs[0].completed === true &&
+      afterOperator.auditByKind['handoff_started'] === 2 &&
+      afterOperator.auditByKind['handoff_completed'] === 1 &&
+      afterOperator.case?.status === 'awaiting_operator' &&
+      afterOperator.case?.ownerKind === 'automation' &&
+      afterOperator.operations === 0 &&
+      afterOperator.proposals === 0,
+    handoffFacts(afterOperator),
+  );
+
+  // 5. The terminal answer on the still-open case: the ended transfer is never re-queued.
+  const ended = runHandoff(application.url, ledger.url, TERMINAL_CLOCK, {
+    conversationId,
+    phase: 'text-first-terminal',
+    textChoice: 'handoff',
+  });
+  check(
+    'a later direct request is refused `409 handoff_closed` and writes no second transfer',
+    ended.ok &&
+      ended.handoff?.request?.ok === false &&
+      ended.handoff.request.status === 409 &&
+      ended.handoff.request.code === 'handoff_closed',
+    ended.output,
+  );
+  const final = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the terminal refusal changed nothing: one completed transfer, three audited events, three turns',
+    final.handoffs.length === 1 &&
+      final.handoffs[0].status === 'completed' &&
+      final.auditByKind['handoff_started'] === 2 &&
+      final.auditByKind['handoff_completed'] === 1 &&
+      final.members.length === 3 &&
+      final.case?.status === 'awaiting_operator',
+    handoffFacts(final),
+  );
+}
+
+/**
+ * `--explicit-first`: the direct request comes first, an ordinary operator session accepts and releases it
+ * after a restart, and the still-queued held turn then publishes the ended request's own fixed sentence.
+ */
+async function explicitFirstJourney(application, ledger) {
+  HELD_REPLY_TEXT = HANDOFF_ENDED_REPLY;
+  const verified = await verifiedCase(application, ledger, { textChoice: 'standard' });
+  if (verified === null) return;
+  const { conversationId, challenge } = verified;
+
+  const direct = runHandoff(application.url, ledger.url, REQUESTED_CLOCK, {
+    conversationId,
+    phase: 'explicit-first-direct',
+  });
+  check(
+    'a direct request on the verified case queues one handoff at its persisted status',
+    direct.ok &&
+      direct.handoff?.request?.ok === true &&
+      direct.handoff.request.kind === 'handoff' &&
+      direct.handoff.request.status === 200 &&
+      direct.handoff.request.handoffStatus === 'requested',
+    direct.output,
+  );
+  const requested = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'that request wrote one requested queue item and its one audit, and published nothing',
+    requested.handoffs.length === 1 &&
+      requested.handoffs[0].status === 'requested' &&
+      requested.handoffs[0].requestedByKind === 'customer' &&
+      requested.case?.status === 'awaiting_operator' &&
+      requested.case?.ownerKind === 'automation' &&
+      requested.auditByKind['handoff_started'] === 1 &&
+      requested.members.length === 2 &&
+      requested.replyDigestPresent === false &&
+      requested.continuations.length === 1 &&
+      requested.continuations[0].state === 'queued',
+    handoffFacts(requested),
+  );
+
+  // The restart: a new process composes the ordinary module again and claims, reads and releases.
+  const operator = runOperator(application.url, ledger.url, OPERATOR_CLOCK);
+  check(
+    'after the restart an ordinary operator session discovers the one waiting case',
+    operator.ok &&
+      operator.operator?.session === 'authenticated' &&
+      operator.operator.discovered === 1 &&
+      operator.operator.ownerKind === 'automation',
+    operator.output,
+  );
+  check(
+    'it claims the case and accepts that queue item, reads it as its own, then releases it as complete',
+    operator.operator?.claim?.ok === true &&
+      operator.operator.claim.handoffStatus === 'accepted' &&
+      operator.operator.read?.ok === true &&
+      operator.operator.read.ownerKind === 'operator' &&
+      operator.operator.release?.ok === true &&
+      operator.operator.release.ownerKind === 'automation' &&
+      operator.operator.release.handoffStatus === 'completed',
+    operator.output,
+  );
+  const afterOperator = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the release completed the one transfer on a still-open case, with its own claim and release audits',
+    afterOperator.handoffs.length === 1 &&
+      afterOperator.handoffs[0].status === 'completed' &&
+      afterOperator.auditByKind['handoff_started'] === 2 &&
+      afterOperator.auditByKind['handoff_completed'] === 1 &&
+      afterOperator.case?.status === 'awaiting_operator' &&
+      afterOperator.case?.ownerKind === 'automation' &&
+      afterOperator.operations === 0 &&
+      afterOperator.proposals === 0,
+    handoffFacts(afterOperator),
+  );
+
+  // The still-queued held turn, through the real assistant: the ended request's own fixed sentence.
+  const continued = runReadRole('--maintain', application.url, ledger.url, ENDED_CLOCK, {
+    conversationId,
+    heldModel: 'assistant',
+  });
+  check(
+    'the held turn continues through the real assistant and publishes one guarded reply, nothing paused',
+    continued.ok &&
+      continued.heldView?.heldModel === 'assistant' &&
+      continued.maintenance?.errors === 0 &&
+      continued.maintenance.proof?.scanned === 1 &&
+      continued.maintenance.proof.replied === 1 &&
+      continued.maintenance.proof.withheld === 0 &&
+      continued.maintenance.proof.paused === 0 &&
+      continued.maintenance.booking?.operations === 0,
+    continued.output,
+  );
+
+  const terminal = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the continuation published the ended request\'s fixed terminal sentence and queued no second transfer',
+    terminal.reply?.textIsExpected === true &&
+      terminal.reply.createdAt === ENDED_CLOCK &&
+      terminal.reply.inReplyToMemberDigest === terminal.customerDigest &&
+      terminal.members.length === 3 &&
+      terminal.handoffs.length === 1 &&
+      terminal.handoffs[0].status === 'completed' &&
+      terminal.case?.status === 'awaiting_operator' &&
+      terminal.continuations.length === 1 &&
+      terminal.continuations[0].state === 'completed' &&
+      terminal.heldLinks === 0 &&
+      terminal.openTurns === 0 &&
+      terminal.operations === 0 &&
+      terminal.proposals === 0,
+    JSON.stringify({ reply: terminal.reply, facts: handoffFacts(terminal) }),
+  );
+
+  const state = runReadRole('--state', application.url, ledger.url, TERMINAL_CLOCK, {
+    conversationId,
+    phase: 'explicit-first-terminal',
+  });
+  check(
+    'the State of the still-open case reports the completed handoff',
+    state.ok &&
+      state.report?.state?.ok === true &&
+      state.report.state.access === 'verified' &&
+      state.report.state.handoffPresent === true &&
+      state.report.state.handoffStatus === 'completed',
+    state.output,
+  );
+
+  const ended = runHandoff(application.url, ledger.url, ENDED_CLOCK, {
+    conversationId,
+    phase: 'explicit-first-terminal-replay',
+  });
+  check(
+    'a later direct request answers `409 handoff_closed` and writes no second transfer',
+    ended.ok &&
+      ended.handoff?.request?.ok === false &&
+      ended.handoff.request.status === 409 &&
+      ended.handoff.request.code === 'handoff_closed',
+    ended.output,
+  );
+  const final = await readApplicationFacts(application.url, challenge, conversationId);
+  check(
+    'the refusal changed nothing: one completed transfer, three audited events, three turns, no operation',
+    final.handoffs.length === 1 &&
+      final.auditByKind['handoff_started'] === 2 &&
+      final.auditByKind['handoff_completed'] === 1 &&
+      final.members.length === 3 &&
+      final.operations === 0 &&
+      final.proposals === 0,
+    handoffFacts(final),
+  );
+}
+
 // ------------------------------------------------------------------------------------- main
 
 async function main() {
   const application = checkedDsn('DATABASE_URL');
   const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
   distinctStores(application, ledger);
+  // The read journey drafts with its in-process model, or through the real assistant in `--assistant`.
+  const heldModel = MODE === '--assistant' ? 'assistant' : 'model';
+  if (heldModel === 'assistant') HELD_REPLY_TEXT = ASSISTANT_DECLINE_REPLY;
 
   console.log(
-    `fixture read acceptance: posture=local_fixture company=${COMPANY_ID} endpoint=${ENDPOINT} clock=${ADMISSION_CLOCK}`,
+    `fixture read acceptance: posture=local_fixture company=${COMPANY_ID} endpoint=${ENDPOINT} clock=${ADMISSION_CLOCK} held=${heldModel}`,
   );
 
   // 1. The ordinary admission: the smoke provisions the synthetic principal and kid and admits one turn.
@@ -1000,9 +1767,16 @@ async function main() {
   // proved view, the guard decides the reply, and the writer stamps, finishes and releases in one commit.
   const maintained = runReadRole('--maintain', application.url, ledger.url, HELD_REPLY_CLOCK, {
     conversationId,
+    heldModel,
   });
   const heldView = maintained.heldView;
-  check(
+  if (heldModel === 'assistant') {
+    check(
+      'the maintenance pass drafted through the real signed loopback assistant and called no in-process model',
+      maintained.ok && heldView?.calls === 0 && heldView?.heldModel === 'assistant',
+      maintained.output,
+    );
+  } else check(
     'the maintenance child drafted exactly one reply from exactly the allowlisted view fields',
     maintained.ok &&
       heldView?.calls === 1 &&
@@ -1019,7 +1793,7 @@ async function main() {
   check(
     'that one pass replied to the held turn and paused, withheld and retired nothing',
     maintained.ok &&
-      maintained.maintenance?.errors?.length === 0 &&
+      maintained.maintenance?.errors === 0 &&
       maintained.maintenance?.proof?.scanned === 1 &&
       maintained.maintenance.proof.replied === 1 &&
       maintained.maintenance.proof.withheld === 0 &&
@@ -1206,8 +1980,32 @@ async function main() {
   );
 }
 
+const ROLE_RUNNERS = {
+  '--state': runStateChild,
+  '--page': runPageChild,
+  '--maintain': runMaintenanceChild,
+  '--handoff': runHandoffChild,
+  '--operator': runOperatorChild,
+};
+
+/** The chosen mode's journey, on a pair checked exactly as the read journey checks its own. */
+async function runMode() {
+  if (MODE === null || MODE === '--assistant') return main();
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  // Each handoff journey drafts through the real assistant, so its two fixture values are a precondition.
+  assistantEndpoint();
+  console.log(
+    `fixture read acceptance: mode=${MODE} posture=local_fixture company=${COMPANY_ID} endpoint=${ENDPOINT} clock=${ADMISSION_CLOCK}`,
+  );
+  return MODE === '--text-first'
+    ? textFirstJourney(application, ledger)
+    : explicitFirstJourney(application, ledger);
+}
+
 if (isChild) {
-  const role = ROLE === '--page' ? runPageChild : ROLE === '--maintain' ? runMaintenanceChild : runStateChild;
+  const role = ROLE_RUNNERS[ROLE];
   try {
     await role();
   } catch {
@@ -1218,7 +2016,7 @@ if (isChild) {
   }
 } else {
   try {
-    await main();
+    await runMode();
   } catch (error) {
     // One fixed sentence, plus the exception's class and the fixture line that threw it: a stopped
     // journey is diagnosable without any error value ever being printed.

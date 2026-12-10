@@ -62,6 +62,27 @@ function describeFailure(error) {
   return `unexpected failure type=${error instanceof Error ? error.name : typeof error}`;
 }
 
+/**
+ * The two texts this smoke may admit, named by `--text <name>`: a name selects one of these literals
+ * and no argument can supply text of its own. `standard` is the journey this smoke always ran;
+ * `handoff` is the same journey with the customer asking for a person.
+ */
+const MESSAGE_CHOICES = {
+  standard: 'Synthetic smoke message: I would like to move my appointment.',
+  handoff: 'Could I speak to a real person, please?',
+};
+function chosenMessage(args) {
+  const index = args.indexOf('--text');
+  if (index === -1) return 'standard';
+  const name = args[index + 1] ?? '';
+  if (!Object.hasOwn(MESSAGE_CHOICES, name)) {
+    fatal(`--text must name one of ${Object.keys(MESSAGE_CHOICES).join(', ')}.`);
+  }
+  return name;
+}
+const MESSAGE_CHOICE = chosenMessage(process.argv.slice(2));
+const MESSAGE_TEXT = MESSAGE_CHOICES[MESSAGE_CHOICE];
+
 // ---------------------------------------------------------------- preconditions and artifacts
 // `reflect-metadata` first: the compiled module decorates its classes as it is loaded.
 apiRequire('reflect-metadata');
@@ -121,7 +142,6 @@ const provisioningFile = join(fixtureDir, 'conversations-provisioning.json');
 const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110', ENDPOINT = 'local.fixture.v1';
 const PRINCIPAL_ID = '6d2a4c3e-1f10-4b22-8333-944455566677', KID_ID = '7e3b5d4f-2a21-4c33-8444-a55566677788';
 const START_KEY = '11111111-1111-4111-8111-111111111111', CLIENT_MESSAGE_ID = '22222222-2222-4222-8222-222222222222';
-const MESSAGE_TEXT = 'Synthetic smoke message: I would like to move my appointment.';
 /**
  * The wire scopes this run's one kid is provisioned with, and the ceiling it is provisioned under.
  *
@@ -334,7 +354,7 @@ async function main() {
     const exercised = await journey(foundation, await import(pathToFileURL(consumerSdk.entry).href));
     check('the bodyless retry was dispatched with no request body', observed.retryBodyless);
     await readBack(exercised);
-    console.log(`\nsynthetic C=${exercised.conversationId}; clock start=${CLOCK_NOW} accepted=${exercised.receipt.acceptedAt}`);
+    console.log(`\nsynthetic C=${exercised.conversationId}; text=${MESSAGE_CHOICE} clock start=${CLOCK_NOW} accepted=${exercised.receipt.acceptedAt}`);
   } finally {
     // Guarded cleanup, on refusal or a throw in config or composition too: application, composition
     // and the fixture directory always go away.
