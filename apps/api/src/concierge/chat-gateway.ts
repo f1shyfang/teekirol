@@ -1896,7 +1896,20 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     });
     // The gateway is the assistant: it declares itself, and states the operation revision
     // it read when it composed this turn. Anything else about the turn stays unknown.
-    const observed = input.observedOperation;
+    // The operation this turn states is the one its own draft claim names: a failed or
+    // rejected write reports the next step instead, which cites no operation, and a claim about
+    // another operation describes something this turn did not read. The author and a step the
+    // turn states on its own survive either way.
+    const claimed = reply.resolutionClaim;
+    const claimedOperationId =
+      claimed.kind === 'action_confirmed' || claimed.kind === 'pending_update'
+        ? claimed.operationId
+        : undefined;
+    const observed =
+      input.observedOperation !== undefined &&
+      input.observedOperation.operationId === claimedOperationId
+        ? input.observedOperation
+        : undefined;
     const proposal = input.observedProposal;
     const parameters = proposal?.parameters as { toSlot?: { date?: string; startTime?: string } } | undefined;
     const target = proposal?.proposalId === observed?.proposalId &&
@@ -1910,9 +1923,9 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         : undefined);
     const producer: OutboundProducer = {
       authorKind: 'automation',
-      ...(input.observedOperation === undefined
+      ...(observed === undefined
         ? {}
-        : { observedOperation: observeOperation(input.observedOperation, input.operationObservedAt ?? sentAt, slot) }),
+        : { observedOperation: observeOperation(observed, input.operationObservedAt ?? sentAt, slot) }),
       ...(step === undefined ? {} : { expectedNextStep: step }),
     };
     // A refused reply and its refused fallback save nothing: the customer keeps the operation

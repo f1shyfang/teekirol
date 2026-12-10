@@ -49,7 +49,7 @@ import type {
   CaseAttachmentVerdict,
   CheckedInboundResolver,
 } from '../guardrails/content-gate.js';
-import type { TranscriptPublication } from '../guardrails/transcript-writer.js';
+import { storedProducer, type TranscriptPublication } from '../guardrails/transcript-writer.js';
 import type {
   CaseRepository as IdentityCaseRepository,
   ResourceDirectoryPort,
@@ -924,14 +924,17 @@ export function createConciergeRepositories(
         // to its sanitized form, replace a refused reply with a separately authorized fixed
         // fallback, or refuse to save anything. The verification link therefore attaches to a
         // reply that was actually admitted.
-        const admitted = await outbound.publish(scope.guard, message);
+        const published = await outbound.publishWithOrigin(scope.guard, message);
         // A refused reply and its refused fallback leave the refusals committed and no row
         // written: the caller keeps the case status and the operation it already had.
-        if (admitted === null) return null;
-        // The reply basis is written from the producer's own claims, beside the admitted row
-        // and inside this same transaction, so the published body and the observed turn commit
-        // together.
-        const reply = await scope.messages.recordOutbound(admitted, producer);
+        if (published.kind === 'omitted') return null;
+        // What is stored about the producer is chosen from the row that was actually published,
+        // beside it and inside this same transaction, so the receipt the platform wrote and the
+        // caller's own claims cannot be mixed.
+        const reply = await scope.messages.recordOutbound(
+          published.message,
+          storedProducer(published, producer),
+        );
         await scope.messages.setVerificationLink(reply, heldVerificationId ?? null);
         return reply;
       });

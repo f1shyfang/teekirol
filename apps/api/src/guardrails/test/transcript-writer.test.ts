@@ -13,10 +13,15 @@ import {
   type GuardPiiHandling,
   type GuardSettingsRevision,
   type OutboundMessage,
+  type OutboundProducer,
 } from '@teekirol/shared-types';
 
 import { createWebContentGate } from '../content-gate.js';
-import { createTranscriptPublication, WITHHELD_REPLY_TEXT } from '../transcript-writer.js';
+import {
+  createTranscriptPublication,
+  storedProducer,
+  WITHHELD_REPLY_TEXT,
+} from '../transcript-writer.js';
 
 /**
  * The transcript writer, driven directly.
@@ -317,4 +322,44 @@ test('the complete projection of a reply is what the shared field list names', (
     outboundProjectionFields(reply).map((field) => field.key),
     ['resolutionClaim.kind', 'resolutionClaim.summary'],
   );
+});
+
+test('admitted originals retain producer facts and platform fallbacks use their own author', async () => {
+  const operationId = '7e6d5c4b-3a29-4f18-9e7d-6c5b4a392817';
+  const reference = 'BK-7781';
+  const declared: OutboundProducer = {
+    authorKind: 'automation',
+    observedOperation: {
+      operationId, caseId: CASE, operationKey: 'booking.change',
+      parametersDigest: `sha256:${'4f3d2c1b'.repeat(8)}`, attemptNumber: 1, status: 'confirmed',
+      reference, requiresReconciliation: false, observedAt: NOW,
+      slot: { date: '2026-03-06', startTime: '10:00' },
+    },
+    expectedNextStep: { actor: 'none', observedAt: NOW },
+  };
+  for (const [companyId, pii, expected] of [
+    [COMPANY, 'redact', 'original'], [STRICT_COMPANY, 'block', 'fallback'],
+  ] as const) {
+    const harness = harnessFor(companyId, pii);
+    const draft = buildConciergeReply({
+      companyId, caseId: CASE, to: { channel: 'web_chat', address: ADDRESS },
+      text: `Confirmation copied to ${SENTINEL}.`, createdAt: NOW,
+      claim: { kind: 'action_confirmed', operationId, externalReference: reference },
+    });
+    const result = await harness.store.unitOfWork.transaction(companyId,
+      (scope) => harness.writer.publishWithOrigin(scope, draft));
+
+    assert.equal(result.kind, 'admitted');
+    assert.equal(result.origin, expected);
+    if (result.origin === 'original') {
+      assert.equal(result.message.messageId, draft.messageId);
+      assert.deepEqual(result.message.resolutionClaim, draft.resolutionClaim);
+      assert.match(result.message.content.text, /\[email\]/);
+      assert.equal(storedProducer(result, declared), declared);
+    } else {
+      assert.notEqual(result.message.messageId, draft.messageId);
+      assert.deepEqual(result.message.resolutionClaim, { kind: 'next_step', summary: WITHHELD_REPLY_TEXT });
+      assert.deepEqual(storedProducer(result, declared), { authorKind: 'system' });
+    }
+  }
 });
