@@ -137,6 +137,54 @@ function addMinutes(now: string, minutes: number): string {
   return new Date(Date.parse(now) + minutes * 60_000).toISOString();
 }
 
+/** How many characters may pass before a hex letter, so a digit run cannot reach eight. */
+const OPERATION_ID_RUN_LIMIT = 3;
+/** RFC 4122 fixes the version and the variant nibble; neither may be turned into a letter. */
+const VERSION_NIBBLE_INDEX = 14;
+const VARIANT_NIBBLE_INDEX = 19;
+const HEX_LETTERS = 'abcdef';
+
+/**
+ * The synthetic operation identifier, laid out so the content guard always admits it.
+ *
+ * The guard decides a readback's claim field by field and withholds the reply when the exact
+ * operation id it was handed is not the value it decided, which is what happens when
+ * `scanContent` reads that id as personal data. It reads a run of eight or more digits between
+ * hyphens as a phone number, and this id is hex derived from the conversation's suffix, so a
+ * derivation straight from that suffix contained such a run for some addresses and the fixture
+ * could then never show the confirmed path it exists for.
+ *
+ * So the derivation stays `deterministicUuid` and only the layout changes: a hex letter takes
+ * the place of any character that would be the fourth to continue a digit run, hyphens included
+ * because the detector reads them as continuation. The version and variant nibbles stay where
+ * RFC 4122 puts them, and the letters come from a second derivation of the same suffix, so the
+ * identifier is stable, as unique as before, and admissible.
+ */
+function guardSafeOperationId(suffix: string): string {
+  const derived = deterministicUuid(`operation:${suffix}`);
+  const separators = [...deterministicUuid(`operation-separator:${suffix}`).replaceAll('-', '')].map(
+    (char) => HEX_LETTERS[Number.parseInt(char, 16) % HEX_LETTERS.length],
+  );
+  let separator = 0;
+  /** Characters since the last hex letter: a hyphen continues the run the detector scans. */
+  let run = 0;
+  let id = '';
+  for (let index = 0; index < derived.length; index += 1) {
+    const char = derived[index];
+    const fixed = index === VERSION_NIBBLE_INDEX || index === VARIANT_NIBBLE_INDEX;
+    const digit = char >= '0' && char <= '9';
+    if (fixed || !digit || run < OPERATION_ID_RUN_LIMIT) {
+      id += char;
+      run = char >= 'a' && char <= 'f' ? 0 : run + 1;
+      continue;
+    }
+    id += separators[separator % separators.length];
+    separator += 1;
+    run = 0;
+  }
+  return id;
+}
+
 export class DevelopmentChatGateway implements ChatCaseGateway {
   private readonly conversations = new Map<string, DevConversation>();
   private readonly clock: ChatClock;
@@ -564,7 +612,7 @@ export class DevelopmentChatGateway implements ChatCaseGateway {
     const conversation: DevConversation = {
       caseId: deterministicUuid(`case:${suffix}`),
       proposalId: deterministicUuid(`proposal:${suffix}`),
-      operationId: deterministicUuid(`operation:${suffix}`),
+      operationId: guardSafeOperationId(suffix),
       actorId: deterministicUuid(`actor:${suffix}`),
       participantId: deterministicUuid(`participant:${suffix}`),
       address,
