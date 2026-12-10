@@ -25,6 +25,7 @@ import {
   pendingBookingOperation,
   pendingRefundApproval,
   refundAwaitingApprovalSnapshot,
+  legacyWebChatOrigin,
 } from '../support/fixtures.js';
 
 test('a pending operation is claimed once and carries its operation key', async () => {
@@ -533,7 +534,7 @@ test('a changed parameter set invalidates an earlier approval', async () => {
   try {
     const snapshot = refundAwaitingApprovalSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
       await scope.cases.recordProposal(snapshot.proposal!);
       await scope.cases.recordDecision(snapshot.decision!);

@@ -28,7 +28,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/policy/__tests__/ dist-test/execution/tests/ dist-test/coordination/tests/"
+    "test": "tsc -p tsconfig.test.json && node --test \"dist-test/policy/__tests__/*.test.js\" \"dist-test/execution/tests/*.test.js\" \"dist-test/coordination/tests/*.test.js\""
   },
   "dependencies": {
     "@teekirol/shared-types": "workspace:*"

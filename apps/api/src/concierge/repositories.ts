@@ -385,7 +385,8 @@ function asCaseRepository(store: ConciergeStore): ConciergeCaseRepository {
 
   const repository: ConciergeCaseRepository = {
     findById: (companyId, caseId) => open(companyId, (scope) => scope.cases.findById(companyId, caseId)),
-    insert: (serviceCase) => open(serviceCase.companyId, (scope) => scope.cases.insert(serviceCase)),
+    insert: (serviceCase, origin) =>
+      open(serviceCase.companyId, (scope) => scope.cases.insert(serviceCase, origin)),
     updateStatus: (companyId, caseId, status, updatedAt) =>
       open(companyId, (scope) => scope.cases.updateStatus(companyId, caseId, status, updatedAt)),
     linkChannel: (input) => open(input.companyId, (scope) => scope.cases.linkChannel(input)),

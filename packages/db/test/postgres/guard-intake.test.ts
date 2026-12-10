@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { buildGuardDecision, deterministicGuardId } from '@teekirol/guardrails';
 
 import { COMPANY_A, COMPANY_B, freshHarness, type Harness } from '../support/harness.js';
-import { openedRequestCase } from '../support/fixtures.js';
+import { legacyWebChatOrigin, openedRequestCase } from '../support/fixtures.js';
 
 const NOW = '2026-03-04T02:15:00.000Z';
 const CHANNEL = 'whatsapp' as const;
@@ -284,7 +284,7 @@ test('the stored email route round-trips through the JSON column and stays out o
     });
     const logicalRequestId = decision.logicalRequestId;
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(serviceCase);
+      await scope.cases.insert(serviceCase, legacyWebChatOrigin());
       await scope.guard.decisions.append(decision);
       await scope.guard.outbox.put({
         intentId: deterministicGuardId('intent', [COMPANY_A, logicalRequestId]),

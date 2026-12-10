@@ -20,6 +20,7 @@ import {
   openedRequestCase,
   operationResultAuditEvent,
   pendingUpdateReply,
+  legacyWebChatOrigin,
   webChatInbound,
 } from '../support/fixtures.js';
 
@@ -34,7 +35,7 @@ test('a case stored from the shared snapshot reads back as the same contract doc
     const operation = snapshot.operations[0]!;
 
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
       await scope.cases.recordProposal(snapshot.proposal!);
       await scope.cases.recordDecision(snapshot.decision!);
@@ -80,7 +81,7 @@ test('successful verification advances a newly opened case and preserves later s
       completedAt: undefined,
     };
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(opened);
+      await scope.cases.insert(opened, legacyWebChatOrigin());
       await scope.verifications.record(challenge);
     });
 
@@ -133,7 +134,7 @@ test('a repeated delivery is deduplicated and appends nothing', async () => {
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
     });
 
@@ -159,7 +160,7 @@ test('two adapters delivering the same event at once accept it exactly once', as
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
     });
 
@@ -219,7 +220,7 @@ test('an outbound reply with a resolution claim round-trips, and a replay is a n
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
     });
 
@@ -246,7 +247,7 @@ test('records and lookups stay inside the company boundary', async () => {
     const snapshot = bookingConfirmedSnapshot();
     const operation = snapshot.operations[0]!;
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
       await scope.cases.recordProposal(snapshot.proposal!);
       await scope.operations.create(operation);
@@ -331,7 +332,7 @@ test('one logical operation key per company, even for a new operation id', async
     const snapshot = bookingConfirmedSnapshot();
     const operation = snapshot.operations[0]!;
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
       await scope.cases.recordProposal(snapshot.proposal!);
       await scope.operations.create(operation);
@@ -361,7 +362,7 @@ test('a confirmation is bound to the proposal parameters it was shown', async ()
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
       await scope.cases.recordProposal({ ...snapshot.proposal!, confirmation: undefined, status: 'awaiting_confirmation' });
     });
@@ -396,7 +397,7 @@ test('replaced and rejected proposals stay invalid when the same terms are offer
     const original = { ...snapshot.proposal!, confirmation: undefined, status: 'awaiting_confirmation' as const };
     const replacement = { ...original, proposalId: nextUuid() };
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.cases.recordProposal(original);
       await scope.cases.recordProposal(replacement);
       assert.equal((await scope.cases.recordProposal(original)).status, 'superseded');
@@ -432,7 +433,7 @@ test('legacy proposals with tied timestamps resolve to the last proposal ID', as
     const newerId = '10000000-0000-4000-8000-000000000002';
     const original = { ...snapshot.proposal!, proposalId: olderId, confirmation: undefined, status: 'awaiting_confirmation' as const };
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.cases.recordProposal(original);
     });
     const stored = await harness.prisma.actionProposalRecord.findUniqueOrThrow({ where: { proposalId: olderId } });
@@ -461,7 +462,7 @@ test('a stale confirmation waits for a concurrent withdrawal and cannot restore 
     const snapshot = bookingConfirmedSnapshot();
     const proposal = { ...snapshot.proposal!, confirmation: undefined, status: 'awaiting_confirmation' as const };
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.cases.recordProposal(proposal);
     });
 
@@ -496,7 +497,7 @@ test('two channels confirming at once produce one confirmation', async () => {
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
       await scope.cases.recordProposal({ ...snapshot.proposal!, confirmation: undefined, status: 'awaiting_confirmation' });
     });
@@ -532,7 +533,7 @@ test('a channel is linked only through a succeeded, unexpired verification of th
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert({ ...bookingChangeCase(), linkedChannels: [] });
+      await scope.cases.insert({ ...bookingChangeCase(), linkedChannels: [] }, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
     });
 
@@ -607,7 +608,7 @@ test('audit events append once and list in order inside the company', async () =
   try {
     const snapshot = bookingConfirmedSnapshot();
     await harness.store.transaction(COMPANY_A, async (scope) => {
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
     });
 
@@ -641,7 +642,7 @@ test('the case queue filter is company-scoped and ordered by activity', async ()
   try {
     await harness.store.transaction(COMPANY_A, async (scope) => {
       const snapshot = bookingConfirmedSnapshot();
-      await scope.cases.insert(snapshot.case);
+      await scope.cases.insert(snapshot.case, legacyWebChatOrigin());
       await scope.verifications.record(snapshot.verification!);
     });
 
@@ -655,7 +656,7 @@ test('the case queue filter is company-scoped and ordered by activity', async ()
       })),
       linkedChannels: [],
     };
-    await harness.store.transaction(COMPANY_A, (scope) => scope.cases.insert(open));
+    await harness.store.transaction(COMPANY_A, (scope) => scope.cases.insert(open, legacyWebChatOrigin()));
 
     const all = await harness.store.listCases(COMPANY_A);
     assert.equal(all.length, 2);

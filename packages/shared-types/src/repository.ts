@@ -3,6 +3,7 @@ import type { AuditEvent } from './audit.js';
 import type { ActionProposal, Confirmation } from './action.js';
 import type { AnalyticsCaptureScope } from './analytics.js';
 import type { CaseOwner, CaseStatus, ServiceCase } from './case.js';
+import type { CaseOriginRepository, NewCaseOrigin } from './case-origin.js';
 import type { Operation, OperationStatus } from './operation.js';
 import type { Approval, PolicyDecision } from './policy.js';
 import type { Channel, ChannelAddress } from './primitives.js';
@@ -175,7 +176,14 @@ export interface CaseOwnershipRepository {
 
 export interface CaseRepository {
   findById(companyId: string, caseId: string): Promise<ServiceCase | null>;
-  insert(serviceCase: ServiceCase): Promise<ServiceCase>;
+  /**
+   * Create a case together with its durable origin, in the caller's transaction.
+   *
+   * The origin is required, is validated by `newCaseOriginSchema`, and is written before the
+   * transaction commits: the database refuses a case without one. A caller cannot choose the
+   * capability the origin implies.
+   */
+  insert(serviceCase: ServiceCase, origin: NewCaseOrigin): Promise<ServiceCase>;
   updateStatus(companyId: string, caseId: string, status: CaseStatus, updatedAt: string): Promise<ServiceCase>;
   linkChannel(input: {
     readonly companyId: string;
@@ -212,6 +220,11 @@ export interface TransactionScope {
   readonly ownership: CaseOwnershipRepository;
   readonly operations: OperationRepository;
   readonly audit: AuditRepository;
+  /**
+   * The case origin and booking-capability fence. Absent only from scopes that no booking
+   * path can reach.
+   */
+  readonly origin?: CaseOriginRepository;
   /**
    * Analytics side records, written in the same transaction as the turn or the dispatch
    * that proves them. Absent when a deployment has no analytics capture: nothing else in

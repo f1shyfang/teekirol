@@ -33,7 +33,13 @@ import type {
   ServiceCase,
   Verification,
 } from '@teekirol/shared-types';
-import { createActionProposal, isVerifiedParticipant, observeOperation, parametersDigest } from '@teekirol/shared-types';
+import {
+  CASE_ORIGIN_WRITER_GENERATION,
+  createActionProposal,
+  isVerifiedParticipant,
+  observeOperation,
+  parametersDigest,
+} from '@teekirol/shared-types';
 import {
   createApprovalRequest,
   ExecutionConflictError,
@@ -2043,7 +2049,20 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       },
     };
 
-    const created = await this.repositories.cases.insert(serviceCase);
+    // This is the legacy web-chat booking path, and it says so at creation. The origin is recorded
+    // in the same transaction as the case, so nothing downstream has to infer the ceiling from the
+    // controller, the channel label or the current owner.
+    const created = await this.repositories.cases.insert(serviceCase, {
+      origin: 'legacy_web_chat',
+      writerGeneration: CASE_ORIGIN_WRITER_GENERATION,
+      evidence: [
+        {
+          kind: 'inbound_delivery',
+          reference: message.messageId,
+          observedAt: now,
+        },
+      ],
+    });
     await this.options.sessions.attachCase(session.sessionId, caseId);
     return created;
   }

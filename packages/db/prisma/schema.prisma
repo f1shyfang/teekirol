@@ -346,6 +346,9 @@ model ServiceCase {
   handoffs       HandoffRecord[]
   auditEvents    AuditEventRecord[]
   guardDecisions GuardDecisionRecord[]
+  /// The mandatory trusted origin, written with the case and never widened.
+  origin         CaseOriginRecord?
+  originQuarantines CaseOriginQuarantine[]
   /// Team of Agents coordination. These relations add no column to ServiceCase.
   coordinationRuns      CoordinationRun[]
   outreachConsents      OutreachConsent[]
@@ -2591,4 +2594,130 @@ model AnalyticsEvidenceReadAudit {
   company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
 
   @@index([companyId, occurredAt, auditId])
+}
+
+// ---------------------------------------------------------------------------
+// Case origin and the booking-capability fence.
+//
+// A case's origin is written once, in the transaction that creates the case, and it carries
+// the maximum capability that case may ever exercise. The migration installs the guarantees
+// the application cannot grant itself:
+//
+//   - a deferred constraint trigger refuses to commit a ServiceCase with no origin row, so an
+//     old writer that knows nothing about origin cannot create a case at all;
+//   - origin rows accept exactly one update (proven -> ambiguous, capability -> read_only) and
+//     no delete, so a later path cannot widen what a case may do;
+//   - a writer generation below the cutover minimum is refused, so an out-of-date adapter
+//     cannot present itself as the current writer;
+//   - proposal, confirmation, approval and operation rows are refused unless the bound case is
+//     a proven `legacy_booking` case, which fences old binaries that never read a flag.
+//
+// Evidence rows name the stored row that proves the classification. They hold identifiers,
+// never addresses, text, codes or proofs.
+// ---------------------------------------------------------------------------
+
+enum CaseOriginKind {
+  conversations_v1
+  legacy_web_chat
+  legacy_channel
+  unproven
+}
+
+enum CaseCapability {
+  read_and_handoff
+  legacy_booking
+  read_only
+}
+
+enum CaseOriginClassification {
+  proven
+  ambiguous
+}
+
+enum CaseOriginEvidenceKind {
+  writer_declaration
+  customer_participant
+  inbound_delivery
+  guard_decision
+  audit_event
+  operation_chain
+}
+
+enum CaseOriginPurpose {
+  prepare
+  confirmation
+  approval
+  effect_claim
+  dispatch
+  reconciliation
+  projection
+  cutover
+}
+
+enum CaseOriginRefusal {
+  conversations_v1_origin
+  ambiguous_origin
+  capability_exceeded
+  missing_origin
+}
+
+/// The cutover fence. One row; `minimumWriterGeneration` may only rise.
+model CaseOriginPolicy {
+  policyId                String   @id @db.VarChar(32)
+  minimumWriterGeneration Int
+  enforcedAt              DateTime @db.Timestamptz(3)
+  updatedAt               DateTime @db.Timestamptz(3)
+}
+
+/// The trusted origin of one case and its capability ceiling.
+model CaseOriginRecord {
+  companyId        String                   @db.Uuid
+  caseId           String                   @db.Uuid
+  serviceCase      ServiceCase              @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  origin           CaseOriginKind
+  capability       CaseCapability
+  classification   CaseOriginClassification
+  /// The writer generation that recorded this row; never below the cutover minimum.
+  writerGeneration Int
+  classifiedAt     DateTime                 @db.Timestamptz(3)
+  updatedAt        DateTime                 @db.Timestamptz(3)
+
+  evidence CaseOriginEvidence[]
+
+  @@id([companyId, caseId])
+}
+
+/// One immutable reference to the row that proves part of the classification.
+model CaseOriginEvidence {
+  companyId  String                @db.Uuid
+  caseId     String                @db.Uuid
+  kind       CaseOriginEvidenceKind
+  /// The stored row's identifier inside this tenant: a participant, message, decision,
+  /// audit event, operation, or the writer's own generation token.
+  reference  String                @db.VarChar(200)
+  observedAt DateTime?             @db.Timestamptz(3)
+  caseOrigin CaseOriginRecord      @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+
+  @@id([companyId, caseId, kind, reference])
+}
+
+/// One recorded refusal to mutate a booking through a case.
+///
+/// A refusal is a committed outcome, not an exception: the caller writes it and then returns.
+/// `(companyId, caseId, purpose, targetKey)` makes a repeated attempt idempotent, so a retried
+/// worker records one refusal per target rather than a row per poll.
+model CaseOriginQuarantine {
+  quarantineId String              @id @db.Uuid
+  companyId    String              @db.Uuid
+  caseId       String              @db.Uuid
+  serviceCase  ServiceCase         @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  purpose      CaseOriginPurpose
+  /// The operation the refusal fences, or `case` when the attempt had no operation yet.
+  targetKey    String              @db.VarChar(80)
+  refusal      CaseOriginRefusal
+  operationId  String?             @db.Uuid
+  detectedAt   DateTime            @db.Timestamptz(3)
+
+  @@unique([companyId, caseId, purpose, targetKey])
+  @@index([companyId, caseId, detectedAt])
 }

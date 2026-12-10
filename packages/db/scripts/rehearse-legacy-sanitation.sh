@@ -112,6 +112,12 @@ INSERT INTO "Company" ("companyId", "name", "createdAt", "updatedAt") VALUES
   ('$COMPANY', 'Fixture Pilot', NOW(), NOW()),
   ('$OTHER_COMPANY', 'Fixture Second', NOW(), NOW());
 
+-- The case cannot commit without a durable origin: the fence is deferred to commit, so the case,
+-- its origin and the evidence it was proven from are written in one transaction. The origin is
+-- what this rehearsal declares — a proven legacy web-chat case at the current writer generation,
+-- the assisted booking ceiling — and the evidence is the declaration itself, not an address.
+BEGIN;
+
 INSERT INTO "ServiceCase" (
   "caseId", "companyId", "workflow", "requestSummary", "requestDetails", "primaryChannel",
   "verificationId", "verificationStatus", "verificationExpiresAt",
@@ -124,6 +130,19 @@ INSERT INTO "ServiceCase" (
   '2026-03-04T03:00:00.000Z', 'request_opened', 'request_opened',
   '2026-03-04T02:15:00.000Z', '2026-03-04T02:15:00.000Z', '2026-03-04T02:15:00.000Z'
 );
+
+INSERT INTO "CaseOriginRecord" (
+  "companyId", "caseId", "origin", "capability", "classification", "writerGeneration",
+  "classifiedAt", "updatedAt"
+) VALUES (
+  '$COMPANY', '$CASE_ID', 'legacy_web_chat', 'legacy_booking', 'proven', 2,
+  '2026-03-04T02:15:00.000Z', '2026-03-04T02:15:00.000Z'
+);
+
+INSERT INTO "CaseOriginEvidence" ("companyId", "caseId", "kind", "reference") VALUES
+  ('$COMPANY', '$CASE_ID', 'writer_declaration', 'legacy-sanitation-rehearsal');
+
+COMMIT;
 
 -- Inbound rows are delivery-backed and the outbound row is case-linked, so the ordinary message
 -- repository serves them exactly as a caller sees them after the pass.

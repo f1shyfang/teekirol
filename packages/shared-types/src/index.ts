@@ -16,6 +16,7 @@ export * from './outreach.js';
 export * from './outreach-ports.js';
 export * from './outreach-delivery.js';
 export * from './case.js';
+export * from './case-origin.js';
 export * from './case-snapshot.js';
 export * from './audit.js';
 export * from './connector.js';

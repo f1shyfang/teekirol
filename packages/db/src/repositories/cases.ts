@@ -34,6 +34,7 @@ import type {
   CaseStatus,
   Confirmation,
   Handoff,
+  NewCaseOrigin,
   PolicyDecision,
   ServiceCase,
 } from '@teekirol/shared-types';
@@ -45,6 +46,7 @@ import { actionKindToDb, parseContract, toDate } from '../contract.js';
 import { conflict, contractViolation, notFound } from '../errors.js';
 import { translatePrismaError } from '../prisma-errors.js';
 import { readCase, readCaseRow, readProposal, readProposalRow, readApproval } from '../read.js';
+import { createCaseOriginRepository } from './origin.js';
 import { jsonInput, toConfirmation, toHandoff, toPolicyDecision } from '../serialize.js';
 
 export interface ConciergeCaseRepository extends CaseRepository {
@@ -54,6 +56,7 @@ export interface ConciergeCaseRepository extends CaseRepository {
 
 export function createCaseRepository(context: RepositoryContext): ConciergeCaseRepository {
   const { tx, companyId } = context;
+  const origin = createCaseOriginRepository(context);
 
   async function requireCase(caseId: string): Promise<ServiceCase> {
     const stored = await readCase(tx, companyId, caseId);
@@ -115,7 +118,7 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       return rows.map((row) => row.caseId);
     },
 
-    async insert(input: ServiceCase): Promise<ServiceCase> {
+    async insert(input: ServiceCase, newOrigin: NewCaseOrigin): Promise<ServiceCase> {
       const doc = parseContract(caseSchema, input, 'case');
       assertCompany(context, doc.companyId);
 
@@ -148,6 +151,14 @@ export function createCaseRepository(context: RepositoryContext): ConciergeCaseR
       } catch (error) {
         translatePrismaError(error, 'the case could not be created', { caseId: doc.caseId });
       }
+
+      // The case and its trusted origin commit together, so a case can never exist without the
+      // ceiling it was created under.
+      await origin.recordNewCase({
+        caseId: doc.caseId,
+        origin: newOrigin,
+        classifiedAt: doc.createdAt,
+      });
 
       await tx.caseParticipant.createMany({
         data: doc.participants.map((participant) => ({

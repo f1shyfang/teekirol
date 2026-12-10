@@ -1,11 +1,12 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 
 import type { ConciergeStore } from '@teekirol/db';
-import { toApproval } from '@teekirol/db';
+import { isConciergePersistenceError, toApproval } from '@teekirol/db';
 import type {
   Approval,
   AuditEvent,
   AuthenticatedActor,
+  BookingMutationAuthority,
   CaseSnapshot,
   Operation,
   ServiceCase,
@@ -171,6 +172,16 @@ export interface OperatorWiringOptions {
   /** The outreach inquiry, when this deployment has one. */
   readonly coordination?: CoordinationOperatorPort;
 }
+
+/**
+ * The one refusal a manual outcome returns when the case origin does not admit the mutation.
+ *
+ * Deliberately fixed across API, ambiguous and below-ceiling origins: an operator learns that
+ * the case cannot take a booking mutation and nothing else, so the refusal cannot be used to
+ * probe how a case was classified.
+ */
+const MANUAL_OUTCOME_NOT_RECONCILABLE =
+  'this case cannot take a booking mutation; the attempt was recorded and the operation was left unchanged';
 
 export function createOperatorWiring(options: OperatorWiringOptions): OperatorWiring {
   const { config, repositories, execution, policyRepository, textGuard, clock } = options;
@@ -473,16 +484,63 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
     },
 
     async recordManualOutcome(input: RecordManualOutcomeInput) {
-      const operation = await repositories.operations.findById(input.companyId, input.operationId);
-      if (operation === null) return { kind: 'not_found' };
-      if (isTerminalOperationStatus(operation.status) && !operation.requiresReconciliation) {
-        return { kind: 'not_reconcilable', detail: `the operation is already ${operation.status}` };
-      }
-      if (operation.status !== 'unknown' && operation.status !== 'in_flight') {
-        return { kind: 'not_reconcilable', detail: `the operation is ${operation.status}` };
-      }
-      const updated: Operation = await repositories.store.transaction(input.companyId, async (scope) => {
-        const recorded = await scope.operations.recordLookup({
+      // The binding, the capability decision and the current operation state are all resolved
+      // inside this one transaction, which is also the transaction that writes. A lookup taken
+      // before it opened authorises nothing: the operation is re-resolved from the locked row.
+      return repositories.store.transaction(input.companyId, async (scope) => {
+        const binding = await scope.origin.lockOperation(input.companyId, input.operationId);
+        if (binding === null || binding.caseId !== input.caseId) {
+          // An operation in this company that is bound to another case, or to no case at all, is
+          // answered as absent. Nothing is written: not the foreign case, not this one.
+          return { kind: 'not_found' } as const;
+        }
+
+        let authority: BookingMutationAuthority;
+        try {
+          authority = await scope.origin.authorizeBookingMutation({
+            companyId: input.companyId,
+            caseId: input.caseId,
+            purpose: 'reconciliation',
+            operationId: input.operationId,
+            // Stable per operation, so a repeated attempt reuses its quarantine row instead of
+            // appending a second refusal for the same target.
+            targetKey: input.operationId,
+            detectedAt: input.reviewedAt,
+          });
+        } catch (error) {
+          // The store throws only when the operation vanished or moved between the binding and
+          // the decision. Both are answered as absent, and the throw is caught here so the
+          // transaction can still return rather than roll back a quarantine it wrote.
+          if (
+            isConciergePersistenceError(error) &&
+            (error.code === 'not_found' || error.code === 'conflict')
+          ) {
+            return { kind: 'not_found' } as const;
+          }
+          throw error;
+        }
+        if (!authority.allowed) {
+          // The quarantine row was written in this transaction. Returning normally commits it,
+          // so the refusal and its evidence survive; a throw would erase them. The lookup, the
+          // reference, the reconciled audit and the case projection are all skipped.
+          return { kind: 'not_reconcilable', detail: MANUAL_OUTCOME_NOT_RECONCILABLE } as const;
+        }
+
+        // The operation row was locked as part of the binding and the decision above, so this
+        // read is the current row and the eligibility test is taken under that lock.
+        const operation = await scope.operations.findById(input.companyId, input.operationId);
+        if (operation === null) return { kind: 'not_found' } as const;
+        if (isTerminalOperationStatus(operation.status) && !operation.requiresReconciliation) {
+          return {
+            kind: 'not_reconcilable',
+            detail: `the operation is already ${operation.status}`,
+          } as const;
+        }
+        if (operation.status !== 'unknown' && operation.status !== 'in_flight') {
+          return { kind: 'not_reconcilable', detail: `the operation is ${operation.status}` } as const;
+        }
+
+        const recorded: Operation = await scope.operations.recordLookup({
           companyId: input.companyId,
           operationId: input.operationId,
           observedAt: input.reviewedAt,
@@ -498,9 +556,8 @@ export function createOperatorWiring(options: OperatorWiringOptions): OperatorWi
             note: input.note,
           }),
         );
-        return recorded;
+        return { kind: 'updated', operation: recorded } as const;
       });
-      return { kind: 'updated', operation: updated };
     },
   };
 

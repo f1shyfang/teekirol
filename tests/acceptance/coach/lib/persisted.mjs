@@ -24,6 +24,7 @@
  * message attached, so a broken fixture reports a result instead of crashing the run and
  * hiding the checks that did complete.
  */
+import { syntheticLegacyWriterOrigin } from '../../lib/case-origin.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -530,7 +531,7 @@ export async function runPersistedSections(input) {
     );
 
     await store.transaction(MANUFACTURER, async (scope) => {
-      await scope.cases.insert(raceCase);
+      await scope.cases.insert(raceCase, syntheticLegacyWriterOrigin());
       await scope.messages.recordInbound(raceInbound);
       await scope.messages.recordOutbound(raceOutbound, {
         authorKind: 'automation', expectedNextStep: knownCustomerStep,
@@ -545,7 +546,7 @@ export async function runPersistedSections(input) {
     // The neighbour has a rubric and a visible next step but no retention schedule, so an
     // actual QA pass retries rather than completing an unscheduled evaluation.
     await store.transaction(NEIGHBOUR, async (scope) => {
-      await scope.cases.insert(neighbourCase);
+      await scope.cases.insert(neighbourCase, syntheticLegacyWriterOrigin());
       await scope.messages.recordInbound(neighbourInbound);
       await scope.messages.recordOutbound({
         ...outboundDocument(NEIGHBOUR, COHORT.neighbour, COHORT.neighbour.caseId),
@@ -1204,7 +1205,8 @@ export async function runCoverageCohort({ url, run }) {
     });
     const seed = (slot, index) => store.transaction(tenant, async ({ cases, messages }) => {
       const from = { channel: slot.channel, address: `synthetic-coach-address-${index}` };
-      await cases.insert({ ...caseDocument(tenant, slot), primaryChannel: slot.channel });
+      await cases.insert({ ...caseDocument(tenant, slot), primaryChannel: slot.channel },
+        syntheticLegacyWriterOrigin());
       if (index === 7) return;
       const inbound = inboundDocument(tenant, slot, slot.caseId);
       await messages.recordInbound({ ...inbound, from, delivery: { ...inbound.delivery, channel: slot.channel } });
@@ -1306,7 +1308,7 @@ export async function runCoverageCohort({ url, run }) {
         participants: document.participants.map((participant, index) => ({
           ...participant, participantId: uuidFor('fdc2400f', 2 * repairIds.indexOf(caseId) + index),
         })),
-      });
+      }, syntheticLegacyWriterOrigin());
     });
     await addRepairCase(repairIds[1]);
     await addRepairCase(repairIds[2]);
@@ -1369,7 +1371,7 @@ async function runTranscriptBoundary({ client, companyId, store, shared, makeRun
       participants: document.participants.map((participant, index) => ({
         ...participant, participantId: uuidFor('fdc2301f', index),
       })),
-    });
+    }, syntheticLegacyWriterOrigin());
   });
   await client.actionProposalRecord.create({
       data: {
@@ -1514,7 +1516,7 @@ async function runTranscriptBoundary({ client, companyId, store, shared, makeRun
       participants: document.participants.map((participant, index) => ({
         ...participant, participantId: uuidFor('fdc2302f', index),
       })),
-    });
+    }, syntheticLegacyWriterOrigin());
     await scope.messages.recordInbound({ ...normalized.message, caseId: voiceCase });
     await scope.messages.recordOutbound({
       ...outboundDocument(companyId, voiceSlot, voiceCase),

@@ -10,6 +10,7 @@ export { DEFAULT_CLAIM_LEASE_MS, assertCompany } from './context.js';
 export type { CaseMessageRepository } from './repositories/inbound.js';
 export type { ConciergeCaseRepository } from './repositories/cases.js';
 export type { ConciergeOperationRepository, DispatchRecords } from './repositories/operations.js';
+export type { ConciergeCaseOriginRepository } from './repositories/origin.js';
 export { TERMINAL_VERIFICATION_STATUSES } from './repositories/verifications.js';
 export type {
   AttemptOutcomeLookupInput,

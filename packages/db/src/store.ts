@@ -40,6 +40,7 @@ import { createGuardRepository } from './repositories/guardrails.js';
 import { createHandoffRepository, type HandoffRepository } from './repositories/handoffs.js';
 import { createDeliveryRepository, createMessageRepository, type CaseMessageRepository } from './repositories/inbound.js';
 import { createOperationRepository, type ConciergeOperationRepository } from './repositories/operations.js';
+import { createCaseOriginRepository, type ConciergeCaseOriginRepository } from './repositories/origin.js';
 import { createOwnershipRepository } from './repositories/ownership.js';
 import { createPolicyRepository, type PolicyRepository } from './repositories/policies.js';
 import { createProposalRepository, type ProposalRepository } from './repositories/proposals.js';
@@ -57,6 +58,8 @@ export interface ConciergeTransactionScope extends TransactionScope {
   readonly approvals: ApprovalRepository;
   readonly handoffs: HandoffRepository;
   readonly proposals: ProposalRepository;
+  /** The case origin and booking-capability fence for this company's transaction. */
+  readonly origin: ConciergeCaseOriginRepository;
   /** Platform guard settings, decision ledger, restricted inbox/outbox and quote bindings. */
   readonly guard: GuardScope;
   /**
@@ -101,6 +104,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     approvals: createApprovalRepository(context),
     handoffs: createHandoffRepository(context),
     proposals: createProposalRepository(context),
+    origin: createCaseOriginRepository(context),
     guard: createGuardRepository(context),
     coordination: createCoordinationRepositories(context),
     analytics: createAnalyticsRepositories(context),

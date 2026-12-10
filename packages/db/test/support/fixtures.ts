@@ -17,11 +17,13 @@ import type {
   Handoff,
   InboundMessage,
   Operation,
+  NewCaseOrigin,
   OutboundMessage,
   PolicyDecision,
   ServiceCase,
   Verification,
 } from '@teekirol/shared-types';
+import { CASE_ORIGIN_WRITER_GENERATION } from '@teekirol/shared-types';
 
 const FIXTURE_DIRECTORY = join(__dirname, '../../../../shared-types/fixtures/v1/valid');
 
@@ -139,4 +141,19 @@ let counter = 0;
 export function nextUuid(): string {
   counter += 1;
   return `00000000-0000-4000-8000-${counter.toString(16).padStart(12, '0')}`;
+}
+
+/**
+ * The origin the suites create their cases under.
+ *
+ * These are the legacy assisted booking path's own cases: the store, the gateway and the engine
+ * spec build them directly rather than through a delivery, so the origin is declared by the writer
+ * and carries that declaration as its single evidence reference.
+ */
+export function legacyWebChatOrigin(): NewCaseOrigin {
+  return {
+    origin: 'legacy_web_chat',
+    writerGeneration: CASE_ORIGIN_WRITER_GENERATION,
+    evidence: [{ kind: 'writer_declaration', reference: 'legacy-web-chat-test-writer' }],
+  };
 }

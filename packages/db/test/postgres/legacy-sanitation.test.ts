@@ -59,21 +59,47 @@ async function seedLegacyRows(harness: Harness): Promise<void> {
     update: {},
   });
 
-  await harness.prisma.serviceCase.create({
-    data: {
-      caseId: CASE_ID,
-      companyId: COMPANY_A,
-      workflow: 'update_booking',
-      requestSummary: `Move my booking, reach me at ${EMAIL_SENTINEL}`,
-      requestDetails: { summary: `Card ${CARD_SENTINEL} on file`, attempts: 1 },
-      primaryChannel: 'web_chat',
-      verificationId: deterministicGuardId('legacy-verification', [COMPANY_A, CASE_ID]),
-      verificationStatus: 'pending',
-      verificationExpiresAt: new Date('2026-03-04T03:00:00.000Z'),
-      lastStepId: 'request_opened',
-      lastStep: 'request_opened',
-      lastStepRecordedAt: new Date(NOW),
-    },
+  // The case and its origin commit in one transaction. The mandatory-origin constraint is deferred
+  // to commit, so the two rows only satisfy it together and neither can be written on its own.
+  await harness.prisma.$transaction(async (tx) => {
+    await tx.serviceCase.create({
+      data: {
+        caseId: CASE_ID,
+        companyId: COMPANY_A,
+        workflow: 'update_booking',
+        requestSummary: `Move my booking, reach me at ${EMAIL_SENTINEL}`,
+        requestDetails: { summary: `Card ${CARD_SENTINEL} on file`, attempts: 1 },
+        primaryChannel: 'web_chat',
+        verificationId: deterministicGuardId('legacy-verification', [COMPANY_A, CASE_ID]),
+        verificationStatus: 'pending',
+        verificationExpiresAt: new Date('2026-03-04T03:00:00.000Z'),
+        lastStepId: 'request_opened',
+        lastStep: 'request_opened',
+        lastStepRecordedAt: new Date(NOW),
+      },
+    });
+
+    // The case is written the way the parent schema wrote it, so the rehearsal declares its origin
+    // explicitly: a proven legacy web-chat case, the assisted booking path, at the current writer
+    // generation. Without this row the deferred constraint refuses to commit the case at all. The
+    // evidence is nested, so its company and case come from the origin it belongs to.
+    await tx.caseOriginRecord.create({
+      data: {
+        companyId: COMPANY_A,
+        caseId: CASE_ID,
+        origin: 'legacy_web_chat',
+        capability: 'legacy_booking',
+        classification: 'proven',
+        writerGeneration: 2,
+        classifiedAt: new Date(NOW),
+        updatedAt: new Date(NOW),
+        evidence: {
+          create: [
+            { kind: 'writer_declaration', reference: 'legacy-sanitation-rehearsal' },
+          ],
+        },
+      },
+    });
   });
 
   // The case is a real case: it has the one participant the contract requires, so reading it
