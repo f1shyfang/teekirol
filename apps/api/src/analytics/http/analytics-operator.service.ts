@@ -183,6 +183,7 @@ export class AnalyticsOperatorService {
         actorId: principal.actor.actorId,
         caseId,
       }),
+      command.disposition === 'corrected',
     );
   }
 
@@ -417,6 +418,7 @@ export class AnalyticsOperatorService {
    */
   private async commit(
     call: () => Promise<ReviewOutcome<ReviewReceiptRecord>>,
+    explainCorrectionRefusal = false,
   ): Promise<OperatorResult<ReviewReceiptRecord>> {
     let outcome: ReviewOutcome<ReviewReceiptRecord>;
     try {
@@ -434,9 +436,9 @@ export class AnalyticsOperatorService {
           detail: `The current revision is ${outcome.currentRevision}.`,
         });
       case 'conflict':
-        return conflict('That request was already used for a different decision.');
+        return conflict(explainCorrectionRefusal ? outcome.detail : 'That request was already used for a different decision.');
       case 'not_independent':
-        return forbidden('You cannot decide this one.');
+        return forbidden(explainCorrectionRefusal ? outcome.detail : 'You cannot decide this one.');
     }
   }
 }

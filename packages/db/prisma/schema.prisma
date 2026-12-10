@@ -1619,6 +1619,7 @@ model AnalyticsAssessmentReview {
   targetRubricVersion String?                      @db.VarChar(20)
   targetRubricDigest  String?                      @db.VarChar(71)
   publicationDeletionEpoch Int?
+  correctionPayload Json?
   supersedesReviewId  String?                      @db.Uuid
   decidedAt          DateTime                     @db.Timestamptz(3)
   createdAt          DateTime                     @default(now()) @db.Timestamptz(3)

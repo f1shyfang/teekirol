@@ -562,7 +562,7 @@ const observedSlotSchema = z.object({
   startTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
 }).strict();
 
-const expectedNextStepSchema = z.object({
+export const expectedNextStepSchema = z.object({
   actor: z.enum(['customer', 'operator', 'automatic', 'none']),
   deadline: timestampSchema.optional(),
   deadlinePhrase: z.string().min(1).max(80).optional(),

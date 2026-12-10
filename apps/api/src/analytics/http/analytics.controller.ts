@@ -9,6 +9,7 @@ import type { ReviewReceiptRecord } from './read-models.js';
 import type { OverviewView, ProposalView, ReadinessView, SubjectView } from './views.js';
 import {
   parseOverviewQuery,
+  readAssessmentCorrection,
   readAssessmentDisposition,
   readAssessmentId,
   readAssessmentTarget,
@@ -104,6 +105,7 @@ export class AnalyticsController {
       requestKey: readRequestKey(request),
       disposition,
       ...readAssessmentTarget(request, disposition),
+      ...readAssessmentCorrection(request, disposition),
       reason: readReason(request),
     };
     return unwrap(await this.analytics.reviewAssessment(principal, caseId, command));

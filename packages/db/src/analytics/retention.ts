@@ -480,6 +480,9 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
       const table = Prisma.raw(`"${family.table}"`);
       const id = Prisma.raw(`"${family.id}"`);
       const atColumn = Prisma.raw(`"${family.at}"`);
+      const clearCorrection = family.table === 'AnalyticsAssessmentReview'
+        ? Prisma.sql`, "correctionPayload" = NULL`
+        : Prisma.empty;
       await context.tx.$executeRaw`
         WITH due AS (
           SELECT v.${id} AS "id"
@@ -515,7 +518,7 @@ export function createRetention(context: RepositoryContext): AnalyticsRetentionS
           ORDER BY v.${atColumn}, v.${id}
           LIMIT ${limit} FOR UPDATE OF v SKIP LOCKED
         )
-        UPDATE ${table} v SET "reason" = ${family.reason}, "evidence" = '[]'::jsonb
+        UPDATE ${table} v SET "reason" = ${family.reason}, "evidence" = '[]'::jsonb ${clearCorrection}
         FROM due
         WHERE v."companyId" = ${companyId}::uuid AND v.${id} = due."id"
       `;

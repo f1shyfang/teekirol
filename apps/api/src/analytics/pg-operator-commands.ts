@@ -18,8 +18,8 @@ import { readPointers } from './pg-operator-rows.js';
  *   schema has one; the same key with a different body is a conflict, never a second decision.
  * - **Independence.** The submitter of a proposal cannot decide it, and a hold clearance needs
  *   corroboration that is not the held turn itself.
- * - **Nothing is computed here.** A correction, a cleared hold and an exclusion are recorded as
- *   facts and the affected component is queued; the evaluator publishes the resulting unit.
+ * - **Check before queueing.** A QA correction must prove its effect under the pinned rubric.
+ *   The worker publishes after checking the same facts under its lease.
  * - **Reviews cite retained, same-case evidence.** The pointers are read from what is still held
  *   and re-checked against the record's own case before they are written.
  */
@@ -34,11 +34,12 @@ import type {
 import {
   analyticsWindowSchema,
   parametersDigest,
+  qaCorrectedFactSchema,
   proposalStateAfterDecision,
   rubricVersionSchema,
   taxonomyVersionSchema,
 } from '@teekirol/shared-types';
-import { isConciergePersistenceError, type TransactionClient } from '@teekirol/db';
+import { deriveQaCorrection, isConciergePersistenceError, type TransactionClient } from '@teekirol/db';
 
 import type {
   AssessmentReviewCommand,
@@ -185,15 +186,36 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           (unresolved !== null && unresolved.evidenceGeneration !== subject.sourceGeneration)) {
         return { kind: 'not_independent', detail: 'The evidence being reviewed is no longer fully retained.' };
       }
-      const evidence = retained.slice(0, 5);
       const reviewId = randomId();
       const decidedAt = clock();
+      let evidence = retained.slice(0, 5);
+      let correctionPayload: { fact: NonNullable<AssessmentReviewCommand['correction']>; digest: string } | null = null;
+      if (corrected) {
+        const fact = qaCorrectedFactSchema.safeParse(command.correction);
+        if (!fact.success || unresolved === null) {
+          return { kind: 'conflict', detail: 'Choose a retained reply and a supported correction.' };
+        }
+        const selected = assessmentEvidence.find((pointer) => pointer.source === 'case_message' &&
+          pointer.sourceId === fact.data.messageId && pointer.sourceVersion === fact.data.sourceVersion);
+        const correction = selected === undefined || !scope.retain(selected) ? null : await deriveQaCorrection(tx, assessment, {
+          companyId: command.companyId, caseId: command.caseId, subjectId: subject.subjectId,
+          reviewId, reviewRevision: command.revision + 1, disputeId: unresolved.reviewId,
+          deletionEpoch: lockedSubject.deletionEpoch, requestDigest: digest,
+        }, fact.data, decidedAt);
+        if (correction === null || selected === undefined) {
+          return { kind: 'conflict', detail: 'The retained reply does not support a change under this rubric.' };
+        }
+        evidence = [selected, ...retained.filter((pointer) => pointer !== selected)].slice(0, 5);
+        correctionPayload = { fact: fact.data, digest: correction.inputDigest };
+      } else if (command.correction !== undefined) {
+        return { kind: 'conflict', detail: 'Only an adjudicated correction can select correction evidence.' };
+      }
       const inserted = await tx.$queryRaw<{ reviewId: string }[]>`
         INSERT INTO "AnalyticsAssessmentReview" (
           "reviewId", "companyId", "assessmentId", "subjectId", "revision", "disposition",
           "reviewerActorId", "reason", "evidenceGeneration", "evidence", "requestKey", "requestDigest",
           "supersedesReviewId", "targetRubricId", "targetRubricVersion", "targetRubricDigest",
-          "publicationDeletionEpoch", "decidedAt"
+          "publicationDeletionEpoch", "correctionPayload", "decidedAt"
         ) VALUES (
           ${reviewId}::uuid, ${command.companyId}::uuid, ${assessment.assessmentId}::uuid, ${subject.subjectId}::uuid,
           ${command.revision + 1}, ${command.disposition}::"AnalyticsQaReviewDisposition", ${command.actorId}::uuid,
@@ -202,7 +224,8 @@ export function createPgAnalyticsCommands(context: PgAnalyticsContext): PgAnalyt
           ${rubric?.rubricId ?? (corrected ? assessment.rubricId : null)},
           ${rubric?.version ?? (corrected ? assessment.rubricVersion : null)},
           ${rubric?.definitionDigest ?? (corrected ? assessment.rubricDigest : null)},
-          ${corrected || regrade ? lockedSubject.deletionEpoch : null}, ${decidedAt}::timestamptz
+          ${corrected || regrade ? lockedSubject.deletionEpoch : null},
+          ${correctionPayload === null ? null : JSON.stringify(correctionPayload)}::jsonb, ${decidedAt}::timestamptz
         )
         ON CONFLICT DO NOTHING RETURNING "reviewId"
       `;

@@ -383,6 +383,11 @@ export function reviewAssessment(
   binding: ReviewBinding & {
     readonly assessmentId: string;
     readonly disposition: 'affirmed' | 'corrected' | 'insufficient_evidence' | 'disputed' | 'regrade_requested';
+    readonly correction?: {
+      readonly kind: 'customer_deadline_reversed';
+      readonly messageId: string;
+      readonly sourceVersion: string;
+    };
     readonly targetRubric?: { readonly id: string; readonly version: string };
   },
 ): Promise<ApiResult<ReviewReceiptView>> {

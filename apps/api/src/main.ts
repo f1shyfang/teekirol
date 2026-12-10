@@ -73,8 +73,9 @@ async function bootstrap(): Promise<void> {
   const host = config.listenerHost;
   await app.listen(port, host);
 
+  const address = host.includes(':') ? `[${host}]` : host;
   console.log(
-    `concierge api: listening on http://${host}:${port} (company ${config.companyId}, mode ${config.mode}, booking simulator ${config.files.bookingFixture})`,
+    `concierge api: listening on http://${address}:${port} (company ${config.companyId}, mode ${config.mode}, booking simulator ${config.files.bookingFixture})`,
   );
 
   const shutdown = async (signal: string): Promise<void> => {

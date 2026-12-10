@@ -775,7 +775,7 @@ function analyticsEnv(scopedUrl, fixtureDir, feeProofFile) {
     CONCIERGE_ANALYTICS_READER_ID: READER_ACTOR,
     CONCIERGE_ANALYTICS_READER_NAME: 'Synthetic reader',
     CONCIERGE_ANALYTICS_READER_CAPABILITIES: 'aggregate_read,coaching_review,provisional_evidence,qa_dispute,qa_adjudication',
-    CONCIERGE_ANALYTICS_READER_CASES: [PERMITTED_CASE, QA_AUTHORIZATION_CASES[0]].join(','),
+    CONCIERGE_ANALYTICS_READER_CASES: [PERMITTED_CASE, QA_AUTHORIZATION_CASES[0], QA_AUTHORIZATION_CASES[2], QA_AUTHORIZATION_CASES[3]].join(','),
     CONCIERGE_ANALYTICS_READER_PROVISIONAL: PROVISIONAL_MESSAGE,
     CONCIERGE_ANALYTICS_REVIEWER_TOKEN: REVIEWER_TOKEN,
     CONCIERGE_ANALYTICS_REVIEWER_ID: REVIEWER_ACTOR,
@@ -798,12 +798,7 @@ async function bootApi(scopedUrl, fixtureDir, feeProofFile, analyticsEnabled = t
   const { NestFactory } = apiRequire('@nestjs/core');
 
   const env = analyticsEnv(scopedUrl, fixtureDir, feeProofFile);
-  if (!analyticsEnabled) {
-    env.CONCIERGE_ANALYTICS_ENABLED = '0';
-    for (const name of Object.keys(env)) {
-      if (/^CONCIERGE_ANALYTICS_(?:READER|REVIEWER|AUTHOR)_/.test(name)) delete env[name];
-    }
-  }
+  if (!analyticsEnabled) env.CONCIERGE_ANALYTICS_ENABLED = '0';
   const config = configModule.loadConciergeConfig(env);
   const clock = { now: () => COACH_REVIEW_CLOCK };
   const composition = await compositionModule.createConciergeComposition({ config: { ...config, recoveryIntervalMs: 0 }, clock, log: () => undefined });

@@ -37,6 +37,20 @@ export const qaAssessmentKindSchema = z.enum(['initial', 'regrade', 'correction'
 
 export type QaAssessmentKind = z.infer<typeof qaAssessmentKindSchema>;
 
+/** An adjudicator selects retained versioned evidence for a supported factual correction. */
+export const qaCorrectedFactSchema = z.object({
+  kind: z.literal('customer_deadline_reversed'),
+  messageId: uuidSchema.transform((value) => value.toLowerCase()),
+  sourceVersion: timestampSchema,
+}).strict();
+
+export type QaCorrectedFact = z.infer<typeof qaCorrectedFactSchema>;
+
+export const qaCorrectionPayloadSchema = z.object({
+  fact: qaCorrectedFactSchema,
+  digest: digestSchema,
+}).strict();
+
 /** The scorer that produced a result, pinned so a replay is attributable. */
 export const analyticsEvaluatorSchema = z
   .object({

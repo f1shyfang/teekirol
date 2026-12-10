@@ -2,6 +2,7 @@ import {
   analyticsIntervalSchema,
   coachingReviewDecisionSchema,
   holdDispositionKindSchema,
+  qaCorrectedFactSchema,
   qaReviewDispositionSchema,
   topicAssignmentStateSchema,
   type AnalyticsInterval,
@@ -91,6 +92,15 @@ export function readAssessmentId(body: Readonly<Record<string, unknown>>): strin
     badRequest('The assessment reference is invalid.', 'Reload the case before reviewing the result.');
   }
   return id.toLowerCase();
+}
+
+export function readAssessmentCorrection(body: Readonly<Record<string, unknown>>, disposition: QaReviewDisposition) {
+  if (body.correction === undefined) return {};
+  const fact = qaCorrectedFactSchema.safeParse(body.correction);
+  if (disposition !== 'corrected' || !fact.success) {
+    badRequest('The correction evidence is invalid.', 'Choose a retained reply and a supported correction.');
+  }
+  return { correction: fact.data };
 }
 
 export function readAssessmentTarget(body: Readonly<Record<string, unknown>>, disposition: QaReviewDisposition) {

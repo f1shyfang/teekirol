@@ -47,16 +47,27 @@ export async function runQaAuthorizations({
     assessmentId: view(response)?.assessment?.assessmentId, revision: view(response)?.assessment?.reviewRevision,
     evidenceGeneration: view(response)?.evidenceGeneration,
   });
+  const correctionFor = (row, find = () => true) => {
+    const proof = row.findings.find((finding) => finding.criterionId === 'next_step_clarity').evidence
+      .find((pointer) => pointer.source === 'case_message' && find(pointer));
+    return { kind: 'customer_deadline_reversed', messageId: proof.sourceId, sourceVersion: proof.sourceVersion };
+  };
   const form = async (caseId, body) => {
+    const correction = body.correction;
     const response = await fetch(`${webUrl}/operator/coach/cases/${caseId}`, {
       method: 'POST', headers: { cookie: sessionCookie(reviewerToken) },
       body: new URLSearchParams({
-        intent: 'assessment-regrade', assessmentId: body.assessmentId, revision: String(body.revision),
+        intent: correction === undefined ? 'assessment-regrade' : 'assessment-correction',
+        assessmentId: body.assessmentId, revision: String(body.revision),
         evidenceGeneration: String(body.evidenceGeneration), requestKey: body.requestKey, reason: body.reason,
-        rubricId: body.targetRubric.id, rubricVersion: body.targetRubric.version,
+        ...(correction === undefined
+          ? { rubricId: body.targetRubric.id, rubricVersion: body.targetRubric.version }
+          : { correctionEvidence: `${correction.messageId}|${correction.sourceVersion}` }),
       }),
     });
-    return response.status === 200 && (await response.text()).includes('Versioned regrade queued');
+    return response.status === 200 && (await response.text()).includes(
+      correction === undefined ? 'Versioned regrade queued' : 'QA correction queued',
+    );
   };
   const reviewBody = async (caseId, requestKey, disposition, targetRubric) => ({
     ...binding(await detail(caseId)), requestKey, disposition,
@@ -78,7 +89,8 @@ export async function runQaAuthorizations({
     const response = await request(apiUrl, '/analytics/overview?from=2026-03-01T00%3A00%3A00.000Z&to=2026-03-02T00%3A00%3A00.000Z', { token: reviewerToken });
     const cases = view(response)?.coverage?.cases;
     return { status: response.status, total: cases?.total, scored: cases?.scored, pending: cases?.pending,
-      meanRubric: cases?.meanScore?.rubricVersion ?? null, samples: cases?.meanScore?.sampleSize ?? 0 };
+      meanRubric: cases?.meanScore?.rubricVersion ?? null, samples: cases?.meanScore?.sampleSize ?? 0,
+      mean: cases?.meanScore?.score ?? null };
   };
   const receive = async (caseId, when, text) => {
     const messageId = randomUUID();
@@ -93,13 +105,15 @@ export async function runQaAuthorizations({
     const issued = CASE_DATES[index] + 'T10:00:00.000Z';
     await client.serviceCase.create({ data: { ...caseRow(companyId, caseId, issued, 800 + index), status: 'open' } });
     const inboundId = await receive(caseId, issued, 'Which booking option remains available?');
-    await store.transaction(companyId, ({ messages }) => messages.recordOutbound({
+    const recordReply = (text, minute) => store.transaction(companyId, ({ messages }) => messages.recordOutbound({
       contractVersion: '1.0', companyId, caseId, messageId: randomUUID(), inReplyToMessageId: inboundId,
-      to: { channel: 'web_chat', address: 'qa-review-fixture' }, content: {
-        kind: 'text', text: 'Please reply here by noon with the option you want.',
-      }, status: 'sent', createdAt: CASE_DATES[index] + 'T10:01:00.000Z', resolutionClaim: { kind: 'next_step', summary: 'Confirm your preferred option.' },
+      to: { channel: 'web_chat', address: 'qa-review-fixture' }, content: { kind: 'text', text },
+      status: 'sent', createdAt: CASE_DATES[index] + `T10:${minute}:00.000Z`,
+      resolutionClaim: { kind: 'next_step', summary: 'Confirm your preferred option.' },
     }, { authorKind: 'operator', authorActorId: operatorActor,
       expectedNextStep: { actor: 'customer', deadlinePhrase: 'by noon', observedAt: issued } }));
+    await recordReply([0, 2, 3].includes(index) ? 'Please reply after noon.' : 'Please reply by noon.', '01');
+    if (index === 0) await recordReply('Please reply by noon.', '02');
   }
   await client.analyticsWorkItem.updateMany({
     where: { companyId, state: 'pending' }, data: { nextEligibleAt: at },
@@ -131,14 +145,55 @@ export async function runQaAuthorizations({
   const correctedBase = baselines.get(correctedCase);
   const disputeRequest = await reviewBody(correctedCase, runKey(0, 'dispute'), 'disputed');
   const dispute = await post(correctedCase, disputeRequest, operatorToken);
+  const beforeDecision = await readWork(correctedBase.subject.subjectId);
+  const decisionView = await request(webUrl, `/operator/coach/cases/${correctedCase}`, { cookie: sessionCookie(reviewerToken) });
   const correctionRequest = await reviewBody(correctedCase, runKey(0, 'corrected'), 'corrected');
-  const self = await post(correctedCase, correctionRequest, operatorToken);
-  const alternativeRequest = { ...correctionRequest, requestKey: runKey(0, 'competing-correction') };
-  const [first, second] = await Promise.all([post(correctedCase, correctionRequest), post(correctedCase, alternativeRequest)]);
-  const winningRequest = first.status === 200 ? correctionRequest : alternativeRequest;
-  const winningReceipt = view(first.status === 200 ? first : second);
-  const exactBefore = await post(correctedCase, winningRequest);
-  const changed = await post(correctedCase, { ...winningRequest, reason: 'A changed request with the same key.' });
+  const correction = correctionFor(correctedBase.b, (proof) => proof.sourceVersion.includes('T10:01'));
+  const noOp = correctionFor(correctedBase.b, (proof) => proof.sourceVersion.includes('T10:02'));
+  const otherCase = correctionFor(baselines.get(regradeCase).b);
+  const expireSelected = async (checkExpired) => {
+    const links = await client.analyticsEvidenceLink.findMany({ where: {
+      companyId, subjectId: correctedBase.subject.subjectId, source: 'case_message',
+      sourceId: correction.messageId, sourceVersion: correction.sourceVersion,
+    } });
+    if (links.length === 0) throw new Error('Missing the selected retained citation.');
+    try {
+      await client.analyticsEvidenceLink.updateMany({
+        where: { evidenceId: { in: links.map(({ evidenceId }) => evidenceId) } }, data: { expiresAt: at },
+      });
+      return await checkExpired();
+    } finally {
+      for (const { evidenceId, expiresAt } of links) {
+        await client.analyticsEvidenceLink.update({ where: { evidenceId }, data: { expiresAt } });
+      }
+    }
+  };
+  const refusedExpired = await expireSelected(() => post(correctedCase, { ...correctionRequest, correction }));
+  const refusals = await Promise.all([
+    post(correctedCase, correctionRequest),
+    post(correctedCase, { ...correctionRequest, correction: noOp }),
+    post(correctedCase, { ...correctionRequest, correction: otherCase }),
+    post(correctedCase, { ...correctionRequest, correction: { ...correction, sourceVersion: '2026-03-01T10:00:00.000Z' } }),
+    post(correctedCase, { ...correctionRequest, correction: { ...correction, score: 1 } }),
+    post(correctedCase, { ...correctionRequest, disposition: 'affirmed', correction }),
+  ]);
+  const rejectedWork = await readWork(correctedBase.subject.subjectId);
+  const noDecision = await client.analyticsAssessmentReview.count({
+    where: { companyId, assessmentId: correctedBase.b.assessmentId, disposition: 'corrected' },
+  });
+  add('reject-unproven-correction', { codes: [409,409,409,409,400,400], expired: 403, workStable: true, noDecision: 0, form: true }, {
+    codes: refusals.map(({ status }) => status), expired: refusedExpired.status, workStable: JSON.stringify(beforeDecision) === JSON.stringify(rejectedWork), noDecision,
+    form: decisionView.text.includes('Correct the reply deadline finding') && decisionView.text.includes(correction.messageId),
+  }, 'Missing, unsupported, cross-case and stale facts are refused without changing the review or queue.');
+  const winningRequest = { ...correctionRequest, correction };
+  const self = await post(correctedCase, winningRequest, operatorToken);
+  const remix = await form(correctedCase, winningRequest);
+  const [exactBefore, second] = await Promise.all([
+    post(correctedCase, winningRequest),
+    post(correctedCase, { ...winningRequest, requestKey: runKey(0, 'competing-correction') }),
+  ]);
+  const winningReceipt = view(exactBefore);
+  const changed = await post(correctedCase, { ...winningRequest, correction: noOp });
   const staleCompeting = await post(correctedCase, await reviewBody(correctedCase, runKey(0, 'competing-regrade'),
     'regrade_requested', targetOf(correctedBase.initial)));
   const pending = publication(await detail(correctedCase), winningReceipt?.recordId);
@@ -148,10 +203,10 @@ export async function runQaAuthorizations({
   const afterPause = await readWork(correctedBase.subject.subjectId);
   const correctionReview = await readReview(winningRequest.requestKey);
   add('decision-and-pause', {
-    dispute: 200, self: 403, contenders: [200,409], replay: true, changed: 409, conflict: 409,
+    dispute: 200, self: 403, remix: true, contenders: [200,409], replay: true, changed: 409, conflict: 409,
     pending: 'queued', pendingHtml: true, disabled: true, sameQueued: true, scope: true,
   }, {
-    dispute: dispute.status, self: self.status, contenders: [first.status,second.status].sort(),
+    dispute: dispute.status, self: self.status, remix, contenders: [exactBefore.status,second.status].sort(),
     replay: view(exactBefore)?.recordId === winningReceipt?.recordId && view(exactBefore)?.replayed === true,
     changed: changed.status, conflict: staleCompeting.status, pending: pending?.state, pendingHtml: pendingHtml.text.includes('Replacement queued'),
     disabled, sameQueued: stillQueued.authorizationReviewId === winningReceipt?.recordId &&
@@ -203,6 +258,10 @@ export async function runQaAuthorizations({
   if (expiring === null || expiring.authorizationReviewId !== correctionReview.reviewId) {
     throw new Error('The same authorization was not scheduled on its retry.');
   }
+  const expiredProofRejected = await expireSelected(() => runtime.transaction((evaluation) =>
+    evaluation.publishAssessment({ ...failedPublication, claim: expiring }))
+    .then(() => false, (error) => error.code === 'stale'));
+  const beforeLeaseExpiry = await readRows(correctedBase.subject.subjectId);
   instant = Date.parse(expiring.leaseExpiresAt);
   const lost = await runtime.transaction((evaluation) => evaluation.publishAssessment({ ...failedPublication, claim: expiring }))
     .then(() => false, (error) => error.code === 'stale');
@@ -218,7 +277,7 @@ export async function runQaAuthorizations({
   const doneView = publication(correctedDetail, correctionReview.reviewId);
   add('correction-transaction-and-lease', {
     failed: 'retrying', retryOutcomes: ['retrying','retrying','retrying','exhausted'],
-    exhausted: 'exhausted', redrivePin: true, reviewPending: true, atomic: true, lost: true, attempts: ['idle','published'],
+    exhausted: 'exhausted', redrivePin: true, reviewPending: true, atomic: true, expiredProofRejected: true, lost: true, attempts: ['idle','published'],
     rows: 3, sameGeneration: true, originalStable: true, current: 1, correctPin: true, linked: true,
     settled: ['done',null,null], exact: true, detail: true,
   }, {
@@ -227,6 +286,7 @@ export async function runQaAuthorizations({
       afterRedrive.generation === correctedBase.subject.sourceGeneration,
     reviewPending: expiredRetryRetainedAuthorization,
     atomic: rollback.length === 2 && current(rollback)[0]?.assessmentId === correctedBase.b.assessmentId && beforeLinks === afterLinks,
+    expiredProofRejected: expiredProofRejected && beforeLeaseExpiry.length === 2,
     lost, attempts: attempts.map(({ outcome }) => outcome).sort(), rows: correctedRows.length,
     sameGeneration: correctedRows.every((row) => row.generation === correctedBase.subject.sourceGeneration),
     originalStable: correctedBase.rows.every((row,index) => fingerprint(correctedRows[index]) === fingerprint(row)),
@@ -238,6 +298,22 @@ export async function runQaAuthorizations({
     detail: doneView?.state === 'published' && doneView.assessmentId === corrected?.assessmentId &&
       view(correctedDetail)?.assessment?.assessmentId === corrected?.assessmentId,
   }, 'An injected failure after the production insert rolls back findings, evidence, supersession and settlement. The authorization survives retry and expiry and two workers publish one correction.');
+
+  const afterCorrectionGroup = await grouped();
+  const clarity = (row) => row.findings.find((finding) => finding.criterionId === 'next_step_clarity');
+  const untouched = (row) => row.findings.filter((finding) => finding.criterionId !== 'next_step_clarity');
+  add('adjudicated-content', {
+    finding: [[2,'next_step_complete'],[1,'next_step_partial']], total: [1000,500],
+    untouched: true, evidence: true, linkedOnce: 1, mean: [100,75], samples: [2,2],
+  }, {
+    finding: [correctedBase.b,corrected].map((row) => [clarity(row).score,clarity(row).reason]),
+    total: [correctedBase.b.totalTenths,corrected.totalTenths],
+    untouched: JSON.stringify(untouched(correctedBase.b)) === JSON.stringify(untouched(corrected)),
+    evidence: clarity(corrected).evidence.some((proof) => proof.sourceId === correction.messageId &&
+      proof.sourceVersion === correction.sourceVersion),
+    linkedOnce: correctedRows.filter((row) => row.authorizationReviewId === correctionReview.reviewId).length,
+    mean: [beforeGroup.mean,afterCorrectionGroup.mean], samples: [beforeGroup.samples,afterCorrectionGroup.samples],
+  }, 'Adjudication changes the evidence-backed finding and total under the same rubric and recalculates its grouped mean.');
 
   const returnBase = baselines.get(regradeCase);
   const toA = await reviewBody(regradeCase, runKey(1, 'return-to-a'), 'regrade_requested', targetOf(returnBase.initial));
@@ -261,8 +337,8 @@ export async function runQaAuthorizations({
   add('return-and-ordinary-dedup', {
     remix: true, before: true, changed: 409, after: true, rows: 3, generation: true, originalStable: true,
     current: 1, reusedExactPin: true, linked: true, settled: ['done',null,null], ordinary: 'published', sameRows: true,
-    groupBefore: { status: 200,total: 2,scored: 2,pending: 0,meanRubric: '9.1.0',samples: 2 },
-    groupAfter: { status: 200,total: 2,scored: 2,pending: 0,meanRubric: '9.1.0',samples: 1 },
+    groupBefore: { status: 200,total: 2,scored: 2,pending: 0,meanRubric: '9.1.0',samples: 2,mean: 100 },
+    groupAfter: { status: 200,total: 2,scored: 2,pending: 0,meanRubric: '9.1.0',samples: 1,mean: 50 },
   }, {
     remix: returned, before: view(returnPre)?.recordId === returnReview.reviewId && view(returnPre)?.replayed === true,
     changed: returnChanged.status, after: view(returnPost)?.recordId === returnReview.reviewId && view(returnPost)?.replayed === true,
@@ -281,12 +357,28 @@ export async function runQaAuthorizations({
   for (const [index, caseId] of [movedCase, deletedCase].entries()) {
     const initial = await subject(caseId);
     const oldRows = await readRows(initial.subjectId);
-    const body = await reviewBody(caseId, runKey(2 + index, 'will-stale'), 'regrade_requested', targetOf(alternate));
-    const accepted = await post(caseId, body);
+    const disputeBody = await reviewBody(caseId, runKey(2 + index, 'dispute'), 'disputed');
+    const disputeResult = await post(caseId, disputeBody, operatorToken);
+    if (disputeResult.status !== 200) throw new Error('The source-fence control could not open its dispute.');
+    const review = await reviewBody(caseId, runKey(2 + index, 'will-stale'), 'corrected');
+    const body = { ...review, correction: correctionFor(current(oldRows)[0]) };
+    const alternateBody = { ...body, requestKey: runKey(2 + index, 'competing-stale') };
+    const [first, second] = await Promise.all([post(caseId, body), post(caseId, alternateBody)]);
+    const accepted = first.status === 200 ? first : second;
+    const acceptedBody = first.status === 200 ? body : alternateBody;
+    const decisionRace = [first.status, second.status].sort();
     const claim = await runtime.transaction((evaluation) => evaluation.claim({ component: 'qa', claimedBy: 'qa-before-source-fence', leaseMs: 1000 }));
     if (claim?.authorizationReviewId !== view(accepted)?.recordId || claim?.subjectId !== initial.subjectId) {
       throw new Error('The expected authorization did not hold its own subject lease.');
     }
+    const snapshot = await runtime.snapshot((evaluation) => evaluation.readSnapshot({ claim }));
+    const result = snapshot.qaRubricPin?.authorization?.result;
+    if (result === undefined) throw new Error('The source-fence review was not bound to a correction.');
+    const publicationInput = {
+      ...result, claim, language: result.evaluator.language, asOf: snapshot.asOf, evaluatedAt: new Date(instant).toISOString(),
+      citations: result.findings.flatMap((finding) => finding.evidence),
+      audit: { authority: 'analytics_worker', reasonCode: 'correction_recorded' },
+    };
     if (index === 0) {
       await receive(caseId, at, 'My booking choice has changed.');
       await client.analyticsWorkItem.updateMany({
@@ -297,25 +389,27 @@ export async function runQaAuthorizations({
         scope: 'case', scopeId: caseId, reason: 'fixture_qa_authorization_deletion', effectiveAt: at, recordedAt: at,
       }));
     }
-    const rejected = await runtime.transaction((evaluation) => evaluation.publishAssessment({ ...failedPublication, claim }))
+    const rejected = await runtime.transaction((evaluation) => evaluation.publishAssessment(publicationInput))
       .then(() => false, (error) => error.code === 'stale');
     const stale = publication(await detail(caseId), view(accepted)?.recordId)?.state;
     const after = await subject(caseId);
     await settle(composition);
     const finalRows = await readRows(initial.subjectId);
     const state = await readWork(initial.subjectId);
-    const exact = await post(caseId, body);
-    staleness.push({ accepted: accepted.status, rejected, stale, cleared: state.authorizationReviewId === null,
+    const exact = await post(caseId, acceptedBody);
+    const retainedReview = await readReview(acceptedBody.requestKey);
+    staleness.push({ accepted: accepted.status, decisionRace, rejected, stale,
+      proofScrubbed: retainedReview.correctionPayload === null, cleared: state.authorizationReviewId === null,
       noGovernedReplacement: finalRows.every((row) => row.authorizationReviewId === null),
       sourceMoved: after.sourceGeneration > initial.sourceGeneration, deletionMoved: after.deletionEpoch > initial.deletionEpoch,
       finalCount: finalRows.length, ordinarySurvives: current(finalRows)[0]?.generation === after.sourceGeneration,
       prior: oldRows.length, exact: view(exact)?.recordId === view(accepted)?.recordId && view(exact)?.replayed === true });
   }
   add('source-and-deletion-fences', [
-    { accepted: 200,rejected: true,stale: 'stale',cleared: true,noGovernedReplacement: true,sourceMoved: true,deletionMoved: false,
-      finalCount: 2,ordinarySurvives: true,prior: 1,exact: true },
-    { accepted: 200,rejected: true,stale: 'stale',cleared: true,noGovernedReplacement: true,sourceMoved: true,deletionMoved: true,
-      finalCount: 1,ordinarySurvives: false,prior: 1,exact: true },
+    { accepted: 200,decisionRace: [200,409],rejected: true,stale: 'stale',proofScrubbed: false,
+      cleared: true,noGovernedReplacement: true,sourceMoved: true,deletionMoved: false, finalCount: 2,ordinarySurvives: true,prior: 1,exact: true },
+    { accepted: 200,decisionRace: [200,409],rejected: true,stale: 'stale',proofScrubbed: true,
+      cleared: true,noGovernedReplacement: true,sourceMoved: true,deletionMoved: true, finalCount: 1,ordinarySurvives: false,prior: 1,exact: true },
   ], staleness, 'Trusted inbound and explicit deletion fence their old leases. Inbound permits an ordinary new-generation result and deletion never republishes. Both exact review requests still return their durable receipt.');
 
   const parentSubject = await subject(parentCase);
@@ -344,7 +438,7 @@ export async function runQaAuthorizations({
   oracles.correction = { rows: correctedRows.map(summarize), review: correctionReview, work: correctedWork,
     precorrection: correctedBase.rows.map(summarize), rollback: rollback.map(summarize), beforeLinks, afterLinks };
   oracles.returnToA = { rows: returnRows.map(summarize), review: returnReview, work: returnWork,
-    preReturn: returnBase.rows.map(summarize), groupBefore: beforeGroup, groupAfter: afterGroup };
+    preReturn: returnBase.rows.map(summarize), groupBefore: beforeGroup, groupAfterCorrection: afterCorrectionGroup, groupAfter: afterGroup };
   oracles.fences = staleness;
   writeFileSync(join(outDir, 'qa-authorization-oracles.json'), JSON.stringify(oracles, null, 2), { mode: 0o600 });
   return checks;

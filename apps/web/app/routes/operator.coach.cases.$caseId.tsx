@@ -65,7 +65,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   const form = await request.formData();
   const intent = text(form, 'intent');
   const binding = {
-    revision: readInteger(form, 'revision', intent === 'assessment-review' || intent === 'assessment-regrade' || intent === 'hold-disposition' ? 0 : 1),
+    revision: readInteger(form, 'revision', ['assessment-review', 'assessment-correction', 'assessment-regrade', 'hold-disposition'].includes(intent) ? 0 : 1),
     evidenceGeneration: readInteger(form, 'evidenceGeneration'),
     requestKey: text(form, 'requestKey'),
     reason: text(form, 'reason'),
@@ -83,7 +83,7 @@ export async function action({ request, params }: ActionFunctionArgs) {
   switch (intent) {
     case 'assessment-review': {
       const disposition = text(form, 'disposition');
-      if (disposition !== 'affirmed' && disposition !== 'corrected' && disposition !== 'insufficient_evidence' && disposition !== 'disputed') {
+      if (disposition !== 'affirmed' && disposition !== 'insufficient_evidence' && disposition !== 'disputed') {
         return json({ problem: 'Choose what this review decides.' });
       }
       return respond(
@@ -97,6 +97,22 @@ export async function action({ request, params }: ActionFunctionArgs) {
         }),
         'Review recorded against this assessment revision.',
       );
+    }
+    case 'assessment-correction': {
+      const choice = text(form, 'correctionEvidence');
+      const [messageId, sourceVersion, extra] = choice.split('|');
+      if (!messageId || !sourceVersion || extra !== undefined) {
+        return json({ problem: 'Choose the reply that reverses the deadline.' });
+      }
+      const result = await reviewAssessment(token, caseId, {
+        ...binding,
+        revision: binding.revision,
+        evidenceGeneration: binding.evidenceGeneration,
+        assessmentId: text(form, 'assessmentId'),
+        disposition: 'corrected',
+        correction: { kind: 'customer_deadline_reversed', messageId, sourceVersion },
+      });
+      return respond(result, 'QA correction queued.', { choice, reason: binding.reason });
     }
     case 'assessment-regrade': {
       const id = text(form, 'rubricId');
@@ -167,13 +183,17 @@ export async function action({ request, params }: ActionFunctionArgs) {
  * A conflict or a stale revision is a warning rather than an error, because the page is
  * still usable: reloading it shows the revision that is now current.
  */
-function respond(result: ApiResult<ReviewReceiptView>, notice: string) {
+function respond(
+  result: ApiResult<ReviewReceiptView>,
+  notice: string,
+  correctionDraft?: { choice: string; reason: string },
+) {
   if (result.ok) return json({ notice, tone: 'success' as const });
   if (result.status === 401) return json({ state: 'signed_out' as const });
   if (result.status === 409) {
-    return json({ notice: `Nothing was recorded. ${result.message}`, tone: 'warning' as const });
+    return json({ notice: `Nothing was recorded. ${result.message}`, tone: 'warning' as const, correctionDraft });
   }
-  return json({ problem: result.detail ?? result.message });
+  return json({ problem: result.detail ?? result.message, correctionDraft });
 }
 
 function text(form: FormData, name: string): string {
@@ -255,6 +275,18 @@ export default function CoachCaseRoute() {
   const subject: SubjectView = data.view;
   const requestKey = data.requestKey;
   const openHolds = subject.holds.filter((hold) => hold.state === 'open');
+  const latestReview = subject.reviews[0];
+  const canCorrect = subject.capabilities.canReviewAssessment && !subject.stale &&
+    subject.assessment !== null && latestReview?.disposition === 'disputed' &&
+    latestReview.revision === subject.assessment.reviewRevision &&
+    latestReview.evidenceGeneration === subject.evidenceGeneration;
+  const correctionEvidence = canCorrect
+    ? subject.assessment?.findings.find((finding) =>
+        finding.criterionId === 'next_step_clarity' && finding.state === 'scored' && finding.score === 2)
+        ?.evidence.filter((proof) => proof.source === 'case_message' && proof.messageId === proof.sourceId &&
+          proof.structured?.direction === 'outbound' && proof.structured?.claimKind === 'next_step') ?? []
+    : [];
+  const correctionDraft = actionData && 'correctionDraft' in actionData ? actionData.correctionDraft : undefined;
 
   return (
     <>
@@ -340,7 +372,7 @@ export default function CoachCaseRoute() {
             <div className="operator-field">
               <label htmlFor="assessment-disposition">Decision</label>
               <select id="assessment-disposition" name="disposition" defaultValue={subject.capabilities.canReviewAssessment ? 'affirmed' : 'disputed'}>
-                {(subject.capabilities.canReviewAssessment ? ['affirmed', 'corrected', 'insufficient_evidence'] : []).map((disposition) => (
+                {(subject.capabilities.canReviewAssessment ? ['affirmed', 'insufficient_evidence'] : []).map((disposition) => (
                   <option key={disposition} value={disposition}>
                     {DISPOSITION_LABELS[disposition]}
                   </option>
@@ -367,6 +399,37 @@ export default function CoachCaseRoute() {
           </Form>
         </Panel>
       )}
+
+      {subject.assessment !== null && correctionEvidence.length > 0 ? (
+        <Panel
+          id="coach-assessment-correction"
+          title="Correct the reply deadline finding"
+          description="Choose the reply that tells the customer to respond after the deadline recorded when it was sent."
+        >
+          <Form method="post" className="coach-form">
+            <BindingFields revision={subject.assessment.reviewRevision} evidenceGeneration={subject.evidenceGeneration} requestKey={`${requestKey}-correction`}>
+              <input type="hidden" name="assessmentId" value={subject.assessment.assessmentId} />
+              <input type="hidden" name="intent" value="assessment-correction" />
+            </BindingFields>
+            <div className="operator-field">
+              <label htmlFor="assessment-correction-evidence">Retained reply</label>
+              <select id="assessment-correction-evidence" name="correctionEvidence" defaultValue={correctionDraft?.choice ?? ''} required>
+                <option value="" disabled>Choose a reply</option>
+                {correctionEvidence.map((proof) => (
+                  <option key={`${proof.sourceId}|${proof.sourceVersion}`} value={`${proof.sourceId}|${proof.sourceVersion}`}>
+                    {formatTimestamp(proof.sourceVersion)} · {proof.sourceId.slice(0, 8)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="operator-field">
+              <label htmlFor="assessment-correction-reason">What you checked</label>
+              <textarea id="assessment-correction-reason" name="reason" maxLength={500} required defaultValue={correctionDraft?.reason} />
+            </div>
+            <SubmitButton>Queue correction</SubmitButton>
+          </Form>
+        </Panel>
+      ) : null}
 
       <TopicPanel subject={subject} />
       {subject.overrides.length === 0 ? null : (

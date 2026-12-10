@@ -3,6 +3,7 @@ import type {
   AnalyticsSubject,
   CoachingReviewDecision,
   HoldDispositionKind,
+  QaCorrectedFact,
   QaReviewDisposition,
   TopicAssignmentState,
 } from '@teekirol/shared-types';
@@ -39,6 +40,7 @@ export interface ReviewCommandBase {
 
 export interface AssessmentReviewCommand extends ReviewCommandBase {
   readonly assessmentId: string;
+  readonly correction?: QaCorrectedFact;
   readonly targetRubric?: { readonly id: string; readonly version: string };
   readonly caseId: string;
   readonly disposition: QaReviewDisposition;

@@ -18,9 +18,9 @@
  *      subject's deletion epoch, so a worker whose input changed, or whose sources were
  *      deleted, loses publication rights and the whole transaction rolls back.
  *
- * Nothing here derives a score, decides eligibility or copies transcript text into a derived
- * table. A publication carries what the evaluator computed; this module stores it, refuses
- * what the contracts reject, and fences the rest.
+ * The store checks publication contracts and fences worker results. An adjudicated QA
+ * correction also re-derives the bound change from the parent and retained evidence at
+ * snapshot and publication.
  */
 import { randomUUID } from 'node:crypto';
 
@@ -57,6 +57,7 @@ import {
   coachingProposalRevisionSchema,
   parametersDigest,
   qaAssessmentSchema,
+  qaCorrectionPayloadSchema,
   rubricVersionSchema,
   shadowEntitlementKey,
   shadowOutcomeDecisionSchema,
@@ -77,6 +78,7 @@ import {
   listOpenHolds,
   listTurnProvenance,
 } from './capture.js';
+import { deriveQaCorrection, type QaCorrectionResult } from './qa-correction.js';
 import { createQueries } from './queries.js';
 import { toReplyBasis, type ReplyBasisRow } from './records.js';
 import { createRetention } from './retention.js';
@@ -305,7 +307,14 @@ export interface EvaluationSnapshot {
   /** The coordination module's own refusal sentence, when it named one. */
   readonly merchantBlocker: string | null;
   readonly incomplete: readonly SnapshotIncomplete[];
-  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly authorization?: { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'correction' | 'regrade' } };
+  readonly qaRubricPin?: {
+    readonly id: string;
+    readonly version: string;
+    readonly digest: string;
+    readonly authorization?:
+      | { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'regrade' }
+      | { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'correction'; readonly result: QaCorrectionResult };
+  };
   readonly definitions: {
     readonly rubrics: readonly RubricVersion[];
     readonly taxonomies: readonly TaxonomyVersion[];
@@ -1314,8 +1323,6 @@ export function createAnalyticsEvaluationStore(
     const assessment = await context.tx.analyticsAssessment.findFirst({
       where: { companyId, subjectId: claim.subjectId, state: 'published' },
       orderBy: { revision: 'desc' },
-      select: { assessmentId: true, generation: true, rubricId: true, rubricVersion: true,
-        rubricDigest: true, reviewRevision: true, language: true },
     });
     if (claim.authorizationReviewId === undefined) {
       if (assessment === null || assessment.rubricDigest.length === 0) return undefined;
@@ -1336,6 +1343,7 @@ export function createAnalyticsEvaluationStore(
     const kind = request.disposition === 'corrected' ? 'correction' : 'regrade';
     const sameRubric = id === assessment.rubricId && version === assessment.rubricVersion && digest === assessment.rubricDigest;
     if ((kind === 'correction') !== sameRubric) throw staleQaAuthorization(claim);
+    let result: QaCorrectionResult | null = null;
     if (kind === 'correction') {
       const dispute = await context.tx.analyticsAssessmentReview.findFirst({
         where: {
@@ -1344,7 +1352,15 @@ export function createAnalyticsEvaluationStore(
           disposition: 'disputed', revision: request.revision - 1, evidenceGeneration: claim.generation,
         },
       });
-      if (dispute === null || dispute.reviewerActorId === request.reviewerActorId) throw staleQaAuthorization(claim);
+      const payload = qaCorrectionPayloadSchema.safeParse(request.correctionPayload);
+      if (dispute === null || dispute.reviewerActorId === request.reviewerActorId ||
+          !payload.success || request.requestDigest === null) throw staleQaAuthorization(claim);
+      result = await deriveQaCorrection(context.tx, assessment, {
+        companyId, caseId: claim.subject.caseId, subjectId: claim.subjectId,
+        reviewId: request.reviewId, reviewRevision: request.revision, disputeId: dispute.reviewId,
+        deletionEpoch: claim.deletionEpoch, requestDigest: request.requestDigest,
+      }, payload.data.fact, context.clock());
+      if (result === null || result.inputDigest !== payload.data.digest) throw staleQaAuthorization(claim);
     }
     if (!Array.isArray(request.evidence) || request.evidence.length === 0) throw staleQaAuthorization(claim);
     const proof = await context.tx.$queryRaw<{ allowed: boolean }[]>`
@@ -1370,7 +1386,10 @@ export function createAnalyticsEvaluationStore(
       ) AS "allowed"
     `;
     if (!proof[0]?.allowed) throw staleQaAuthorization(claim);
-    return { id, version, digest, authorization: { reviewId: request.reviewId, parentAssessmentId: request.assessmentId, kind } };
+    const link = { reviewId: request.reviewId, parentAssessmentId: request.assessmentId };
+    return { id, version, digest, authorization: result === null
+      ? { ...link, kind: 'regrade' }
+      : { ...link, kind: 'correction', result } };
   }
 
   return {
@@ -1729,6 +1748,18 @@ export function createAnalyticsEvaluationStore(
           : staleQaAuthorization(input.claim);
       }
       if (authorization !== undefined && authorization.parentAssessmentId !== priorId) throw staleQaAuthorization(input.claim);
+      if (authorization?.kind === 'correction') {
+        const expected = authorization.result;
+        if (input.inputDigest !== expected.inputDigest || input.language !== expected.evaluator.language ||
+            parametersDigest(input.definitions) !== parametersDigest(expected.definitions) ||
+            parametersDigest(input.evaluator) !== parametersDigest(expected.evaluator) ||
+            parametersDigest(input.findings) !== parametersDigest(expected.findings) ||
+            parametersDigest(input.weights) !== parametersDigest(expected.weights)) throw staleQaAuthorization(input.claim);
+        const allowed = new Set(expected.findings.flatMap((finding) => finding.evidence.map((pointer) => parametersDigest(pointer))));
+        if (input.citations.length === 0 || input.citations.some((pointer) => !allowed.has(parametersDigest(pointer)))) {
+          throw staleQaAuthorization(input.claim);
+        }
+      }
       if (authorization === undefined) {
         const duplicate = await context.tx.analyticsAssessment.findFirst({
           where: {

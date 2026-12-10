@@ -220,6 +220,17 @@ export function createAnalyticsWorker(options: AnalyticsWorkerOptions): Analytic
       return { kind: 'unscored', reason: 'insufficient_source_evidence' };
     }
     const pin = snapshot.qaRubricPin;
+    if (pin?.authorization?.kind === 'correction') {
+      const result = pin.authorization.result;
+      return {
+        kind: 'assessment',
+        publication: {
+          ...result, claim, language: result.evaluator.language,
+          asOf: snapshot.asOf, evaluatedAt: now(), citations: citationsOf(result.findings),
+          audit: { authority: 'analytics_worker', reasonCode: 'correction_recorded' },
+        },
+      };
+    }
     const rubric = pin === undefined ? definitions.rubric : snapshot.definitions.rubrics.find((version) =>
       version.companyId === snapshot.subject.companyId && version.status === 'published' &&
       version.rubricId === pin.id && version.version === pin.version && version.definitionDigest === pin.digest &&

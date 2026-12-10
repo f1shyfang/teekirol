@@ -17,6 +17,7 @@
  * not call is not declared here, so a signature that drifts on the store side breaks the
  * wiring rather than passing silently.
  */
+import type { QaCorrectionResult } from '@teekirol/db';
 import type {
   AnalyticsComponent,
   AnalyticsDefinitionPin,
@@ -206,7 +207,14 @@ export interface WorkerSnapshot {
   readonly merchantOutstanding: number | null;
   readonly merchantBlocker: string | null;
   readonly incomplete: readonly WorkerSnapshotIncomplete[];
-  readonly qaRubricPin?: { readonly id: string; readonly version: string; readonly digest: string; readonly authorization?: { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'correction' | 'regrade' } };
+  readonly qaRubricPin?: {
+    readonly id: string;
+    readonly version: string;
+    readonly digest: string;
+    readonly authorization?:
+      | { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'regrade' }
+      | { readonly reviewId: string; readonly parentAssessmentId: string; readonly kind: 'correction'; readonly result: QaCorrectionResult };
+  };
   readonly definitions: {
     readonly rubrics: readonly RubricVersion[];
     readonly taxonomies: readonly TaxonomyVersion[];
