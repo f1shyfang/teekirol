@@ -501,6 +501,11 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       singleConnection.searchParams.set('connection_limit', '1');
       options.config = { ...options.config, databaseUrl: singleConnection.toString() };
     }
+    if (scenario === 'verification expiry') {
+      // This case is about the challenge lifetime alone: the quote stays valid past it, so the
+      // escape is a new challenge rather than an expired quote.
+      options.config = { ...options.config, verification: { ...options.config.verification, ttlSeconds: 120 } };
+    }
     let running = await startPilot(options);
     try {
       const session = await startSession(running.url);
@@ -568,7 +573,7 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       assert.equal(assistantCalls, 2);
 
       await running.close();
-      if (scenario === 'verification expiry') now = '2026-03-01T00:16:00.000Z';
+      if (scenario === 'verification expiry') now = '2026-03-01T00:02:02.000Z';
       running = await startPilot(options);
       const prisma = running.composition.store.prisma;
       // The same delivery id with different text is refused on the entry point and resumes
@@ -602,7 +607,7 @@ for (const scenario of ['confirmation', 'dispatch', 'verification expiry', 'new 
       assert.equal(retry.outcome, 'accepted');
       if (scenario === 'verification expiry') {
         assert.deepEqual(await running.composition.repositories.operations.listForCase(companyId, caseId), []);
-        now = '2026-03-01T00:16:01.000Z';
+        now = '2026-03-01T00:02:03.000Z';
         const verified = await post(running.url, 'verification', { caseId, action: 'booking.update', code: verificationCode }, session);
         assert.equal(verified.status, 200);
         assert.equal(((await verified.json()) as VerificationResponse).outcome, 'verified');
