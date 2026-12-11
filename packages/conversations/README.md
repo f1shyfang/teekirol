@@ -71,8 +71,8 @@ needs no runtime dependency beyond Node.js 22 and the package itself.
 
 ```sh
 export TEEKIROL_URL=https://partner.example
-export TEEKIROL_TOKEN=tkc_<kid>.<secret>
-export TEEKIROL_SUBJECT=<stable-pseudonym>
+export TEEKIROL_TOKEN='tkc_<kid>.<secret>'
+export TEEKIROL_SUBJECT='<stable-pseudonym>'
 
 ./node_modules/.bin/teekirol-conversations-quickstart --state ./attempt.json
 # After a lost start response, resume replays the K already saved in attempt.json.
