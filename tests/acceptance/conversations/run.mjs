@@ -104,6 +104,7 @@ const SINGLE_TURN_DRIVER = join(HERE, 'single-turn-acceptance.mjs');
 const PARITY_TEST = join(HERE, 'packaging-artifact-parity.test.mjs');
 const MATCHER_TEST = join(HERE, 'contract-response-matcher.test.mjs');
 const CLI_JOURNEY_TEST = join(HERE, 'offline-cli-journey.test.mjs');
+const MOUNTED_CLI_DRIVER = join(HERE, 'http-mounted-cli-acceptance.mjs');
 
 /**
  * The HTTP driver's own optional, non-secret controls, passed through unchanged when the operator
@@ -123,6 +124,18 @@ const HTTP_PASSTHROUGH = [
  * distinct, and neither port is defaulted, created or probed here.
  */
 const PREPARED_PASSTHROUGH = ['CONVERSATIONS_PREPARED_APP_PORT', 'CONVERSATIONS_PREPARED_AI_PORT'];
+
+/**
+ * The mounted CLI mode's own three optional, non-secret loopback ports: the compiled listener, the
+ * deterministic assistant and the response observer this unit places between the installed binary and
+ * that listener. The driver refuses a busy port and any pair that is not distinct, and nothing here
+ * defaults, creates or probes one.
+ */
+const MOUNTED_CLI_PASSTHROUGH = [
+  'CONVERSATIONS_CLI_APP_PORT',
+  'CONVERSATIONS_CLI_AI_PORT',
+  'CONVERSATIONS_CLI_OBSERVER_PORT',
+];
 
 const USAGE = [
   'usage: node tests/acceptance/conversations/run.mjs [--group <name>] [--subset <name>] [--list] [--quiet]',
@@ -481,12 +494,20 @@ const GROUPS = [
     name: 'offline-consumer',
     status: 'partial',
     scope:
-      'The packed tarball installed offline into a fresh project outside the repository, its strict TypeScript consumer compiled against the installed declarations, all eight methods imported and actually invoked, the archive contents and manifest asserted, the same executable quickstart driven from that installation against one trusted deterministic loopback responder of its own — a normally accepted send whose usual answer is lost, one legitimate typed 429 with Retry-After on the bodyless retry, and a fresh resume that repeats only that bodyless retry and finishes the ordinary read; and a lost trusted proof answer resumed with the bodyless proof retry and no code presented again — each with its counted requests, exact pauses and exits, the same C and M, a private 0600 journal and no text, code, token or subject in any output; and, when a protected input file is named, the packaged quickstart state/resume exits against an operator-provisioned loopback fixture.',
+      'The packed tarball installed offline into a fresh project outside the repository, its strict TypeScript consumer compiled against the installed declarations, all eight methods imported and actually invoked, the archive contents and manifest asserted, the same executable quickstart driven from that installation against one trusted deterministic loopback responder of its own — a normally accepted send whose usual answer is lost, one legitimate typed 429 with Retry-After on the bodyless retry, and a fresh resume that repeats only that bodyless retry and finishes the ordinary read; and a lost trusted proof answer resumed with the bodyless proof retry and no code presented again — each with its counted requests, exact pauses and exits, the same C and M, a private 0600 journal and no text, code, token or subject in any output; and, when a protected input file is named, the packaged quickstart state/resume exits against an operator-provisioned loopback fixture. Separately, the same installation mounted: the compiled listener and its own fresh application and provider pair, a fixed trusted loopback response observer between that binary and that listener, the listener\'s own committed start, send and proof answers genuinely discarded, the identical start key and both bodyless retries used as the only recovery, one backend-generated typed 429 with Retry-After on an ordinary retry at a real budget ceiling, a bounded wait for the next window and a fresh resume that finishes, with the exact same identifiers, the application\'s own rows and the provider\'s pre-dedup entry counts beside its realised effects as independent evidence.',
     remaining:
-      'the loopback responder is this file\'s own synthetic peer, so the service that really commits is not contacted and no fixture ledger is read; a live state/resume journey against a provisioned service stays owed, the operator-provisioned `--cli` stage stays opt-in so an unrun CLI is never evidence that it passed, and the broader group stays owed.',
+      'the first two commands read this file\'s own scripted peer rather than a committing service, the mounted mode covers two ordinary journeys over one disposable pair and not the operator-provisioned `--cli` stage, which stays opt-in so an unrun CLI is never evidence that it passed, and the broader group stays owed.',
     commands: [
       { label: 'offline consumer helper', external: 'offline-consumer' },
       { label: 'installed quickstart over a synthetic loopback responder', argv: ['--test', CLI_JOURNEY_TEST], consumer: 'offline' },
+      {
+        label: 'mounted CLI mode over the compiled listener and a response observer',
+        argv: [MOUNTED_CLI_DRIVER, '--mounted-cli'],
+        dsn: { DATABASE_URL: 'mounted-cli-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'mounted-cli-ledger' },
+        consumer: 'offline',
+        python: true,
+        passthrough: MOUNTED_CLI_PASSTHROUGH,
+      },
     ],
   },
 ];
