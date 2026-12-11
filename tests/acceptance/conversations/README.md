@@ -30,22 +30,23 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `booking-fence` | partial | `http-fixture-acceptance.mjs`: the ordinary held appointment and its follow-up, the change decline, the explicit handoff and the zero-booking observation | the broader invocation, operator, recovery and legacy matrix stays owed; legacy Pilot/Team/Coach commands are separate lanes and no external or production provider is provisioned |
 | `scope-and-bootstrap` | **paused** | — (never invoked) | its matrix needs the interrupted session-namespace and cross-owner adversarial verification steps, which are stopped: guessed private session ids both ways, duplicate K/M/S across subjects, two tenants and endpoints, rotated/revoked/expired kids and their foreign SQL and audit effects. The ordinary startup journeys live in the `bootstrap` subset, never here |
 | `intake-crashes` | partial | `durable-worker-acceptance.mjs` | no K/M races, pretrim or conflict lanes, no post-commit response loss |
-| `single-turn` | **missing** | — (no mapped command) | the whole concurrent `turn_pending` matrix |
+| `single-turn` | partial | `single-turn-acceptance.mjs`: two separate short-lived compiled processes, each on the preparation-only foundation, present two distinct valid `M` of one owner with no drain running — one `202`, one audited `409 turn_pending`, only the winner's receipt and exact occupied turn, no losing `M` rows and zero provider calls — then a fresh process replays the exact winner and changes no durable fact | the same race during held proof, an interrupted proof resumed twice, one final reply, the winner released exactly once and the losing ID admitted for fresh input after that release all stay owed |
 | `issue-and-proof` | partial | `fixture-issuance-acceptance.mjs`: the accepted-restart journey with its read-only unknown lookup, and `--expiry` on its own pair for the contacting intent at its immutable deadline | no definitive rejection, no no-slot or unknown settlement, no pending or matched verdict, no challenge tightening, mismatch or final lock, no stale `H`, wrong tuple or refusal to renew, and no mounted State-versus-SQL comparison across a restart |
 | `proof-race` | **missing** | — (no mapped command) | the plan's full delayed S1/S2 matrix in both orders with concurrent arrival and inverted A/B identities is deliberately not run, and no approved scope records which part of it the existing standalone proof fixture would stand for here |
 | `success-audit-and-authority` | partial | `fixture-proof-acceptance.mjs` (mapped independently of `proof-race`): matched settlement and its repaired completion, plus the `--pending`, `--expiry` and `--historical` lanes, each on its own app+ledger pair | no admitter revocation, no verify-only authority schedule, no read+send receipt retry and no kill-after-settlement, during-link/audit or after-commit repeat; the `proof-race` concurrent-arrival matrix is never claimed here |
 | `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
-| `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair | no shared-case race, no transactional fault, no empty/locked/foreign case |
+| `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair and both drafting through the separately running trusted assistant (`CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`, required by that group only) | no shared-case race, no transactional fault, no empty/locked/foreign case |
 | `retention` | partial | `retention-acceptance.mjs` (the pre-case admission at 24 hours and 30 days) and, on its own migrated app+ledger pair, `retention-prepared-issuance-acceptance.mjs` (one never-contacted prepared issuance across its 24-hour deadline, the terminal compiled read and one refused fresh `M`) | no cleanup raced with a retry or send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement |
 | `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read); `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
 | `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte | the mock Fetch is not a live surface; the CLI stage is opt-in |
 
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
 session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
-exported — and `single-turn` and `proof-race` are **MISSING**. The intentionally partial full
-release gate therefore exits nonzero on every run by construction. That is the intended report, not
-a defect. Nothing here calls a paused or missing check, and no prior suspended scenario is
-replayed.
+exported — and `proof-race` is **MISSING**. `single-turn` is mapped **PARTIAL**: one ordinary
+pre-drain concurrency command is wired, and the rest of its matrix is listed as unfinished. The
+intentionally partial full release gate therefore exits nonzero on every run by construction. That is
+the intended report, not a defect. Nothing here calls a paused or missing check, and no prior
+suspended scenario is replayed.
 
 ## Ordinary subsets
 
@@ -107,6 +108,37 @@ against that operation's declared status, required headers and closed schema. It
 applies no schema, writes no SQL of its own, starts no external endpoint and prints no text,
 credential, DSN, key or row value.
 
+## The single-turn lane
+
+`single-turn-acceptance.mjs` is one command of `single-turn`, on its own slots `app` and `ledger`
+(`CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_APP_DSN` and `…_LEDGER_DSN`). It advances that group's declared
+scope and nothing else: the group stays `partial`, and the same race during held proof, the interrupted
+proof resumed twice, one final reply, the winner released exactly once and the losing ID's later fresh
+admission are all still owed.
+
+It composes only the preparation-only foundation — no issuance lifecycle, no proof repair, no attached
+read and no held-reply seam — so no process it starts can contact a provider; the fixture ledger is
+nevertheless read before and after and must hold no invocation and no acceptance for the tenant. Its
+own steps are `--step start`, `--step present` (two processes, started together, each announcing
+readiness and then released together by the driver in one pass, with bounded waits on both sides) and
+`--step replay`.
+
+The two presenters carry only the default three wire scopes, so provisioning, start, admission and
+replay are the whole surface. Its exact prerequisites are:
+
+```sh
+pnpm build
+export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_single_turn
+export CONVERSATIONS_FIXTURE_LEDGER_DSN=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_single_turn_ledger
+pnpm db:migrate:deploy
+psql "$CONVERSATIONS_FIXTURE_LEDGER_DSN" -v ON_ERROR_STOP=1 \
+  -f tests/acceptance/conversations/fixture-issuance-ledger.sql
+node tests/acceptance/conversations/single-turn-acceptance.mjs
+```
+
+It creates no database, applies no schema, mounts no listener, starts no external endpoint and prints
+no text, credential, DSN, key or row value.
+
 ## Environment
 
 Every variable is a scratch **loopback** database this run only reads and writes through the
@@ -124,6 +156,8 @@ export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EXPIRY_APP_DSN=postgresql://...@
 export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EXPIRY_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_ledger_expiry
 export CONVERSATIONS_ACCEPTANCE_RETENTION_PREPARED_APP_DSN=postgresql://...@127.0.0.1:5432/conv_prepared
 export CONVERSATIONS_ACCEPTANCE_RETENTION_PREPARED_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_prepared_ledger
+export CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_APP_DSN=postgresql://...@127.0.0.1:5432/conv_single_turn
+export CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_single_turn_ledger
 
 # prerequisites the drivers themselves document
 export CONVERSATIONS_HTTP_PYTHON=/abs/path/to/python        # http-fixture units only
@@ -142,7 +176,18 @@ export CONVERSATIONS_HTTP_AI_PORT=16471
 export CONVERSATIONS_HTTP_FIXTURE_ROOT=/abs/private/evidence
 export CONVERSATIONS_PREPARED_APP_PORT=16482   # the mounted pre-activation lane's own two ports
 export CONVERSATIONS_PREPARED_AI_PORT=16481
+
+# the separately running trusted assistant: required by the two handoff-queue commands, no others
+export CONVERSATIONS_LOCAL_ASSISTANT_PORT=16491          # the loopback port it already listens on
+export CONVERSATIONS_LOCAL_ASSISTANT_TOKEN=<synthetic>   # the bearer it was started with; never printed
 ```
+
+`CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN` name the trusted
+deterministic loopback assistant the operator already runs. Both handoff-queue commands draft through
+it, so that group requires the pair and refuses with the exact missing variable before it spawns
+anything; no other unit needs, receives or inherits them. The runner starts nothing, probes nothing
+and defaults nothing, forwards the two values into those two children only, and prints neither of
+them — the bearer is synthetic, private and stays out of every line this run writes.
 
 `CONVERSATIONS_HTTP_FIXTURE_ROOT` is how independently captured mounted evidence reaches the
 review: it must already exist and be private (`0700` or stricter), and it holds the run's bounded

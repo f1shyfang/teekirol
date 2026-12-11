@@ -35,6 +35,13 @@
  * scope and nothing else: neither makes its group FULL, and every other schedule the two groups owe is
  * still listed as unfinished.
  *
+ * The single-turn lane. `single-turn` is no longer unmapped: one ordinary command runs the plan's
+ * pre-drain concurrent-distinct-message case — one `202`, one audited `409 turn_pending`, no losing
+ * `M` rows and an unchanged occupied turn across a restart — on its own pair of slots. It is not a
+ * group pass: the race during held proof, the interrupted proof resumed twice, the one final reply,
+ * the single release and the losing ID's fresh admission are all still owed, so the group is mapped
+ * PARTIAL and nothing of those is invoked.
+ *
  * The sequential lane. Each unit's commands run one child at a time, in the listed order, and the
  * next command starts only after the previous child exited, so no two units and no two commands of
  * one unit share a provider ledger or race the same fixture.
@@ -55,6 +62,11 @@
  * may pass `CONVERSATIONS_HTTP_FIXTURE_ROOT` through to the HTTP driver: an existing private
  * directory (never created or emptied by anything here) that holds independently captured mounted
  * evidence, including the named booking ledger whose absent write is the zero-booking observation.
+ *
+ * The handoff-queue lane. Both commands of that group draft through the trusted deterministic loopback
+ * assistant the operator already runs, so exactly those two commands receive its loopback port and its
+ * synthetic bearer and no other unit inherits either one; nothing here starts, probes or defaults the
+ * assistant, and neither value is printed, reported or written.
  *
  * Exit codes: `0` every wired command of the selection passed, including a partial group's declared
  * subset; `1` a command failed, or the selected group has no runnable local evidence at all
@@ -88,6 +100,7 @@ const WORKER_DRIVER = join(HERE, 'durable-worker-acceptance.mjs');
 const RETENTION_DRIVER = join(HERE, 'retention-acceptance.mjs');
 const RETENTION_PREPARED_DRIVER = join(HERE, 'retention-prepared-issuance-acceptance.mjs');
 const PREPARED_RECOVERY_DRIVER = join(HERE, 'http-prepared-recovery-acceptance.mjs');
+const SINGLE_TURN_DRIVER = join(HERE, 'single-turn-acceptance.mjs');
 const PARITY_TEST = join(HERE, 'packaging-artifact-parity.test.mjs');
 
 /**
@@ -262,10 +275,18 @@ const GROUPS = [
   },
   {
     name: 'single-turn',
-    status: 'missing',
-    note:
-      'no approved mapping exists for the concurrent distinct-message matrix: one 202 and one audited 409 turn_pending with no losing M rows, the interrupted proof resumed twice, one final reply and the losing ID available for fresh input. Nothing here is wired or invoked.',
-    commands: [],
+    status: 'partial',
+    scope:
+      'One ordinary pre-drain concurrency lane on its own migrated application database and its own provider ledger. A trustworthy fixture principal starts one conversation; then two genuine separate short-lived compiled application processes, each composing the preparation-only foundation (no issuance lifecycle, proof repair or attached read) and writing through the real intake and the conversation’s own session lock, present, each after announcing readiness and being released together by the driver in one pass, two independently valid predetermined distinct `M` of the same owner while no drain runs. Exactly one answers `202` with the ordinary receipt and exactly one answers the contract’s `409 turn_pending`, which is recorded as one intake block audit of this company; the independent readback finds only the winning `M`’s receipt, its exact occupied `ConversationTurn` and its one pending checkpoint, no receipt, turn or fingerprint for the loser, one advanced admission counter and nothing else, and the fixture provider’s own ledger holds no invocation or acceptance. A further fresh process replays the exact winner through the same send path and receives the identical receipt, and the independent readback after it is identical to the one before: no added admission, the same occupied turn and the same pending checkpoint.',
+    remaining:
+      'the group’s matrix stays owed: the same concurrent-distinct-message race during held proof (which needs a mounted provider and the proof seams this lane deliberately does not compose), an interrupted proof resumed twice, one final reply, the winner released exactly once, and the losing ID admitted for fresh input after that release. None of those is claimed here, and the group stays partial.',
+    commands: [
+      {
+        label: 'ordinary pre-drain concurrent intake lane',
+        argv: [SINGLE_TURN_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+      },
+    ],
   },
   {
     name: 'issue-and-proof',
@@ -381,12 +402,14 @@ const GROUPS = [
         argv: [READ_DRIVER, '--text-first'],
         dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
         consumer: 'offline',
+        assistant: true,
       },
       {
         label: 'fixture read driver (explicit handoff)',
         argv: [READ_DRIVER, '--explicit-first'],
         dsn: { DATABASE_URL: 'app-2', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger-2' },
         consumer: 'offline',
+        assistant: true,
       },
     ],
   },
@@ -867,6 +890,33 @@ function runCommand(unitName, command, quiet) {
     env.CONVERSATIONS_OPENAPI_LINT_PYTHONPATH = tooling;
   }
 
+  if (command.assistant === true) {
+    // The two handoff-queue journeys draft through the trusted deterministic loopback assistant the
+    // operator is already running. Nothing is started, waited for, probed or defaulted here: the
+    // pair is forwarded to exactly these commands, and the bearer is never printed, echoed in a
+    // report line or written anywhere — a refusal names the variable, never its value.
+    const port = process.env.CONVERSATIONS_LOCAL_ASSISTANT_PORT?.trim() ?? '';
+    if (!/^\d{2,5}$/u.test(port) || Number(port) < 1 || Number(port) > 65535) {
+      return {
+        state: 'precondition-missing',
+        issue:
+          'CONVERSATIONS_LOCAL_ASSISTANT_PORT is required: the handoff journeys draft through the trusted deterministic loopback assistant the operator already runs.',
+        variable: 'CONVERSATIONS_LOCAL_ASSISTANT_PORT',
+      };
+    }
+    const token = process.env.CONVERSATIONS_LOCAL_ASSISTANT_TOKEN?.trim() ?? '';
+    if (!/^[A-Za-z0-9._~+-]{16,200}$/u.test(token)) {
+      return {
+        state: 'precondition-missing',
+        issue:
+          'CONVERSATIONS_LOCAL_ASSISTANT_TOKEN is required: it is the synthetic bearer that assistant was started with.',
+        variable: 'CONVERSATIONS_LOCAL_ASSISTANT_TOKEN',
+      };
+    }
+    env.CONVERSATIONS_LOCAL_ASSISTANT_PORT = `${Number(port)}`;
+    env.CONVERSATIONS_LOCAL_ASSISTANT_TOKEN = token;
+  }
+
   for (const name of command.passthrough ?? []) {
     const value = process.env[name];
     if (typeof value === 'string' && value.trim() !== '') env[name] = value.trim();
@@ -947,6 +997,10 @@ function requiredVariables(unit) {
       names.add('CONVERSATIONS_OPENAPI_LINT_PYTHON');
       names.add('CONVERSATIONS_OPENAPI_LINT_PYTHONPATH');
     }
+    if (command.assistant === true) {
+      names.add('CONVERSATIONS_LOCAL_ASSISTANT_PORT');
+      names.add('CONVERSATIONS_LOCAL_ASSISTANT_TOKEN');
+    }
   }
   return [...names].sort();
 }
@@ -1005,6 +1059,11 @@ function listUnits() {
       'set it to an absolute compiler outside this checkout, or the runner passes the first tsc on\n' +
       'PATH that resolves outside. The pass is explicit because pnpm prepends this workspace\'s\n' +
       'node_modules/.bin, whose tsc the helper refuses by design.\n' +
+      'CONVERSATIONS_LOCAL_ASSISTANT_PORT and CONVERSATIONS_LOCAL_ASSISTANT_TOKEN name the trusted\n' +
+      'deterministic loopback assistant the operator already runs: the two handoff-queue journeys\n' +
+      'draft through it, so both commands of that group require the pair. It is never started,\n' +
+      'probed or defaulted here, only those two commands receive it, and the synthetic bearer is\n' +
+      'never printed, reported or written.\n' +
       'Only FULL is a group pass: PARTIAL, PAUSED and MISSING keep the full gate nonzero.\n',
   );
 }
