@@ -60,7 +60,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Final, Mapping, TypeVar
+from typing import Any, Callable, Coroutine, Final, Mapping, Sequence, TypeVar
 
 import httpx
 import pytest
@@ -406,11 +406,36 @@ def _load_adapter() -> Any:
 ADAPTER: Final[Any] = _load_adapter()
 PREPARED_TARGETS: Final[tuple[Any, ...]] = ADAPTER.prepared_targets()
 
+
+def _load_wire_oracle(document: Mapping[str, Any]) -> Any:
+    """Load the mounted wire reading from its explicit checkout path.
+
+    It is the module the mounted journey and the CLI lane read the real wire with,
+    imported by path rather than by accident: ``-I`` prepends nothing, so both the
+    reading and the request-target adapter it imports are named here. Its
+    ``WireContract`` is built on the artifact of this checkout, so every call below
+    is offline and no transport is involved.
+    """
+
+    directory = REPOSITORY_ROOT / ACCEPTANCE_RELATIVE
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
+    path = directory / "wire_oracle.py"
+    spec = importlib.util.spec_from_file_location("accepted_wire_oracle", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"the wire reading at {path} could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.WireContract(document)
+
+
 ACCEPTED_PIN, FROZEN_PIN, PIN_RECORD = load_pin(REPOSITORY_ROOT)
 CONTRACT_BYTES: Final[bytes] = CONTRACT_PATH.read_bytes()
 CONTRACT: Final[Mapping[str, Any]] = load_contract(CONTRACT_BYTES)
 VALIDATOR: Final[Validator] = Validator(CONTRACT)
 OPERATIONS: Final[Mapping[str, Operation]] = VALIDATOR.operations()
+WIRE_CONTRACT: Final[Any] = _load_wire_oracle(CONTRACT)
 
 
 def _git_blob_sha1(payload: bytes) -> str:
@@ -1339,3 +1364,202 @@ def test_accepted_contract_refuses_unreviewed_success_shapes_on_the_wire() -> No
     page_record = _call(recorded, "listMessages")
     assert page_record == MessagePage(messages=(), next_cursor=None)
     VALIDATOR.validate({"messages": [], "nextCursor": None}, page)
+
+
+# --------------------------------------------------------------------------- #
+# Offline controls through the mounted wire reading
+# --------------------------------------------------------------------------- #
+
+
+def _grouped_wire_headers(
+    overrides: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, list[str]]:
+    """The declared headers of one accepted answer, as a transport groups them."""
+
+    grouped = {name: [value] for name, value in WIRE_HEADERS.items()}
+    if overrides is not None:
+        grouped.update(
+            {name.lower(): [str(value) for value in values] for name, values in overrides.items()}
+        )
+    return grouped
+
+
+def _page_wire_body(next_cursor: object, *, escaped: bool = True) -> bytes:
+    """One listMessages 200 body; escaped keeps it ASCII, otherwise it is real UTF-8."""
+
+    return json.dumps(
+        {"messages": [], "nextCursor": next_cursor}, ensure_ascii=escaped
+    ).encode("utf-8")
+
+
+def test_accepted_contract_wire_cursor_strings_are_unicode_scalars() -> None:
+    """The wire reading refuses a non-scalar cursor before any projection.
+
+    The constraint belongs to the component ``Cursor`` resolves to, including the
+    nullable ``nextCursor`` branch it is reached through, so an isolated surrogate —
+    escaped, since no literal one encodes as UTF-8 — is refused, while a valid null,
+    an escaped surrogate *pair* that decodes to one scalar, and a literal
+    supplementary scalar or literal U+FFFD are accepted.
+    """
+
+    operation = "listMessages"
+    headers = _grouped_wire_headers()
+    for accepted in (None, CURSOR, "v1.\U0001f600", "v1.\ufffd", "\ud83d\ude00"):
+        body = _page_wire_body(accepted)
+        assert body.isascii()
+        assert WIRE_CONTRACT.check_response(operation, 200, headers, body) == [], repr(accepted)
+    #: The same scalars sent as the UTF-8 they are, not as escapes, are accepted too.
+    for literal in ("v1.\U0001f600", "\ufffd", "\U0001f600\ufffd"):
+        body = _page_wire_body(literal, escaped=False)
+        assert not body.isascii()
+        assert body.decode("utf-8").find(literal) != -1
+        assert WIRE_CONTRACT.check_response(operation, 200, headers, body) == [], literal
+    #: Each refusal names a field position only; no cursor value is echoed.
+    for refused in ("\ud800", "\udc00", "v1.\ud83d", "v1.\udfff"):
+        body = _page_wire_body(refused)
+        assert body.isascii()
+        issues = WIRE_CONTRACT.check_response(operation, 200, headers, body)
+        assert issues, body
+        assert all("\ud800" not in issue and "\udc00" not in issue for issue in issues)
+    #: The same bytes are refused by the offline reader the wire reading reuses.
+    for refused in ("\ud800", "v1.\udc00"):
+        with pytest.raises(OracleError):
+            VALIDATOR.validate_answer(
+                OPERATIONS[operation], 200, dict(WIRE_HEADERS), _page_wire_body(refused)
+            )
+
+
+def test_accepted_contract_wire_message_text_keeps_ordinary_strings() -> None:
+    """The scalar rule stays on Cursor and never reaches ordinary message text."""
+
+    message = {
+        "messageId": MESSAGE_ID,
+        "role": "customer",
+        "createdAt": CREATED_AT,
+        "text": "My \ud800 card was declined.",
+    }
+    body = json.dumps(
+        {"messages": [message], "nextCursor": None}, ensure_ascii=True
+    ).encode("utf-8")
+    assert body.isascii()
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 200, _grouped_wire_headers(), body
+    ) == []
+    #: The offline reader agrees, and the cursor beside it is still decided.
+    assert isinstance(
+        VALIDATOR.validate_answer(OPERATIONS["listMessages"], 200, dict(WIRE_HEADERS), body),
+        Mapping,
+    )
+    refused = json.dumps(
+        {"messages": [message], "nextCursor": "\ud800"}, ensure_ascii=True
+    ).encode("utf-8")
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 200, _grouped_wire_headers(), refused
+    )
+    #: A supplementary scalar and U+FFFD are ordinary text wherever they arrive: sent
+    #: as the UTF-8 they are, both in a message and beside a valid cursor.
+    literal = dict(message, text="My \U0001f600 card was declined \ufffd.")
+    body = _page_wire_body(CURSOR, next_cursor=None) if False else json.dumps(
+        {"messages": [literal], "nextCursor": f"{CURSOR}\U0001f600\ufffd"},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    assert not body.isascii()
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 200, _grouped_wire_headers(), body
+    ) == []
+
+
+def test_accepted_contract_wire_header_cardinality_follows_field_semantics() -> None:
+    """A repeated singleton field is refused; a repeatable one is still read.
+
+    Every received value reaches the strict answer reader, so a conflicting
+    ``X-Request-Id`` whose first value matches the envelope, a contradictory or
+    merely repeated ``Content-Type``, and a repeated ``Location`` or
+    ``Retry-After`` are refusals rather than the first value silently taken.
+    """
+
+    page = _page_wire_body(None)
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 200, _grouped_wire_headers(), page
+    ) == []
+    #: One field, whatever the case of its name, is still one field.
+    assert WIRE_CONTRACT.check_response(
+        "listMessages",
+        200,
+        {
+            "Cache-Control": ["no-store"],
+            "Content-Type": ["application/json"],
+            "X-Request-ID": [REQUEST_ID],
+        },
+        page,
+    ) == []
+    refusal = json.dumps(
+        {"error": {"code": "invalid_cursor", "requestId": REQUEST_ID}}, ensure_ascii=True
+    ).encode("utf-8")
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 400, _grouped_wire_headers(), refusal
+    ) == []
+    #: The first id matches the envelope and the second conflicts with it: the
+    #: pair is kept until the field's own cardinality is decided.
+    duplicated = _grouped_wire_headers({"x-request-id": [REQUEST_ID, MESSAGE_ID]})
+    issues = WIRE_CONTRACT.check_response("listMessages", 400, duplicated, refusal)
+    assert issues, "a repeated X-Request-Id must be refused"
+    assert all(MESSAGE_ID not in issue and REQUEST_ID not in issue for issue in issues)
+    #: Two media contradict each other, and one media sent twice is still one
+    #: field received more than once.
+    for media in (
+        ["application/json", "text/plain"],
+        ["application/json", "application/json"],
+    ):
+        assert WIRE_CONTRACT.check_response(
+            "listMessages", 400, _grouped_wire_headers({"content-type": media}), refusal
+        ), media
+    #: The remaining singletons are refused where their own answers declare them.
+    started = json.dumps(
+        {"conversationId": CONVERSATION_ID, "createdAt": CREATED_AT}, ensure_ascii=True
+    ).encode("utf-8")
+    location = f"/v1/conversations/{CONVERSATION_ID}"
+    assert WIRE_CONTRACT.check_response(
+        "startConversation", 201, _grouped_wire_headers({"location": [location]}), started
+    ) == []
+    assert WIRE_CONTRACT.check_response(
+        "startConversation",
+        201,
+        _grouped_wire_headers({"location": [location, location]}),
+        started,
+    )
+    limited = json.dumps(
+        {"error": {"code": "rate_limited", "requestId": REQUEST_ID}}, ensure_ascii=True
+    ).encode("utf-8")
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 429, _grouped_wire_headers({"retry-after": ["1"]}), limited
+    ) == []
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 429, _grouped_wire_headers({"retry-after": ["1", "2"]}), limited
+    )
+    #: A repeatable field legitimately repeats, and the cache policy is still
+    #: exactly one no-store once every received value is read.
+    challenge = _grouped_wire_headers(
+        {"www-authenticate": ["Bearer", 'Bearer error="invalid_token"']}
+    )
+    unauthorised = json.dumps(
+        {"error": {"code": "invalid_credential", "requestId": REQUEST_ID}}, ensure_ascii=True
+    ).encode("utf-8")
+    assert WIRE_CONTRACT.check_response(
+        "startConversation", 401, challenge, unauthorised
+    ) == []
+    assert WIRE_CONTRACT.check_response(
+        "listMessages",
+        200,
+        _grouped_wire_headers({"cache-control": ["no-store", "max-age=60"]}),
+        page,
+    )
+    #: The flat mapping the offline callers already write is read the same way,
+    #: and it is never split one character at a time.
+    assert WIRE_CONTRACT.check_response(
+        "listMessages", 200, dict(WIRE_HEADERS), page
+    ) == []
+    assert isinstance(
+        VALIDATOR.validate_answer(OPERATIONS["listMessages"], 200, dict(WIRE_HEADERS), page),
+        Mapping,
+    )

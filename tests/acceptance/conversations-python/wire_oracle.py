@@ -33,9 +33,10 @@ What it is, and what it is not:
   ``body.error.code``) and never a value, a text, a token or a byte of a response.
 
 A response whose status is not declared, whose required header is absent, whose
-body is not JSON or does not satisfy the declared schema, or whose error code is
-outside the declared enum for that status is an *issue*: the caller counts them and
-fails the lane on the first non-empty set.
+single-valued field was received more than once, whose body is not JSON or does not
+satisfy the declared schema, or whose error code is outside the declared enum for
+that status is an *issue*: the caller counts them and fails the lane on the first
+non-empty set.
 """
 
 from __future__ import annotations
@@ -134,22 +135,6 @@ def _label(error: BaseException) -> str:
     return _SAFE_LABEL.sub("", str(error))[:MAX_LABEL] or "refused"
 
 
-def _single_values(grouped: Mapping[str, Sequence[str]]) -> dict[str, str]:
-    """The one value per case-insensitive name the strict answer reader takes.
-
-    A required header, the media, the cache directive and the request id are each a
-    single field of this surface, so the first value of a repeated one is what the
-    answer reader sees; the observation itself keeps every value it received.
-    """
-
-    single: dict[str, str] = {}
-    for name, values in grouped.items():
-        first = next(iter(values), None)
-        if first is not None:
-            single[str(name).lower()] = str(first)
-    return single
-
-
 class WireContract:
     """The installed artifact's own facts, as the wire reading applies them.
 
@@ -231,7 +216,7 @@ class WireContract:
         self,
         operation: str,
         status: int,
-        header_values: Mapping[str, Sequence[str]],
+        header_values: Mapping[str, str | Sequence[str]],
         body: bytes,
     ) -> list[str]:
         """Judge one completed response with the reviewed strict answer reader.
@@ -241,6 +226,12 @@ class WireContract:
         decided in the contract's order by :mod:`accepted_contract_support`; what
         comes back here is either no issue at all or one bounded label saying which
         declaration the answer broke.
+
+        ``header_values`` is forwarded as it arrived, in either supported shape — the
+        flat ``{name: value}`` mapping and the ``{name: [values]}`` mapping that keeps
+        repeated fields. Folding the case of a name, refusing a value that is not text
+        and counting the values of one field are the answer reader's own work, so a
+        label below still names a position and never a value.
         """
 
         found = self._operations.get(operation)
@@ -249,9 +240,7 @@ class WireContract:
         if status not in found.statuses:
             return [f"status={status}"]
         try:
-            self._validator.validate_answer(
-                found, status, _single_values(header_values), bytes(body)
-            )
+            self._validator.validate_answer(found, status, header_values, bytes(body))
         except support.OracleError as error:
             return [_label(error)]
         return []

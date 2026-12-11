@@ -98,6 +98,26 @@ ANNOTATIONS: Final[frozenset[str]] = frozenset(
 #: The formats this oracle decides. An unknown one is a preflight error.
 FORMATS: Final[frozenset[str]] = frozenset({"uuid", "date-time", "uri-reference"})
 
+#: The one component schema whose strings are Unicode scalar sequences.
+#:
+#: ``Cursor`` documents a nonempty sequence of Unicode scalar values, so an
+#: isolated surrogate is not admitted in the component it resolves to. The rule
+#: follows that component, not the reference spelling or the string type: another
+#: schema with equal members, or ordinary message text, is unaffected.
+CURSOR_SCHEMA: Final[str] = "Cursor"
+
+#: The marker for a ``Cursor`` component that has not been resolved yet.
+_UNRESOLVED: Final[object] = object()
+
+#: The response fields of this surface that name exactly one value.
+#:
+#: A repeated one of these is ambiguous and is refused instead of reduced. The
+#: repeatable fields stay out of this set: ``Cache-Control`` is a comma list with
+#: its own exact policy, and ``WWW-Authenticate`` legitimately repeats.
+SINGLETON_RESPONSE_HEADERS: Final[frozenset[str]] = frozenset(
+    {"content-type", "location", "retry-after", "x-request-id"}
+)
+
 
 class OracleError(ValueError):
     """The artifact, the pin or one candidate value is not what the contract says."""
@@ -463,6 +483,48 @@ def _format_matches(name: str, value: str) -> bool:
     raise OracleError(f"an unsupported format: {name!r}")
 
 
+def _is_scalar_sequence(value: str) -> bool:
+    """Whether one string is a sequence of Unicode scalar values.
+
+    A Python ``str`` may carry an unpaired surrogate code unit, which no Unicode
+    scalar sequence admits; a genuine ``U+FFFD`` is itself an ordinary scalar.
+    """
+
+    return not any("\ud800" <= character <= "\udfff" for character in value)
+
+
+def _grouped_headers(
+    headers: Mapping[str, str | Sequence[str]],
+) -> dict[str, tuple[str, ...]]:
+    """Group one received header map by folded field name, keeping every value.
+
+    Both shapes a caller can hold are read the same way: a flat
+    ``{name: value}`` mapping, and a ``{name: [values]}`` mapping from a
+    transport that keeps the repeated fields it received. Case is folded, so one
+    field spelled twice differently is still one field and its multiplicity is
+    counted once.
+    """
+
+    if not isinstance(headers, Mapping):
+        raise OracleError("the received headers are not a mapping")
+    grouped: dict[str, list[str]] = {}
+    for name, values in headers.items():
+        if not isinstance(name, str) or not name:
+            raise OracleError("a received header is not named by a nonempty string")
+        bucket = grouped.setdefault(name.lower(), [])
+        if isinstance(values, str):
+            bucket.append(values)
+            continue
+        if (
+            isinstance(values, Sequence)
+            and not isinstance(values, (bytes, bytearray))
+            and all(isinstance(value, str) for value in values)
+        ):
+            bucket.extend(values)
+            continue
+        raise OracleError("a received header value is not a string")
+    return {name: tuple(values) for name, values in grouped.items()}
+
 
 class Validator:
     """Validate one candidate value against the artifact's own schemas."""
@@ -470,6 +532,7 @@ class Validator:
     def __init__(self, document: Mapping[str, Any]) -> None:
         self.document = document
         self.resolver = Resolver(document)
+        self._cursor: Any = _UNRESOLVED
 
     def validate(self, value: Any, schema: Any, path: str = "value") -> None:
         """Require ``value`` to satisfy ``schema``, or raise :class:`OracleError`."""
@@ -478,6 +541,11 @@ class Validator:
         if not isinstance(node, Mapping):
             raise OracleError(f"{path}: a schema node is not an object")
         self._structure(node, path)
+        #: The scalar rule belongs to the component ``Cursor`` resolves to, so it
+        #: is decided by that node's identity before the branch is matched: a
+        #: reference alias or a direct use of :meth:`Resolver.schema` arrives at
+        #: the same object, and a plain string declaration never matches it.
+        cursor = node is self._cursor_component()
 
         if "allOf" in node:
             for branch in node["allOf"]:
@@ -519,6 +587,8 @@ class Validator:
                 raise Mismatch(f"{path}: above the declared maximum")
 
         if isinstance(value, str):
+            if cursor and not _is_scalar_sequence(value):
+                raise Mismatch(f"{path}: is not a nonempty sequence of Unicode scalar values")
             if "minLength" in node and len(value) < int(node["minLength"]):
                 raise Mismatch(f"{path}: shorter than the declared minimum")
             if "maxLength" in node and len(value) > int(node["maxLength"]):
@@ -548,6 +618,25 @@ class Validator:
         if isinstance(value, list) and "items" in node:
             for index, entry in enumerate(value):
                 self.validate(entry, node["items"], f"{path}[{index}]")
+
+    def _cursor_component(self) -> Any:
+        """The one resolved ``Cursor`` component, or ``None`` when there is none.
+
+        It is resolved once, by name, and then compared by identity, so no chain
+        is walked a second time and a component that merely carries the same
+        members can never be mistaken for it. A name that does not resolve, or a
+        node that is not an object, is no component here on purpose: a candidate
+        that actually reaches such a declaration is still refused, by this method's
+        node check in :meth:`validate` or by :meth:`_structure`, and its refusal
+        names the position instead of standing in for every other value.
+        """
+
+        if self._cursor is _UNRESOLVED:
+            try:
+                self._cursor = self.resolver.schema(CURSOR_SCHEMA)
+            except OracleError:
+                self._cursor = None
+        return self._cursor
 
     def _structure(self, node: Mapping[str, Any], path: str, depth: int = 0) -> None:
         """Refuse a malformed declaration, whatever candidate value arrives.
@@ -845,29 +934,44 @@ class Validator:
         self,
         operation: "Operation",
         status: int,
-        headers: Mapping[str, str],
+        headers: Mapping[str, str | Sequence[str]],
         body: bytes,
     ) -> Any:
         """Decide one wire answer before anything is projected from it.
 
-        The order is the contract's: the status, then the declared headers, then
-        the media and the cache directive, then the closed failure code, and only
-        then the shape of the body. A refusal names the operation, the status and
-        the declared field it refused; it never echoes a header value or a body
-        value, because the same reader is used where those are protected.
+        The order is the contract's: the status, then the cardinality and the
+        declared values of the headers, then the media and the cache directive,
+        then the closed failure code, and only then the shape of the body. A
+        refusal names the operation, the status and the declared field it
+        refused; it never echoes a header value or a body value, because the same
+        reader is used where those are protected.
+
+        ``headers`` may be the flat ``{name: value}`` mapping an offline caller
+        writes or the ``{name: [values]}`` mapping a transport groups. Every
+        received value is kept until the field's own cardinality is decided, so a
+        repeated singleton is refused instead of silently reduced to its first
+        value.
         """
 
         spec = operation.statuses.get(status)
         if spec is None:
             raise OracleError(f"{operation.operation_id}: the status {status} is not declared")
         where = f"{operation.operation_id}<{status}>"
-        lowered = {name.lower(): value for name, value in headers.items()}
+        grouped = _grouped_headers(headers)
+        repeated = sorted(
+            name
+            for name in grouped
+            if name in SINGLETON_RESPONSE_HEADERS and len(grouped[name]) > 1
+        )
+        if repeated:
+            raise OracleError(f"{where}: repeats the singleton field(s) {repeated}")
+        lowered = {name: values[0] for name, values in grouped.items() if values}
         missing = [name for name in spec.required_headers if name.lower() not in lowered]
         if missing:
             raise OracleError(f"{where}: misses required header(s) {missing}")
         for name, schema in spec.header_schemas.items():
-            if name.lower() in lowered:
-                self._validate_header(schema, lowered[name.lower()], f"{where} header {name}")
+            for value in grouped.get(name.lower(), ()):
+                self._validate_header(schema, value, f"{where} header {name}")
         if spec.media is None:
             if body:
                 raise OracleError(f"{where}: carries a body")
@@ -877,14 +981,16 @@ class Validator:
         declared_media = lowered.get("content-type", "").split(";")[0].strip().lower()
         if declared_media != spec.media:
             raise OracleError(f"{where}: is not sent as {spec.media}")
-        if "cache-control" in lowered:
-            directives = [
-                part.strip().lower()
-                for part in lowered["cache-control"].split(",")
-                if part.strip()
-            ]
-            if directives != ["no-store"]:
-                raise OracleError(f"{where}: may be cached")
+        #: ``Cache-Control`` is a repeatable list, and the policy it has to name is
+        #: still exactly one ``no-store`` once every received value is read.
+        directives = [
+            part.strip().lower()
+            for value in grouped.get("cache-control", ())
+            for part in value.split(",")
+            if part.strip()
+        ]
+        if "cache-control" in grouped and directives != ["no-store"]:
+            raise OracleError(f"{where}: may be cached")
         try:
             decoded = json.loads(body)
         except (UnicodeDecodeError, json.JSONDecodeError):
