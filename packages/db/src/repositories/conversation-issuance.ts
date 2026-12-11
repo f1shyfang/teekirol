@@ -303,6 +303,45 @@ export interface RetiredIssuance {
   readonly state: TerminalIssuanceState;
 }
 
+/**
+ * The exact conversation whose own never-activated terminal issuance a read reports.
+ *
+ * Every value is an identity the caller already holds under its own locks — the tenant, the
+ * conversation, the case it is attached to, the principal and owner that admitted it and the
+ * conversation's own private address — so nothing here is a selector a caller could use to name
+ * another conversation's row. The read proves each one against the persisted row.
+ */
+export interface TerminalUnactivatedIssuanceLookupInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly caseId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+}
+
+/**
+ * One committed issuance that ended before it ever activated, as an issuance-only fact.
+ *
+ * It is the lifecycle row itself and nothing else: the intent's own identity, the admitted message
+ * it was prepared for, the terminal stage it reached and that stage's instants. It deliberately
+ * carries no public challenge alias, no submission identity, no verification and no provider handle,
+ * because a challenge that never activated has none of them — and a caller that receives this fact
+ * may describe that the challenge is over, never a proof to present against it.
+ */
+export interface TerminalUnactivatedIssuance {
+  /** The exact lifecycle identity of the terminal intent. */
+  readonly intentId: string;
+  /** The admitted `M` the intent was prepared for, whose receipt this read proves. */
+  readonly clientMessageId: string;
+  /** The terminal stage the intent reached. */
+  readonly state: TerminalIssuanceState;
+  /** The instant it reached that stage. */
+  readonly terminalAt: Date;
+  /** The immutable deadline it was prepared with. */
+  readonly expiresAt: Date;
+}
+
 /** The exact occupied turn slot to release: one company, one conversation, one message. */
 export interface IssuanceTurnReleaseInput {
   readonly companyId: string;
@@ -434,6 +473,31 @@ export interface ConversationIssuanceRepository {
    * no public error is added for it, so a later admission surface stays gated.
    */
   findRetiredIntent(input: RetiredIssuanceLookupInput): Promise<RetiredIssuance | null>;
+  /**
+   * The conversation's own terminal issuance that never activated, as one exact fact, or `null`.
+   *
+   * A challenge that expired or was withheld before its first activation wrote no verification
+   * record, so it has no proof scope, no slot and no completion to read — the committed intent is the
+   * only row that describes it. This read therefore answers from the lifecycle row alone, and only
+   * for the row that is deterministically bound to the identities the caller already holds: this
+   * company and conversation, the conversation's *current* case, its principal, its owner and its
+   * private address, the admitted receipt of the exact `(C, M)` the intent was prepared for (still
+   * `accepted`, or `spent` once retention disposed of the replay payload) and the case's proven
+   * `conversations_v1` read-and-handoff origin. A terminal row that carries an activation or a prompt
+   * marker is not this fact: an activated challenge is described by the challenge read, and an
+   * activated row missing its history stays an integrity question rather than a fabricated one.
+   *
+   * It is one non-locking statement and it decides nothing, and it is bounded: at most two of this
+   * conversation's intents are read, and only one is answered. More than one exact candidate — two
+   * terminal rows, or a terminal row beside a later live or activated one — answers `null` rather than
+   * picking a row, so an ambiguous history is never reported as this conversation's terminal challenge
+   * and a superseded terminal row is never reported beside the issuance that replaced it. A single row
+   * that is not the never-activated terminal shape answers `null` as well, which is what keeps an
+   * activated issuance whose challenge history is missing an ordinary integrity question.
+   */
+  readTerminalUnactivatedIssuance(
+    input: TerminalUnactivatedIssuanceLookupInput,
+  ): Promise<TerminalUnactivatedIssuance | null>;
   /**
    * Release this conversation's occupied turn slot, for this exact message only.
    *
@@ -998,6 +1062,90 @@ export function createConversationIssuanceRepository(
             clientMessageId: row.clientMessageId,
             state: row.state,
           };
+    },
+
+    async readTerminalUnactivatedIssuance(input) {
+      assertCompany(context, input.companyId);
+      // Every join is an identity the caller already holds, not a value it could choose by presenting a
+      // different id: the conversation is this tenant's, under this principal, at its own private
+      // address and owned by this owner; its case is the one the caller is attached to, is the intent's
+      // own case and carries the proven `conversations_v1` read-and-handoff origin; the receipt is the
+      // admitted `(C, M)` that intent was prepared for, still `accepted` or already `spent` by
+      // retention.
+      //
+      // The candidates are *all* of this exact conversation's intents for this exact case and
+      // principal, not only the terminal ones. A terminal row is a fact about this conversation only
+      // while it is the conversation's whole issuance history: a later live or activated intent means
+      // the old terminal row has been superseded — it describes an attempt this conversation has
+      // already moved past — and reporting it would describe a live or already-activated issuance as
+      // ended. That is answered as no fact at all, so an activated issuance missing its challenge
+      // history stays the ordinary `verification_pending` integrity question rather than becoming a
+      // fabricated terminal one.
+      //
+      // Two rows are read at most and exactly one is answered: two candidates — two terminal rows, or a
+      // terminal row beside a live or activated one — are an ambiguity this read refuses to resolve
+      // rather than a row it picks. The lookup is therefore bounded and fails closed in one statement:
+      // a single row that is not the schema's never-activated terminal shape answers `null` too.
+      const rows = await tx.$queryRaw<
+        {
+          intentId: string;
+          clientMessageId: string;
+          state: string;
+          terminalAt: Date;
+          expiresAt: Date;
+          terminalUnactivated: boolean;
+        }[]
+      >(Prisma.sql`
+        SELECT i."intentId", i."clientMessageId", i."state"::text AS "state",
+               i."terminalAt", i."expiresAt",
+               i."state" IN ('expired', 'unavailable')
+                 AND i."activatedAt" IS NULL
+                 AND i."promptedAt" IS NULL
+                 AND i."terminalAt" IS NOT NULL
+                 AND r."clientMessageId" IS NOT NULL AS "terminalUnactivated"
+        FROM "ConversationIssuanceIntent" i
+        JOIN "Conversation" c
+          ON c."companyId" = i."companyId"
+         AND c."conversationId" = i."conversationId"
+         AND c."principalId" = i."principalId"
+         AND c."caseId" = i."caseId"
+         AND c."ownerId" = ${input.ownerId}::uuid
+         AND c."address" = ${input.address}
+        JOIN "CaseOriginRecord" o
+          ON o."companyId" = i."companyId"
+         AND o."caseId" = i."caseId"
+         AND o."origin" = 'conversations_v1'
+         AND o."classification" = 'proven'
+         AND o."capability" = 'read_and_handoff'
+        LEFT JOIN "ConversationReceipt" r
+          ON r."conversationId" = i."conversationId"
+         AND r."clientMessageId" = i."clientMessageId"
+         AND r."companyId" = i."companyId"
+         AND r."principalId" = i."principalId"
+         AND r."state" IN ('accepted', 'spent')
+        WHERE i."companyId" = ${companyId}::uuid
+          AND i."conversationId" = ${input.conversationId}::uuid
+          AND i."caseId" = ${input.caseId}::uuid
+          AND i."principalId" = ${input.principalId}::uuid
+        ORDER BY i."terminalAt" DESC NULLS LAST, i."intentId" DESC
+        LIMIT 2`);
+      // Zero candidates is "no such issuance"; two is an ambiguity this read refuses to resolve.
+      if (rows.length !== 1) return null;
+      const row = rows[0];
+      // The one row this conversation has is not the never-activated terminal shape — a live intent, or
+      // an activated one whose activation this read does not describe.
+      if (row.terminalUnactivated !== true) return null;
+      const state = row.state === 'expired' || row.state === 'unavailable' ? row.state : null;
+      // The relation's own enum makes an unknown stage unreachable; a row this release cannot read is
+      // answered as no fact rather than as a stage it does not know.
+      if (state === null) return null;
+      return {
+        intentId: row.intentId,
+        clientMessageId: row.clientMessageId,
+        state,
+        terminalAt: row.terminalAt,
+        expiresAt: row.expiresAt,
+      };
     },
 
     async releaseTurn(input) {

@@ -180,6 +180,8 @@ export type {
   RetiredIssuanceLookupInput,
   SyncCaseVerificationInput,
   TerminalIssuanceState,
+  TerminalUnactivatedIssuance,
+  TerminalUnactivatedIssuanceLookupInput,
   TerminateIssuanceInput,
 } from './repositories/conversation-issuance.js';
 export {

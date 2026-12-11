@@ -77,6 +77,19 @@ interface World {
   verificationStatus: 'pending' | 'succeeded' | 'expired' | 'failed';
   completionState: 'outstanding' | 'completed' | null;
   challenge: ChallengeFacts | null;
+  /**
+   * The conversation's own terminal, never-activated issuance, as the narrow issuance read reports it.
+   *
+   * It is what a challenge that never activated has instead of a record, and it is only ever returned
+   * when no challenge was activated at all — the store's own exclusive shape.
+   */
+  terminalIssuance: {
+    intentId: string;
+    clientMessageId: string;
+    state: 'expired' | 'unavailable';
+    terminalAt: Date;
+    expiresAt: Date;
+  } | null;
   /** What the directory says about the exact presentation address. */
   directory: 'holder' | 'private' | 'shared' | 'other' | 'unavailable';
   /** What the directory says about the resource the verification was scoped to. */
@@ -120,6 +133,7 @@ function world(overrides: Partial<World> = {}): World {
     verificationStatus: 'succeeded',
     completionState: 'completed',
     challenge: activeChallenge(),
+    terminalIssuance: null,
     directory: 'holder',
     resource: 'owned',
     committed: 2n,

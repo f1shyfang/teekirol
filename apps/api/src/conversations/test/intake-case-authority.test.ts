@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import type {
   ConciergeStore,
   ConversationChallengeIssuanceState,
+  ConversationChallengeState,
   ConversationChallengeVerificationStatus,
   ConversationScope,
   IntakeConversation,
@@ -12,6 +13,7 @@ import type {
 import type { WebContentGate } from '../../guardrails/content-gate.js';
 import type { ResourceDirectoryPort } from '../../cases/ports.js';
 import { ConversationAuthenticator } from '../authenticator.js';
+import { challengeProofState } from '../case-read-authority.js';
 import { ConversationSendService } from '../intake-service.js';
 import type { ConversationSessionLock } from '../ports.js';
 import { bearerToken, allScopes, storedKid, testKeyrings } from './support.js';
@@ -47,6 +49,8 @@ const VERIFICATION = 'aaaaaaaa-0001-4001-8001-aaaaaaaaaaaa';
 const SUBJECT = 'bbbbbbbb-0001-4001-8001-bbbbbbbbbbbb';
 const CHALLENGE_ALIAS = 'dddddddd-0001-4001-8001-dddddddddddd';
 const PROOF_MESSAGE = '55555555-5555-4555-8555-5555555555aa';
+/** The message another admission already holds the conversation's one turn with. */
+const OTHER_MESSAGE = '55555555-5555-4555-8555-5555555555bb';
 const RESERVATION = 'aaaaaaaa-0002-4002-8002-aaaaaaaaaaaa';
 const ADDRESS = 'web-chat-fixture-address-0001';
 const SESSION = 'session-fixture-0001';
@@ -108,10 +112,31 @@ interface World {
   readonly verificationAbsent?: boolean;
   /** The conversation's own challenge, or the ordinary active one. */
   readonly challenge?: Partial<ChallengeFacts>;
+  /**
+   * Whether this conversation activated no challenge at all — the shape a never-activated issuance
+   * leaves, where the proof read answers nothing and only the issuance lifecycle describes it.
+   */
+  readonly challengeAbsent?: boolean;
+  /**
+   * The conversation's own terminal, never-activated issuance, as the narrow issuance read reports it,
+   * or null when the issuance has not ended (or ended after activation).
+   */
+  readonly terminalIssuance?: TerminalIssuanceFacts | null;
+  /** The one turn of the conversation another message already holds. */
+  readonly occupied?: boolean;
   /** Whether the trusted directory answers at all. */
   readonly directoryAvailable?: boolean;
   /** The one credential's live scopes: a send-only grant has no read half at all. */
   readonly kidScopes?: readonly ConversationScope[];
+}
+
+/** The exact terminal issuance fact: the lifecycle identity and its terminal instants. */
+interface TerminalIssuanceFacts {
+  readonly intentId: string;
+  readonly clientMessageId: string;
+  readonly state: 'expired' | 'unavailable';
+  readonly terminalAt: Date;
+  readonly expiresAt: Date;
 }
 
 interface Calls {
@@ -182,7 +207,10 @@ function harness(world: World = {}): {
       // A genuinely new message id and a settled turn: the exact rows the new-admission rule is
       // asked on, after the replay and the occupied-turn branches have both answered nothing.
       readReceipt: async () => null,
-      readOccupiedTurn: async () => null,
+      readOccupiedTurn: async () =>
+        world.occupied === true
+          ? { conversationId: CONVERSATION, clientMessageId: OTHER_MESSAGE, reservedAt: NOW }
+          : null,
       reserveAccepted: async () => {
         calls.reserved += 1;
         return {
@@ -215,9 +243,15 @@ function harness(world: World = {}): {
             },
     },
     origin: { read: async () => origin },
+    // The conversation's own committed issuance: the narrow fact a challenge that never activated is
+    // described by, read only when the proof read answered nothing.
+    issuance: {
+      readTerminalUnactivatedIssuance: async () =>
+        caseId === null || world.challengeAbsent !== true ? null : (world.terminalIssuance ?? null),
+    },
     proof: {
       readConversationChallenge: async () =>
-        caseId === null
+        caseId === null || world.challengeAbsent === true
           ? null
           : {
               challengeAlias: CHALLENGE_ALIAS,
@@ -607,4 +641,167 @@ test('terminal challenge rows never turn lost case authority into a 409', async 
   assert.deepEqual(calls.refusals, ['verification_required']);
   assert.equal(calls.admitted, 0);
   assert.equal(calls.reserved, 0);
+});
+
+/** The exact terminal, never-activated issuance of this conversation, as its lifecycle committed it. */
+function terminalIssuance(state: 'expired' | 'unavailable'): TerminalIssuanceFacts {
+  return {
+    intentId: '77777777-7777-4777-8777-7777777777aa',
+    clientMessageId: PROOF_MESSAGE,
+    state,
+    terminalAt: new Date(NOW.getTime() - MINUTE),
+    expiresAt: new Date(NOW.getTime() - MINUTE),
+  };
+}
+
+test('a persisted terminal issuance that never activated is refused verification_unavailable', async () => {
+  // The finding: a challenge that expired before its first activation wrote no verification record, so
+  // the proof read answers nothing and the mounted query used to report the conversation as still
+  // issuing. Its own committed issuance is the fact that describes it — and no fresh proof can be
+  // requested on an issuance that already ended — so the contract's `409 verification_unavailable` is
+  // the answer, with one owned refusal and nothing consumed beside it.
+  for (const variant of [
+    {
+      state: 'expired' as const,
+      guard: 'challenge_expired',
+      reason: 'challenge_expired',
+    },
+    {
+      state: 'unavailable' as const,
+      guard: 'challenge_not_pending',
+      reason: 'challenge_settled',
+    },
+  ]) {
+    const { send, calls } = harness({
+      challengeAbsent: true,
+      terminalIssuance: terminalIssuance(variant.state),
+    });
+
+    const outcome = await send.send(request());
+
+    assert.equal(outcome.ok, false, variant.state);
+    if (outcome.ok) continue;
+    assert.equal(outcome.code, 'verification_unavailable', variant.state);
+    assert.equal(outcome.status, 409, variant.state);
+    assert.equal(outcome.reason, variant.reason, variant.state);
+    // One owned refusal under the terminal stage the fact carries, no admission, no spent message id and
+    // no turn: the caller may not retry this delivery against a challenge that is over.
+    assert.deepEqual(calls.refusals, [variant.guard], variant.state);
+    assert.equal(calls.admitted, 0, variant.state);
+    assert.equal(calls.reserved, 0, variant.state);
+    // The fact carries no record and no proof, so the directory is never asked about it.
+    assert.equal(calls.directory, 0, variant.state);
+  }
+});
+
+test('no activated challenge and no terminal fact keeps the ordinary 403', async () => {
+  // The other half: an issuance that has not ended is the issuance stage's next step. Nothing has
+  // terminated, so the customer is asked to prove the case exactly as before.
+  const { send, calls } = harness({ challengeAbsent: true, terminalIssuance: null });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'verification_required');
+  assert.equal(outcome.status, 403);
+  assert.deepEqual(calls.refusals, ['verification_required']);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
+});
+
+test('a terminal fact never turns lost case authority into a 409', async () => {
+  // Precedence is unchanged: the case is judged before its challenge. An origin that no longer stands
+  // is the 403 it always was, however terminal the issuance beside it reads, and the fact is not
+  // disclosed as a reason to try again either way.
+  const { send, calls } = harness({
+    origin: null,
+    challengeAbsent: true,
+    terminalIssuance: terminalIssuance('expired'),
+  });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'verification_required');
+  assert.equal(outcome.status, 403);
+  assert.deepEqual(calls.refusals, ['verification_required']);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
+});
+
+test('an occupied turn answers before any terminal issuance is read', async () => {
+  // The occupied-turn refusal keeps its precedence: another message's live turn is answered as
+  // `turn_pending`, and neither the proof read nor the issuance fact is consulted for this one.
+  const { send, calls } = harness({
+    occupied: true,
+    challengeAbsent: true,
+    terminalIssuance: terminalIssuance('expired'),
+  });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'turn_pending');
+  assert.equal(outcome.status, 409);
+  assert.deepEqual(calls.refusals, ['turn_pending']);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
+  assert.equal(calls.directory, 0);
+});
+
+test('an activated challenge is never described by the pre-activation fact', async () => {
+  // The two facts are structurally exclusive in the store, and the classifier keeps that order: an
+  // activated challenge is described by itself — answerable, checking or terminal — and the
+  // issuance-only fact cannot turn live or already-activated work into a closed challenge.
+  const activated: ConversationChallengeState = {
+    challengeAlias: CHALLENGE_ALIAS,
+    caseId: CASE,
+    clientMessageId: PROOF_MESSAGE,
+    verificationId: VERIFICATION,
+    expiresAt: new Date(NOW.getTime() + 5 * MINUTE),
+    issuanceState: 'active',
+    activatedAt: new Date(NOW.getTime() - 2 * MINUTE),
+    promptedAt: new Date(NOW.getTime() - MINUTE),
+    verificationStatus: 'pending',
+    pendingReservationId: null,
+    pendingAttemptNumber: null,
+    pendingSubmissionId: null,
+    pendingSubmissionExpiresAt: null,
+    verifiedSubmissionId: null,
+  };
+  const fact = terminalIssuance('expired');
+
+  assert.equal(
+    challengeProofState({ challenge: activated, terminalIssuance: fact, completionState: null, at: NOW }),
+    'answerable',
+  );
+  assert.equal(
+    challengeProofState({
+      challenge: { ...activated, pendingReservationId: RESERVATION },
+      terminalIssuance: fact,
+      completionState: null,
+      at: NOW,
+    }),
+    'checking',
+  );
+  assert.equal(
+    challengeProofState({ challenge: null, terminalIssuance: fact, completionState: null, at: NOW }),
+    'expired',
+  );
+  assert.equal(
+    challengeProofState({
+      challenge: null,
+      terminalIssuance: terminalIssuance('unavailable'),
+      completionState: null,
+      at: NOW,
+    }),
+    'locked',
+  );
+  assert.equal(
+    challengeProofState({ challenge: null, terminalIssuance: null, completionState: null, at: NOW }),
+    'issuing',
+  );
 });

@@ -4,6 +4,7 @@ import type {
   ConversationChallengeIssuanceState,
   ConversationChallengeState,
   IntakeConversation,
+  TerminalUnactivatedIssuance,
 } from '@teekirol/db';
 import {
   WORKFLOW_ACTION,
@@ -130,6 +131,14 @@ export interface CaseReadFacts {
   readonly directoryResource: ResourceLookup | null;
   /** The challenge of this conversation's own issuance, or null when none was activated. */
   readonly challenge: ConversationChallengeState | null;
+  /**
+   * This conversation's own terminal issuance that ended before it activated, or null.
+   *
+   * It is the only fact a challenge that never activated has: no verification record, proof scope,
+   * slot or completion exists for it. It carries the exact lifecycle identity and the terminal
+   * instants, and nothing a caller could present as a proof.
+   */
+  readonly terminalIssuance: TerminalUnactivatedIssuance | null;
   /** The verification record this conversation's own challenge names, or null. */
   readonly verification: Verification | null;
   /** The completion of this challenge's success, or null. */
@@ -189,16 +198,26 @@ function terminalIssuanceState(
  * turn, so it is reported as the terminal state it actually reached rather than as still being decided;
  * and only a challenge that is still live, activated and published can be `answerable`, judged against
  * the canonical deadline sampled after the caller took its locks.
+ *
+ * A conversation that activated nothing is read from its own issuance lifecycle instead. One that
+ * ended before activation — expired, or withheld by its issuance stage — is over: it is the terminal
+ * state it reached, even though there is no record, slot or completion to describe. Only a
+ * conversation whose issuance has not ended is still `issuing`, which is the issuance stage's next
+ * step rather than a proof anybody may present.
  */
 export function challengeProofState(facts: {
   readonly challenge: ConversationChallengeState | null;
+  readonly terminalIssuance: TerminalUnactivatedIssuance | null;
   readonly completionState: ApiProofCompletion['state'] | null;
   readonly at: Date;
 }): ChallengeProofState {
-  const { challenge, completionState, at } = facts;
+  const { challenge, terminalIssuance, completionState, at } = facts;
   if (challenge === null) {
-    // A case is attached and nothing is committed yet: the issuance stage owns the next step.
-    return 'issuing';
+    // No activated challenge: its own committed issuance is the only row that can describe it. A
+    // terminal one has already ended, whatever else the conversation no longer has; with no such
+    // fact the issuance stage still owns the next step.
+    if (terminalIssuance === null) return 'issuing';
+    return terminalIssuance.state === 'expired' ? 'expired' : 'locked';
   }
   if (completionState === 'outstanding') return 'checking';
   if (challenge.pendingReservationId !== null) return 'checking';
@@ -369,6 +388,7 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     reason,
     proofState: challengeProofState({
       challenge: facts.challenge,
+      terminalIssuance: facts.terminalIssuance,
       completionState: facts.completion === null ? null : facts.completion.state,
       at: facts.at,
     }),
@@ -396,8 +416,15 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
 
   // No challenge activated yet is the issuance stage's own next step, which is a pending proof and not
   // a lost authority; a challenge of another case is a record this read cannot describe at all.
+  //
+  // An issuance that ended before it activated is the exception: it never wrote a record, so this is
+  // the only row that describes it, and `verification_unissued` is the challenge's own terminal proof
+  // beside the terminal stage the fact carries — never an invented proof and never a 403 that would
+  // invite a fresh attempt the authority has already withheld.
   const challenge = facts.challenge;
-  if (challenge === null) return refuse('verification_pending');
+  if (challenge === null) {
+    return refuse(facts.terminalIssuance === null ? 'verification_pending' : 'verification_unissued');
+  }
   if (challenge.caseId !== caseId) return refuse('verification_absent');
 
   const verification = facts.verification;
@@ -539,12 +566,16 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
 /**
  * The host of one attached read: the conversation the lock proved.
  *
- * The conversation id travels with the address and the case so the challenge read is scoped to exactly
- * this conversation — never to an address or a case a caller could name.
+ * The conversation id travels with the address, the case, the principal and the owner so every read is
+ * scoped to exactly this conversation — never to an address or a case a caller could name. The tenant
+ * tuple is the conversation's own admission identity: it was created under that principal and owner at
+ * that private address.
  */
 export interface CaseReadHost {
   readonly companyId: string;
   readonly conversationId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
   readonly address: string;
   readonly caseId: string | null;
 }
@@ -566,6 +597,22 @@ export async function readCaseReadAuthority(
     companyId: host.companyId,
     conversationId: host.conversationId,
   });
+  // A challenge that never activated wrote no verification, scope, slot or completion, so the
+  // conversation's own committed issuance is the only row that can describe it. That read is asked
+  // only when nothing activated, and only for the exact identities this host holds: the narrow
+  // terminal, never-activated fact — the intent's lifecycle identity and its terminal instants, with
+  // no public alias, submission, verification or handle, because the row has none.
+  const terminalIssuance =
+    challenge === null
+      ? await tx.issuance.readTerminalUnactivatedIssuance({
+          companyId: host.companyId,
+          conversationId: host.conversationId,
+          caseId: host.caseId,
+          principalId: host.principalId,
+          ownerId: host.ownerId,
+          address: host.address,
+        })
+      : null;
 
   const verification =
     challenge === null ? null : await tx.verifications.findById(host.companyId, challenge.verificationId);
@@ -627,6 +674,7 @@ export async function readCaseReadAuthority(
     directorySubjects,
     directoryResource,
     challenge,
+    terminalIssuance,
     verification,
     completion: completion === null ? null : { state: completion.state },
     at,
@@ -650,6 +698,8 @@ export async function readConversationCaseAuthority(
     {
       companyId: input.conversation.companyId,
       conversationId: input.conversation.conversationId,
+      principalId: input.conversation.principalId,
+      ownerId: input.conversation.ownerId,
       address: input.conversation.address,
       caseId: input.conversation.caseId,
     },

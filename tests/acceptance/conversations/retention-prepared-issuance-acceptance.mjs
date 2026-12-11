@@ -42,20 +42,32 @@
  *      the checkpoint pointer are cleared, the checkpoint row and that decision's intake fingerprints
  *      are deleted. This is the case the terminal row decoder has to admit; a refusal there rolls the
  *      whole disposal back and the same due receipt, witness, checkpoint and slot survive every pass.
+ *      That process — the one child whose composition carries the attached read, the provider's proof
+ *      seam and the held-reply seam the intake's case directory is the same directory as — then reads the
+ *      compiled attached State, whose value is now the terminal one the database implies —
+ *      `verificationState` `expired`, from the conversation's own terminal issuance, never still
+ *      `issuing` — and delivers one genuinely fresh valid `M` on the same authorized credential: the
+ *      contract's `409 verification_unavailable`, whose whole effect is one owned refusal audit, with
+ *      nothing admitted, issued, held or spent beside it.
  *   5. `--step restart` is another fresh process at the same deadline: the pass finds no candidate,
  *      writes nothing, and no durable fact changes. Restart idempotence is the equality of the parent's
  *      own before/after readback, not the process's report alone.
  *   6. Independent readback after both processes proves the intent is unchanged except for its terminal
  *      stage and instant, exactly one `M` is spent, the turn is released, the exact replay payload is
- *      gone, the decision and the required audit survive, and — on the fixture **provider's own
+ *      gone, the decision and the required audit survive, the fresh delivery left exactly one owned
+ *      refusal audit and nothing else, and — on the fixture **provider's own
  *      ledger database**, a different database from the application's — there is no invocation and no
  *      acceptance for this tenant: nothing ever contacted a provider.
  *
  * Every child process is short-lived, is given an explicit environment (never this process's
  * environment), composes the compiled foundation from `apps/api/dist`, and receives only the injected
- * clock and the opaque conversation id the parent passes along. No text, credential, DSN, key, token or
- * row value is printed: reports carry counts, enum members, booleans, instants and short digests of
- * opaque identities only.
+ * clock and the opaque conversation id the parent passes along. The one exception is the expiry/read
+ * child, which is also handed the fixture provider's ledger DSN because it is the only process whose
+ * composition carries the provider's seams: the attached read, the proof seam and the held-reply seam
+ * the intake proves a new message of an attached case against. That is why the provider's own ledger is
+ * counted before and after the run rather than assumed. No text, credential, DSN, key, token or row
+ * value is printed: reports carry counts, enum members, booleans, instants and short digests of opaque
+ * identities only.
  *
  * Setup, with the repository's existing scripts, on two disposable loopback databases:
  *
@@ -170,8 +182,11 @@ const DATABASE_URL = loopback.url;
 /**
  * The fixture provider's own ledger: a separate database, checked before it is opened.
  *
- * Only the parent reads it. A child is given no ledger DSN, because the compositions it makes have no
- * issuance lifecycle option and therefore no provider path at all.
+ * The parent reads it, and it is the whole provider evidence of this run. Only the expiry/read child
+ * is handed it, because that child is the one composition here that carries the seams the attached
+ * State and the case's own answer need — and those seams hang off the provider's proof fixture. Every
+ * other child composes none of them, and the counts below prove the provider was never called by any
+ * process: zero invocations and zero acceptances for this tenant, before and after.
  */
 const LEDGER_VARIABLE = 'CONVERSATIONS_FIXTURE_LEDGER_DSN';
 let LEDGER_URL = null;
@@ -182,6 +197,24 @@ if (!isChild) {
     fatal(`${LEDGER_VARIABLE} must name a database other than the application's: the fixture provider owns its own ledger.`);
   }
   LEDGER_URL = providerLedger.url;
+}
+
+/**
+ * The ledger the parent hands the one child that composes the provider's seams.
+ *
+ * It is checked here exactly as the parent checked it: a plain literal-loopback URL naming a database
+ * other than the application's, so a child cannot compose a provider whose calls nobody could count.
+ */
+function childLedgerUrl() {
+  const providerLedger = checkLoopbackDatabaseUrlFor(
+    LEDGER_VARIABLE,
+    process.env.WORKER_LEDGER_DSN?.trim() ?? '',
+  );
+  if (!providerLedger.ok) fatal(providerLedger.issue);
+  if (providerLedger.database === loopback.database) {
+    fatal(`${LEDGER_VARIABLE} must name a database other than the application's: the fixture provider owns its own ledger.`);
+  }
+  return providerLedger.url;
 }
 
 // ----------------------------------------------------------------------------------- fixtures
@@ -198,6 +231,12 @@ const PRINCIPAL_ID = '6d2a4c3e-1f10-4b22-8333-944455566677';
 const KID_ID = '7e3b5d4f-2a21-4c33-8444-a55566677788';
 const START_KEY = '11111111-1111-4111-8111-111111111111';
 const CLIENT_MESSAGE_ID = '22222222-2222-4222-8222-222222222222';
+/**
+ * A second, fresh `M`: valid, never admitted and never spent, delivered after the database holds only
+ * the terminal issuance. It is the delivery a customer could send next, so it is the one that proves
+ * what a challenge that ended before it activated answers.
+ */
+const FRESH_CLIENT_MESSAGE_ID = '33333333-3333-4333-8333-333333333333';
 /** The smoke's own `standard` safe text: fixed here, never supplied as an argument. */
 const MESSAGE_TEXT = 'Synthetic smoke message: I would like to move my appointment.';
 /** The three scopes an admission and its bodyless retry need: no proof scope is installed. */
@@ -226,6 +265,41 @@ const secret = keyMaterial('credential-secret/v1');
 /** `tkc_<kid>.<secret>`: the published bearer shape the provisioner installs. Never logged. */
 const AUTHORIZATION = `Bearer tkc_${KID_ID}.${secret}`;
 
+/**
+ * The fixture provider's handle key: one domain of its own, in the shape the issuance fixture demands.
+ *
+ * The expiry/read child composes the provider's seams because the attached State and the case's own
+ * answer hang off them. Nothing in this run claims an issue, so no acceptance handle is ever derived
+ * from it — and the ledger counts below are what proves that.
+ */
+const HANDLE_KEY = {
+  keyVersion: 'fixture-issuance-handle.v1',
+  secret: keyMaterial('retention-issuance-handle/v1'),
+};
+
+/**
+ * The attached read's own 32 independent bytes, from their own literal label.
+ *
+ * The composition compares it against the guard fingerprint key and every credential and subject key
+ * version and refuses a cursor key that is one of them in disguise; a digest of its own domain is none
+ * of them, and it is reproducible from this file alone.
+ */
+const CURSOR_KEY = createHash('sha256').update('teekirol/synthetic/conversations/retention-cursor/v1').digest();
+
+/**
+ * The in-process model the held-reply seam requires and this run never calls.
+ *
+ * The seam is composed only because the intake proves a new message of an attached case against the
+ * same trusted directory the held turn is answered from; nothing here settles a proof, so no view is
+ * ever drafted and no reply is ever published.
+ */
+const HELD_REPLY_MODEL = {
+  draft: async () => ({
+    kind: 'declined_change',
+    text: 'Synthetic fixture reply: that change needs a person.',
+  }),
+};
+
 /** A short digest of one bounded fact: enough to compare two reads, never the fact itself. */
 function digest(value) {
   return createHash('sha256').update(`${value}`, 'utf8').digest('hex').slice(0, 12);
@@ -238,8 +312,9 @@ const isoOrNull = (value) => (value === null || value === undefined ? null : new
  *
  * The only values taken from this process are the checked application DSN and the child's own private
  * fixture directory. The provisioning manifest is named only by the child that provisions. The
- * provider ledger is deliberately absent: these processes compose no issuance lifecycle, so no child
- * is given a provider to reach.
+ * provider ledger is not part of this environment at all: the one child that composes the provider's
+ * seams is handed its DSN in its own explicit variable, and every other child composes no issuance
+ * lifecycle and therefore has no provider to reach.
  */
 function fixtureEnv(databaseUrl, fixtureDir, provisioningFile = null) {
   return {
@@ -297,8 +372,15 @@ function privateFixtureDir() {
  * can make a pass, and one fixed clock every service below reads. The fixture directory is this
  * process's own, so any local fixture effect would be this run's and an absent one proves none was
  * made.
+ *
+ * `readClaims` composes the four programmatic fixture options the case-answer path needs and nothing
+ * else: the attached read (whose own 32-byte cursor key is required even for a State), the provider's
+ * issuance and proof seams, and the held-reply seam the intake's case directory is the same trusted
+ * directory as. Only the expiry/read child asks for them; every other child composes exactly the
+ * preparation-only foundation it had before, so the intent's `prepared` row is still the proof that no
+ * issue call was ever made by them.
  */
-async function composeFixture(clock, fixtureDir, provisioningFile = null) {
+async function composeFixture(clock, fixtureDir, provisioningFile = null, readClaims = false) {
   apiRequire('reflect-metadata');
   const { createConciergeComposition } = apiRequire('./dist/concierge/composition.js');
   const { loadConversationFixtureConfig } = apiRequire('./dist/conversations/config.js');
@@ -307,9 +389,18 @@ async function composeFixture(clock, fixtureDir, provisioningFile = null) {
   const env = fixtureEnv(DATABASE_URL, fixtureDir, provisioningFile);
   const config = { ...localConfig.loadConciergeConfig(env), recoveryIntervalMs: 0 };
   const conversationsConfig = loadConversationFixtureConfig(env);
+  const provider = readClaims ? { ledgerDsn: childLedgerUrl(), handleKey: HANDLE_KEY } : null;
   const composition = await createConciergeComposition({
     config,
     conversations: conversationsConfig,
+    ...(provider === null
+      ? {}
+      : {
+          conversationsIssuance: provider,
+          conversationsProof: provider,
+          conversationsAttachedRead: { cursorKey: CURSOR_KEY },
+          conversationsHeldReply: { model: HELD_REPLY_MODEL },
+        }),
     clock: { now: () => clock },
     log: () => {},
   });
@@ -604,19 +695,23 @@ async function runPrepareChild() {
 /**
  * `--step expire` / `--step restart`: one ordinary maintenance cadence at the 24-hour deadline.
  *
- * The cadence runs the retention pass ahead of the work drain, exactly as production does. The expire
- * process then makes the spent retry; the restart process must find nothing left to do. Neither
- * composes the issuance lifecycle, so neither can contact a provider.
+ * The cadence runs the retention pass ahead of the work drain, exactly as production does, and in the
+ * expiry process the same cadence carries the provider's own seams. That process then makes the spent
+ * retry, reads the compiled attached State the database now implies, and delivers one genuinely fresh
+ * valid `M`; the restart process composes the preparation-only foundation again, must find nothing
+ * left to do and delivers nothing.
  */
 async function runMaintenanceChild(step) {
   apiRequire('reflect-metadata');
   const clock = childClock();
   const conversationId = childConversationId();
   const fixtureDir = privateFixtureDir();
+  // The one child whose composition carries the attached read and the case-answer seams.
+  const readClaims = step === 'expire';
   let composition = null;
   let app = null;
   try {
-    const composed = await composeFixture(clock, fixtureDir);
+    const composed = await composeFixture(clock, fixtureDir, null, readClaims);
     composition = composed.composition;
     const resolved = await resolveFoundation(composition);
     app = resolved.app;
@@ -627,25 +722,42 @@ async function runMaintenanceChild(step) {
       conversationId,
       clientMessageId: CLIENT_MESSAGE_ID,
     });
+    // The State is read from the compiled foundation *after* the disposal committed, so its value is
+    // the one the database now implies rather than the one the predecessor had. It is reported, not
+    // asserted, here: the parent compares it against its own readback.
     const state = await resolved.foundation.read.readState({
       authorization: AUTHORIZATION,
       subject: SUBJECT,
       conversationId,
     });
-    console.log(
-      `PREPARED_RETENTION_REPORT ${JSON.stringify({
-        step,
-        clock,
-        errors: maintenance.errors.length,
-        retention: retentionReport(maintenance.conversationsRetention),
-        work: workReport(maintenance.conversations),
-        issuanceLifecycleComposed: maintenance.conversationsIssuance !== null,
-        proofComposed: maintenance.conversationsProofRepair !== null,
-        booking: bookingReport(composed.config),
-        retried: compactOutcome(retried),
-        state: stateReport(state, conversationId),
-      })}`,
-    );
+    // The expiry process is also the one that delivers the fresh valid `M` of this same authorized
+    // credential. Nothing was admitted under it, the one turn is released and the case is still bound
+    // with its proven origin, so it reaches the case's own answer — and the issuance that ended before
+    // it activated can request no fresh proof. The restart process repeats only the ordinary cadence.
+    const fresh =
+      step === 'expire'
+        ? await resolved.foundation.send.send({
+            authorization: AUTHORIZATION,
+            subject: SUBJECT,
+            conversationId,
+            clientMessageId: FRESH_CLIENT_MESSAGE_ID,
+            text: MESSAGE_TEXT,
+          })
+        : null;
+    const report = {
+      step,
+      clock,
+      errors: maintenance.errors.length,
+      retention: retentionReport(maintenance.conversationsRetention),
+      work: workReport(maintenance.conversations),
+      issuanceLifecycleComposed: maintenance.conversationsIssuance !== null,
+      proofComposed: maintenance.conversationsProofRepair !== null,
+      booking: bookingReport(composed.config),
+      retried: compactOutcome(retried),
+      state: stateReport(state, conversationId),
+    };
+    if (fresh !== null) report.fresh = compactOutcome(fresh);
+    console.log(`PREPARED_RETENTION_REPORT ${JSON.stringify(report)}`);
   } finally {
     await closeComposed({ app, composition });
     rmSync(fixtureDir, { recursive: true, force: true });
@@ -694,12 +806,13 @@ function boundedOutput(output, status) {
  * Run one child step in its own process on the same database.
  *
  * The environment is rebuilt for every child: `PATH`, the one checked application DSN, that child's
- * fixed clock, its own explicit `TMPDIR` and — after the first step — the opaque conversation id. No
- * other variable of this process is inherited, and no provider ledger DSN is handed to a child: these
- * processes have no provider path to reach. The child's report line is parsed; anything else it
- * printed is shown, bounded and redacted, only when it failed.
+ * fixed clock, its own explicit `TMPDIR` and — after the first step — the opaque conversation id. The
+ * expiry/read child is the only one also handed the fixture provider's ledger, in its own variable,
+ * because it is the only composition carrying the provider's seams; no other value of this process is
+ * inherited. The child's report line is parsed; anything else it printed is shown, bounded and
+ * redacted, only when it failed.
  */
-function runStep(step, clock, conversationId = null) {
+function runStep(step, clock, conversationId = null, ledgerDsn = null) {
   const env = {
     PATH: process.env.PATH ?? '',
     DATABASE_URL,
@@ -707,6 +820,7 @@ function runStep(step, clock, conversationId = null) {
     TMPDIR: tmpdir(),
   };
   if (conversationId !== null) env.WORKER_CONVERSATION_ID = conversationId;
+  if (ledgerDsn !== null) env.WORKER_LEDGER_DSN = ledgerDsn;
   const result = spawnSync(process.execPath, [SELF, '--step', step], {
     cwd: ROOT,
     encoding: 'utf8',
@@ -794,6 +908,14 @@ async function readDurableFacts(known = {}) {
             },
           });
     const auditDetails = withholdingAudits[0]?.details ?? null;
+    // Every owned refusal this company's intake recorded, whatever wrote it: the block decisions of
+    // this tenant's own guard ledger. They are counted rather than named, so a run that wrote one has
+    // one and a run that wrote two cannot pass by picking either.
+    const refusalAudits = await prisma.guardDecisionRecord.findMany({
+      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block' },
+      orderBy: [{ occurredAt: 'asc' }, { decisionId: 'asc' }],
+    });
+    const refusalAudit = refusalAudits[0] ?? null;
     const facts = {
       conversationCount: conversations.length,
       conversation:
@@ -891,6 +1013,21 @@ async function readDurableFacts(known = {}) {
         where: { companyId: COMPANY_ID },
       }),
       withholdingAuditRows: withholdingAudits.length,
+      refusalAuditRows: refusalAudits.length,
+      refusalAudit:
+        refusalAudit === null
+          ? null
+          : {
+              companyIdMatches: refusalAudit.companyId === COMPANY_ID,
+              caseIdMatches:
+                serviceCase !== null && refusalAudit.caseId === serviceCase.caseId,
+              stage: refusalAudit.stage,
+              outcome: refusalAudit.outcome,
+              winningRule: refusalAudit.winningRule,
+              reasonCodes: refusalAudit.reasonCodes,
+              actorKind: refusalAudit.actorKind,
+              occurredAt: isoOrNull(refusalAudit.occurredAt),
+            },
       withholdingTerminal:
         auditDetails !== null && typeof auditDetails === 'object' && !Array.isArray(auditDetails)
           ? (auditDetails.terminal ?? null)
@@ -1250,7 +1387,7 @@ async function drive() {
 
   // 3. At the deadline: one ordinary maintenance cadence ends the never-claimed intent and spends the
   //    admission physically.
-  const expired = runStep('expire', REPLAY_DEADLINE, conversationId);
+  const expired = runStep('expire', REPLAY_DEADLINE, conversationId, LEDGER_URL);
   check('the expiry process completed and reported its step', expired.ok, expired.output);
   if (!expired.ok) return;
   check(
@@ -1262,16 +1399,41 @@ async function drive() {
     JSON.stringify({ retention: expired.report.retention, work: expired.report.work }),
   );
   check(
-    'the expiry process also composed no issuance lifecycle, made no local booking fixture effect and answered the spent M with one ordinary 409 refusal',
-    expired.report.issuanceLifecycleComposed === false &&
+    'the expiry process composed the attached read and the provider’s own seams, made no local booking fixture effect and answered the spent M with one ordinary 409 refusal',
+    expired.report.issuanceLifecycleComposed === true &&
+      expired.report.proofComposed === true &&
       noBookingEffect(expired.report.booking) &&
       expired.report.retried?.ok === false &&
       expired.report.retried?.status === 409,
-    JSON.stringify({ retried: expired.report.retried, booking: expired.report.booking }),
+    JSON.stringify({
+      issuanceLifecycleComposed: expired.report.issuanceLifecycleComposed,
+      proofComposed: expired.report.proofComposed,
+      retried: expired.report.retried,
+      booking: expired.report.booking,
+    }),
   );
   note(
     `the spent M's refusal code here is ${JSON.stringify(expired.report.retried?.code ?? null)}`,
     'This fixture asserts only the 409 and the durable disposition. The exact intake code for a bodyless retry of a spent M in a case-bound conversation belongs to the intake refusal matrix, not to this retention case.',
+  );
+  check(
+    'the compiled attached State reads the terminal value the database now holds: the expired challenge, no challenge to answer and no retry submission to present',
+    expired.report.state?.ok === true &&
+      expired.report.state.kind === 'state' &&
+      expired.report.state.access === 'locked' &&
+      expired.report.state.verificationState === 'expired' &&
+      expired.report.state.conversationMatches === true &&
+      expired.report.state.challengePresent === false &&
+      expired.report.state.retrySubmissionPresent === false,
+    JSON.stringify(expired.report.state),
+  );
+  check(
+    'an authorized fresh valid M on that same conversation is refused as the contract’s 409 verification_unavailable, because an issuance that ended before it activated can request no fresh proof',
+    expired.report.fresh?.ok === false &&
+      expired.report.fresh.status === 409 &&
+      expired.report.fresh.code === 'verification_unavailable' &&
+      expired.report.fresh.reason === 'challenge_expired',
+    JSON.stringify(expired.report.fresh),
   );
 
   const afterExpiryRead = await readDurableFacts(known);
@@ -1345,6 +1507,41 @@ async function drive() {
     }),
   );
   check(
+    'the fresh delivery’s whole effect is exactly one owned refusal audit on this case: an intake block under the expired challenge, at the deadline, and nothing else',
+    afterExpiry.refusalAuditRows === 1 &&
+      afterExpiry.refusalAudit?.companyIdMatches === true &&
+      afterExpiry.refusalAudit?.caseIdMatches === true &&
+      afterExpiry.refusalAudit?.stage === 'intake' &&
+      afterExpiry.refusalAudit?.outcome === 'block' &&
+      afterExpiry.refusalAudit?.winningRule === 'challenge_expired' &&
+      afterExpiry.refusalAudit?.occurredAt === REPLAY_DEADLINE,
+    JSON.stringify({
+      audits: afterExpiry.refusalAuditRows,
+      refusal: afterExpiry.refusalAudit,
+    }),
+  );
+  check(
+    'the refused fresh delivery admitted nothing beside that audit: still one spent M and no receipt of its own, one terminal intent, no occupied turn, no new admission ordinal, no case message and no operation',
+    afterExpiry.receiptCount === 1 &&
+      afterExpiry.receipt?.state === 'spent' &&
+      afterExpiry.intentCount === 1 &&
+      afterExpiry.intent?.state === 'expired' &&
+      afterExpiry.turnCount === 0 &&
+      afterExpiry.conversation?.admissionCounter === '1' &&
+      afterExpiry.caseMessageCount === prepared.caseMessageCount &&
+      afterExpiry.operationCount === 0 &&
+      afterExpiry.handleRows === 0,
+    JSON.stringify({
+      receipts: afterExpiry.receiptCount,
+      intentCount: afterExpiry.intentCount,
+      turns: afterExpiry.turnCount,
+      admissionCounter: afterExpiry.conversation?.admissionCounter,
+      caseMessages: afterExpiry.caseMessageCount,
+      preparedCaseMessages: prepared.caseMessageCount,
+      operations: afterExpiry.operationCount,
+    }),
+  );
+  check(
     'the disposal contacted no provider: still no protected handle, no verification record, no attempt reservation and no completion, and the claim generation never moved',
     afterExpiry.handleRows === 0 &&
       afterExpiry.verificationRows === 0 &&
@@ -1360,7 +1557,7 @@ async function drive() {
   );
   const expiredLedger = await readProviderLedger();
   check(
-    'the fixture provider’s own ledger still holds no invocation and no acceptance for this tenant after the deadline: zero provider calls',
+    'the fixture provider’s own ledger still holds no invocation and no acceptance for this tenant after the deadline — zero provider calls, although the expiry process had the provider composed',
     expiredLedger.invocations === 0 && expiredLedger.acceptances === 0,
     JSON.stringify(expiredLedger),
   );

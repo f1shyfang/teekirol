@@ -549,6 +549,8 @@ export class ConversationReadService {
       {
         companyId: conversation.companyId,
         conversationId: conversation.conversationId,
+        principalId: conversation.principalId,
+        ownerId: conversation.ownerId,
         address: conversation.address,
         caseId: conversation.caseId,
       },
