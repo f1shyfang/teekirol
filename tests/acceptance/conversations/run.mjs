@@ -102,6 +102,7 @@ const RETENTION_PREPARED_DRIVER = join(HERE, 'retention-prepared-issuance-accept
 const PREPARED_RECOVERY_DRIVER = join(HERE, 'http-prepared-recovery-acceptance.mjs');
 const SINGLE_TURN_DRIVER = join(HERE, 'single-turn-acceptance.mjs');
 const PARITY_TEST = join(HERE, 'packaging-artifact-parity.test.mjs');
+const MATCHER_TEST = join(HERE, 'contract-response-matcher.test.mjs');
 
 /**
  * The HTTP driver's own optional, non-secret controls, passed through unchanged when the operator
@@ -437,7 +438,7 @@ const GROUPS = [
     name: 'parser-and-contract',
     status: 'partial',
     scope:
-      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation. The mounted pre-activation lane on its own fresh application and provider pair: the trusted seed’s own start, accept and prepare children at one recent anchor, the runtime’s own expiry of that never-claimed intent through the compiled listener’s cadence with no provider contact, the exact old `M`’s `202` recovery precedence, the terminal compiled State (`expired`, no `H` and no `S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own, all held against the same installed artifact. Separately, the deterministic packaging resolution of that artifact — a matching install, a missing artifact, a mismatched artifact, an escaped entry or artifact and a missing candidate, each with its own fixed refusal — as one target-specific unit command that needs no database, service, network or `npm`. And, separately again, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
+      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation. The mounted pre-activation lane on its own fresh application and provider pair: the trusted seed’s own start, accept and prepare children at one recent anchor, the runtime’s own expiry of that never-claimed intent through the compiled listener’s cadence with no provider contact, the exact old `M`’s `202` recovery precedence, the terminal compiled State (`expired`, no `H` and no `S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own, all held against the same installed artifact. Separately, the deterministic packaging resolution of that artifact — a matching install, a missing artifact, a mismatched artifact, an escaped entry or artifact and a missing candidate, each with its own fixed refusal — as one target-specific unit command that needs no database, service, network or `npm`. Separately again, the one response matcher both mounted drivers hold their bodies against: benign in-memory unit cases for declared JSON type membership (nullable unions, integers, numbers, booleans, arrays distinct from objects), `enum`/`const` on `null` included, required names and closure, `pattern`/`minLength`/`maxLength`, `$ref`/`allOf` intersections, `anyOf` alternatives and one composed operation-local error envelope, plus the same matcher against this installation\'s own `v1.yaml` for `Page.nextCursor` and `State.challenge`, `retrySubmissionId` and `handoff` at their legitimate null and non-null answers and at a wrong scalar or array, an empty cursor, a malformed object, an invalid enum and a missing required property. That unit needs the same installation and interpreter as the lanes above, and no database, service or network. And, separately again, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
     remaining:
       'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane and no scoped-audit outage, and the mounted lane is one terminal predecessor rather than positive and negative fixtures for all eight routes. The independent lint stays the operator’s: when its offline interpreter and tooling directory are absent the unit names the exact missing variable and claims no lint result. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
     commands: [
@@ -460,6 +461,12 @@ const GROUPS = [
       {
         label: 'installed-artifact parity and missing or mismatched cases',
         argv: ['--test', PARITY_TEST],
+      },
+      {
+        label: 'shared response matcher and installed-artifact schema units',
+        argv: ['--test', MATCHER_TEST],
+        consumer: 'http',
+        python: true,
       },
       {
         label: 'independent OpenAPI 3.1 lint and operation parity',

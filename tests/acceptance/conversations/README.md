@@ -37,7 +37,7 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
 | `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair and both drafting through the separately running trusted assistant (`CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`, required by that group only) | no shared-case race, no transactional fault, no empty/locked/foreign case |
 | `retention` | partial | `retention-acceptance.mjs` (the pre-case admission at 24 hours and 30 days) and, on its own migrated app+ledger pair, `retention-prepared-issuance-acceptance.mjs` (one never-contacted prepared issuance across its 24-hour deadline, the terminal compiled read and one refused fresh `M`) | no cleanup raced with a retry or send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement |
-| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read); `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
+| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read); `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; `node --test contract-response-matcher.test.mjs` for the one shared body matcher — its benign in-memory type, constraint, composition and error-envelope units, and the same matcher against that installation's own schemas for `Page.nextCursor` and `State.challenge`/`retrySubmissionId`/`handoff`; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
 | `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte | the mock Fetch is not a live surface; the CLI stage is opt-in |
 
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
@@ -215,6 +215,22 @@ by `packaging-artifact-parity.test.mjs`, which needs no database, service, netwo
 target-specific command of `parser-and-contract` (`node --test tests/acceptance/conversations/packaging-artifact-parity.test.mjs`,
 run by `run.mjs` for that one file only) and it also runs in the repository's own local suite
 (`node tests/acceptance/run.mjs`, `pnpm test`); it names no slot and no precondition beyond `node`.
+
+Both mounted drivers hold a body against the artifact through one matcher,
+`lib/contract-answers.mjs`, and neither carries a walker of its own. It decides membership in the
+declared JSON type union before it reads a value — a `null`-only branch accepts only `null`, an
+integer is an integral finite number, an array is never an object — and then applies the constraint
+that fits what arrived, `enum`/`const` on `null` included, `required` names and closed shapes,
+`pattern`/`minLength`/`maxLength` in code points, `minimum`/`maximum`, `$ref`s, `allOf` intersections
+and `anyOf` alternatives of which one has to hold completely. Its findings are bounded sentences
+that name the place and the declared constraint and never the received value.
+`contract-response-matcher.test.mjs` proves that walker in two independently runnable halves: benign
+in-memory schema facts for the rules themselves, and the installed `v1.yaml` this group already
+receives (`CONVERSATIONS_HTTP_CONSUMER_DIR` and `CONVERSATIONS_HTTP_PYTHON`) for `Page.nextCursor`
+and the three nullable `State` members at their legitimate null and non-null answers and at a wrong
+scalar or array, an empty cursor, a malformed object, an invalid enum and a missing required
+property. It is a second target-specific command of `parser-and-contract`; without those two inputs
+its installed half is skipped with the reason and its in-memory half still runs.
 
 Before a unit runs: `pnpm build`, `pnpm db:migrate:deploy` against that unit's application
 database, and `psql … -f tests/acceptance/conversations/fixture-issuance-ledger.sql` against each
