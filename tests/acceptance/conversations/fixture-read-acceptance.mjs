@@ -3166,7 +3166,8 @@ async function publicationInterruptionJourney(application, ledger) {
       snapshotBefore.intents[0].issueKeyDigest === snapshotBefore.scopes[0].issueKeyDigest &&
       snapshotBefore.intents[0].ownerDigest === snapshotBefore.receipts[0].callerDigest &&
       snapshotBefore.completions.length === 1 &&
-      snapshotBefore.completions[0].state === 'outstanding' &&
+      snapshotBefore.completions[0].state === 'completed' &&
+      typeof snapshotBefore.completions[0].completedAt === 'string' &&
       snapshotBefore.completions[0].verificationDigest === snapshotBefore.scopes[0].verificationDigest &&
       snapshotBefore.continuations.length === 1 &&
       snapshotBefore.continuations[0].state === 'queued' &&
