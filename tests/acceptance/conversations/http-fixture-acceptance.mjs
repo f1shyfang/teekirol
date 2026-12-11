@@ -167,7 +167,11 @@
  *   CONVERSATIONS_HTTP_SDK_PYTHON      the absolute interpreter of the venv the SDK was installed
  *                                      into; required with, and only with, the switch above. The lane
  *                                      resolves that installation's own package directory and compares
- *                                      its contract with this checkout before it starts anything.
+ *                                      its contract with this checkout before it starts anything. That
+ *                                      venv also carries the oracle's own YAML reader, because the
+ *                                      child loads the artifact from the installed distribution and
+ *                                      judges real answers with the same strict reader the contract
+ *                                      group uses; it is never handed a second copy of the contract.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -202,7 +206,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { readContractArtifact } from './lib/contract-artifact.mjs';
@@ -212,6 +216,7 @@ import {
   resolveInstalledArtifact,
   resolveInstalledContractArtifact,
 } from './lib/installed-artifact.mjs';
+import { pythonJourneySelection, runMountedPythonLane } from '../conversations-python/mounted-lifecycle.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
@@ -632,61 +637,6 @@ const EXTRA = (() => {
   }
   return { application: extraApplication, ledger: extraLedger };
 })();
-
-/**
- * The opt-in installed Python lifecycle lane, and the only adapter it may ever run.
- *
- * The lane is opted into by setting `CONVERSATIONS_HTTP_PYTHON_JOURNEY` to exactly the one
- * repository-relative path below. Nothing else is accepted: the adapter is fixed, it is executed
- * from this checkout by absolute path, and there is no hook for a caller-supplied script, endpoint or
- * plugin. The interpreter it runs is the *installed* SDK's own venv interpreter, named absolutely by
- * `CONVERSATIONS_HTTP_SDK_PYTHON`, so what is exercised is the distribution a partner installed and
- * never the tree's `src` layout.
- *
- * Without those two settings nothing of this lane exists: the default driver keeps its own Node and
- * `curl` walk, unchanged, with the same checks in the same order.
- */
-const PYTHON_JOURNEY_RELATIVE = 'tests/acceptance/conversations-python/lifecycle_journey.py';
-
-const PYTHON_JOURNEY = (() => {
-  const named = process.env.CONVERSATIONS_HTTP_PYTHON_JOURNEY?.trim() ?? '';
-  if (named === '') return null;
-  if (named !== PYTHON_JOURNEY_RELATIVE) {
-    fatal(`CONVERSATIONS_HTTP_PYTHON_JOURNEY must name exactly ${PYTHON_JOURNEY_RELATIVE}.`);
-  }
-  const adapter = join(ROOT, PYTHON_JOURNEY_RELATIVE);
-  if (!existsSync(adapter)) fatal('the fixed Python lifecycle adapter is missing from this checkout.');
-  return adapter;
-})();
-
-/** The installed SDK's interpreter: absolute, existing, and required only when the lane runs. */
-const SDK_PYTHON = (() => {
-  if (PYTHON_JOURNEY === null) return null;
-  const named = requiredVariable('CONVERSATIONS_HTTP_SDK_PYTHON');
-  if (!isAbsolute(named)) fatal('CONVERSATIONS_HTTP_SDK_PYTHON must be an absolute path.');
-  if (!existsSync(named)) fatal('CONVERSATIONS_HTTP_SDK_PYTHON must name an existing interpreter.');
-  return named;
-})();
-
-/**
- * The caller-chosen identities of the Python lane.
- *
- * Its own start key, messages and submission, so nothing of that lane can replay, retry or prove
- * anything of the Node and `curl` journeys — and the reverse holds too, because no two lanes ever
- * name the same conversation.
- */
-const PYTHON_START_KEY = '1a1a1a1a-1111-4111-8111-111111111101';
-const PYTHON_M1 = '1a1a1a1a-1111-4111-8111-111111111102';
-const PYTHON_M2 = '1a1a1a1a-1111-4111-8111-111111111103';
-const PYTHON_SUBMISSION = '1a1a1a1a-1111-4111-8111-111111111104';
-
-/** The nil UUID: the "no conversation of this run yet" scope of the lane's own before-read. */
-const NIL_UUID = '00000000-0000-4000-8000-000000000000';
-
-/** The bounds of the private pipe: one line, and one wait for the child's next line or exit. */
-const LIFECYCLE_LINE_LIMIT = 64 * 1024;
-const LIFECYCLE_ANSWER_TIMEOUT_MS = 120_000;
-const LIFECYCLE_EXIT_TIMEOUT_MS = 30_000;
 
 /**
  * The three literal loopback ports this run binds are checked to be free before anything starts.
@@ -3577,777 +3527,22 @@ async function runWireChecks(client) {
   check('an absent conversation answers no state fields', absent.body?.error !== undefined && absent.body?.conversationId === undefined);
 }
 
-// ------------------------------------------------------------------------------------- lifecycle
-
-/** Everything this run started, so a failure at any point still closes it. */
 // ------------------------------------------------- opt-in installed Python lifecycle lane
 
 /**
- * Read one bounded, explicitly read-only transaction on a connection of its own.
+ * The installed Python lifecycle lane: one opt-in switch and one fixed adapter.
  *
- * The lane's trusted reads never share a connection with the compiled process and never write: the
- * transaction is put in read-only mode before its first statement and then *proved* to be read-only,
- * so a statement that tried to write would be refused by PostgreSQL rather than by a convention.
- * The statement's own relation and column names are fixed literals of this file; every identifier and
- * value a caller supplies travels as a parameter.
+ * `CONVERSATIONS_HTTP_PYTHON_JOURNEY` must name exactly the one repository-relative adapter the item
+ * 21 acceptance directory owns; there is no hook for a caller-supplied script, endpoint or plugin,
+ * and `CONVERSATIONS_HTTP_SDK_PYTHON` then names the installed interpreter that runs it. Everything
+ * else of that lane — its private pipe, its read-only SQL observations, its one pre-stop observation
+ * and restart, and its after-read counts — is that module's own, and it reaches this driver's fixture
+ * only through the lifecycle seam injected below. Without the switch this value is null, none of the
+ * lane is reached, and the default Node and `curl` journeys are exactly what they were.
  */
-async function readOnlyRows(url, statement, parameters = []) {
-  const client = new PrismaClient({ datasourceUrl: url });
-  try {
-    return await client.$transaction(async (transaction) => {
-      await transaction.$executeRawUnsafe('SET TRANSACTION READ ONLY');
-      const mode = await transaction.$queryRawUnsafe('SHOW transaction_read_only');
-      if (mode?.[0]?.transaction_read_only !== 'on') {
-        throw new Error('the observation transaction is not read only');
-      }
-      return await transaction.$queryRawUnsafe(statement, ...parameters);
-    });
-  } finally {
-    await client.$disconnect().catch(() => undefined);
-  }
-}
+const PYTHON_JOURNEY = pythonJourneySelection({ repositoryRoot: ROOT, environment: process.env, fatal });
 
-/**
- * The one scoped pre-stop observation: the held turn of exactly this case.
- *
- * It is a single exact join — conversation turn to its accepted receipt to the conversation — scoped
- * by company, conversation, client message, principal and start key, and it answers one count and the
- * equality flags of the facts the caller already holds. A missing row, a different principal, a
- * different tenant, a state that is not `accepted`, or a message id or admission instant that is not
- * the one the dropped `202` carried all fail this gate, and no value of the row is returned.
- */
-async function observeOccupiedTurn({ conversationId, clientMessageId, messageId, acceptedAt }) {
-  const rows = await readOnlyRows(
-    APPLICATION.url,
-    `SELECT count(*)::int AS "count",
-            coalesce(bool_and(r."messageId" = $3::uuid), false) AS "messageIdMatches",
-            coalesce(bool_and(r."acceptedAt" = $4::timestamptz), false) AS "acceptedAtMatches",
-            coalesce(bool_and(r."state"::text = 'accepted'), false) AS "acceptedState",
-            coalesce(bool_and(r."principalId" = $5::uuid), false) AS "receiptPrincipalMatches",
-            coalesce(bool_and(c."principalId" = $5::uuid), false) AS "conversationPrincipalMatches",
-            coalesce(bool_and(c."companyId" = $6::uuid), false) AS "conversationCompanyMatches",
-            coalesce(bool_and(c."startKey" = $7::uuid), false) AS "startKeyMatches"
-       FROM "ConversationTurn" t
-       JOIN "ConversationReceipt" r
-         ON r."conversationId" = t."conversationId"
-        AND r."clientMessageId" = t."clientMessageId"
-        AND r."state" = t."state"
-       JOIN "Conversation" c
-         ON c."companyId" = t."companyId"
-        AND c."conversationId" = t."conversationId"
-      WHERE t."companyId" = $6::uuid
-        AND t."conversationId" = $1::uuid
-        AND t."clientMessageId" = $2::uuid`,
-    [conversationId, clientMessageId, messageId, acceptedAt, PRINCIPAL_ID, COMPANY_ID, PYTHON_START_KEY],
-  );
-  return rows[0] ?? {};
-}
-
-/** The committed visibility of one conversation, in its committed order. */
-async function observeVisibility(conversationId) {
-  const rows = await readOnlyRows(
-    APPLICATION.url,
-    `SELECT "messageId"::text AS "messageId", role::text AS "role", provenance::text AS "provenance"
-       FROM "ConversationMessageVisibility"
-      WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
-      ORDER BY "sequence"`,
-    [COMPANY_ID, conversationId],
-  );
-  return {
-    count: rows.length,
-    messageIds: rows.map((row) => String(row.messageId)),
-    roles: rows.map((row) => `${row.role}:${row.provenance}`),
-    unique: new Set(rows.map((row) => String(row.messageId))).size,
-  };
-}
-
-/**
- * The application-side counts of this tenant, on this lane's own read-only connection.
- *
- * Everything is counted for the one synthetic company and, where the row has a conversation, for the
- * one conversation this lane started, so a shared database cannot contribute somebody else's rows to
- * this run's evidence.
- */
-async function observeApplication(conversationId) {
-  const rows = await readOnlyRows(
-    APPLICATION.url,
-    `SELECT
-       (SELECT count(*)::int FROM "Conversation"
-         WHERE "companyId" = $1::uuid) AS "conversations",
-       (SELECT count(*)::int FROM "Conversation"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $3::uuid
-           AND "principalId" = $2::uuid AND "startKey" = $4::uuid) AS "startBindings",
-       (SELECT count(*)::int FROM "ConversationReceipt"
-         WHERE "companyId" = $1::uuid AND "state"::text = 'accepted') AS "acceptedReceipts",
-       (SELECT count(*)::int FROM "ConversationMessageVisibility"
-         WHERE "companyId" = $1::uuid
-           AND "provenance"::text = 'receipt_linked_inbound') AS "receiptLinkedInbounds",
-       (SELECT count(*)::int FROM "ConversationMessageVisibility"
-         WHERE "companyId" = $1::uuid
-           AND "provenance"::text = 'issued_prompt') AS "issuedPrompts",
-       (SELECT count(*)::int FROM "ConversationMessageVisibility"
-         WHERE "companyId" = $1::uuid AND "provenance"::text = 'model_reply') AS "modelReplies",
-       (SELECT count(*)::int FROM "HandoffRecord" h
-          JOIN "Conversation" c
-            ON c."companyId" = h."companyId" AND c."caseId" = h."caseId"
-         WHERE c."conversationId" = $3::uuid
-           AND h.status::text = 'requested') AS "requestedHandoffs",
-       (SELECT count(*)::int FROM "AuditEventRecord" a
-          JOIN "Conversation" c
-            ON c."companyId" = a."companyId" AND c."caseId" = a."caseId"
-         WHERE c."conversationId" = $3::uuid
-           AND a.details->>'handoffRequestOnly' = 'true') AS "handoffRequestAudits",
-       (SELECT count(*)::int FROM "ConversationTurn"
-         WHERE "conversationId" = $3::uuid) AS "occupiedTurns",
-       (SELECT count(*)::int FROM "ActionProposalRecord"
-         WHERE "companyId" = $1::uuid) AS "proposals",
-       (SELECT count(*)::int FROM "Operation"
-         WHERE "companyId" = $1::uuid) AS "operations",
-       (SELECT coalesce(max(revision), 0)::int FROM "GuardSettingsRevisionRecord"
-         WHERE "companyId" = $1::uuid) AS "guardRevision"`,
-    [COMPANY_ID, PRINCIPAL_ID, conversationId, PYTHON_START_KEY],
-  );
-  return rows[0] ?? {};
-}
-
-/**
- * The provider-owned ledger's counts for this tenant, on its own read-only connection.
- *
- * The ledger is a different database from the application's, and only this company's rows are
- * counted: several fixtures may share one isolated ledger, and a whole-table count would be evidence
- * of somebody else's run.
- */
-async function observeProviderLedger() {
-  const rows = await readOnlyRows(
-    LEDGER.url,
-    `SELECT
-       (SELECT count(*)::int FROM conversations_fixture.issuance_invocation
-         WHERE company_id = $1::uuid) AS "issuanceInvocations",
-       (SELECT count(*)::int FROM conversations_fixture.issuance_acceptance
-         WHERE company_id = $1::uuid) AS "issuanceAcceptances",
-       (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation
-         WHERE company_id = $1::uuid) AS "proofInvocations",
-       (SELECT count(*)::int FROM conversations_fixture.proof_check_result
-         WHERE company_id = $1::uuid) AS "proofResults"`,
-    [COMPANY_ID],
-  );
-  return rows[0] ?? {};
-}
-
-/**
- * The one realized provider acceptance and verdict, joined by company, verification and issue key.
- *
- * Both tables are keyed by the provider's own identities, so this join is what makes the claim
- * "one issue invocation realized one acceptance and one proof invocation realized one verdict" a
- * statement about *this* challenge and not about a count that happens to be one.
- */
-async function observeProviderIdentity() {
-  const rows = await readOnlyRows(
-    LEDGER.url,
-    `SELECT a.verification_id::text AS "verificationId", a.issue_key::text AS "issueKey",
-            r.correlation::text AS "correlation", r.outcome AS "outcome"
-       FROM conversations_fixture.issuance_acceptance a
-       JOIN conversations_fixture.proof_check_result r
-         ON r.company_id = a.company_id
-        AND r.verification_id = a.verification_id
-        AND r.issue_key = a.issue_key
-      WHERE a.company_id = $1::uuid`,
-    [COMPANY_ID],
-  );
-  return rows.length === 1 ? rows[0] : null;
-}
-
-/** The application's own proof records: one scope, one verified verdict, one completion and run. */
-async function observeProof(conversationId) {
-  const rows = await readOnlyRows(
-    APPLICATION.url,
-    `SELECT
-       (SELECT count(*)::int FROM "ConversationProofScope"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid) AS "scopes",
-       (SELECT count(*)::int FROM "ConversationProofVerdict"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
-           AND result::text = 'verified') AS "verifiedVerdicts",
-       (SELECT count(*)::int FROM "ConversationProofCompletion"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid) AS "completions",
-       (SELECT count(*)::int FROM "ConversationProofCompletion"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
-           AND state::text = 'completed') AS "completedCompletions",
-       (SELECT count(*)::int FROM "ConversationContinuation"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid) AS "continuations",
-       (SELECT count(*)::int FROM "ConversationContinuation"
-         WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
-           AND state::text = 'completed') AS "completedContinuations"`,
-    [COMPANY_ID, conversationId],
-  );
-  const scope = await readOnlyRows(
-    APPLICATION.url,
-    `SELECT "verificationId"::text AS "verificationId", "issueKey"::text AS "issueKey",
-            "challengeAlias"::text AS "challengeAlias"
-       FROM "ConversationProofScope"
-      WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
-    [COMPANY_ID, conversationId],
-  );
-  const verdict = await readOnlyRows(
-    APPLICATION.url,
-    `SELECT "reservationId"::text AS "reservationId", "submissionRef"::text AS "submissionRef",
-            result::text AS "result"
-       FROM "ConversationProofVerdict"
-      WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
-        AND result::text = 'verified'`,
-    [COMPANY_ID, conversationId],
-  );
-  return {
-    ...(rows[0] ?? {}),
-    scope: scope.length === 1 ? scope[0] : null,
-    verdict: verdict.length === 1 ? verdict[0] : null,
-  };
-}
-
-// ------------------------------------------------------------- the Python lane's contract bundle
-
-/** One settled marker, so a wait for the child's next line is never confused with its exit. */
-const LIFECYCLE_TIMED_OUT = Symbol('lifecycle timed out');
-
-/**
- * The installed artifact's own answer facts, as the child's contract bundle.
- *
- * The operations, their declared statuses, the headers each answer requires, the error-code enum an
- * answer allows and every schema those answers reach are taken out of `CONTRACT` — the artifact the
- * external Node installation really ships, already proved equal to the checked-in candidate and to
- * the Python installation's own copy. Nothing here is a second table: the child reads real answers
- * against what this artifact says, and a schema the artifact does not declare ends the lane here.
- */
-function contractBundle() {
-  const names = new Set();
-  const collect = (node, depth = 0) => {
-    if (depth > 64) return;
-    if (Array.isArray(node)) {
-      for (const entry of node) collect(entry, depth + 1);
-      return;
-    }
-    if (!isContractObject(node)) return;
-    if (typeof node.$ref === 'string') {
-      const name = node.$ref.split('/').at(-1);
-      if (typeof name === 'string' && name !== '') names.add(name);
-      return;
-    }
-    for (const value of Object.values(node)) collect(value, depth + 1);
-  };
-  const operations = {};
-  for (const [operationId, operation] of Object.entries(CONTRACT.operations)) {
-    const responses = {};
-    for (const [status, answer] of Object.entries(operation.responses)) {
-      responses[status] = {
-        requiredHeaders: answer.requiredHeaders,
-        inlineCodes: answer.inlineCodes,
-        schema: answer.schema ?? null,
-      };
-      collect(answer.schema);
-    }
-    operations[operationId] = {
-      successStatus: operation.successStatus,
-      statuses: operation.statuses,
-      responses,
-    };
-  }
-  const schemas = {};
-  for (;;) {
-    const next = [...names].find((name) => !Object.hasOwn(schemas, name));
-    if (next === undefined) break;
-    const node = CONTRACT.schema(next);
-    if (node === null || node === undefined) {
-      fatal(`the installed contract declares no schema named ${next}.`);
-    }
-    schemas[next] = node;
-    collect(node);
-  }
-  const bundle = { operations, errorCodeStatus: CONTRACT.errorCodeStatus, schemas };
-  if (Buffer.byteLength(JSON.stringify(bundle), 'utf8') > LIFECYCLE_LINE_LIMIT) {
-    fatal('the contract bundle is larger than the private pipe of this lane allows.');
-  }
-  return bundle;
-}
-
-// ------------------------------------------------------------------- the Python lane's pipe
-
-/** Read one stream as bounded lines, without ever waiting on a stream that has ended. */
-function createLineReader(stream, label) {
-  let buffer = '';
-  const waiters = [];
-  let ended = false;
-  const wake = () => {
-    for (const settle of waiters.splice(0)) settle();
-  };
-  stream.on('data', (chunk) => {
-    buffer += chunk.toString('utf8');
-    wake();
-  });
-  stream.once('end', () => {
-    ended = true;
-    wake();
-  });
-  stream.once('error', () => {
-    ended = true;
-    wake();
-  });
-  return async function next() {
-    for (;;) {
-      const index = buffer.indexOf('\n');
-      if (index !== -1) {
-        const line = buffer.slice(0, index);
-        buffer = buffer.slice(index + 1);
-        return line;
-      }
-      if (buffer.length > LIFECYCLE_LINE_LIMIT) {
-        throw new Error(`${label} wrote one line beyond this lane's bound`);
-      }
-      if (ended) {
-        if (buffer === '') return null;
-        const line = buffer;
-        buffer = '';
-        return line;
-      }
-      await new Promise((settle) => waiters.push(settle));
-    }
-  };
-}
-
-/**
- * Answer one read-only scoped observation the child asked for.
- *
- * The child never holds a DSN: what it asks for is one named scope and the opaque identifiers of its
- * own case, and what comes back is the count and the equality flags — or, for the committed
- * visibility, the ordered opaque message ids it needs to compare its own walk with. Every statement
- * runs on the parent's own read-only connection, and the parent states the facts it read itself.
- */
-async function answerObservation(message) {
-  const scope = String(message.scope ?? '');
-  if (scope === 'occupied_turn') {
-    const conversationId = String(message.conversationId ?? '');
-    const clientMessageId = String(message.clientMessageId ?? '');
-    const messageId = String(message.messageId ?? '');
-    const acceptedAt = String(message.acceptedAt ?? '');
-    if (![conversationId, clientMessageId, messageId].every((value) => UUID.test(value)) || acceptedAt === '') {
-      check('python: the lane named a complete held-turn scope to observe', false, 'scope');
-      return null;
-    }
-    const row = await observeOccupiedTurn({ conversationId, clientMessageId, messageId, acceptedAt });
-    check(
-      'python: the held turn is exactly one occupied row of an accepted receipt',
-      Number(row.count) === 1 && row.acceptedState === true,
-      `count=${row.count ?? 'none'}`,
-    );
-    check(
-      'python: that row carries the message id and admission instant the dropped 202 carried',
-      row.messageIdMatches === true && row.acceptedAtMatches === true,
-    );
-    check(
-      'python: turn, receipt and conversation name one company, principal and start key',
-      row.receiptPrincipalMatches === true
-        && row.conversationPrincipalMatches === true
-        && row.conversationCompanyMatches === true
-        && row.startKeyMatches === true,
-    );
-    return row;
-  }
-  if (scope === 'visibility') {
-    const conversationId = String(message.conversationId ?? '');
-    if (!UUID.test(conversationId)) {
-      check('python: the lane named one conversation to observe', false, 'scope');
-      return null;
-    }
-    const visibility = await observeVisibility(conversationId);
-    check(
-      'python: the conversation has a committed ordered visibility of its own',
-      visibility.count > 0 && visibility.unique === visibility.count,
-      `count=${visibility.count} unique=${visibility.unique}`,
-    );
-    return visibility;
-  }
-  check('python: the lane asked for a scope this driver knows', false, String(scope).slice(0, 40));
-  return null;
-}
-
-/**
- * Drive the installed Python child over its private pipe for one whole journey.
- *
- * The child is started with the installed SDK's own interpreter in isolated mode, receives its whole
- * configuration as one JSON line on stdin, and never receives a DSN, a path or a secret as an
- * argument. Its stdout is the private control channel and its stderr is kept as a bounded tail that
- * is never printed; what an operator sees are the checks it reports and the checks this parent makes
- * from its own read-only observations. A child that stops answering is killed inside a bound, and the
- * process this lane restarted at the child's request is handed back for the close.
- */
-async function drivePythonJourney({ config, firstApplication, env }) {
-  const child = spawn(SDK_PYTHON, ['-I', PYTHON_JOURNEY], {
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', PYTHONDONTWRITEBYTECODE: '1', TMPDIR: tmpdir() },
-    cwd: tmpdir(),
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const state = { label: 'python-journey', child, stdout: '', stderr: '', code: undefined, signal: undefined };
-  child.stdout.on('data', (chunk) => {
-    state.stdout = (state.stdout + chunk.toString('utf8')).slice(-CAPTURE_LIMIT);
-  });
-  child.stderr.on('data', (chunk) => {
-    state.stderr = (state.stderr + chunk.toString('utf8')).slice(-CAPTURE_LIMIT);
-  });
-  state.exited = new Promise((settle) => {
-    child.once('exit', (code, signal) => {
-      state.code = code;
-      state.signal = signal;
-      settle({ code, signal });
-    });
-  });
-  // A child that exits before its pipe is closed is a finding, not an unhandled stream error.
-  child.stdin.on('error', () => undefined);
-  // Nothing of this lane may outlive the driver, including a `fatal` precondition that ends this
-  // process while the child is mid-walk: its own pipe is closed and the child is killed there.
-  const killChildOnExit = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  };
-  process.once('exit', killChildOnExit);
-  const lines = createLineReader(child.stdout, 'the Python lane');
-  const reply = (id, payload) => child.stdin.write(`${JSON.stringify({ type: 'reply', id, ok: true, ...payload })}\n`);
-  let application = firstApplication;
-  let done = null;
-  let failed = null;
-  try {
-    child.stdin.write(`${JSON.stringify(config)}\n`);
-    for (;;) {
-      const timer = boundedDelay(LIFECYCLE_ANSWER_TIMEOUT_MS);
-      const outcome = await Promise.race([lines(), timer.promise.then(() => LIFECYCLE_TIMED_OUT)]);
-      timer.clear();
-      if (outcome === LIFECYCLE_TIMED_OUT) {
-        check('python: the lane answered each request within its bound', false, 'timeout');
-        break;
-      }
-      if (outcome === null) break;
-      const text = String(outcome).trim();
-      if (text === '') continue;
-      let message = null;
-      try {
-        message = JSON.parse(text);
-      } catch {
-        message = null;
-      }
-      if (message === null || typeof message !== 'object') {
-        check('python: the lane writes one JSON line at a time', false, 'not_json');
-        break;
-      }
-      if (message.type === 'check') {
-        check(`python: ${String(message.name).slice(0, 160)}`, message.ok === true, message.detail ?? '');
-        continue;
-      }
-      if (message.type === 'note') {
-        console.log(`python  ${safeDetail(message.text)}`);
-        continue;
-      }
-      if (message.type === 'failed') {
-        failed = String(message.reason ?? 'failure').slice(0, 80);
-        continue;
-      }
-      if (message.type === 'done') {
-        done = message;
-        continue;
-      }
-      if (message.type === 'restart') {
-        // The child's very next action is the recovery, so the stop, the restart on the same stores
-        // and authority, and the readiness of the new process all happen before it is answered.
-        await stopProcess(application);
-        untrackApplication(application);
-        application = await startApplication({ label: 'python-restarted', env });
-        const health = await httpJson(`${APP_ORIGIN}/health`);
-        check(
-          'python: the restarted compiled process answers health on the same stores',
-          application.code === undefined && health.status === 200,
-          `status=${health.status}`,
-        );
-        reply(message.id, {});
-        continue;
-      }
-      if (message.type === 'observe') {
-        const data = await answerObservation(message);
-        reply(message.id, data === null ? { ok: false } : { data });
-        continue;
-      }
-      check('python: the lane spoke a request this driver knows', false, String(message.type).slice(0, 40));
-      break;
-    }
-  } finally {
-    process.removeListener('exit', killChildOnExit);
-    if (state.code === undefined) {
-      const grace = boundedDelay(LIFECYCLE_EXIT_TIMEOUT_MS);
-      const settled = await Promise.race([state.exited, grace.promise]);
-      grace.clear();
-      if (settled === null) child.kill('SIGKILL');
-      const closing = boundedDelay(LIFECYCLE_EXIT_TIMEOUT_MS);
-      await Promise.race([state.exited, closing.promise]);
-      closing.clear();
-    }
-  }
-  check(
-    'python: the lane exited cleanly and reported its own end',
-    state.code === 0 && failed === null && done?.status === 'ok',
-    failed === null ? `code=${state.code ?? 'signal'}` : `failure=${failed}`,
-  );
-  const conversationId =
-    typeof done?.conversationId === 'string' && UUID.test(done.conversationId) ? done.conversationId : null;
-  check('python: the lane names the conversation it really started', conversationId !== null, 'conversation');
-  return { conversationId, application, stdout: digest(state.stdout), stderr: digest(state.stderr) };
-}
-
-// -------------------------------------------------------------------- the Python lane itself
-
-/**
- * The opt-in ordinary journey of the installed Python SDK, on this driver's own fixture.
- *
- * It reuses what this file already owns — the deterministic assistant, the flag-off publication of
- * the real Guardrails revision, the offline signed provisioning, the two-database precondition, the
- * literal ports, the named booking ledger and the lifecycle close — and replaces only the journeys:
- * one ordinary mounted case is driven by the installed Python distribution, and this parent takes the
- * read-only observations that case cannot take for itself.
- *
- * Before any fixture I/O the two installations are compared with this checkout: the external Node
- * installation's artifact was already resolved and is byte-identical to the candidate, and the
- * Python installation's own artifact is resolved here, from the interpreter's own package directory,
- * and has to be the same bytes. What the child then holds its answers against is that artifact's own
- * facts.
- */
-async function runPythonLifecycle() {
-  if (RETAINED_ROOT === null) {
-    fatal('the Python lifecycle lane needs CONVERSATIONS_HTTP_FIXTURE_ROOT for its named booking ledger.');
-  }
-
-  const probe = captureProcess({
-    label: 'sdk-probe',
-    command: SDK_PYTHON,
-    args: ['-I', '-c', 'import json, teekirol_conversations; print(json.dumps(list(teekirol_conversations.__path__)))'],
-    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', PYTHONDONTWRITEBYTECODE: '1' },
-    cwd: tmpdir(),
-  });
-  const probed = await probe.exited;
-  check('python: the installed interpreter answers its own package location', probed.code === 0, `code=${probed.code ?? 'signal'}`);
-  let directories = null;
-  try {
-    directories = JSON.parse(probe.stdout);
-  } catch {
-    directories = null;
-  }
-  if (!Array.isArray(directories) || directories.length !== 1) {
-    fatal('the installed Python SDK did not resolve exactly one package directory.');
-  }
-  let installedRoot = null;
-  try {
-    installedRoot = realpathSync(String(directories[0]));
-  } catch {
-    fatal('the installed Python package directory could not be resolved.');
-  }
-  if (installedRoot === ROOT || installedRoot.startsWith(`${ROOT}${sep}`)) {
-    fatal('the installed Python SDK must be resolved outside this checkout.');
-  }
-  const pythonArtifact = (() => {
-    try {
-      return resolveInstalledArtifact({ installedRoot });
-    } catch (error) {
-      if (error instanceof InstalledArtifactRefusal) {
-        return fatal(`the installed Python artifact is refused (${error.code}): ${error.message}.`);
-      }
-      return fatal(`the installed Python artifact could not be resolved (${error?.code ?? error?.name ?? 'error'}).`);
-    }
-  })();
-  const candidate = readCandidateArtifact(CANDIDATE_ARTIFACT);
-  check(
-    'python: the installed Python package ships the checked-in contract bytes',
-    pythonArtifact.size === candidate.size && pythonArtifact.digest === candidate.digest,
-    `digest=${pythonArtifact.digest}`,
-  );
-  check(
-    'python: both installations ship the one contract this checkout carries',
-    pythonArtifact.digest === INSTALLATION.digest && INSTALLATION.digest === candidate.digest,
-    `digest=${pythonArtifact.digest}`,
-  );
-  const bundle = contractBundle();
-  const bundleSchemas = Object.keys(bundle.schemas).length;
-  console.log(
-    `python lane  operations=${Object.keys(bundle.operations).length} schemas=${bundleSchemas}`
-      + ` contract_sha256=${pythonArtifact.digest}`,
-  );
-
-  // ---- the preconditions every lane of this driver shares, before anything is started.
-  await requireFreePorts();
-  await requireFreshApplicationDatabase();
-  await requireProviderLedgerTables();
-
-  const assistant = startAssistant({ label: 'python-assistant', port: AI_PORT, heldReply: true });
-  started.assistants.push(assistant);
-  await waitForHealth(assistant, AI_ORIGIN);
-  check('python: the deterministic assistant answers health', true);
-
-  const flagOff = await startApplication({ label: 'python-flag-off', env: appEnv({ flag: 'false' }) });
-  await runFlagOff(flagOff);
-  await stopProcess(flagOff);
-  untrackApplication(flagOff);
-
-  await runOfflineProvisioning({ prefix: 'python: ', processLabel: 'python-provision' });
-
-  // ---- the enabled surface, started once and restarted on the one environment below, so what the
-  // recovery proves is the first process's durable state on the same stores and authority.
-  const environment = appEnv({ flag: 'true' });
-  const application = await startApplication({ label: 'python-compiled', env: environment });
-  check(
-    'python: the enabled surface reported its readiness line',
-    application.stdout.includes('conversations api: listening'),
-    `stdout_digest=${digest(application.stdout)}`,
-  );
-
-  // ---- the trusted before-read, on this lane's own read-only connections.
-  const before = {
-    application: await observeApplication(NIL_UUID),
-    ledger: await observeProviderLedger(),
-  };
-  check(
-    'python: the application database starts with no conversation of this tenant',
-    Number(before.application.conversations) === 0 && Number(before.application.acceptedReceipts) === 0,
-    `conversations=${before.application.conversations ?? 'unavailable'}`,
-  );
-  check(
-    'python: the provider ledger starts with no row of this tenant',
-    ['issuanceInvocations', 'issuanceAcceptances', 'proofInvocations', 'proofResults'].every(
-      (key) => Number(before.ledger[key] ?? -1) === 0,
-    ),
-    'ledger',
-  );
-
-  const config = {
-    baseUrl: APP_ORIGIN,
-    token: BEARER,
-    subject: SUBJECT,
-    otherSubject: OTHER_SUBJECT,
-    startKey: PYTHON_START_KEY,
-    m1: PYTHON_M1,
-    m2: PYTHON_M2,
-    submission: PYTHON_SUBMISSION,
-    m1Text: M1_TEXT,
-    m2Text: M2_TEXT,
-    code: VERIFICATION_CODE,
-    expectedFacts: [BOOKING_APPOINTMENT.date, BOOKING_APPOINTMENT.startTime, BOOKING_APPOINTMENT.timeZone],
-    handoffReply: HANDOFF_REQUESTED_REPLY,
-    requestTimeoutSeconds: HTTP_TIMEOUT_MS / 1_000,
-    pollSeconds: POLL_TIMEOUT_MS / 1_000,
-    pollIntervalSeconds: POLL_INTERVAL_MS / 1_000,
-    contract: bundle,
-  };
-  const journey = await drivePythonJourney({ config, firstApplication: application, env: environment });
-  if (journey.application !== application) {
-    // The restarted process is this run's to close; the first one was stopped where the child asked.
-    untrackApplication(application);
-  }
-  await stopProcess(journey.application);
-  untrackApplication(journey.application);
-  if (journey.conversationId === null) return;
-
-  // ---- the trusted after-read: this lane's own counts, on its own read-only connections.
-  const after = {
-    application: await observeApplication(journey.conversationId),
-    ledger: await observeProviderLedger(),
-  };
-  const proof = await observeProof(journey.conversationId);
-  const identity = await observeProviderIdentity();
-  const booking = readBookingLedger();
-
-  check(
-    'python: this run started exactly one conversation and one start binding of this tenant',
-    Number(after.application.conversations) === 1 && Number(after.application.startBindings) === 1,
-    `conversations=${after.application.conversations ?? 'unavailable'} bindings=${after.application.startBindings ?? 'unavailable'}`,
-  );
-  check(
-    'python: the two turns were admitted as two accepted receipts',
-    Number(after.application.acceptedReceipts) === 2,
-    `receipts=${after.application.acceptedReceipts ?? 'unavailable'}`,
-  );
-  check(
-    'python: both admissions are projected as receipt-linked inbounds',
-    Number(after.application.receiptLinkedInbounds) === 2,
-    `inbounds=${after.application.receiptLinkedInbounds ?? 'unavailable'}`,
-  );
-  check(
-    'python: the case was issued one prompt and answered with two guarded replies',
-    Number(after.application.issuedPrompts) === 1 && Number(after.application.modelReplies) === 2,
-    `prompts=${after.application.issuedPrompts ?? 'unavailable'} replies=${after.application.modelReplies ?? 'unavailable'}`,
-  );
-  check(
-    'python: the case holds one requested adviser handoff and its request-only audit',
-    Number(after.application.requestedHandoffs) === 1 && Number(after.application.handoffRequestAudits) === 1,
-    `handoffs=${after.application.requestedHandoffs ?? 'unavailable'} audits=${after.application.handoffRequestAudits ?? 'unavailable'}`,
-  );
-  check(
-    'python: the proved case completed its proof and its held continuation once each',
-    Number(proof.scopes) === 1
-      && Number(proof.verifiedVerdicts) === 1
-      && Number(proof.completions) === 1
-      && Number(proof.completedCompletions) === 1
-      && Number(proof.continuations) === 1
-      && Number(proof.completedContinuations) === 1,
-    `scopes=${proof.scopes ?? 'unavailable'} runs=${proof.continuations ?? 'unavailable'}`,
-  );
-  check(
-    'python: no turn is occupied once both turns settled',
-    Number(after.application.occupiedTurns) === 0,
-    `turns=${after.application.occupiedTurns ?? 'unavailable'}`,
-  );
-  check(
-    'python: the active guard revision is the one this run published',
-    Number(after.application.guardRevision) >= 1,
-    `revision=${after.application.guardRevision ?? 'unavailable'}`,
-  );
-  check(
-    'python: the case realized no proposal and dispatched no operation',
-    Number(after.application.proposals) === 0 && Number(after.application.operations) === 0,
-    `proposals=${after.application.proposals ?? 'unavailable'} operations=${after.application.operations ?? 'unavailable'}`,
-  );
-  check(
-    'python: the provider realized exactly one issue invocation and one acceptance',
-    Number(before.ledger.issuanceInvocations ?? -1) === 0
-      && Number(after.ledger.issuanceInvocations ?? -1) === 1
-      && Number(before.ledger.issuanceAcceptances ?? -1) === 0
-      && Number(after.ledger.issuanceAcceptances ?? -1) === 1,
-    `invocations=${after.ledger.issuanceInvocations ?? 'unavailable'} acceptances=${after.ledger.issuanceAcceptances ?? 'unavailable'}`,
-  );
-  check(
-    'python: the provider realized exactly one proof check and one matched verdict',
-    Number(before.ledger.proofInvocations ?? -1) === 0
-      && Number(after.ledger.proofInvocations ?? -1) === 1
-      && Number(before.ledger.proofResults ?? -1) === 0
-      && Number(after.ledger.proofResults ?? -1) === 1
-      && identity?.outcome === 'matched',
-    `invocations=${after.ledger.proofInvocations ?? 'unavailable'} results=${after.ledger.proofResults ?? 'unavailable'}`,
-  );
-  check(
-    'python: the provider acceptance and verdict are this case, by company, verification and issue key',
-    identity !== null
-      && proof.scope !== null
-      && identity.verificationId === proof.scope.verificationId
-      && identity.issueKey === proof.scope.issueKey,
-    'identity',
-  );
-  check(
-    'python: the one realized check is the verdict this case holds, by correlation',
-    identity !== null && proof.verdict !== null && identity.correlation === proof.verdict.reservationId,
-    'correlation',
-  );
-  // The fixture booking connector keeps no invocation counter of its own — the driver cannot observe
-  // one — so the ledger file's absence is the truthful record here: a booking write would have
-  // created it, and this ordinary case realized none.
-  check(
-    'python: the named booking ledger holds no realized write',
-    booking.named === true && booking.present === false,
-    `digest=${booking.digest ?? 'none'}`,
-  );
-  console.log(
-    `python lane  conversation=${digest(journey.conversationId)} stdout=${journey.stdout} stderr=${journey.stderr}`,
-  );
-}
-
+/** Everything this run started, so a failure at any point still closes it. */
 const started = { assistants: [], applications: [] };
 
 /** Write the bounded observation file when a private root was named, and never create it here. */
@@ -4384,10 +3579,69 @@ async function main() {
   // The opt-in installed Python lane is a journey of its own: it keeps the preconditions, the
   // assistant, the flag-off publication, the offline provisioning, the fresh-database checks and the
   // close above, replaces the Node and `curl` lanes with one ordinary Python case, and adds the
-  // read-only observations that case cannot take for itself. When it is not opted into, nothing of
-  // this branch exists and the walk below is exactly what it was.
+  // read-only observations that case cannot take for itself. This file supplies that lane its own
+  // fixed adapter, its installed interpreter and the lifecycle it shares with the journeys below, and
+  // nothing else: the pipe, the SQL and the after-reads are the item 21 module's. When the lane is
+  // not opted into, nothing of this branch exists and the walk below is exactly what it was.
   if (PYTHON_JOURNEY !== null) {
-    await runPythonLifecycle();
+    await runMountedPythonLane({
+      adapter: PYTHON_JOURNEY.adapter,
+      interpreter: PYTHON_JOURNEY.interpreter,
+      check,
+      fatal,
+      digest,
+      lifecycle: {
+        requireFreePorts,
+        requireFreshApplicationDatabase,
+        requireProviderLedgerTables,
+        startAssistant,
+        waitForHealth,
+        appEnv,
+        runFlagOff,
+        runOfflineProvisioning,
+        startApplication,
+        stopProcess,
+        untrackApplication,
+        captureProcess,
+        boundedDelay,
+        httpJson,
+        safeDetail,
+        trackAssistant: (state) => started.assistants.push(state),
+        appOrigin: APP_ORIGIN,
+        aiOrigin: AI_ORIGIN,
+        aiPort: AI_PORT,
+        retainedRoot: RETAINED_ROOT,
+      },
+      observation: {
+        prismaClient: PrismaClient,
+        applicationUrl: APPLICATION.url,
+        ledgerUrl: LEDGER.url,
+        bookingLedger: readBookingLedger,
+      },
+      artifacts: {
+        repositoryRoot: ROOT,
+        candidatePath: CANDIDATE_ARTIFACT,
+        nodeDigest: INSTALLATION.digest,
+        resolveInstalledArtifact,
+        readCandidateArtifact,
+        InstalledArtifactRefusal,
+      },
+      fixture: {
+        companyId: COMPANY_ID,
+        principalId: PRINCIPAL_ID,
+        subject: SUBJECT,
+        otherSubject: OTHER_SUBJECT,
+        bearer: BEARER,
+        code: VERIFICATION_CODE,
+        handoffReply: HANDOFF_REQUESTED_REPLY,
+        bookingFacts: [BOOKING_APPOINTMENT.date, BOOKING_APPOINTMENT.startTime, BOOKING_APPOINTMENT.timeZone],
+        firstText: M1_TEXT,
+        secondText: M2_TEXT,
+        requestSeconds: HTTP_TIMEOUT_MS / 1_000,
+        pollSeconds: POLL_TIMEOUT_MS / 1_000,
+        pollIntervalSeconds: POLL_INTERVAL_MS / 1_000,
+      },
+    });
     return;
   }
 

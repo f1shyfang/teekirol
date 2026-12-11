@@ -10,234 +10,218 @@ is dropped, projected or summarised.
 
 What it is, and what it is not:
 
-* it is derived from the installed OpenAPI artifact. Every expectation here — the
-  operation a request names, the statuses an operation declares, the headers a
-  response requires, the body schema, and the closed error-code enum with the
-  status each code maps to — arrives as the bundle the harness builds from the
-  artifact bytes an installation really ships, never from a table kept beside it
-  and never from the client under test;
+* it reads the artifact the *installed distribution* ships, at the resource path
+  that distribution puts it, and nothing else. There is no bundle handed to it, no
+  table kept beside it, no second copy in this checkout and no fallback: the bytes
+  are read here, their digest and length are compared with the hand-written
+  accepted pin before they are read as a schema, and a mismatch is a refusal;
+* it decides nothing about schemas, nullable branches, closed keywords, repeated
+  mapping keys or the status of a declared failure code itself. All of that is
+  :mod:`accepted_contract_support`, the reviewed strict oracle of the phase 6
+  contract group, imported by its explicit trusted repository path: one
+  implementation is therefore tested by that group's own cases *and* sees the real
+  wire bytes of this journey. A non-scalar cursor string, a missing nullable member
+  and an unsupported keyword are refused here exactly as they are refused there;
 * the request half reuses the first batch's independent request-target oracle,
   :mod:`prepared_targets`. The page query grammar a target has to satisfy, the
   strict once-only percent decoder and the refusal of a key that is not
   ``limit``/``cursor`` are the ones that module already owns, so a target the
   installed client prepares is read by the same reference reading the phase 3
   contract group used;
-* it opens no socket, starts no process, reads no file other than the vectors
-  ``prepared_targets`` owns, and prints nothing. It returns bounded issue labels
-  (``status=404``, ``header=location``, ``body.error.code``) and never a value, a
-  text, a token or a byte of a response.
+* it opens no socket, starts no process, reads no file of its own, and prints
+  nothing. It returns bounded issue labels (``status=404``, ``header=location``,
+  ``body.error.code``) and never a value, a text, a token or a byte of a response.
 
 A response whose status is not declared, whose required header is absent, whose
-body is not strict JSON or does not satisfy the declared schema, or whose error
-code is outside the declared enum for that status is an *issue*: the caller counts
-them and fails the lane on the first non-empty set.
+body is not JSON or does not satisfy the declared schema, or whose error code is
+outside the declared enum for that status is an *issue*: the caller counts them and
+fails the lane on the first non-empty set.
 """
 
 from __future__ import annotations
 
-import json
+import hashlib
 import re
-from datetime import datetime
+import sys
+from importlib import resources
+from pathlib import Path
 from types import MappingProxyType
-from typing import Final, Mapping, Sequence
+from typing import Any, Final, Mapping, Sequence
 
 import prepared_targets
+
+#: The reviewed strict oracle of the phase 6 contract group, imported by explicit path.
+#:
+#: ``-I`` prepends nothing, so the support module is named here at its trusted
+#: repository path instead of being found by accident. It is the *same* module the
+#: contract group's own cases test, which is the point: the reading that sees real
+#: wire bytes is the reading whose nullable, closed-keyword and duplicate-key logic
+#: is already exercised.
+_SUPPORT_DIR: Final[Path] = Path(__file__).resolve().parents[3] / "packages/conversations-python/tests"
+if str(_SUPPORT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_DIR))
+
+import accepted_contract_support as support  # noqa: E402 - imported after the trusted path
+
+#: The distribution and the package-relative resource that carries its artifact.
+CONTRACT_PACKAGE: Final[str] = "teekirol_conversations"
+CONTRACT_RESOURCE: Final[str] = "openapi/v1.yaml"
 
 #: How many issues one answer may report; the rest are dropped so a log stays bounded.
 MAX_ISSUES: Final[int] = 6
 
-#: How deep one body is walked before the reading gives up rather than recursing.
-MAX_DEPTH: Final[int] = 40
+#: How much of one refusal this reading keeps, so a label can never become a body dump.
+MAX_LABEL: Final[int] = 120
 
-#: The one path prefix every operation of this surface is mounted under.
-BASE_SEGMENTS: Final[tuple[str, ...]] = ("v1", "conversations")
-
-#: The operations the artifact declares, each with the method and the exact suffix
-#: segments its path carries. A slot segment is one opaque path identifier.
-OPERATIONS: Final[Mapping[str, tuple[str, tuple[str, ...]]]] = MappingProxyType(
-    {
-        "startConversation": ("POST", ()),
-        "sendMessage": ("POST", ("{C}", "messages")),
-        "retryMessage": ("POST", ("{C}", "messages", "{M}", "retry")),
-        "getConversation": ("GET", ("{C}",)),
-        "listMessages": ("GET", ("{C}", "messages")),
-        "submitVerification": ("POST", ("{C}", "verification")),
-        "retryVerification": (
-            "POST",
-            ("{C}", "verification", "{H}", "submissions", "{S}", "retry"),
-        ),
-        "requestHandoff": ("POST", ("{C}", "handoff")),
-    }
-)
-
-_SLOTS: Final[frozenset[str]] = frozenset({"{C}", "{M}", "{H}", "{S}"})
-
-#: The operations the contract declares as carrying zero body bytes: both reads and
-#: both bodyless retries. Everything else is a body route.
-BODYLESS_OPERATIONS: Final[frozenset[str]] = frozenset(
-    {"retryMessage", "retryVerification", "getConversation", "listMessages"}
-)
-
-_JSON_TYPES: Final[Mapping[str, tuple[type, ...]]] = MappingProxyType(
-    {
-        "object": (dict,),
-        "array": (list,),
-        "string": (str,),
-        "boolean": (bool,),
-        "null": (type(None),),
-    }
-)
+#: The characters a bounded issue label may carry. A reviewable label is a route name,
+#: a status, a header name and a schema path; nothing a service sent survives this.
+_SAFE_LABEL: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9 .:_=<>,\[\]{}$/'-]")
 
 
 class WireOracleError(ValueError):
-    """The bundle this oracle was given is not one it can read."""
+    """The artifact, the pin or the bytes an installation ships are not what this read needs."""
 
 
-def classify(method: str, path: str) -> str:
-    """Return the artifact's operation id for one method and path, or ``unknown``.
+def installed_contract_bytes() -> bytes:
+    """Return the exact artifact bytes the installed distribution carries."""
 
-    Both halves are needed — ``POST .../messages`` is the send and ``GET
-    .../messages`` is the page — and a suffix outside the eight is ``unknown``
-    rather than the nearest operation.
+    try:
+        return resources.files(CONTRACT_PACKAGE).joinpath(CONTRACT_RESOURCE).read_bytes()
+    except (ModuleNotFoundError, FileNotFoundError, NotADirectoryError, OSError) as error:
+        raise WireOracleError(
+            f"the installed distribution carries no artifact ({type(error).__name__})"
+        ) from error
+
+
+def load_accepted_contract(
+    repository_root: Path, expected_sha256: str | None = None
+) -> tuple[Mapping[str, Any], str]:
+    """Load the artifact this installation ships, at the accepted revision and no other.
+
+    Four identities have to agree before one byte is read as a schema: the accepted
+    pin's recorded SHA-256 and length, the digest and length of the installed bytes,
+    and — when the parent measured those same bytes — the parent's digest. The load
+    is the reviewed duplicate-key-safe one, so a status map that spells one member
+    twice never silently keeps one of them.
     """
 
-    if not isinstance(method, str) or not isinstance(path, str):
-        return "unknown"
-    segments = path.split("/")
-    if not segments or segments[0] != "":
-        return "unknown"
-    parts = segments[1:]
-    if parts[:2] != list(BASE_SEGMENTS):
-        return "unknown"
-    rest = parts[2:]
-    for name, (declared_method, pattern) in OPERATIONS.items():
-        if declared_method != method.upper() or len(pattern) != len(rest):
-            continue
-        named = True
-        for expected, actual in zip(pattern, rest):
-            if expected in _SLOTS:
-                if actual == "":
-                    named = False
-                    break
-                continue
-            if expected != actual:
-                named = False
-                break
-        if named:
-            return name
-    return "unknown"
-
-
-def _strict_json(body: bytes) -> object:
-    """Parse one body as strict JSON, refusing a repeated object member."""
-
-    def refuse_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        seen: set[str] = set()
-        for key, _value in pairs:
-            if key in seen:
-                raise WireOracleError("a repeated member")
-            seen.add(key)
-        return dict(pairs)
-
-    return json.loads(body.decode("utf-8"), object_pairs_hook=refuse_repeats)
-
-
-def _is_instant(text: str) -> bool:
-    """True when one string reads as an offset-bearing RFC 3339 instant."""
-
-    if not isinstance(text, str) or not text:
-        return False
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    return parsed.tzinfo is not None
+        accepted, _superseded, _record = support.load_pin(Path(repository_root))
+    except support.OracleError as error:
+        raise WireOracleError(f"the accepted pin cannot be read: {error}") from error
+    raw = installed_contract_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != accepted.sha256:
+        raise WireOracleError("the installed artifact is not the accepted revision")
+    if len(raw) != accepted.bytes:
+        raise WireOracleError("the installed artifact is not the accepted length")
+    if expected_sha256 is not None and expected_sha256 != digest:
+        raise WireOracleError("the installed artifact is not the one the parent measured")
+    try:
+        document = support.load_contract(raw)
+    except support.OracleError as error:
+        raise WireOracleError(f"the accepted loader refuses the artifact: {error}") from error
+    except Exception as error:  # noqa: BLE001 - a repeated mapping key is refused by raising
+        raise WireOracleError(
+            f"the accepted loader refuses the artifact ({type(error).__name__})"
+        ) from error
+    return document, digest
 
 
-def _matches(issued: list[str], label: str, issues: list[str]) -> bool:
-    return any(value.strip() != "" for value in issued) or issues.append(label)
+def _label(error: BaseException) -> str:
+    """One bounded, reviewable label for a refusal this reading already decided."""
+
+    return _SAFE_LABEL.sub("", str(error))[:MAX_LABEL] or "refused"
+
+
+def _single_values(grouped: Mapping[str, Sequence[str]]) -> dict[str, str]:
+    """The one value per case-insensitive name the strict answer reader takes.
+
+    A required header, the media, the cache directive and the request id are each a
+    single field of this surface, so the first value of a repeated one is what the
+    answer reader sees; the observation itself keeps every value it received.
+    """
+
+    single: dict[str, str] = {}
+    for name, values in grouped.items():
+        first = next(iter(values), None)
+        if first is not None:
+            single[str(name).lower()] = str(first)
+    return single
 
 
 class WireContract:
-    """The installed artifact's own facts, as the wire reading applies them."""
+    """The installed artifact's own facts, as the wire reading applies them.
 
-    def __init__(self, bundle: Mapping[str, object]) -> None:
-        if not isinstance(bundle, Mapping):
-            raise WireOracleError("the bundle is not one mapping")
-        operations = bundle.get("operations")
-        codes = bundle.get("errorCodeStatus")
-        schemas = bundle.get("schemas")
-        if not isinstance(operations, Mapping) or not isinstance(codes, Mapping):
-            raise WireOracleError("the bundle declares no operations or no code map")
-        if not isinstance(schemas, Mapping) or not schemas:
-            raise WireOracleError("the bundle declares no schemas")
-        declared: dict[str, Mapping[str, object]] = {}
-        for name, operation in operations.items():
-            if not isinstance(operation, Mapping):
-                raise WireOracleError(f"the operation {name} is not one mapping")
-            if not isinstance(operation.get("responses"), Mapping):
-                raise WireOracleError(f"the operation {name} declares no answers")
-            declared[str(name)] = operation
-        statuses: dict[str, int] = {}
-        for code, status in codes.items():
-            if not isinstance(code, str) or not isinstance(status, int):
-                raise WireOracleError("a code maps to something that is not a status")
-            statuses[code] = status
-        self._operations = MappingProxyType(declared)
-        self._codes = MappingProxyType(statuses)
-        self._schemas = MappingProxyType({str(name): node for name, node in schemas.items()})
+    The artifact is the only input: the operations, their methods, their path
+    templates, their declared query parameters, which of them carry a body, their
+    answers and the closed failure codes are all derived from it by the reviewed
+    strict validator. This class adds exactly what a transport needs and nothing
+    about what a schema means.
+    """
+
+    def __init__(self, document: Mapping[str, Any]) -> None:
+        if not isinstance(document, Mapping):
+            raise WireOracleError("the artifact is not one mapping")
+        try:
+            validator = support.Validator(document)
+            derived = dict(validator.operations())
+        except support.OracleError as error:
+            raise WireOracleError(f"the artifact derives no operation: {error}") from error
+        if not derived:
+            raise WireOracleError("the artifact publishes no operation")
+        self._validator = validator
+        self._operations = MappingProxyType(derived)
 
     @property
     def operation_names(self) -> tuple[str, ...]:
+        """The eight operation ids the artifact publishes, in its own order."""
+
         return tuple(self._operations)
 
-    def declares(self, operation: str) -> bool:
-        return operation in self._operations
+    # ------------------------------------------------------------ method and path
 
-    def success_status(self, operation: str) -> int | None:
-        answer = self._operations.get(operation)
-        if answer is None:
-            return None
-        status = answer.get("successStatus")
-        return status if isinstance(status, int) else None
+    def classify(self, method: str, target: str) -> str:
+        """Return the artifact's operation id for one method and request target.
 
-    def _answer(self, operation: str, status: int) -> Mapping[str, object] | None:
-        answer = self._operations.get(operation)
-        if answer is None:
-            return None
-        responses = answer.get("responses")
-        if not isinstance(responses, Mapping):
-            return None
-        declared = responses.get(str(status))
-        return declared if isinstance(declared, Mapping) else None
+        Both halves are needed — ``POST .../messages`` is the send and ``GET
+        .../messages`` is the page — and a target outside the published templates is
+        ``unknown`` rather than the nearest operation.
+        """
+
+        try:
+            return self._validator.match_request(str(method), str(target)).operation_id
+        except support.OracleError:
+            return "unknown"
 
     # -------------------------------------------------------------- request half
 
-    def check_request(
-        self, operation: str, raw_target: str, content_length: int
-    ) -> list[str]:
-        """Judge one dispatched request: its operation, its query and its body.
+    def check_request(self, operation: str, raw_target: str, content_length: int) -> list[str]:
+        """Judge one dispatched request: its query and its body rule.
 
-        ``raw_target`` is the exact request target (path and query) the client put
-        on the wire, and ``content_length`` the bytes it carried.
+        ``raw_target`` is the exact request target (path and query) the client put on
+        the wire, and ``content_length`` the bytes it carried. Which operations may
+        carry a query and which carry zero body bytes are the artifact's own
+        declarations, not a list kept here.
         """
 
+        found = self._operations.get(operation)
+        if found is None:
+            return ["operation"]
         issues: list[str] = []
-        if not self.declares(operation):
-            issues.append("operation")
-            return issues
         _path, separator, _suffix = raw_target.partition("?")
         if separator != "":
-            if operation != "listMessages":
+            if not found.query_parameters:
                 issues.append("query")
             else:
                 try:
                     prepared_targets.parse_target(raw_target)
-                except prepared_targets.VectorError:
+                except (prepared_targets.VectorError, prepared_targets.QueryDecodeError):
                     issues.append("query")
-        if operation in BODYLESS_OPERATIONS and content_length != 0:
+        bodyless = found.request_media is None
+        if bodyless and content_length != 0:
             issues.append(f"body={content_length}")
-        if operation not in BODYLESS_OPERATIONS and content_length == 0:
+        if not bodyless and content_length == 0:
             issues.append("body")
         return issues[:MAX_ISSUES]
 
@@ -250,175 +234,24 @@ class WireContract:
         header_values: Mapping[str, Sequence[str]],
         body: bytes,
     ) -> list[str]:
-        """Judge one completed response: status, required headers, body and code enum."""
+        """Judge one completed response with the reviewed strict answer reader.
 
-        issues: list[str] = []
-        answer = self._answer(operation, status)
-        if answer is None:
-            issues.append("operation" if not self.declares(operation) else f"status={status}")
-            return issues
-        for header in answer.get("requiredHeaders") or ():
-            if not isinstance(header, str):
-                continue
-            _matches(list(header_values.get(header.lower(), ())), f"header={header}", issues)
-        content_type = list(header_values.get("content-type", ()))
-        if not any(value.lower().startswith("application/json") for value in content_type):
-            issues.append("content-type")
+        The status, the declared headers and their own schemas, the media, the cache
+        directive, the closed failure-code enum, the request id and the body shape are
+        decided in the contract's order by :mod:`accepted_contract_support`; what
+        comes back here is either no issue at all or one bounded label saying which
+        declaration the answer broke.
+        """
+
+        found = self._operations.get(operation)
+        if found is None:
+            return ["operation"]
+        if status not in found.statuses:
+            return [f"status={status}"]
         try:
-            payload = _strict_json(body)
-        except (WireOracleError, UnicodeDecodeError, json.JSONDecodeError):
-            issues.append("body")
-            return issues[:MAX_ISSUES]
-        schema = answer.get("schema")
-        _validate(payload, schema, self._schemas, "body", issues)
-        allowed = [code for code in (answer.get("inlineCodes") or ()) if isinstance(code, str)]
-        if allowed:
-            self._check_error_code(payload, status, allowed, header_values, issues)
-        return issues[:MAX_ISSUES]
-
-    def _check_error_code(
-        self,
-        payload: object,
-        status: int,
-        allowed: list[str],
-        header_values: Mapping[str, Sequence[str]],
-        issues: list[str],
-    ) -> None:
-        """One refusal carries a declared code, the mapped status and its request id."""
-
-        envelope = payload.get("error") if isinstance(payload, dict) else None
-        if not isinstance(envelope, dict):
-            issues.append("body.error")
-            return
-        code = envelope.get("code")
-        if not isinstance(code, str) or code not in allowed:
-            issues.append("body.error.code")
-            return
-        if self._codes.get(code) != status:
-            issues.append(f"code-status={code}")
-        request_id = envelope.get("requestId")
-        issued = list(header_values.get("x-request-id", ()))
-        if not isinstance(request_id, str) or len(issued) != 1 or issued[0] != request_id:
-            issues.append("body.error.requestId")
-
-
-def _resolve(node: object, schemas: Mapping[str, object]) -> object:
-    """Follow one ``$ref`` inside the bundle, or refuse a reference it cannot read."""
-
-    current = node
-    seen: set[str] = set()
-    while isinstance(current, dict) and isinstance(current.get("$ref"), str):
-        reference = current["$ref"]
-        if reference in seen:
-            raise WireOracleError("a reference resolves to itself")
-        seen.add(reference)
-        name = reference.rsplit("/", 1)[-1]
-        target = schemas.get(name)
-        if target is None:
-            raise WireOracleError("a reference names nothing the bundle declares")
-        current = target
-    return current
-
-
-def _type_matches(value: object, declared: str) -> bool:
-    if declared == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
-    if declared == "number":
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    expected = _JSON_TYPES.get(declared)
-    if expected is None:
-        raise WireOracleError(f"the artifact declares an unread type {declared}")
-    return isinstance(value, expected)
-
-
-def _validate(
-    value: object,
-    node: object,
-    schemas: Mapping[str, object],
-    where: str,
-    issues: list[str],
-    depth: int = 0,
-) -> None:
-    """Walk one body value through one declared schema node, collecting bounded issues."""
-
-    if len(issues) >= MAX_ISSUES:
-        return
-    if depth > MAX_DEPTH:
-        issues.append(f"{where}.depth")
-        return
-    if node is None:
-        return
-    if not isinstance(node, dict):
-        raise WireOracleError(f"{where} is not one schema node")
-    if isinstance(node.get("$ref"), str):
-        _validate(value, _resolve(node, schemas), schemas, where, issues, depth + 1)
-        return
-    branches = node.get("allOf")
-    if isinstance(branches, list):
-        for branch in branches:
-            _validate(value, branch, schemas, where, issues, depth + 1)
-    alternatives = node.get("anyOf")
-    if isinstance(alternatives, list):
-        satisfied = False
-        for branch in alternatives:
-            attempt: list[str] = []
-            _validate(value, branch, schemas, where, attempt, depth + 1)
-            if not attempt:
-                satisfied = True
-                break
-        if not satisfied:
-            issues.append(f"{where}.anyOf")
-    declared = node.get("type")
-    if isinstance(declared, str):
-        if not _type_matches(value, declared):
-            issues.append(f"{where}.type")
-            return
-    elif isinstance(declared, list):
-        if not any(isinstance(one, str) and _type_matches(value, one) for one in declared):
-            issues.append(f"{where}.type")
-            return
-    allowed = node.get("enum")
-    if isinstance(allowed, list) and value not in allowed:
-        issues.append(f"{where}.enum")
-    if "const" in node and value != node["const"]:
-        issues.append(f"{where}.const")
-    pattern = node.get("pattern")
-    if isinstance(pattern, str) and isinstance(value, str) and re.search(pattern, value) is None:
-        issues.append(f"{where}.pattern")
-    if isinstance(value, str):
-        minimum = node.get("minLength")
-        maximum = node.get("maxLength")
-        if isinstance(minimum, int) and len(value) < minimum:
-            issues.append(f"{where}.minLength")
-        if isinstance(maximum, int) and len(value) > maximum:
-            issues.append(f"{where}.maxLength")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        floor = node.get("minimum")
-        ceiling = node.get("maximum")
-        if isinstance(floor, (int, float)) and value < floor:
-            issues.append(f"{where}.minimum")
-        if isinstance(ceiling, (int, float)) and value > ceiling:
-            issues.append(f"{where}.maximum")
-    if isinstance(value, dict):
-        properties = node.get("properties")
-        declared_properties = properties if isinstance(properties, dict) else {}
-        required = node.get("required")
-        if isinstance(required, list):
-            for name in required:
-                if isinstance(name, str) and name not in value:
-                    issues.append(f"{where}.{name}.missing")
-        for name, member in value.items():
-            declared_member = declared_properties.get(name)
-            if declared_member is not None:
-                _validate(member, declared_member, schemas, f"{where}.{name}", issues, depth + 1)
-                continue
-            extra = node.get("additionalProperties")
-            if extra is False:
-                issues.append(f"{where}.{name}.undeclared")
-            elif isinstance(extra, dict):
-                _validate(member, extra, schemas, f"{where}.{name}", issues, depth + 1)
-    if isinstance(value, list):
-        items = node.get("items")
-        if isinstance(items, dict) or isinstance(items, list):
-            for index, member in enumerate(value):
-                _validate(member, items, schemas, f"{where}[{index}]", issues, depth + 1)
+            self._validator.validate_answer(
+                found, status, _single_values(header_values), bytes(body)
+            )
+        except support.OracleError as error:
+            return [_label(error)]
+        return []

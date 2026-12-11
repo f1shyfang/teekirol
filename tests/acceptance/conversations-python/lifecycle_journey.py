@@ -16,30 +16,36 @@ Three things are deliberate:
   HTTPX transport error after the server's own ``201``/``202``/``200`` was really
   consumed. That is what a caller-side completion loss looks like from inside the
   call;
-* every answer is judged twice at that entry point, by the installed contract's own
-  facts in :mod:`wire_oracle`, before the client can project it and before any
-  answer can be lost. A status, a required header, a body or an error code outside
-  the artifact's declaration is an issue the lane reports;
+* every answer is judged twice at that entry point, before the client can project it
+  and before any answer can be lost. The reading is :mod:`wire_oracle`, which reads
+  the artifact this installation itself ships — at the resource path its own
+  distribution puts it — verifies those bytes against the hand-written accepted pin
+  and the digest its parent measured, and then decides with the *same* strict,
+  closed-keyword oracle the phase 6 contract group tests. A status, a required
+  header, a body, a nullable member or an error code outside the artifact's
+  declaration is an issue the lane reports;
 * the child owns no database, no DSN, no credential store and no process. What it
-  needs to be restarted, or to have a read-only scoped observation taken between two
-  of its own actions, it asks its parent for, as one JSON line on stdout, and it
-  blocks until that parent answers with one JSON line on stdin.
+  needs restarted it asks its parent for, as one JSON line on stdout, and it blocks
+  until that parent answers with one JSON line on stdin: one request carries the
+  identifiers of the receipt it still holds, and the parent's selection, comparison,
+  stop and restart are one action on that single request.
 
 Its own configuration arrives the same way, as the single JSON line it reads from
 stdin before it does anything: origin, credential, subject, caller-chosen
 identities, synthetic text, the one verification code, the trusted appointment
-facts, the guarded adviser-request copy and the contract bundle. Nothing is a
-command-line argument, nothing is printed, and no line it writes carries a token, a
-subject, a text, a proof, a cursor or a DSN — only bounded names, counts, digests
-and booleans, all of which its parent decides how to report.
+facts, the guarded adviser-request copy, and the digest of the installed artifact the
+parent measured. The contract itself does not travel. Nothing is a command-line
+argument, nothing is printed, and no line it writes carries a token, a subject, a
+text, a proof, a cursor or a DSN — only bounded names, counts, digests and booleans,
+all of which its parent decides how to report.
 
 The eight rows below are the whole journey, in order:
 
  1. a lost start, recovered with the identical key,
- 2. a first send whose ``202`` is lost; the parent takes one read-only scoped
-    observation of the occupied turn immediately before it really stops the
-    compiled process, restarts it on the same stores and authority, and the exact
-    bodyless receipt retry is the only recovery,
+ 2. a first send whose ``202`` is lost; one restart request makes the parent take
+    that read-only scoped observation of the occupied turn and, only when every
+    equality flag holds, stop the compiled process and start the same stores and
+    authority again, and the exact bodyless receipt retry is the only recovery,
  3. the challenge, a page refused before the proof, the proof whose ``200`` is
     lost, its exact bodyless retry, and the verified held reply to the ordinary
     appointment utterance,
@@ -70,6 +76,10 @@ from typing import Any, Final
 #: With ``-I`` the interpreter prepends nothing, so the reference modules beside this
 #: file are named explicitly instead of being found by accident.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+#: The checkout this adapter belongs to. Only its hand-written accepted pin is read
+#: from it — never the contract, which is read out of the installed distribution.
+_REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 
 import httpx
 
@@ -200,7 +210,7 @@ class ObservingTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         raw_target = request.url.raw_path.decode("ascii", "strict")
-        operation = wire_oracle.classify(str(request.method), request.url.path)
+        operation = self._contract.classify(str(request.method), raw_target)
         bodyless = len(request.content) == 0
         for issue in self._contract.check_request(operation, raw_target, len(request.content)):
             self._remember(self.request_issues, f"{operation}:{issue}")
@@ -289,7 +299,9 @@ class Lane:
 class Journey:
     """One ordinary mounted case of the installed Python client."""
 
-    def __init__(self, config: dict[str, object], channel: Channel) -> None:
+    def __init__(
+        self, config: dict[str, object], channel: Channel, contract: wire_oracle.WireContract
+    ) -> None:
         self._channel = channel
         self._config = config
         self.base_url = _text(config, "baseUrl")
@@ -312,10 +324,7 @@ class Journey:
         ):
             raise JourneyError("the config names no expected appointment facts")
         self.expected_facts = tuple(str(fact) for fact in facts)
-        contract = config.get("contract")
-        if not isinstance(contract, dict):
-            raise JourneyError("the config carries no contract bundle")
-        self.contract = wire_oracle.WireContract(contract)
+        self.contract = contract
         self.request_timeout = _number(config, "requestTimeoutSeconds")
         self.poll_seconds = _number(config, "pollSeconds")
         self.poll_interval = _number(config, "pollIntervalSeconds")
@@ -432,7 +441,7 @@ class Journey:
     # -------------------------------------------------------------------- step 2
 
     async def lost_send(self, conversation_id: str) -> dict[str, object]:
-        """A dropped ``202`` for the first message, observed before the real stop."""
+        """A dropped ``202`` for the first message, and the receipt its caller still holds."""
 
         async with self.lane("send", drop=("sendMessage", 202)) as lane:
             failure: ConversationsNetworkError | None = None
@@ -477,18 +486,34 @@ class Journey:
                 ),
             )
 
-        observation = self._channel.ask(
-            "observe",
+        return dropped
+
+    async def restart_and_recover(
+        self, conversation_id: str, dropped: dict[str, object]
+    ) -> None:
+        """One request: observe the held turn, then restart, then take the exact receipt retry.
+
+        The observation and the stop are one parent-side action and not two commands: what goes on
+        the pipe is a single restart request carrying the opaque identifiers of the receipt the
+        dropped ``202`` was served for, and the parent selects and compares that one occupied row,
+        requires its count and every equality flag, and only then stops the compiled process and
+        starts the same stores and authority again. Nothing this child can do sits between the SQL
+        sample and the stop.
+        """
+
+        receipt = _body(dropped)
+        answer = self._channel.ask(
+            "restart",
             scope="occupied_turn",
             conversationId=conversation_id,
             clientMessageId=self.first_message,
             messageId=receipt.get("messageId"),
             acceptedAt=receipt.get("acceptedAt"),
         )
-        data = observation.get("data") if isinstance(observation.get("data"), dict) else {}
+        data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
         self.check(
             "the admitted turn occupies exactly one row before the restart",
-            observation.get("ok") is True and data.get("count") == 1,
+            answer.get("ok") is True and data.get("count") == 1,
             f"count={data.get('count', 'none')}",
         )
         self.check(
@@ -504,15 +529,6 @@ class Journey:
             and data.get("conversationCompanyMatches") is True,
             "scope",
         )
-        return dropped
-
-    async def restart_and_recover(
-        self, conversation_id: str, dropped: dict[str, object]
-    ) -> None:
-        """Ask for the real restart, then take the exact bodyless receipt retry."""
-
-        receipt = _body(dropped)
-        answer = self._channel.ask("restart")
         if answer.get("ok") is not True:
             raise JourneyError("the parent could not restart the compiled process")
         async with self.lane("receipt-retry") as lane:
@@ -1035,7 +1051,18 @@ async def main() -> int:
         config = json.loads(line)
         if not isinstance(config, dict):
             raise JourneyError("the config is not one object")
-        journey = Journey(config, channel)
+        # The artifact is read out of this installation, at the resource path it ships, and it has to
+        # be the revision the accepted pin names *and* the bytes the parent measured. Nothing here is
+        # handed a second copy of the contract, so no expectation of this case can come from the
+        # parent, from this checkout's working tree or from the client it is testing.
+        document, contract_digest = wire_oracle.load_accepted_contract(
+            _REPO_ROOT, _text(config, "contractSha256")
+        )
+        channel.check(
+            "the artifact this case reads is the accepted revision the parent measured", True
+        )
+        channel.note(f"contract_sha256={contract_digest}")
+        journey = Journey(config, channel, wire_oracle.WireContract(document))
         result = await journey.run()
     except Exception as error:  # noqa: BLE001 - the bounded failure is the only report
         channel.emit({"type": "failed", "reason": type(error).__name__})

@@ -239,20 +239,37 @@ test("the harness documents both invocation forms and every input", () => {
   );
 });
 
-test("every documented invocation changes directory before the assignments", () => {
+test("both package invocations change directory before the assignments", () => {
   const source = readFileSync(RUNNER, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
   const lines = header
     .split("\n")
     .map((line) => line.replace(/^\s*\*/, "").trimEnd());
   const command = 'node "$REPO/tests/acceptance/conversations-python/run.mjs"';
-  //: Four documented forms name the same entry point: the `package` group's flag form and its
-  //: environment form, the `contract` comparison, and the `journey` composition of the mounted
-  //: fixture. Three of them assign their inputs, so three of them change directory first.
+  const invoked = lines.filter((line) => line.includes(command));
+  const tail = (line) => line.slice(line.indexOf(command) + command.length);
+  //: The `package` group documents exactly two forms — its flags and its environment — and those two
+  //: are what this case counts. Other groups name the same entry point and are recognized below, so a
+  //: third documented group can never stand in for a package form that stopped being documented.
+  const packageForms = invoked.filter((line) => /^\s+package\b/u.test(tail(line)));
+  assert.equal(packageForms.length, 2, "both package forms must end in the same node invocation");
+  //: Every other documented invocation is one of the groups this harness implements, named here so a
+  //: new form is a deliberate addition rather than an uncounted command.
+  const otherGroups = invoked
+    .filter((line) => !packageForms.includes(line))
+    .map((line) => tail(line).trim().split(/\s+/u)[0]);
+  assert.deepEqual(
+    [...new Set(otherGroups)].sort(),
+    ["contract", "journey"],
+    `an undocumented invocation form reached the header: ${otherGroups.join(",")}`,
+  );
+  //: Three forms assign their own inputs: both package forms and the journey composition. An
+  //: assignment prefixed to another command reaches only that command, so each of them changes
+  //: directory on a line of its own first.
   assert.equal(
-    lines.filter((line) => line.includes(command)).length,
-    4,
-    "every documented form must end in the same node invocation",
+    packageForms.length + otherGroups.filter((group) => group === "journey").length,
+    3,
+    "the forms that assign inputs are both package forms and the journey",
   );
   assert.equal(
     lines.filter((line) => line.trim() === 'cd "$EXTERNAL_SCRATCH"').length,

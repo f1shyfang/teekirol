@@ -7,11 +7,16 @@
  *  * `http-fixture-acceptance.mjs` in this repository is spawned on a compiled tree that is *outside*
  *    the checkout, with the opt-in switch of its installed Python lane named and nothing else. That
  *    driver keeps its own preconditions, deterministic assistant, flag-off publication, offline signed
- *    provisioning, named booking ledger, restart and close, and it takes the read-only observations
- *    the Python case cannot take for itself;
+ *    provisioning, named booking ledger, restart and close, and the default Node and `curl` walk;
+ *  * the lane's own half — its private pipe, its read-only scoped observations, its one pre-stop
+ *    observation-and-restart action and its after-read counts — is `mounted-lifecycle.mjs` beside
+ *    this module. The driver injects the lifecycle it shares and nothing else, so the item 21 code is
+ *    exactly what runs when the switch is named and is not reached at all when it is not;
  *  * the Python case itself lives in `lifecycle_journey.py` beside this module and is executed by the
  *    *installed* SDK's own venv interpreter, so what is exercised is the distribution an operator
- *    installed rather than this tree's `src` layout;
+ *    installed rather than this tree's `src` layout. That interpreter also carries the oracle's YAML
+ *    reader, because the case reads its contract out of its own installation instead of being handed
+ *    one, and it has to read the accepted pin to accept those bytes;
  *  * the two databases are fresh ones the operator provisions and migrates per scenario. They are
  *    read from the environment only, never from a flag, and this group prints no DSN, database name,
  *    credential or subject — only counts, booleans and digests;
@@ -32,7 +37,7 @@
  *   CONVERSATIONS_JOURNEY_APPLICATION_DSN=postgresql://.../teekirol_conversations_journey \
  *   CONVERSATIONS_JOURNEY_LEDGER_DSN=postgresql://.../teekirol_provider_journey \
  *     node tests/acceptance/conversations-python/run.mjs journey \
- *       --repo "$REPO" --sha "$SDK_SHA" \
+ *       --repo "$REPO" --sha "$SDK_SHA" --contract-blob "$CONTRACT_BLOB" \
  *       --assistant-python /abs/assistant-venv/bin/python \
  *       --sdk-python /abs/sdk-venv/bin/python \
  *       --http-consumer /abs/npm-consumer \
@@ -46,13 +51,16 @@
  * does not declare.
  */
 
-import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const JOURNEY_RELATIVE = "tests/acceptance/conversations-python";
 /** The one adapter the driver may execute; the switch is this exact repository-relative path. */
 const ADAPTER_RELATIVE = `${JOURNEY_RELATIVE}/lifecycle_journey.py`;
+/** The item 21 seam the driver dispatches its opt-in lane to, and the reading that lane uses. */
+const LIFECYCLE_MODULE_RELATIVE = `${JOURNEY_RELATIVE}/mounted-lifecycle.mjs`;
+const ORACLE_RELATIVE = `${JOURNEY_RELATIVE}/wire_oracle.py`;
 const DRIVER_RELATIVE = "tests/acceptance/conversations/http-fixture-acceptance.mjs";
 const COMPILED_API_RELATIVE = "apps/api/dist";
 /** The compiled entries the driver starts and provisions with, all inside a build tree. */
@@ -104,6 +112,35 @@ function environmentPort(assert, name, fallback) {
 }
 
 /**
+ * The observing oracle is the reviewed one, and not a second reading beside it.
+ *
+ * The mounted case judges real wire bytes, so the code that judges them has to be the code the phase
+ * 6 contract group already tests: the strict closed-keyword validator of `accepted_contract_support`,
+ * loaded with that module's duplicate-key-safe loader from the bytes the installation ships. This is a
+ * source assertion made before the group binds anything, and it fails if the adapter ever grows a
+ * walker of its own again — a private walker is exactly what once let a synthetic non-scalar cursor
+ * through, because the case that would have caught it had been written against the other reading.
+ */
+function assertSharedOracle(assert, repo) {
+  const source = readFileSync(path.join(repo, ORACLE_RELATIVE), "utf8");
+  assert(
+    source.includes("import accepted_contract_support as support"),
+    `${ORACLE_RELATIVE} must import the reviewed accepted-contract oracle`,
+  );
+  for (const call of ["support.Validator(", "support.load_contract(", "support.load_pin("]) {
+    assert(source.includes(call), `${ORACLE_RELATIVE} must delegate to ${call.slice(0, -1)}`);
+  }
+  assert(
+    !source.includes("def _validate("),
+    `${ORACLE_RELATIVE} must not keep a schema walker of its own`,
+  );
+  assert(
+    source.includes("resources.files(CONTRACT_PACKAGE)"),
+    `${ORACLE_RELATIVE} must read the artifact the installation ships`,
+  );
+}
+
+/**
  * Resolve the group's own inputs: the exact checkout, the installed interpreters, the external Node
  * installation, a compiled tree, and the operator's fresh database pair.
  */
@@ -112,6 +149,7 @@ export function resolveJourneyOptions(options, host) {
   const resolved = {
     group: options.group,
     sha: inputs.selected(options, "sha"),
+    contractBlob: inputs.selected(options, "contractBlob"),
     repo: path.resolve(inputs.optionalValue(options, "repo") ?? host.repoFromScript),
     assistantPython: inputs.requiredPath(
       options,
@@ -147,6 +185,10 @@ export function resolveJourneyOptions(options, host) {
     /^[0-9a-f]{40}$/u.test(resolved.sha ?? ""),
     `--sha must be one full 40-character commit id, got ${inputs.shownValue(options, "sha")}`,
   );
+  assert(
+    /^[0-9a-f]{40}$/u.test(resolved.contractBlob ?? ""),
+    `--contract-blob must be one full Git blob id, got ${inputs.shownValue(options, "contractBlob")}`,
+  );
   for (const [flag, value] of [
     ["assistant-python", resolved.assistantPython],
     ["sdk-python", resolved.sdkPython],
@@ -177,6 +219,11 @@ export function resolveJourneyOptions(options, host) {
     existsSync(path.join(resolved.repo, ADAPTER_RELATIVE)),
     `the fixed Python adapter is missing from this checkout: ${ADAPTER_RELATIVE}`,
   );
+  assert(
+    existsSync(path.join(resolved.repo, LIFECYCLE_MODULE_RELATIVE)),
+    `the item 21 lifecycle module is missing from this checkout: ${LIFECYCLE_MODULE_RELATIVE}`,
+  );
+  assertSharedOracle(assert, resolved.repo);
   assert(
     existsSync(path.join(resolved.repo, DRIVER_RELATIVE)),
     `the mounted fixture driver is missing from this checkout: ${DRIVER_RELATIVE}`,
