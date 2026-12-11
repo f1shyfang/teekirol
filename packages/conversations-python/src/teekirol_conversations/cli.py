@@ -49,7 +49,6 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from typing import (
-    Any,
     Awaitable,
     Callable,
     Final,
@@ -60,13 +59,14 @@ from typing import (
     TypeVar,
 )
 
-try:  # pragma: no cover - the guarded import only matters off POSIX terminals
-    import termios
-except ImportError:  # pragma: no cover - no POSIX terminal primitives here
-    termios = None  # type: ignore[assignment]
-
 import httpx
 
+from teekirol_conversations._terminal import (
+    RESTORE_FAILED_MESSAGE,
+    UNAVAILABLE_MESSAGE,
+    ProtectedTerminal,
+    TerminalUnavailable,
+)
 from teekirol_conversations.client import ConversationsClient
 from teekirol_conversations.errors import ConversationsError
 from teekirol_conversations.journal import (
@@ -123,9 +123,10 @@ _INPUT_LIMIT_MESSAGE: Final = (
 _INPUT_READ_MESSAGE: Final = "stopped: standard input cannot be read"
 _INPUT_WATCH_MESSAGE: Final = "stopped: standard input cannot be watched"
 _INPUT_OBSERVE_MESSAGE: Final = "stopped: standard input cannot be observed"
-_PROTECTED_MESSAGE: Final = (
-    "stopped: protected input is not available on this terminal"
-)
+#: The two protected-input diagnostics are shared with the shipped example, so
+#: neither can drift into revealing input, a descriptor or a system message.
+_PROTECTED_MESSAGE: Final = UNAVAILABLE_MESSAGE
+_RESTORE_MESSAGE: Final = RESTORE_FAILED_MESSAGE
 
 _CallT = TypeVar("_CallT")
 
@@ -288,9 +289,14 @@ class _LineReader:
 
     Complete lines that arrive ahead of the prompt asking for them stay buffered,
     so a queued fresh line is never lost between two prompts. The current line is
-    bounded before it is decoded. Interactive proof input has echo disabled and
-    the previous terminal settings are restored before the read returns, fails or
-    is cancelled.
+    bounded before it is decoded. Interactive proof input has echo disabled, its
+    exact settings are kept until restoration succeeds, and the code is handed
+    back only once that restoration is confirmed.
+
+    That protection lives in the private :mod:`teekirol_conversations._terminal`
+    module, which the shipped example uses too. Teardown can still repair the
+    terminal after a failed or interrupted prompt, and a code that was read but
+    not released stays discarded.
     """
 
     __slots__ = (
@@ -300,8 +306,8 @@ class _LineReader:
         "_direct",
         "_eof",
         "_fd",
-        "_restore_attributes",
         "_stderr",
+        "_terminal",
     )
 
     def __init__(self, fd: int, stderr: _Stream) -> None:
@@ -311,25 +317,37 @@ class _LineReader:
         self._eof = False
         self._closed = False
         self._blocking: bool | None = None
-        self._restore_attributes: list[Any] | None = None
+        self._terminal = ProtectedTerminal(fd)
         try:
             self._direct = stat.S_ISREG(os.fstat(fd).st_mode)
         except OSError:
             raise _Exit(EXIT_FAILURE, None, _INPUT_OBSERVE_MESSAGE) from None
 
     def close(self) -> None:
-        """Restore the descriptor and any terminal settings, once."""
+        """Restore the descriptor and any terminal settings, once.
+
+        Teardown is the second, separate and bounded repair attempt: it can put
+        the terminal back after a failed or interrupted prompt, and it can never
+        release input that the prompt did not release. It is repair only, so an
+        ordinary fault there is not reported as an outcome, and the descriptor's
+        previous blocking setting is restored even when the repair cannot finish.
+        """
         if self._closed:
             return
         self._closed = True
-        self._restore_terminal()
-        previous = self._blocking
-        self._blocking = None
-        if previous is not None:
-            try:
-                os.set_blocking(self._fd, previous)
-            except OSError:
-                pass
+        try:
+            self._terminal.cleanup()
+        except Exception:
+            # One bounded repair that failed is not a new failure to report.
+            pass
+        finally:
+            previous = self._blocking
+            self._blocking = None
+            if previous is not None:
+                try:
+                    os.set_blocking(self._fd, previous)
+                except OSError:
+                    pass
 
     async def read_text(self) -> str | None:
         """One fresh message text line, or ``None`` when none was supplied."""
@@ -337,19 +355,48 @@ class _LineReader:
         return _accept(line, MAX_MESSAGE_TEXT_UTF16_UNITS)
 
     async def read_code(self) -> str | None:
-        """One fresh proof line read without echo, or ``None`` when absent."""
+        """One fresh proof line read without echo, or ``None`` when absent.
+
+        The line is classified *before* the restoration is judged, so end of
+        input, a blank line and an over-long line keep their documented outcomes
+        and a failed restoration can only ever discard a code that would
+        otherwise have been returned. A setup failure is reported before anything
+        is read, and a read that fails, is interrupted or is cancelled keeps its
+        own outcome: the bounded repair attempt cannot replace it, and no code
+        leaves this method. The confirmation runs on every path, so a setup call
+        that failed after changing the attributes is put back too, and teardown
+        keeps its own separate and bounded repair.
+        """
         prompt = "verification code (not echoed): "
         if not _is_terminal(self._fd):
             # Piped input is never echoed, so it needs no terminal control.
             return _accept(
                 await self._read_line(prompt), MAX_VERIFICATION_CODE_UTF16_UNITS
             )
-        self._disable_echo()
+        accepted: str | None = None
+        confirmed = False
         try:
-            line = await self._read_line(prompt)
-            return _accept(line, MAX_VERIFICATION_CODE_UTF16_UNITS)
-        finally:
-            self._restore_terminal()
+            try:
+                self._terminal.hide()
+                accepted = _accept(
+                    await self._read_line(prompt), MAX_VERIFICATION_CODE_UTF16_UNITS
+                )
+            finally:
+                # The confirmation runs on every path: a setup call that failed
+                # after changing the attributes, end of input, a read fault and
+                # task cancellation all reach it, so a partially changed terminal
+                # is repaired before anything else is decided. Teardown keeps its
+                # own bounded repair, and nothing here can release a code.
+                confirmed = self._terminal.restore()
+        except TerminalUnavailable:
+            raise _Exit(EXIT_FAILURE, None, _PROTECTED_MESSAGE) from None
+        if accepted is None:
+            # End of input or a blank line already asks for fresh input, and a
+            # repair that failed here cannot turn that into a terminal failure.
+            return None
+        if not confirmed:
+            raise _Exit(EXIT_FAILURE, None, _RESTORE_MESSAGE)
+        return accepted
 
     # ------------------------------------------------------------------ private
 
@@ -430,32 +477,6 @@ class _LineReader:
             return b""
         except OSError:
             raise _Exit(EXIT_FAILURE, None, _INPUT_READ_MESSAGE) from None
-
-    def _disable_echo(self) -> None:
-        if termios is None:
-            raise _Exit(EXIT_FAILURE, None, _PROTECTED_MESSAGE)
-        try:
-            current = termios.tcgetattr(self._fd)
-        except (OSError, ValueError, termios.error):
-            raise _Exit(EXIT_FAILURE, None, _PROTECTED_MESSAGE) from None
-        self._restore_attributes = current
-        hidden = list(current)
-        hidden[3] &= ~termios.ECHO
-        try:
-            termios.tcsetattr(self._fd, termios.TCSANOW, hidden)
-        except (OSError, ValueError, termios.error):
-            self._restore_attributes = None
-            raise _Exit(EXIT_FAILURE, None, _PROTECTED_MESSAGE) from None
-
-    def _restore_terminal(self) -> None:
-        attributes = self._restore_attributes
-        self._restore_attributes = None
-        if attributes is None or termios is None:
-            return
-        try:
-            termios.tcsetattr(self._fd, termios.TCSANOW, attributes)
-        except (OSError, ValueError, termios.error):
-            pass
 
 
 def _accept(line: str | None, limit: int) -> str | None:
@@ -719,6 +740,12 @@ class _Run:
         )
         await self._save()
         code = await self._require_input(self._reader.read_code)
+        # The restoration above is synchronous, so the budget can have crossed
+        # its deadline without another suspension. Nothing has been dispatched
+        # yet, so that is a plain pause: the code is dropped and no ambiguity is
+        # claimed for work that never started.
+        if self._budget.expired():
+            raise self.pause_for_budget()
         try:
             verdict = await self._write(
                 lambda: self._client.submit_verification(
@@ -790,18 +817,26 @@ class _Run:
     ) -> _CallT:
         """One state-changing call: exactly one transport attempt.
 
-        The ambiguous boundary stays set for the rest of the invocation when the
-        attempt is cancelled or ended by the budget: a write that was started and
-        never answered may have been committed, so even a later expiry reports an
-        unknown commit. Only a typed verdict, including a definitive refusal,
-        settles the question.
+        The attempt boundary is marked only once the call itself begins, so a
+        budget that is already spent before it starts is a plain pause and never
+        an unknown commit. After that, the boundary stays set for the rest of the
+        invocation when the attempt is cancelled or ended by the budget: a write
+        that was started and never answered may have been committed, so even a
+        later expiry reports an unknown commit. Only a typed verdict, including a
+        definitive refusal, settles the question.
         """
-        self._write_in_flight = True
+        remaining = self._budget.remaining()
+        if remaining <= 0.0:
+            raise self.pause_for_budget()
         try:
-            result = await self._bounded(call)
+            async with asyncio.timeout(remaining):
+                self._write_in_flight = True
+                result = await call()
         except ConversationsError:
             self._write_in_flight = False
             raise
+        except TimeoutError:
+            raise self.pause_for_budget() from None
         self._write_in_flight = False
         return result
 
@@ -1093,10 +1128,14 @@ def run_cli(
         _emit(_Exit(EXIT_FAILURE, None, "stopped: unexpected failure"), out, err)
         return EXIT_FAILURE
     finally:
-        if reader is not None:
-            reader.close()
-        if journal_file is not None:
-            journal_file.close()
+        # The attempt lock is released even when terminal teardown is interrupted,
+        # so a second process is never locked out by a repair that cannot finish.
+        try:
+            if reader is not None:
+                reader.close()
+        finally:
+            if journal_file is not None:
+                journal_file.close()
 
 
 def _input_descriptor(stdin_fd: int | None) -> int:

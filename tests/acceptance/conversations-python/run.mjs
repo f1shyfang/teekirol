@@ -18,20 +18,55 @@
  * consumers under `consumers/` hold the runtime and typing observations, which are
  * copied into the private work root and executed only from there.
  *
- * Run it from an external working directory with the absolute script path, e.g.:
+ * Run it from an external working directory, with the absolute script path and a
+ * clean exact checkout, e.g.:
  *
- *   cd "$EXTERNAL_SCRATCH" && node /abs/repo/tests/acceptance/conversations-python/run.mjs package \
- *     --sha 0a9164ef2813da43110b17234c33628145dafb52 \
- *     --contract-blob 43c5aa1c45f108a6864777f9358818098933b15c \
+ *   cd "$EXTERNAL_SCRATCH"
+ *   SDK_SHA="$(git -C "$REPO" rev-parse HEAD)"
+ *   CONTRACT_BLOB=43c5aa1c45f108a6864777f9358818098933b15c
+ *   node "$REPO/tests/acceptance/conversations-python/run.mjs" package \
+ *     --repo "$REPO" --sha "$SDK_SHA" --contract-blob "$CONTRACT_BLOB" \
  *     --python-312 /abs/python3.12 --python-314 /abs/python3.14 \
  *     --python-311 /abs/python3.11 --uv /abs/uv \
  *     --wheelhouses /abs/phase1/wheelhouses \
  *     --bootstrap /abs/provenance/bootstrap \
  *     --work /abs/private/scratch --report /abs/private/package.json
  *
- * Every input is also accepted through the clearly named environment variables in
- * `ENV_INPUTS`; no personal path is written into this file. The final JSON record
- * goes to stdout and, with `--report PATH`, to that file too.
+ * Those are two independent identities. `--sha` is the commit under test, which
+ * has to be exactly what `git rev-parse HEAD` reports in this work tree, while
+ * `--contract-blob` is the independently reviewed frozen YAML blob, written above
+ * as the literal `43c5aa1c45f108a6864777f9358818098933b15c` so it can never be
+ * derived from the commit under test. A commit that changed the contract is
+ * refused instead of silently accepted. The working directory must be outside the
+ * checkout, and so must `--work`.
+ *
+ * Every input is also accepted through the environment variable named beside it in
+ * `ENV_INPUTS`, so the same invocation can be written without any path on the
+ * command line. Those assignments have to reach `node`, so `cd` stands on a line of
+ * its own *before* them:
+ *
+ *   cd "$EXTERNAL_SCRATCH"
+ *   CONVERSATIONS_REPO="$REPO" \
+ *   CONVERSATIONS_SDK_SHA="$(git -C "$REPO" rev-parse HEAD)" \
+ *   CONVERSATIONS_CONTRACT_BLOB=43c5aa1c45f108a6864777f9358818098933b15c \
+ *   CONVERSATIONS_WORK=/abs/private/scratch \
+ *   CONVERSATIONS_REPORT=/abs/private/package.json \
+ *   CONVERSATIONS_PYTHON_312=/abs/python3.12 \
+ *   CONVERSATIONS_PYTHON_314=/abs/python3.14 \
+ *   CONVERSATIONS_PYTHON_311=/abs/python3.11 \
+ *   CONVERSATIONS_UV=/abs/uv \
+ *   CONVERSATIONS_WHEELHOUSES=/abs/phase1/wheelhouses \
+ *   CONVERSATIONS_BOOTSTRAP_WHEELHOUSE=/abs/provenance/bootstrap \
+ *   node "$REPO/tests/acceptance/conversations-python/run.mjs" package
+ *
+ * An explicit flag always wins over the environment variable for the same input,
+ * even when the flag carries an empty value, which is then refused as missing just
+ * like an absent one. A missing value fails with a message naming both the flag and
+ * the variable, and every other refusal names the input it actually read. The six
+ * inputs that must exist on disk are `--uv`, `--wheelhouses`, `--bootstrap` and the
+ * three interpreter lanes; each value is tested exactly as written, so a relative
+ * path is refused instead of resolved. The final JSON record goes to stdout and,
+ * with `--report PATH`, to that file too.
  *
  * Not in scope, and reported as pending rather than attempted: the mounted
  * endpoints, the item 20 accepted composition and contract, the compiled decoder
@@ -52,7 +87,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ACCEPTANCE_DIR = path.dirname(SCRIPT_PATH);
@@ -81,6 +116,22 @@ const ENV_INPUTS = {
   python312: "CONVERSATIONS_PYTHON_312",
   python314: "CONVERSATIONS_PYTHON_314",
   python311: "CONVERSATIONS_PYTHON_311",
+};
+
+//: The explicit flag of every input, so the parser and the diagnostics share one
+//: spelling and an environment value is never mistaken for a command-line value.
+const FLAGS = {
+  sha: "--sha",
+  contractBlob: "--contract-blob",
+  repo: "--repo",
+  uv: "--uv",
+  wheelhouses: "--wheelhouses",
+  bootstrap: "--bootstrap",
+  work: "--work",
+  report: "--report",
+  python312: "--python-312",
+  python314: "--python-314",
+  python311: "--python-311",
 };
 
 const PENDING = [
@@ -123,19 +174,9 @@ function check(name, body) {
 
 function parseArguments(argv) {
   const options = {};
-  const names = {
-    "--sha": "sha",
-    "--contract-blob": "contractBlob",
-    "--repo": "repo",
-    "--uv": "uv",
-    "--wheelhouses": "wheelhouses",
-    "--bootstrap": "bootstrap",
-    "--work": "work",
-    "--report": "report",
-    "--python-312": "python312",
-    "--python-314": "python314",
-    "--python-311": "python311",
-  };
+  const names = Object.fromEntries(
+    Object.entries(FLAGS).map(([key, flag]) => [flag, key]),
+  );
   const rest = [...argv];
   while (rest.length > 0) {
     const token = rest.shift();
@@ -154,32 +195,78 @@ function parseArguments(argv) {
   return options;
 }
 
-function requiredPath(value, label, fallback) {
-  const raw = value ?? (fallback === undefined ? undefined : fallback);
+function selected(options, key) {
+  //: An explicit flag always wins over the environment variable of the same input,
+  //: and an empty flag value still wins: it is refused as missing below instead of
+  //: silently falling back to a valid environment value.
+  const flag = options[key];
+  if (typeof flag === "string") return flag;
+  return process.env[ENV_INPUTS[key]];
+}
+
+function origin(options, key) {
+  //: The exact spelling a refusal is about, so a diagnostic never points at the
+  //: environment variable for a value that came from the flag, or the reverse.
+  if (typeof options[key] === "string") return FLAGS[key];
+  if (process.env[ENV_INPUTS[key]] !== undefined) return ENV_INPUTS[key];
+  return `${FLAGS[key]} or ${ENV_INPUTS[key]}`;
+}
+
+function requiredValue(options, key, what) {
+  const raw = selected(options, key);
   assert(
-    typeof raw === "string" && raw.length > 0,
-    `${label} is required (argument or ${ENV_INPUTS[label.split("-")[0]] ?? "environment"})`,
+    raw !== undefined && raw.trim().length > 0,
+    `${what} is required: pass ${FLAGS[key]} PATH or set ${ENV_INPUTS[key]}`,
   );
-  const resolved = path.resolve(raw);
-  assert(path.isAbsolute(resolved), `${label} must be an absolute path`);
-  return resolved;
+  return raw;
+}
+
+function requiredPath(options, key, what) {
+  const raw = requiredValue(options, key, what);
+  //: The raw value is tested, not ``path.resolve(raw)``: resolving would turn any
+  //: relative value into an absolute one and accept it.
+  assert(
+    path.isAbsolute(raw),
+    `${what} must be an absolute path, got ${origin(options, key)} ${raw}`,
+  );
+  return raw;
+}
+
+function optionalValue(options, key) {
+  //: An optional input is absent when neither spelling supplied it, and a blank
+  //: value is refused instead of being read as the default.
+  const raw = selected(options, key);
+  if (raw === undefined) return undefined;
+  assert(
+    raw.trim().length > 0,
+    `${FLAGS[key]} is blank: omit it or give a value (or set ${ENV_INPUTS[key]})`,
+  );
+  return raw;
+}
+
+function shownValue(options, key) {
+  //: The value a diagnostic quotes, with the spelling it actually came from.
+  const raw = selected(options, key);
+  if (raw === undefined) return `nothing (${FLAGS[key]} or ${ENV_INPUTS[key]})`;
+  if (raw.trim().length === 0) return `a blank value from ${origin(options, key)}`;
+  return `${raw} from ${origin(options, key)}`;
 }
 
 function resolveOptions(options) {
   const resolved = {
     group: options.group,
-    sha: options.sha ?? process.env[ENV_INPUTS.sha],
-    contractBlob: options.contractBlob ?? process.env[ENV_INPUTS.contractBlob],
-    repo: path.resolve(options.repo ?? process.env[ENV_INPUTS.repo] ?? REPO_FROM_SCRIPT),
-    uv: requiredPath(options.uv, "uv"),
-    wheelhouses: requiredPath(options.wheelhouses, "wheelhouses"),
-    bootstrap: requiredPath(options.bootstrap, "bootstrap"),
-    work: path.resolve(options.work ?? process.env[ENV_INPUTS.work] ?? tmpdir()),
-    report: options.report ?? process.env[ENV_INPUTS.report],
+    sha: selected(options, "sha"),
+    contractBlob: selected(options, "contractBlob"),
+    repo: path.resolve(optionalValue(options, "repo") ?? REPO_FROM_SCRIPT),
+    uv: requiredPath(options, "uv", "the uv executable"),
+    wheelhouses: requiredPath(options, "wheelhouses", "the wheelhouse root"),
+    bootstrap: requiredPath(options, "bootstrap", "the bootstrap wheelhouse"),
+    work: path.resolve(optionalValue(options, "work") ?? tmpdir()),
+    report: optionalValue(options, "report"),
     python: {
-      312: requiredPath(options.python312, "python-312"),
-      314: requiredPath(options.python314, "python-314"),
-      311: requiredPath(options.python311, "python-311"),
+      312: requiredPath(options, "python312", "the CPython 3.12 interpreter"),
+      314: requiredPath(options, "python314", "the CPython 3.14 interpreter"),
+      311: requiredPath(options, "python311", "the below-floor CPython 3.11 interpreter"),
     },
   };
   //: The helper and the consumer sources are read and staged from `--repo`, so a
@@ -195,26 +282,32 @@ function resolveOptions(options) {
   );
   assert(
     /^[0-9a-f]{40}$/.test(resolved.sha ?? ""),
-    `--sha must be one full 40-character commit id, got ${resolved.sha ?? "nothing"}`,
+    `--sha must be one full 40-character commit id, got ${shownValue(options, "sha")}`,
   );
   assert(
     /^[0-9a-f]{40}$/.test(resolved.contractBlob ?? ""),
-    `--contract-blob must be one full Git blob id, got ${resolved.contractBlob ?? "nothing"}`,
+    `--contract-blob must be one full Git blob id, got ${shownValue(options, "contractBlob")}`,
   );
   for (const key of ["uv", "wheelhouses", "bootstrap"]) {
-    assert(resolved[key] && path.isAbsolute(resolved[key]), `${key} must be an absolute path`);
-    assert(existsSync(resolved[key]), `${key} does not exist: ${resolved[key]}`);
+    assert(
+      path.isAbsolute(resolved[key]),
+      `${FLAGS[key]} must be an absolute path (or ${ENV_INPUTS[key]})`,
+    );
+    assert(
+      existsSync(resolved[key]),
+      `${origin(options, key)} does not exist: ${resolved[key]}`,
+    );
   }
   for (const lane of LANES) {
     const interpreter = resolved.python[lane];
     assert(
-      interpreter && path.isAbsolute(interpreter) && existsSync(interpreter),
-      `the py${lane} interpreter must be an absolute existing path (${ENV_INPUTS[`python${lane}`]})`,
+      path.isAbsolute(interpreter) && existsSync(interpreter),
+      `the py${lane} interpreter does not exist: ${interpreter} (${origin(options, `python${lane}`)})`,
     );
   }
   assert(
-    resolved.python["311"] && existsSync(resolved.python["311"]),
-    `the below-floor interpreter must be an absolute existing path (${ENV_INPUTS.python311})`,
+    existsSync(resolved.python["311"]),
+    `the below-floor interpreter does not exist: ${resolved.python["311"]} (${origin(options, "python311")})`,
   );
   resolved.helper = path.join(resolved.repo, HELPER_RELATIVE);
   resolved.locks = path.join(resolved.repo, LOCKS_RELATIVE);
@@ -1148,8 +1241,97 @@ function installLane(lane, built) {
   return { direct, derived, sdist, typing };
 }
 
+function directWheelLock(lockFile, expected) {
+  //: ``build_dist.py wheel-lock`` writes the direct requirement as two physical
+  //: non-comment lines: ``NAME @ file:///....whl \\`` and the indented hash that
+  //: continues it. Comment lines carry the recorded facts and are not directives.
+  const directives = readFileSync(lockFile, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  assert(
+    directives.length === 2,
+    `the below-floor lock must hold one direct requirement and its hash, it holds ${directives.length}: ${JSON.stringify(directives)}`,
+  );
+  const [requirement, continuation] = directives;
+  assert(
+    requirement === `${expected.name} @ ${expected.uri} \\`,
+    `the below-floor requirement ${JSON.stringify(requirement)} is not the direct wheel ${expected.uri}`,
+  );
+  assert(
+    continuation === `--hash=sha256:${expected.sha256}`,
+    `the below-floor hash ${JSON.stringify(continuation)} is not sha256:${expected.sha256}`,
+  );
+  return { requirement, continuation };
+}
+
+function absenceExpression(distributionName, importName) {
+  //: Two independent answers from the installed environment itself: the recorded
+  //: distributions and the import finder. A generic failing ``import`` would also
+  //: succeed for a broken SDK, so neither of these can be replaced by one.
+  const wanted = JSON.stringify(distributionName.toLowerCase().replace(/-/g, "_"));
+  const imported = JSON.stringify(importName);
+  const recorded = `(item.metadata.get("Name") or "")`;
+  return (
+    "import importlib.metadata as metadata, importlib.util, json;" +
+    "print(json.dumps({" +
+    `"distributions": sorted(name for name in (${recorded} for item in metadata.distributions())` +
+    ` if name.lower().replace("-", "_") == ${wanted}),` +
+    `"spec": importlib.util.find_spec(${imported}) is not None}))`
+  );
+}
+
 function verifyFloor(reference) {
+  //: The exact pinned floor of the manifest under test, and the one direct wheel
+  //: requirement the below-floor attempt is allowed to see.
   const floor = state.floor;
+  const distribution = state.toolchain.distribution;
+  const requiresPython = distribution.requiresPython;
+  const wheel = reference.artifacts.A.wheel;
+  const wheelHash = reference.digests.wheelA;
+  const manifest = check("floor:manifest", () => {
+    const facts = reference.facts.wheelA.metadata;
+    assert(
+      facts.requiresPython === requiresPython,
+      `the wheel records ${facts.requiresPython}, the manifest ${requiresPython}`,
+    );
+    assert(
+      facts.name === distribution.name,
+      `the wheel is ${facts.name}, the manifest ${distribution.name}`,
+    );
+    assert(
+      requiresPython === ">=3.12",
+      `the reviewed floor is >=3.12, the manifest records ${requiresPython}`,
+    );
+    return { requiresPython, name: facts.name, importName: distribution.importName };
+  });
+  if (!manifest) {
+    progress("the manifest floor failed; no below-floor install is attempted");
+    return;
+  }
+  const locked = check("floor:py311-wheel-only", () => {
+    // The refusal may only ever be explained by this one direct wheel: no runtime
+    // dependency, no index and no wheelhouse is available to the below-floor
+    // attempt. The wheel is rehashed here, immediately before that install, and
+    // the lock must be exactly its canonical two-line direct requirement.
+    const wheelLock = reference.locks.wheelLock;
+    const rehashed = sha256File(wheel);
+    assert(
+      rehashed === wheelHash,
+      `the direct wheel now hashes to ${rehashed}, not the built ${wheelHash}`,
+    );
+    const uri = pathToFileURL(realpathSync(wheel)).href;
+    const parsed = directWheelLock(wheelLock, {
+      name: manifest.name,
+      uri,
+      sha256: rehashed,
+    });
+    return { wheelLock, uri, wheelHash: rehashed, ...parsed };
+  });
+  if (!locked) {
+    progress("the below-floor lock failed its exact check; no install is attempted");
+    return;
+  }
   check("floor:py311-refusal", () => {
     const venv = path.join(state.work, "py311", "venvs", "floor");
     mkdirSync(path.dirname(venv), { recursive: true });
@@ -1158,30 +1340,63 @@ function verifyFloor(reference) {
       bootstrapped.python,
       [
         "-I", "-m", "pip", "--isolated", "install", "--no-index", "--no-cache-dir",
-        "--only-binary=:all:", "--find-links", reference.lane.wheelhouses.runtime,
-        "--require-hashes", "-r", path.join(state.locks, "runtime.lock"),
-        "-r", reference.locks.wheelLock,
+        "--no-deps", "--only-binary=:all:", "--require-hashes",
+        "-r", locked.wheelLock,
       ],
     );
     assert(attempt.exit !== 0, "the below-floor interpreter installed the SDK");
     const combined = `${attempt.stdout}\n${attempt.stderr}`;
+    const refusals = combined
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /requires a different Python|Requires-Python/i.test(line));
     assert(
-      /Requires-Python|requires a different Python/i.test(combined),
-      `the below-floor refusal did not mention Requires-Python: ${combined.slice(-600)}`,
+      refusals.length === 1,
+      `the below-floor refusal is not one SDK-specific line: ${combined.slice(-800)}`,
+    );
+    const refusal = refusals[0];
+    assert(
+      refusal.includes(distribution.name),
+      `the refusal does not name ${distribution.name}: ${refusal}`,
     );
     assert(
-      combined.includes(floor.facts.version),
-      "the below-floor refusal did not name the running interpreter",
+      refusal.includes(requiresPython),
+      `the refusal does not name the supported minimum ${requiresPython}: ${refusal}`,
+    );
+    assert(
+      refusal.includes(floor.facts.version),
+      `the refusal does not name the running interpreter ${floor.facts.version}: ${refusal}`,
+    );
+    assert(
+      !/No matching distribution|Could not find a version|Downloading|Building wheels/i.test(
+        combined,
+      ),
+      `the below-floor attempt failed for an unrelated reason: ${combined.slice(-800)}`,
+    );
+    const absence = JSON.parse(
+      run(
+        bootstrapped.python,
+        ["-I", "-c", absenceExpression(distribution.name, distribution.importName)],
+        { exit: 0 },
+      ).stdout,
+    );
+    assert(
+      deepEqual(absence.distributions, []),
+      `the below-floor environment records the SDK as installed: ${JSON.stringify(absence.distributions)}`,
+    );
+    assert(
+      absence.spec === false,
+      "the below-floor interpreter can still find the SDK it must refuse",
     );
     return {
       exit: attempt.exit,
       interpreter: floor.interpreter,
       version: floor.facts.version,
-      reason: combined
-        .split("\n")
-        .filter((line) => /Python/i.test(line))
-        .slice(-2)
-        .map((line) => line.trim()),
+      refusal,
+      requirement: locked.requirement,
+      hash: locked.continuation,
+      distributions: absence.distributions,
+      spec: absence.spec,
     };
   });
 }

@@ -21,9 +21,12 @@ to keep, exits 75 and leaves the manual recovery to the caller.
 
 Message text and the proof code are read from standard input and never from argv,
 the environment or a file. Piped input is never echoed. At an interactive terminal
-the proof prompt's echo is disabled through ``termios`` and restored when the read
-finishes, fails or is interrupted; when the platform or the terminal cannot do
-that, the example exits 1 rather than reading a proof code in clear text.
+the proof prompt's echo is disabled through ``termios`` and the exact settings are
+kept until restoration succeeds; the code is handed to the submission call only
+once restoration is confirmed. When the platform or the terminal cannot do that,
+the example exits 1 rather than reading a proof code in clear text or submitting
+one it could not protect, and a terminal that cannot be restored is reported with
+a fixed diagnostic instead of a traceback.
 
 Every identifier belongs to the caller and is retained *before* the await that may
 consume it, so an interrupted step is recoverable in the documented way:
@@ -47,11 +50,6 @@ import os
 import sys
 import uuid
 
-try:  # pragma: no cover - the guarded import only matters off POSIX terminals
-    import termios
-except ImportError:  # pragma: no cover - no POSIX terminal primitives here
-    termios = None  # type: ignore[assignment]
-
 from teekirol_conversations import (
     ConversationState,
     ConversationsClient,
@@ -60,15 +58,21 @@ from teekirol_conversations import (
     VerificationOutcome,
     VerificationResult,
 )
+from teekirol_conversations._terminal import (
+    RESTORE_FAILED_MESSAGE,
+    UNAVAILABLE_MESSAGE,
+    ProtectedTerminal,
+    TerminalUnavailable,
+)
+from teekirol_conversations.validation import (
+    MAX_VERIFICATION_CODE_UTF16_UNITS,
+    require_bounded_text,
+)
 
 #: A pending assistant turn can settle after the receipt, so poll a bounded number
 #: of times with a fixed delay instead of failing on the first read.
 POLL_ATTEMPTS = 6
 POLL_DELAY_SECONDS = 0.5
-
-_PROTECTED_UNAVAILABLE = (
-    "stopped: protected input is not available on this terminal"
-)
 
 
 async def retry_saved_message(
@@ -101,6 +105,14 @@ def _interactive() -> bool:
         return False
 
 
+def _standard_descriptor() -> int:
+    """The one descriptor the proof prompt is read from."""
+    try:
+        return sys.stdin.fileno()
+    except (AttributeError, ValueError, OSError):
+        raise SystemExit(UNAVAILABLE_MESSAGE) from None
+
+
 def read_line(prompt: str) -> str | None:
     """Read one line from standard input, keeping any queued later lines."""
     print(prompt, end="", file=sys.stderr, flush=True)
@@ -110,36 +122,63 @@ def read_line(prompt: str) -> str | None:
     return line.rstrip("\n")
 
 
+def accept_proof(line: str | None) -> str | None:
+    """Judge one proof line by the SDK's own rule, inside the hidden window.
+
+    The rule is the SDK's, not a local imitation of it: the UTF-16 bound is
+    measured first and the blank test then uses ECMAScript whitespace over the
+    exact string, so a line a local ``str.strip`` would call empty is still a
+    proof the SDK submits verbatim, and a line accepted here is exactly a line the
+    submission call accepts. End of input stays ``None``; an invalid line keeps
+    the SDK's own local failure, which names the field and never the value.
+    """
+    if line is None:
+        return None
+    return require_bounded_text(line, "code", MAX_VERIFICATION_CODE_UTF16_UNITS)
+
+
 def read_proof() -> str | None:
     """Read one proof line with echo off at a terminal, and never echo it.
 
     Piped input is never echoed, so it needs no terminal control. At an
     interactive terminal echo must be disabled *before* the read; if that is not
-    possible the example stops with exit 1 instead of reading in clear text.
+    possible the example stops with exit 1 instead of reading in clear text. The
+    saved settings stay saved until restoration succeeds, and the line is judged
+    by :func:`accept_proof` *inside* that window, so a usable code is returned
+    only after that confirmation: a terminal that cannot be repaired is a fixed
+    exit 1, never a traceback and never a submission. Only end of input keeps a
+    ``None`` outcome that a terminal fault cannot replace; a line the SDK refuses
+    fails locally the way the submission call would. The nested ``finally`` runs
+    on every path, including a setup call that failed after changing the
+    attributes and an interrupted read, so teardown repairs the terminal without
+    ever releasing input.
     """
     prompt = "verification code (not echoed): "
     if not _interactive():
         return read_line(prompt)
-    if termios is None:
-        raise SystemExit(_PROTECTED_UNAVAILABLE)
+    protection = ProtectedTerminal(_standard_descriptor())
+    accepted: str | None = None
+    restored = False
     try:
-        descriptor = sys.stdin.fileno()
-        previous = termios.tcgetattr(descriptor)
-    except (AttributeError, OSError, ValueError, termios.error):
-        raise SystemExit(_PROTECTED_UNAVAILABLE) from None
-    hidden = list(previous)
-    hidden[3] &= ~termios.ECHO
-    try:
-        termios.tcsetattr(descriptor, termios.TCSANOW, hidden)
-    except (OSError, ValueError, termios.error):
-        raise SystemExit(_PROTECTED_UNAVAILABLE) from None
-    try:
-        return read_line(prompt)
-    finally:
         try:
-            termios.tcsetattr(descriptor, termios.TCSANOW, previous)
-        except (OSError, ValueError, termios.error):
-            pass
+            protection.hide()
+            accepted = accept_proof(read_line(prompt))
+        finally:
+            restored = protection.restore()
+            if not restored:
+                # Bounded final repair on every path. It can put the terminal
+                # back, and it can never authorize the code that was read.
+                protection.cleanup()
+    except TerminalUnavailable:
+        # The attributes may already have changed before that error; the repair
+        # above already ran, and nothing was read.
+        raise SystemExit(UNAVAILABLE_MESSAGE) from None
+    if accepted is None:
+        # No usable code was read, so no terminal fault can change that outcome.
+        return None
+    if not restored:
+        raise SystemExit(RESTORE_FAILED_MESSAGE)
+    return accepted
 
 
 async def read_settled_state(

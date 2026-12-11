@@ -21,9 +21,12 @@ The client refuses redirects as transport failures, keeps no cookie jar, disable
 environment trust and extra authentication, never retries, never replays a
 request and never inspects what it sends beyond the validation in
 :mod:`teekirol_conversations.validation`. Each call owns one absolute monotonic
-deadline across connection, headers and the complete body read; expiry raises
-:class:`~teekirol_conversations.errors.ConversationsAbortError` and ordinary task
-cancellation still propagates as :class:`asyncio.CancelledError` after cleanup.
+deadline across connection, headers, the complete body read and response cleanup,
+and that deadline is checked again immediately before an outcome is delivered, so
+expiry raises :class:`~teekirol_conversations.errors.ConversationsAbortError` even
+when it happens during close. An ordinary cleanup failure inside the budget keeps
+a completed, validated answer, and ordinary task cancellation still propagates as
+:class:`asyncio.CancelledError` after bounded cleanup.
 
 Two private hooks exist only so ordinary mock transports and fast deadline tests
 can drive the same code path. They are constructor keywords prefixed with an
@@ -38,7 +41,16 @@ import contextlib
 import time
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Callable, Final, Generic, Iterator, Literal, TypeVar, cast
+from typing import (
+    AsyncIterator,
+    Callable,
+    Final,
+    Generic,
+    Iterator,
+    Literal,
+    TypeVar,
+    cast,
+)
 
 import httpx
 
@@ -146,6 +158,41 @@ class _DispatchOutcome:
     timed_out: bool = False
     transport_failed: bool = False
     cleanup_failed: bool = False
+
+
+class _CloseRecordingStream(httpx.AsyncByteStream):
+    """A transparent delegate that keeps only an ordinary ``aclose`` fault.
+
+    HTTPX closes the response's own stream from inside its read pipeline, before
+    the content decoder and the chunker have finished flushing. A fault from that
+    close must neither look like a read or decode failure nor truncate a body
+    that already arrived, so iteration is forwarded unchanged and only ``aclose``
+    is observed. An ordinary exception there becomes one recorded cleanup
+    disposition with no retained exception of its own; task cancellation is a
+    ``BaseException`` and still propagates unchanged. This is a boundary wrapper,
+    not a body reader: ``Response.aread`` still does all the reading and decoding.
+    """
+
+    __slots__ = ("_outcome", "_stream")
+
+    def __init__(
+        self, stream: httpx.AsyncByteStream, outcome: _DispatchOutcome
+    ) -> None:
+        self._stream = stream
+        self._outcome = outcome
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        # The declared async-generator shape of ``httpx.AsyncByteStream`` itself,
+        # forwarded chunk for chunk: a read fault still reaches the caller as one.
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        try:
+            await self._stream.aclose()
+        except Exception:
+            # One bounded disposition: no transport detail and no traceback.
+            self._outcome.cleanup_failed = True
 
 
 @contextlib.contextmanager
@@ -443,6 +490,16 @@ class ConversationsClient:
                 response = await transport.handle_async_request(request)
                 outcome.status = response.status_code
                 if outcome.status not in REDIRECT_STATUSES:
+                    # HTTPX's own complete-body read, unchanged, over a stream
+                    # whose own close is observed instead of escaping as a read
+                    # fault or truncating the decoder and chunker flush. The
+                    # entered transport is an async one, so this is the normal
+                    # shape; ``Response.stream`` is typed as the sync/async union,
+                    # so the guard is what keeps the delegate's type exact and
+                    # leaves a wrong-type stream to HTTPX's own rejection.
+                    stream = response.stream
+                    if isinstance(stream, httpx.AsyncByteStream):
+                        response.stream = _CloseRecordingStream(stream, outcome)
                     body = await response.aread()
                     outcome.read_complete = True
         except TimeoutError:
@@ -462,9 +519,14 @@ class ConversationsClient:
             if response is not None:
                 # A redirect body and an interrupted body stream are both closed
                 # inside whatever is left of this call's budget, so a stalled
-                # stream cannot outlive the call.
-                outcome.cleanup_failed = not await self._close(response, deadline)
-        if outcome.timed_out:
+                # stream cannot outlive the call. A close fault already seen at
+                # the end of a complete read is kept, not overwritten.
+                closed = await self._close(response, deadline)
+                outcome.cleanup_failed = outcome.cleanup_failed or not closed
+        # This call's own deadline covers cleanup too, so it is checked once more
+        # immediately before any outcome is classified or delivered. Expiry wins
+        # over a redirect, a transport failure and a cleanup failure alike.
+        if outcome.timed_out or self._expired(deadline):
             raise ConversationsAbortError(
                 _abort_message(plan.operation, dispatched),
                 commit_unknown=dispatched,
@@ -548,8 +610,9 @@ class ConversationsClient:
 
         The result is ``True`` only when the stream is closed. A cleanup failure,
         including one that outlived the budget, is reported as a boolean and its
-        exception is discarded, so no transport detail is retained. An ordinary
-        task cancellation still propagates instead of being converted.
+        exception is discarded, so no transport detail is retained. It never gets
+        a second budget of its own and it never waits twice. An ordinary task
+        cancellation still propagates instead of being converted.
         """
         remaining = deadline - self._clock()
         closed = True

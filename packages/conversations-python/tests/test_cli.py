@@ -34,7 +34,9 @@ import time
 
 import httpx
 import pytest
+import termios
 
+import teekirol_conversations._terminal as terminal_module
 import teekirol_conversations.cli as cli
 from teekirol_conversations.validation import utf16_units
 from cli_support import (
@@ -59,20 +61,27 @@ from cli_support import (
     answerable_state,
     console_executable,
     conversation_state,
+    directory_lock_state,
     create_start_body,
     echo_enabled,
     echo_receipt,
     empty_page,
+    install_terminal_launcher,
+    installed_example,
     journal_mode,
     journal_record,
     page_body,
     pipe_lines,
+    queued_input,
     read_journal,
     receipt_body,
     retry_message_path,
     retry_proof_path,
     run_console,
     scripts_directory,
+    terminal_attributes,
+    terminal_environment,
+    terminal_events,
     terminal_pair,
     verified_state,
     write_journal,
@@ -1226,7 +1235,7 @@ def test_a_terminal_without_protected_input_stops_without_http(
         {("GET", CONVERSATION_PATH): [("json", 200, answerable_state())]}
     )
     out, err = Collector(), Collector()
-    monkeypatch.setattr(cli, "termios", None)
+    monkeypatch.setattr(terminal_module, "termios", None)
     try:
         code = cli.run_cli(
             argv=["--resume", str(journal_path)],
@@ -1369,6 +1378,583 @@ def test_a_hidden_prompt_restores_the_terminal_at_the_budget(
     assert saved["h"] == CHALLENGE
     assert UUID_V4.fullmatch(saved["s"]) is not None
     assert transport.count("POST", VERIFICATION_PATH) == 0
+
+
+# ------------------------------------------------------- protected proof restore
+
+#: The real call the test-side fault wrapper delegates to.
+real_setattr = termios.tcsetattr
+
+
+def wait_for_prompt(collector: Collector, needle: str, timeout: float = 20.0) -> None:
+    """Wait until an in-process run has written one prompt to its stderr."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in collector.text():
+            return
+        time.sleep(0.01)
+    raise AssertionError("the expected prompt did not appear in time")
+
+
+class SetattrFault:
+    """A test-side ``termios.tcsetattr`` that fails at named calls.
+
+    The call is classified by the saved ``ECHO`` bit, so the faulting step is the
+    setup or the restoration itself and never depends on an ordinal arithmetic the
+    production code controls. Unless the outcome is an interrupt, the real call
+    runs first: that models the documented case where the attributes changed even
+    though the call never confirmed it. ``interrupt`` raises the built-in
+    ``InterruptedError`` and ``interrupt-native`` the native ``termios.error``
+    shape, whose number lives in ``args[0]`` and which is not an ``OSError``.
+    """
+
+    def __init__(self, plan: dict[tuple[str, int], str]) -> None:
+        self._plan = plan
+        self._counters = {"setup": 0, "restore": 0}
+        self.calls: list[tuple[str, int]] = []
+
+    def __call__(self, descriptor: int, when: int, attributes: list[int]) -> None:
+        hidden = not bool(attributes[3] & termios.ECHO)
+        kind = "setup" if hidden else "restore"
+        self._counters[kind] += 1
+        ordinal = self._counters[kind]
+        self.calls.append((kind, ordinal))
+        outcome = self._plan.get((kind, ordinal))
+        if outcome == "interrupt":
+            raise InterruptedError(errno.EINTR, "synthetic interrupt")
+        if outcome == "interrupt-native":
+            raise termios.error(errno.EINTR, "synthetic interrupt")
+        real_setattr(descriptor, when, attributes)
+        if outcome == "error":
+            raise OSError(errno.EIO, "synthetic terminal failure")
+
+    def of(self, kind: str) -> int:
+        return sum(1 for entry, _ in self.calls if entry == kind)
+
+
+def install_setattr_fault(
+    monkeypatch: pytest.MonkeyPatch, plan: dict[tuple[str, int], str]
+) -> SetattrFault:
+    fault = SetattrFault(plan)
+    monkeypatch.setattr(terminal_module.termios, "tcsetattr", fault)
+    return fault
+
+
+def answerable_script() -> dict[tuple[str, str], list[object]]:
+    """One answerable state, then one accepted proof and the verified page."""
+    return {
+        ("GET", CONVERSATION_PATH): [
+            ("json", 200, answerable_state()),
+            ("json", 200, verified_state()),
+        ],
+        ("POST", VERIFICATION_PATH): [("json", 200, {"outcome": "verified"})],
+        ("GET", MESSAGES_PATH): [("json", 200, empty_page())],
+    }
+
+
+def proof_attempt(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A journal already holding the saved proof pair, as an interruption leaves it."""
+    journal_path = tmp_path / "attempt.json"
+    write_journal(
+        journal_path, journal_record(phase="read", c=CONVERSATION, m=MESSAGE)
+    )
+    return journal_path
+
+
+@pytest.mark.parametrize("shape", ["interrupt", "interrupt-native"])
+def test_a_recovered_interrupt_on_restoration_still_submits_once(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """Both native EINTR shapes are retried, and the same read still submits."""
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(
+        monkeypatch, {("restore", 1): shape, ("restore", 2): shape}
+    )
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    transport = ScriptedTransport(answerable_script())
+    try:
+        worker_error: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                exit_codes.append(
+                    cli.run_cli(
+                        argv=["--resume", str(journal_path)],
+                        environ=ENVIRONMENT,
+                        stdin_fd=slave,
+                        stdout=out,
+                        stderr=err,
+                        _transport=transport.transport,
+                        _deadline_seconds=20.0,
+                    )
+                )
+            except BaseException as error:  # pragma: no cover - reported below
+                worker_error.append(error)
+
+        exit_codes: list[int] = []
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, "verification code (not echoed): ")
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        assert worker_error == []
+        restored = echo_enabled(slave)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert exit_codes == [0], err.text()
+    assert fault.of("restore") == 3, "two interrupted calls and the successful retry"
+    assert restored is True
+    assert transport.count("POST", VERIFICATION_PATH) == 1
+
+
+def test_a_persistently_unrestorable_terminal_discards_the_code(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed restoration is a bounded exit 1 with no submission and no change."""
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(
+        monkeypatch, {("restore", 1): "error", ("restore", 2): "error"}
+    )
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=20.0,
+            )
+        )
+
+    try:
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, "verification code (not echoed): ")
+        before = journal_path.read_bytes()
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        worker.join(timeout=30.0)
+        after = journal_path.read_bytes()
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert outcome == [1], err.text()
+    assert err.text().count(
+        "stopped: the terminal could not be restored, so the proof was discarded"
+    ) == 1
+    assert VERIFY_CODE not in err.text()
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+    assert after == before, "the saved proof phase and identifiers are untouched"
+    saved = read_journal(journal_path)
+    assert saved["phase"] == "proof" and saved["h"] == CHALLENGE
+    assert fault.of("restore") == 2, "the prompt attempt and the teardown repair"
+
+
+def test_teardown_repairs_a_terminal_the_prompt_could_not_confirm(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late repair restores the terminal, and it still cannot release the code."""
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(monkeypatch, {("restore", 1): "error"})
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=20.0,
+            )
+        )
+
+    try:
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, "verification code (not echoed): ")
+        before = journal_path.read_bytes()
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        worker.join(timeout=30.0)
+        after = journal_path.read_bytes()
+        restored = echo_enabled(slave)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert outcome == [1], err.text()
+    assert restored is True, "teardown repaired the terminal"
+    assert fault.of("restore") == 2
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+    assert after == before
+
+
+def test_a_setup_fault_never_reads_the_protected_line(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed hide is the fixed exit 1, before the prompt and before any read."""
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(monkeypatch, {("setup", 1): "error"})
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    try:
+        # The code is queued *before* the invocation starts, so a single read of
+        # the descriptor would have consumed it.
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        exit_code = cli.run_cli(
+            argv=["--resume", str(journal_path)],
+            environ=ENVIRONMENT,
+            stdin_fd=slave,
+            stdout=out,
+            stderr=err,
+            _transport=transport.transport,
+            _deadline_seconds=20.0,
+        )
+        still_queued = queued_input(slave, timeout=0.2)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert exit_code == 1
+    assert err.text().strip() == (
+        "stopped: protected input is not available on this terminal"
+    )
+    assert "verification code" not in err.text()
+    assert fault.of("setup") == 1 and fault.of("restore") == 1
+    assert still_queued.startswith(VERIFY_CODE.encode("utf-8")), still_queued
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+
+
+def test_an_interrupted_setup_is_retried_and_completes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(monkeypatch, {("setup", 1): "interrupt"})
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=20.0,
+            )
+        )
+
+    try:
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, "verification code (not echoed): ")
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        worker.join(timeout=30.0)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert outcome == [0], err.text()
+    assert fault.of("setup") == 2
+    assert transport.count("POST", VERIFICATION_PATH) == 1
+
+
+def test_a_read_failure_keeps_its_outcome_and_restores_the_terminal(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An oversized line is the documented limit failure, not a proof submission."""
+    journal_path = proof_attempt(tmp_path)
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=20.0,
+            )
+        )
+
+    try:
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, "verification code (not echoed): ")
+        os.write(master, (("9" * 400) + "\n").encode("utf-8"))
+        worker.join(timeout=30.0)
+        restored = echo_enabled(slave)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert outcome == [1], err.text()
+    assert "documented limit" in err.text()
+    assert restored is True
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+
+
+def test_the_helper_retries_only_an_interrupted_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both native EINTR shapes repeat; a refusal or another number does not."""
+    master, slave = terminal_pair()
+    state: dict[str, object] = {"armed": False, "count": 0, "error": None}
+
+    def scripted(descriptor: int, when: int, attributes: list[int]) -> None:
+        if not state["armed"]:
+            real_setattr(descriptor, when, attributes)
+            return
+        state["count"] = int(state["count"]) + 1
+        if state["count"] == 1:
+            raise state["error"]  # type: ignore[misc]
+        real_setattr(descriptor, when, attributes)
+
+    monkeypatch.setattr(terminal_module.termios, "tcsetattr", scripted)
+    try:
+        outcome: list[bool] = []
+        for error, expected_calls in (
+            (InterruptedError(errno.EINTR, "synthetic interrupt"), 2),
+            (termios.error(errno.EINTR, "synthetic interrupt"), 2),
+            (OSError(errno.EINTR, "synthetic interrupt"), 2),
+            (OSError(errno.EIO, "synthetic terminal failure"), 1),
+        ):
+            protection = terminal_module.ProtectedTerminal(slave)
+            protection.hide()
+            state.update(armed=True, count=0, error=error)
+            outcome.append(protection.restore())
+            state["armed"] = False
+            assert state["count"] == expected_calls, error
+        assert outcome == [True, True, True, False]
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_a_setup_fault_that_changed_the_attributes_is_repaired(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed hide can already have changed the settings; teardown restores them."""
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(monkeypatch, {("setup", 1): "error"})
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    try:
+        before = terminal_attributes(slave)
+        # Queued before the run: a failed hide must never consume it.
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        exit_code = cli.run_cli(
+            argv=["--resume", str(journal_path)],
+            environ=ENVIRONMENT,
+            stdin_fd=slave,
+            stdout=out,
+            stderr=err,
+            _transport=transport.transport,
+            _deadline_seconds=20.0,
+        )
+        after = terminal_attributes(slave)
+        still_queued = queued_input(slave, timeout=0.2)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert exit_code == 1
+    assert err.text().strip() == (
+        "stopped: protected input is not available on this terminal"
+    )
+    assert after == before, "teardown restored the exact settings"
+    # The setup call, then the one teardown repair it made possible.
+    assert fault.of("setup") == 1 and fault.of("restore") == 1
+    assert still_queued.startswith(VERIFY_CODE.encode("utf-8")), still_queued
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+
+
+class InvocationClock:
+    """The cli module's monotonic clock, which one test advances on cue."""
+
+    def __init__(self) -> None:
+        self._origin = time.monotonic()
+        self.offset = 0.0
+
+    def monotonic(self) -> float:
+        return self._origin + self.offset
+
+
+@pytest.mark.parametrize("supplied", ["eof", "blank"])
+def test_no_usable_proof_input_keeps_its_outcome_when_the_restore_fails(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, supplied: str
+) -> None:
+    """End of input and a blank line stay input outcomes, restore or not."""
+    journal_path = proof_attempt(tmp_path)
+    fault = install_setattr_fault(monkeypatch, {("restore", 1): "error"})
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=20.0,
+            )
+        )
+
+    restored: bool | None = None
+    try:
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, PROOF_PROMPT)
+        if supplied == "eof":
+            # Closing the master is how a terminal reports end of input; the slave
+            # then has no settings left to inspect, so the attempt count is the
+            # evidence that the teardown repair ran.
+            os.close(master)
+            master = -1
+        else:
+            os.write(master, b"\n")
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+        if master >= 0:
+            restored = echo_enabled(slave)
+    finally:
+        if master >= 0:
+            os.close(master)
+        os.close(slave)
+    assert outcome == [2], err.text()
+    assert "status input-required" in out.text()
+    assert "the proof was discarded" not in err.text()
+    assert VERIFY_CODE not in err.text()
+    if restored is not None:
+        assert restored is True, "the teardown repair still put the terminal back"
+    # The prompt attempt and the teardown repair: no third read of the input.
+    assert fault.of("restore") == 2
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+    saved = read_journal(journal_path)
+    assert saved["phase"] == "proof" and saved["h"] == CHALLENGE
+
+
+def test_a_proof_that_crosses_the_budget_after_restoring_is_never_submitted(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A successful restore can spend the budget without any suspension.
+
+    The restore is synchronous, so the deadline can pass between the read and the
+    submission. Nothing was dispatched, so that pause neither submits the code nor
+    claims an unknown commit.
+    """
+    journal_path = proof_attempt(tmp_path)
+    fault = SetattrFault({})
+    clock = InvocationClock()
+    monkeypatch.setattr(cli, "time", clock)
+
+    def advance_after_restore(
+        descriptor: int, when: int, attributes: list[int]
+    ) -> None:
+        fault(descriptor, when, attributes)
+        if fault.calls and fault.calls[-1][0] == "restore":
+            clock.offset = 61.0
+
+    monkeypatch.setattr(terminal_module.termios, "tcsetattr", advance_after_restore)
+    transport = ScriptedTransport(answerable_script())
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    outcome: list[int] = []
+
+    def run() -> None:
+        outcome.append(
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=60.0,
+            )
+        )
+
+    try:
+        worker = threading.Thread(target=run)
+        worker.start()
+        wait_for_prompt(err, PROOF_PROMPT)
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        worker.join(timeout=30.0)
+        assert not worker.is_alive()
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert outcome == [75], err.text()
+    assert "status paused" in out.text()
+    assert "commit-unknown" not in out.text()
+    assert "during a write" not in err.text()
+    assert "invocation budget expired" in err.text()
+    assert VERIFY_CODE not in err.text()
+    assert fault.of("restore") == 1, "the successful restore is not repeated"
+    assert transport.count("POST", VERIFICATION_PATH) == 0
+    saved = read_journal(journal_path)
+    assert saved["phase"] == "proof" and saved["h"] == CHALLENGE
+
+
+def test_an_interrupted_terminal_repair_still_releases_the_input_and_the_lock(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Teardown is repair only: an interrupt there frees the descriptor and lock."""
+    journal_path = proof_attempt(tmp_path)
+    transport = ScriptedTransport(answerable_script())
+
+    def interrupted(protection: object) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(terminal_module.ProtectedTerminal, "cleanup", interrupted)
+    master, slave = terminal_pair()
+    out, err = Collector(), Collector()
+    try:
+        # The code is queued before the run, so the prompt itself succeeds.
+        os.write(master, f"{VERIFY_CODE}\n".encode("utf-8"))
+        with pytest.raises(KeyboardInterrupt):
+            cli.run_cli(
+                argv=["--resume", str(journal_path)],
+                environ=ENVIRONMENT,
+                stdin_fd=slave,
+                stdout=out,
+                stderr=err,
+                _transport=transport.transport,
+                _deadline_seconds=20.0,
+            )
+        blocking = os.get_blocking(slave)
+        lock = directory_lock_state(journal_path)
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert blocking is True, "the descriptor's previous blocking mode is restored"
+    assert lock == "free", "the attempt lock is released"
+    assert transport.count("POST", VERIFICATION_PATH) == 1
 
 
 def test_the_private_settings_representation_hides_the_origin() -> None:
@@ -1619,11 +2205,30 @@ def test_the_installed_console_never_replays_a_message_or_a_code(
         )
         resumed = run_console("--resume", str(journal_path), origin=fixture.origin)
         assert resumed.returncode == 0, resumed.stderr
+        # The resumed process retries the saved pair first, under the exact full
+        # path built from the journal's H and S: no other proof attempt, no fresh
+        # code and no earlier request can precede it.
         retry = fixture.requests[settled_before]
-        assert f"POST {retry['path']}" == (
-            f"POST {retry_proof_path(saved['h'], saved['s'])}"
-        )
+        assert retry["method"] == "POST"
+        assert retry["path"] == retry_proof_path(saved["h"], saved["s"])
         assert retry["has_body"] is False
+        assert retry["body_length"] == 0, "the retry carries no code and no bytes"
+        assert retry["challenge_id"] is None and retry["submission_id"] is None
+        # After that one retry only the intended settle reads happen, and nothing
+        # else at all is sent to the origin.
+        following = fixture.requests[settled_before + 1 :]
+        assert [f"{entry['method']} {entry['path']}" for entry in following] == [
+            f"GET {CONVERSATION_PATH}",
+            f"GET {MESSAGES_PATH}",
+        ]
+        assert [entry["body_length"] for entry in following] == [0, 0]
+        assert fixture.unscripted == []
+        proof_calls = [
+            entry
+            for entry in fixture.requests
+            if entry["method"] == "POST" and "/verification" in entry["path"]
+        ]
+        assert len(proof_calls) == 2, proof_calls  # the lost code and that one retry
         # Across both processes: one message body, one code body, one bodyless retry.
         assert fixture.count("POST", MESSAGES_PATH) == 1
         assert fixture.count("POST", VERIFICATION_PATH) == 1
@@ -1659,6 +2264,324 @@ def test_the_installed_console_restores_echo_after_an_interrupt(
     assert code != 0
     assert "stopped: interrupted" in stderr
     assert_content_free(stderr, "standard error")
+    assert_content_free(stdout, "standard output")
+
+
+RESTORE_DIAGNOSTIC = (
+    "stopped: the terminal could not be restored, so the proof was discarded"
+)
+UNAVAILABLE_DIAGNOSTIC = (
+    "stopped: protected input is not available on this terminal"
+)
+PROOF_PROMPT = "verification code (not echoed): "
+
+#: A proof the SDK accepts and Python's own ``str.strip`` would call blank:
+#: U+001C and U+001F are whitespace to Python and not to ECMAScript, so only the
+#: SDK's rule can classify this line, and it is submitted verbatim.
+SDK_ONLY_PROOF = "\x1c\x1f"
+
+
+#: The two shipped executables that read one protected proof: the installed
+#: console and the packaged example inside the same wheel.
+TERMINAL_TARGETS = ("console", "example")
+
+
+def terminal_target(
+    tmp_path: pathlib.Path, *, target: str, fault: str, origin: str
+) -> tuple[PtyConsole, pathlib.Path, pathlib.Path]:
+    """One fresh interactive start of a shipped executable, behind the launcher.
+
+    Both targets are the real packaged entry points. The console journals the
+    attempt under ``--state``; the example keeps its identifiers in memory. The
+    test-only launcher in front of either one rebinds ``termios.tcsetattr`` in its
+    own process and logs only the events it injected.
+    """
+    launcher = install_terminal_launcher(tmp_path)
+    log_path = tmp_path / f"terminal-{target}.log"
+    journal_path = tmp_path / "attempt.json"
+    entry: pathlib.Path
+    arguments: tuple[str, ...]
+    if target == "console":
+        entry = console_executable()
+        arguments = ("--state", str(journal_path))
+    else:
+        entry = installed_example()
+        arguments = ()
+    console = PtyConsole(
+        *arguments,
+        origin=origin,
+        environment=terminal_environment(
+            target=entry, log_path=log_path, fault=fault
+        ),
+        command=(sys.executable, str(launcher)),
+    )
+    return console, log_path, journal_path
+
+
+def reach_the_proof_prompt(console: PtyConsole) -> None:
+    """Drive one fresh start of either executable up to the protected prompt."""
+    console.wait_for_stderr("message text: ")
+    console.write_line(MESSAGE_TEXT)
+    console.wait_for_stderr(PROOF_PROMPT)
+
+
+@pytest.mark.parametrize("target", TERMINAL_TARGETS)
+@pytest.mark.parametrize("shape", ["interrupt-once", "interrupt-native-once"])
+def test_the_installed_terminal_recovers_an_interrupted_restoration(
+    tmp_path: pathlib.Path, target: str, shape: str
+) -> None:
+    """One interrupted restore is retried, so the same read is still submitted.
+
+    The launcher injects both native shapes of one interrupted call: the built-in
+    ``InterruptedError`` and the native ``termios.error``, which is not an
+    ``OSError`` and keeps its number in ``args[0]``.
+    """
+    with LoopbackFixture(script()) as fixture:
+        console, log_path, journal_path = terminal_target(
+            tmp_path, target=target, fault=f"restore:{shape}", origin=fixture.origin
+        )
+        try:
+            before = terminal_attributes(console._slave)
+            reach_the_proof_prompt(console)
+            console.write_line(VERIFY_CODE)
+            code = console.wait(timeout=60.0)
+            after = terminal_attributes(console._slave)
+        finally:
+            console.close()
+        stdout, stderr = console.stdout(), console.stderr()
+        proof_calls = fixture.count("POST", VERIFICATION_PATH)
+        bodies = [
+            entry["has_body"]
+            for entry in fixture.requests
+            if entry["method"] == "POST" and entry["path"] == VERIFICATION_PATH
+        ]
+        journal = read_journal(journal_path) if target == "console" else None
+    assert code == 0, stderr
+    assert proof_calls == 1
+    assert bodies == [True], "the recovered read submits its code exactly once"
+    assert after == before, "the exact settings are restored"
+    assert before[3] & termios.ECHO
+    events = [
+        entry for entry in terminal_events(log_path) if entry["event"] == "setattr"
+    ]
+    restores = [entry for entry in events if entry["kind"] == "restore"]
+    assert [entry["ordinal"] for entry in restores] == [1, 2], restores
+    assert restores[0]["action"] == shape
+    assert restores[1]["action"] is None
+    assert "verification" in stdout
+    assert "Traceback" not in stderr
+    assert_content_free(stderr, "standard error")
+    if journal is not None:
+        assert journal["phase"] == "read"
+
+
+@pytest.mark.parametrize("target", TERMINAL_TARGETS)
+def test_the_installed_terminal_discards_a_code_it_cannot_unhide(
+    tmp_path: pathlib.Path, target: str
+) -> None:
+    """A persistent restore failure is exit 1, no proof, and no state change."""
+    with LoopbackFixture(script()) as fixture:
+        console, log_path, journal_path = terminal_target(
+            tmp_path, target=target, fault="restore:fail-always", origin=fixture.origin
+        )
+        try:
+            reach_the_proof_prompt(console)
+            journal_before = (
+                journal_path.read_bytes() if target == "console" else b""
+            )
+            console.write_line(VERIFY_CODE)
+            code = console.wait(timeout=60.0)
+            journal_after = (
+                journal_path.read_bytes() if target == "console" else b""
+            )
+            hidden = echo_enabled(console._slave)
+        finally:
+            console.close()
+        stdout, stderr = console.stdout(), console.stderr()
+        proof_calls = fixture.count("POST", VERIFICATION_PATH)
+        saved = read_journal(journal_path) if target == "console" else None
+    assert code == 1
+    assert stderr.count(RESTORE_DIAGNOSTIC) == 1
+    assert "Traceback" not in stderr
+    assert VERIFY_CODE not in stderr
+    assert VERIFY_CODE not in stdout
+    assert proof_calls == 0
+    assert "verification" not in stdout
+    assert hidden is False, "the fault left echo off; only repair was impossible"
+    assert journal_after == journal_before, "no journal byte changed"
+    if saved is None:
+        assert not journal_path.exists(), "the example writes no journal"
+    else:
+        assert saved["phase"] == "proof" and saved["h"] == CHALLENGE
+    attempts = [
+        entry
+        for entry in terminal_events(log_path)
+        if entry["event"] == "setattr" and entry["kind"] == "restore"
+    ]
+    assert len(attempts) == 2, "the prompt attempt and the teardown repair"
+    assert {entry["action"] for entry in attempts} == {"fail-always"}
+    assert_content_free(stdout, "standard output")
+
+
+@pytest.mark.parametrize("target", TERMINAL_TARGETS)
+def test_the_installed_terminal_repairs_a_late_restore_and_never_sends(
+    tmp_path: pathlib.Path, target: str
+) -> None:
+    """A late repair restores the terminal, and the discarded code is still out."""
+    with LoopbackFixture(script()) as fixture:
+        console, log_path, journal_path = terminal_target(
+            tmp_path, target=target, fault="restore:fail-once", origin=fixture.origin
+        )
+        try:
+            before = terminal_attributes(console._slave)
+            reach_the_proof_prompt(console)
+            journal_before = (
+                journal_path.read_bytes() if target == "console" else b""
+            )
+            console.write_line(VERIFY_CODE)
+            code = console.wait(timeout=60.0)
+            after = terminal_attributes(console._slave)
+        finally:
+            console.close()
+        stdout, stderr = console.stdout(), console.stderr()
+        proof_calls = fixture.count("POST", VERIFICATION_PATH)
+        assert code == 1
+        assert stderr.count(RESTORE_DIAGNOSTIC) == 1
+        assert "Traceback" not in stderr
+        assert VERIFY_CODE not in stderr and VERIFY_CODE not in stdout
+        assert proof_calls == 0
+        assert "verification" not in stdout
+        assert after == before, "the teardown repair restored the exact settings"
+        assert directory_lock_state(journal_path) == "free"
+        if target != "console":
+            assert not journal_path.exists()
+            return
+        assert journal_path.read_bytes() == journal_before
+        saved_before = read_journal(journal_path)
+        # Nothing was asked of the origin while that prompt failed, so the saved
+        # pair is untouched and is exactly what the resume has to retry.
+        assert saved_before["phase"] == "proof"
+        assert saved_before["h"] == CHALLENGE and saved_before["s"]
+        # The saved pair is still exactly resumable, and the retry is bodyless.
+        fixture.rescript(
+            {
+                ("GET", CONVERSATION_PATH): [("json", 200, verified_state())],
+                ("POST", VERIFICATION_PATH + "/*/submissions/*/retry"): [
+                    ("json", 200, {"outcome": "verified"})
+                ],
+                ("GET", MESSAGES_PATH): [("json", 200, empty_page())],
+            }
+        )
+        resumed = run_console("--resume", str(journal_path), origin=fixture.origin)
+        assert resumed.returncode == 0, resumed.stderr
+        assert read_journal(journal_path)["phase"] == "read"
+        # The resumed attempt retries the exact saved H and S under the full path,
+        # once, and that retry carries no code and no entity bytes at all.
+        retry = [
+            entry
+            for entry in fixture.requests
+            if entry["method"] == "POST" and entry["path"].endswith("/retry")
+        ]
+        assert [entry["path"] for entry in retry] == [
+            retry_proof_path(saved_before["h"], saved_before["s"])
+        ]
+        assert retry[0]["has_body"] is False
+        assert retry[0]["body_length"] == 0, "the retry carries no code and no bytes"
+        assert retry[0]["challenge_id"] is None and retry[0]["submission_id"] is None
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected_code", "expected_proofs"),
+    [("", 0, 1), ("restore:fail-always", 1, 0)],
+)
+def test_the_installed_example_judges_a_proof_by_the_sdk_rule(
+    tmp_path: pathlib.Path, fault: str, expected_code: int, expected_proofs: int
+) -> None:
+    """A line Python's own ``str.strip`` calls blank is still a proof to the SDK.
+
+    ``SDK_ONLY_PROOF`` holds only units ECMAScript does not treat as whitespace,
+    so a local ``strip`` test would call it empty: it would then be handed on
+    without a confirmed restoration, which is the very code the example must
+    never release. Judged by the SDK's rule inside the hidden window instead, a
+    working terminal submits that exact line once and an unrepairable one
+    withholds it like any other proof.
+    """
+    with LoopbackFixture(script()) as fixture:
+        console, _log_path, journal_path = terminal_target(
+            tmp_path, target="example", fault=fault, origin=fixture.origin
+        )
+        try:
+            reach_the_proof_prompt(console)
+            console.write_line(SDK_ONLY_PROOF)
+            code = console.wait(timeout=60.0)
+        finally:
+            console.close()
+        stdout, stderr = console.stdout(), console.stderr()
+        proof_calls = fixture.count("POST", VERIFICATION_PATH)
+    assert not journal_path.exists(), "the example writes no journal at all"
+    assert code == expected_code, stderr
+    assert proof_calls == expected_proofs
+    assert SDK_ONLY_PROOF not in stderr and SDK_ONLY_PROOF not in stdout
+    assert "Traceback" not in stderr
+    if expected_proofs:
+        assert "verification" in stdout
+    else:
+        assert stderr.count(RESTORE_DIAGNOSTIC) == 1
+        assert "verification" not in stdout
+
+
+@pytest.mark.parametrize("target", TERMINAL_TARGETS)
+@pytest.mark.parametrize("fault", ["setup:fail-always", "setup:changed-fail-always"])
+def test_the_installed_terminal_never_reads_after_a_setup_failure(
+    tmp_path: pathlib.Path, target: str, fault: str
+) -> None:
+    """A failed hide exits 1 with the fixed diagnostic and leaves the line queued.
+
+    The second fault applies the real call and then reports a failure, so the
+    attributes really did change: only the bounded repair can put them back.
+    """
+    with LoopbackFixture(script()) as fixture:
+        console, log_path, journal_path = terminal_target(
+            tmp_path, target=target, fault=fault, origin=fixture.origin
+        )
+        try:
+            before = terminal_attributes(console._slave)
+            console.wait_for_stderr("message text: ")
+            console.write_line(MESSAGE_TEXT)
+            # The proof line is offered only once the message is on its way, and
+            # the failed hide means the protected read never begins.
+            console.wait_for_stdout("receipt ")
+            console.write_line(VERIFY_CODE)
+            code = console.wait(timeout=60.0)
+            still_queued = queued_input(console._slave, timeout=1.0)
+            after = terminal_attributes(console._slave)
+        finally:
+            console.close()
+        stderr = console.stderr()
+        stdout = console.stdout()
+        proof_calls = fixture.count("POST", VERIFICATION_PATH)
+        events = terminal_events(log_path)
+    assert code == 1, stderr
+    assert stderr.strip() == UNAVAILABLE_DIAGNOSTIC
+    assert PROOF_PROMPT not in stderr
+    assert "Traceback" not in stderr
+    assert proof_calls == 0
+    assert after == before, "the failed setup was put back"
+    assert still_queued.startswith(VERIFY_CODE.encode("utf-8")), still_queued
+    hides = [
+        entry
+        for entry in events
+        if entry["event"] == "setattr" and entry["kind"] == "setup"
+    ]
+    assert [entry["action"] for entry in hides] == [fault.partition(":")[2]]
+    restores = [
+        entry
+        for entry in events
+        if entry["event"] == "setattr" and entry["kind"] == "restore"
+    ]
+    # The confirmation inside the prompt path, or the teardown repair, put back the
+    # exact saved settings; the fault is never blamed for a read that never began.
+    assert len(restores) >= 1, events
     assert_content_free(stdout, "standard output")
 
 
@@ -1727,10 +2650,15 @@ def test_the_shipped_example_reports_recovery_without_replaying_input() -> None:
     assert "sys.stdin" in source
     assert "retry_message(" in source
     assert "retry_verification(" in source
-    # The proof prompt is protected for real, with no clear-text fallback.
+    # The proof prompt is protected for real, with no clear-text fallback, and
+    # both fixed diagnostics come from the private helper the console shares.
     assert "termios" in source
     assert "verification code (not echoed)" in source
-    assert "protected input is not available" in source
+    assert "from teekirol_conversations._terminal import" in source
+    assert "ProtectedTerminal" in source
+    assert "UNAVAILABLE_MESSAGE" in source
+    assert "RESTORE_FAILED_MESSAGE" in source
+    assert "termios.tcsetattr" not in source
     # A durable receipt is followed by a bounded poll, not one final read.
     assert "for attempt in range(POLL_ATTEMPTS)" in source
     # The ambiguous steps point at the installed journaled quickstart.
