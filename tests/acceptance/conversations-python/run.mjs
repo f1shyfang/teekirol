@@ -3,7 +3,9 @@
  * Provisional phase 5 acceptance harness for the Conversations Python SDK.
  *
  * One group is implemented here: `package`, the external artifact-identity group.
- * It stages the tracked package twice from one exact commit, builds and compares
+ * It first requires the exact supplied commit at HEAD with a clean work tree,
+ * because the helper, the hash locks and the consumer sources are read from that
+ * tree, then stages the tracked package twice from that commit, builds and compares
  * the canonical sdist and the direct and sdist-derived wheels, inspects those
  * archives independently, consumes the wheel and the sdist offline from hash
  * locks, and type-checks a strict external consumer pair. Nothing is mounted,
@@ -13,7 +15,8 @@
  * The harness is deliberately thin. Git, `pip` and the interpreter lanes do the
  * work; `packages/conversations-python/tools/build_dist.py` owns staging, the
  * RECORD check, the archive inspection and the direct-file hash locks, and the
- * consumers under `consumers/` hold the runtime and typing observations.
+ * consumers under `consumers/` hold the runtime and typing observations, which are
+ * copied into the private work root and executed only from there.
  *
  * Run it from an external working directory with the absolute script path, e.g.:
  *
@@ -61,6 +64,9 @@ const CONTRACT_RELATIVE = "packages/conversations/openapi/v1.yaml";
 const CONTRACT_STAGE_PATH = "src/teekirol_conversations/openapi/v1.yaml";
 const LANES = ["312", "314"];
 const CLOSURES = ["runtime", "dev"];
+//: The consumer sources are staged byte-for-byte into the private external work
+//: directory and executed from there, so no subprocess reads a file in the tree.
+const CONSUMER_FILES = ["runtime_consumer.py", "typed_consumer.py", "typed_consumer_reject.py"];
 
 const ENV_INPUTS = {
   sha: "CONVERSATIONS_SDK_SHA",
@@ -269,7 +275,11 @@ function run(file, args, settings = {}) {
 }
 
 function git(args, settings = {}) {
-  return run("git", ["-C", state.repo, ...args], settings);
+  return run("git", ["-C", state.repo, ...args], {
+    ...settings,
+    // This gate only reads the tree; never take optional locks in it.
+    env: { GIT_OPTIONAL_LOCKS: "0", ...(settings.env ?? {}) },
+  });
 }
 
 function sha256File(file) {
@@ -379,14 +389,28 @@ function resolveLanes() {
     const declared = state.toolchain.interpreters.find((item) => item.lane === `py${lane}`);
     assert(declared, `the reviewed toolchain records no py${lane} lane`);
     assert(
+      declared.version && declared.machine && declared.sha256 && declared.abi,
+      `the reviewed toolchain records no version, machine, digest and ABI for py${lane}`,
+    );
+    assert(
       facts.version === declared.version,
       `py${lane} is ${facts.version}; the reviewed lane is ${declared.version}`,
     );
     assert(facts.machine === declared.machine, `py${lane} machine is ${facts.machine}`);
+    const sha256 = sha256File(interpreter);
+    assert(
+      sha256 === declared.sha256,
+      `the py${lane} executable digest is ${sha256}, reviewed ${declared.sha256}`,
+    );
+    assert(
+      facts.abi === declared.abi,
+      `py${lane} ABI is ${facts.abi}, reviewed ${declared.abi}`,
+    );
     lanes.push({
       id: `py${lane}`,
       tag: lane,
       interpreter,
+      sha256,
       facts,
       declared,
       wheelhouses: {
@@ -401,16 +425,19 @@ function resolveLanes() {
 function resolveFloor() {
   const facts = inspectInterpreter(
     state.options.python["311"],
-    "import json,platform,sys,zlib;print(json.dumps({" +
-      "'version':platform.python_version(),'machine':platform.machine()," +
+    "import json,platform,sys,sysconfig,zlib;print(json.dumps({" +
+      "'version':platform.python_version()," +
+      "'implementation':platform.python_implementation()," +
+      "'machine':platform.machine(),'abi':sysconfig.get_config_var('SOABI')," +
       "'zlib':zlib.ZLIB_VERSION,'prefix':sys.prefix}))",
   );
   const [major, minor] = facts.version.split(".").map(Number);
   assert(
-    major < 3 || (major === 3 && minor < 12),
-    `the below-floor interpreter reports ${facts.version}`,
+    facts.implementation === "CPython" && major === 3 && minor === 11,
+    `the below-floor interpreter reports ${facts.implementation} ${facts.version}, expected CPython 3.11`,
   );
-  return { interpreter: state.options.python["311"], facts };
+  const sha256 = sha256File(state.options.python["311"]);
+  return { interpreter: state.options.python["311"], sha256, facts };
 }
 
 function verifyInventories() {
@@ -859,23 +886,33 @@ function buildLane(lane) {
 }
 
 function compareAcrossLanes(built) {
+  // Cross-lane byte identity is a comparison fact, not a gate: two supported
+  // interpreter lanes may legitimately rebuild an archive with a different zlib
+  // and therefore a different digest. Same-lane rebuild equality and the
+  // direct-versus-derived equality stay required in buildLane.
   const [first, second] = built;
+  const comparisons = {};
   check("compare:lanes:wheels", () => {
     assert(first && second, "both lanes are required for the cross-lane comparison");
-    assert(
-      first.digests.wheelA === second.digests.wheelA,
-      `the ${first.lane.id} wheel ${first.digests.wheelA} differs from the ${second.lane.id} wheel ${second.digests.wheelA}`,
-    );
-    return first.digests.wheelA;
+    const entry = {
+      [first.lane.id]: first.digests.wheelA,
+      [second.lane.id]: second.digests.wheelA,
+      equal: first.digests.wheelA === second.digests.wheelA,
+    };
+    comparisons.wheels = entry;
+    return entry;
   });
   check("compare:lanes:sdists", () => {
     assert(first && second, "both lanes are required for the cross-lane comparison");
-    assert(
-      first.digests.sdistA === second.digests.sdistA,
-      `the ${first.lane.id} sdist ${first.digests.sdistA} differs from the ${second.lane.id} sdist ${second.digests.sdistA}`,
-    );
-    return first.digests.sdistA;
+    const entry = {
+      [first.lane.id]: first.digests.sdistA,
+      [second.lane.id]: second.digests.sdistA,
+      equal: first.digests.sdistA === second.digests.sdistA,
+    };
+    comparisons.sdists = entry;
+    return entry;
   });
+  return comparisons;
 }
 
 function consumerArguments(built) {
@@ -912,10 +949,42 @@ function runConsole(venv) {
   };
 }
 
+function stageConsumers() {
+  // The consumer sources live in the tree under review. Copy them into the
+  // private external work directory and run only the copies, so every consumer
+  // subprocess reads external bytes, and keep the source/copy digest equality as
+  // evidence that the executed file is the reviewed one.
+  const directory = path.join(state.work, "consumers");
+  mkdirSync(directory, { recursive: true });
+  const files = {};
+  for (const name of CONSUMER_FILES) {
+    const source = path.join(CONSUMERS_DIR, name);
+    assert(existsSync(source), `the ${name} consumer is missing: ${source}`);
+    const bytes = readFileSync(source);
+    const copy = path.join(directory, name);
+    writeFileSync(copy, bytes);
+    const sourceSha256 = createHash("sha256").update(bytes).digest("hex");
+    const copySha256 = sha256File(copy);
+    assert(
+      copySha256 === sourceSha256,
+      `the staged ${name} digest ${copySha256} differs from ${source} ${sourceSha256}`,
+    );
+    files[name] = {
+      source,
+      copy,
+      bytes: bytes.length,
+      sourceSha256,
+      copySha256,
+      equal: copySha256 === sourceSha256,
+    };
+  }
+  return { directory, files };
+}
+
 function runConsumer(venv, args, extra = []) {
   const result = run(
     venvPython(venv),
-    ["-I", path.join(CONSUMERS_DIR, "runtime_consumer.py"), ...args, ...extra],
+    ["-I", state.consumers.files["runtime_consumer.py"].copy, ...args, ...extra],
     { exit: 0 },
   );
   return JSON.parse(result.stdout);
@@ -1034,9 +1103,11 @@ function installLane(lane, built) {
       path.join(state.locks, "dev.lock"),
       built.locks.wheelLock,
     ]);
+    const positiveFile = state.consumers.files["typed_consumer.py"].copy;
+    const negativeFile = state.consumers.files["typed_consumer_reject.py"].copy;
     const positive = run(
       bootstrapped.python,
-      ["-I", "-m", "mypy", "--strict", path.join(CONSUMERS_DIR, "typed_consumer.py")],
+      ["-I", "-m", "mypy", "--strict", positiveFile],
       { exit: 0 },
     );
     assert(
@@ -1045,7 +1116,7 @@ function installLane(lane, built) {
     );
     const negative = run(
       bootstrapped.python,
-      ["-I", "-m", "mypy", "--strict", path.join(CONSUMERS_DIR, "typed_consumer_reject.py")],
+      ["-I", "-m", "mypy", "--strict", negativeFile],
     );
     assert(negative.exit !== 0, "the negative consumer unexpectedly type-checked");
     const codes = [...negative.stdout.matchAll(/\[([a-z-]+)\]\s*$/gm)].map((match) => match[1]);
@@ -1055,6 +1126,7 @@ function installLane(lane, built) {
     assert(codes.length === 4, `the negative consumer reported ${JSON.stringify(codes)}`);
     return {
       venv,
+      consumers: { positive: positiveFile, negative: negativeFile },
       mypy: run(bootstrapped.python, ["-I", "-m", "mypy", "--version"], { exit: 0 }).stdout.trim(),
       positive: positive.stdout.trim().split("\n").pop(),
       negativeExit: negative.exit,
@@ -1123,10 +1195,46 @@ function main() {
   mkdirSync(state.tmp, { recursive: true });
   progress(`work root ${state.work}`);
 
+  check("inputs:checkout", () => {
+    // The helper, the hash locks, the reviewed toolchain and the consumer sources
+    // are all read from this work tree, so the gate starts by requiring the exact
+    // supplied commit at HEAD with nothing staged, modified or untracked.
+    const head = git(["rev-parse", "--verify", "HEAD"], { exit: 0 }).stdout.trim();
+    const status = git(["status", "--porcelain=v1", "-uall"], { exit: 0 }).stdout;
+    const entries = status.split("\n").filter((line) => line.length > 0);
+    const clean = entries.length === 0;
+    state.checkout = { head, expectedHead: state.options.sha, clean, entries: entries.length };
+    assert(
+      head === state.options.sha,
+      `the repository HEAD is ${head}, not the supplied --sha ${state.options.sha}`,
+    );
+    assert(
+      clean,
+      `the repository work tree is not clean (${entries.length} entries): ${entries.slice(0, 8).join(" | ")}`,
+    );
+    return state.checkout;
+  });
   check("inputs:uv", () => {
     const version = run(state.uv, ["--version"], { exit: 0 }).stdout.trim();
-    assert(version.includes("uv"), `uv reported ${version}`);
-    return { version, sha256: sha256File(state.uv) };
+    const sha256 = sha256File(state.uv);
+    const declared = state.toolchain.tools?.uv ?? {};
+    assert(
+      declared.version && declared.sha256,
+      "the reviewed toolchain records no uv version and digest",
+    );
+    assert(
+      version.split(/\s+/).includes(declared.version),
+      `uv reports ${version}; the reviewed toolchain records ${declared.version}`,
+    );
+    assert(
+      sha256 === declared.sha256,
+      `the uv executable digest is ${sha256}, reviewed ${declared.sha256}`,
+    );
+    return { version, sha256, declaredVersion: declared.version, declaredSha256: declared.sha256 };
+  });
+  check("inputs:consumers", () => {
+    state.consumers = stageConsumers();
+    return state.consumers;
   });
   check("inputs:exact-commit", () => {
     state.source = resolveSource();
@@ -1159,7 +1267,10 @@ function main() {
       interpreter: lane.interpreter,
       version: lane.facts.version,
       declared: lane.declared.version,
+      sha256: lane.sha256,
+      declaredSha256: lane.declared.sha256,
       abi: lane.facts.abi,
+      declaredAbi: lane.declared.abi,
       zlib: lane.facts.zlib,
       zlibRuntime: lane.facts.zlibRuntime,
       platform: lane.facts.platform,
@@ -1170,6 +1281,9 @@ function main() {
     return {
       interpreter: state.floor.interpreter,
       version: state.floor.facts.version,
+      implementation: state.floor.facts.implementation,
+      abi: state.floor.facts.abi,
+      sha256: state.floor.sha256,
       zlib: state.floor.facts.zlib,
     };
   });
@@ -1202,7 +1316,7 @@ function main() {
       const result = check(`lane:${lane.id}`, () => buildLane(lane));
       if (result) built.push(result);
     }
-    if (built.length === LANES.length) compareAcrossLanes(built);
+    if (built.length === LANES.length) state.laneComparisons = compareAcrossLanes(built);
     for (const entry of built) {
       const result = check(`consume:${entry.lane.id}`, () => installLane(entry.lane, entry));
       consumed.push({ lane: entry.lane.id, ...(result ?? {}) });
@@ -1219,6 +1333,8 @@ function main() {
     cwdIsExternal:
       process.cwd() !== state.repo && !process.cwd().startsWith(`${state.repo}${path.sep}`),
     workRoot: state.work,
+    checkout: state.checkout ?? null,
+    consumers: state.consumers ?? null,
     inputs: {
       repo: state.repo,
       commit: state.options.sha,
@@ -1242,10 +1358,14 @@ function main() {
     lanes: (state.lanes ?? []).map((lane) => ({
       id: lane.id,
       interpreter: lane.interpreter,
+      sha256: lane.sha256,
       declaredVersion: lane.declared.version,
+      declaredSha256: lane.declared.sha256,
+      declaredAbi: lane.declared.abi,
       facts: lane.facts,
     })),
     belowFloor: state.floor ?? null,
+    laneComparisons: state.laneComparisons ?? null,
     artifacts: built.map((entry) => ({
       lane: entry.lane.id,
       wheel: entry.artifacts.A.wheel,

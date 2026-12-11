@@ -487,7 +487,16 @@ def check_metadata(
     if requires_python is not None and headers.get("Requires-Python") != [requires_python]:
         raise HelperError(f"{label} does not declare Requires-Python: {requires_python}")
     declared = declared_requirements(table)
-    observed = sorted(requirement_shape(item) for item in headers.get("Requires-Dist") or [])
+    requires_dist = headers.get("Requires-Dist") or []
+    for item in requires_dist:
+        # The single direct runtime requirement is unconditional: an environment
+        # marker would make the archive metadata install a different closure per
+        # interpreter, which no reviewed lock covers.
+        if ";" in item:
+            raise HelperError(
+                f"{label} declares a requirement with an environment marker: {item!r}"
+            )
+    observed = sorted(requirement_shape(item) for item in requires_dist)
     if observed != declared:
         raise HelperError(
             f"{label} declares requirements {observed}, expected {declared}"
