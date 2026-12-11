@@ -57,9 +57,23 @@
  *    retry, then a restart, an ordinary operator session, and the held turn's own fixed terminal
  *    sentence through the real assistant.
  *
- * All three read `CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`: the
+ * Those three read `CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`: the
  * already running assistant's loopback port and its synthetic bearer. Those two values, and no other
  * host or service setting, are forwarded to the children that draft a reply.
+ *
+ * One further opt-in mode runs the membership lane instead of either journey above:
+ *
+ *  * `--membership` — the same trusted local customer, on its own fresh pair, first settles one
+ *    already authorized case through the ordinary admission, issuance and proof children; then one
+ *    `--seed` child appends `236` predetermined, repository-valid assistant members at one single
+ *    injected instant through the persisted transcript membership repository and the existing message
+ *    writer; then the same Guardrails projection and the same attached State authority walk that
+ *    membership in `37`-member pages, capture the cursor's own committed high water on the first page,
+ *    append one further valid fixture member above that watermark, and continue the same walk to its
+ *    null end. The complete old walk is compared against an independent PostgreSQL readback of the
+ *    conversation's committed membership (identities, order, roles, instants), and a fresh first-page
+ *    walk afterwards reaches the later member. Nothing about the default run changes: its own journey,
+ *    clocks, fixtures and report are the ones documented above.
  *
  * Usage (a reviewer provisions and migrates the scratch application database and applies
  * `fixture-issuance-ledger.sql` to the existing ledger):
@@ -69,6 +83,11 @@
  *   export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_read
  *   export CONVERSATIONS_FIXTURE_LEDGER_DSN=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_fixture_ledger
  *   node tests/acceptance/conversations/fixture-read-acceptance.mjs
+ *
+ * The membership lane asks for nothing else and no other variable: the same two DSNs, the same
+ * `CONVERSATIONS_OFFLINE_CONSUMER_DIR` provisioner and the same `pnpm build` artifacts, on its own pair.
+ *
+ *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --membership
  *
  * Exit `0` means every check passed, `1` means one did not, `2` means a precondition is missing.
  */
@@ -191,6 +210,31 @@ const OPERATOR_CLOCK = at(300);
 const TERMINAL_CLOCK = at(330);
 const ENDED_CLOCK = at(360);
 
+/**
+ * The membership lane's own numbers and instants.
+ *
+ * `MEMBERSHIP_SEEDED_MEMBERS` is how many members the `--seed` child appends through the repository;
+ * with the two the ordinary case bind and issuance already committed, the first page of the walk
+ * captures a committed high water of `238` — a transcript well past the `237` the plan names.
+ *
+ * One tied instant stamps every seeded member, because the relation orders a page by its committed
+ * sequence and never by `createdAt`: the schema supports equal instants, and the walk must still be
+ * complete, ordered and duplicate-free with them. The appended member is one instant *later*, so no
+ * reader can mistake the two windows for one.
+ *
+ * Every instant below sits inside the issued challenge's own fifteen-minute window (issued at
+ * `ISSUE_CLOCK`, so the case authority is still verified) and every continuation sits inside its
+ * walk's fifteen-minute cursor deadline, both judged on this injected clock and never on the host's.
+ */
+const MEMBERSHIP_SEEDED_MEMBERS = 236;
+const MEMBERSHIP_PAGE = 37;
+const MEMBERSHIP_TIED_CLOCK = at(360);
+/** The first page and its six continuations: `238` members, `37` per page, ending at page seven. */
+const MEMBERSHIP_WALK_CLOCKS = [at(390), at(400), at(410), at(420), at(430), at(440), at(450)];
+const MEMBERSHIP_APPEND_CLOCK = at(480);
+/** A fresh walk after the publication: `239` members, the same size, its own deadline. */
+const MEMBERSHIP_FRESH_CLOCKS = [at(510), at(520), at(530), at(540), at(550), at(560), at(570)];
+
 /** Two fixed submission identities: the mismatching one is not part of this run. */
 const SUBMISSION_MATCH = '44444444-4444-4444-8444-444444444444';
 
@@ -265,6 +309,25 @@ const CURSOR_KEY = createHash('sha256')
   .digest();
 
 /**
+ * One predetermined seeded member: its message identity and its text, from its label and its index.
+ *
+ * Both are derived from this fixture's own literals alone, so the same run names the same members every
+ * time and no host, clock or random value takes part. The identity is a canonical lowercase UUIDv4 built
+ * from the digest — the shape `CaseMessage`, the membership relation and the projection's field key all
+ * read — and the text is plain synthetic prose with no credential, proof, address or person in it, so
+ * the Guardrails projection of a page admits it exactly as a stored reply is admitted.
+ */
+function memberMessageId(label, index) {
+  const hex = createHash('sha256')
+    .update(`teekirol/synthetic/conversations/transcript-member/${label}/${index}`)
+    .digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+const memberText = (label, index) =>
+  `Synthetic membership ${label} turn ${String(index).padStart(3, '0')}: one stored fixture reply of this conversation.`;
+
+/**
  * The already running synthetic assistant, from the owner's two fixture values.
  *
  * Nothing is started, waited for or probed here: a missing value is a precondition, and the port and its
@@ -318,15 +381,15 @@ function fixtureEnv(databaseUrl, fixtureDir, assistant = null) {
 const argv = process.argv.slice(2);
 
 /**
- * The opt-in parent modes: one trusted handoff journey each, in place of the read journey.
+ * The opt-in parent modes: one trusted handoff journey each, and the membership lane.
  *
  * A run names at most one, and every mode composes the same ordinary processes this file already
  * spawns; nothing here is a child role.
  */
-const MODE = ['--assistant', '--text-first', '--explicit-first'].find((flag) => argv.includes(flag)) ?? null;
+const MODE = ['--assistant', '--text-first', '--explicit-first', '--membership'].find((flag) => argv.includes(flag)) ?? null;
 
 /** The roles this file also serves as its own children. Each one is one ordinary process. */
-const ROLE = ['--state', '--page', '--maintain', '--handoff', '--operator'].find((flag) => argv.includes(flag)) ?? null;
+const ROLE = ['--state', '--page', '--seed', '--maintain', '--handoff', '--operator'].find((flag) => argv.includes(flag)) ?? null;
 const isChild = ROLE !== null;
 
 /**
@@ -465,6 +528,12 @@ function stateReport(outcome, conversationId) {
  * own role enum, whether the one fixed withholding sentence was used, a digest of the message identities
  * (so two walks can be compared without naming a row), and — for the two texts this run expects — a
  * boolean that it was admitted exactly as written.
+ *
+ * The membership lane additionally needs each page's own identities, in the order the page reported
+ * them, and the instants the projection stamped on them: `memberDigests` makes one page's order
+ * comparable with a committed slice member by member, and `createdAtDigest` proves the page carries
+ * the stored instants rather than instants it invented. Both are digests and instants only; no text of
+ * a seeded member is ever part of either.
  */
 function pageReport(outcome) {
   if (outcome === null || typeof outcome !== 'object') return { ok: false, code: 'no_outcome' };
@@ -478,6 +547,8 @@ function pageReport(outcome) {
     count: page.messages.length,
     roles: page.messages.map((message) => message.role),
     idDigest: digest(page.messages.map((message) => message.messageId).join(':')),
+    memberDigests: page.messages.map((message) => digest(message.messageId)),
+    createdAtDigest: digest(page.messages.map((message) => message.createdAt).join(':')),
     withheld: texts.filter((text) => text === WITHHELD_MESSAGE_TEXT).length,
     customerTextMatches: texts.filter((text) => text === CUSTOMER_TEXT).length,
     replyTextMatches: texts.filter((text) => text === HELD_REPLY_TEXT).length,
@@ -579,6 +650,139 @@ async function runPageChild() {
           requestedLimit: limit,
           continued: cursor !== null,
           page: pageReport(page),
+        })}`,
+      );
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * `--seed`: append `WORKER_SEED_COUNT` predetermined members of an already authorized case.
+ *
+ * Each member is written by the two existing writers, in one ordinary transaction of its own: the
+ * message repository appends the stored outbound turn with the recorded automation producer, and the
+ * persisted transcript membership repository stamps that exact message as an assistant `model_reply`.
+ * The stamp is what allocates the committed visibility sequence, so this child never supplies one, and
+ * the relation's own proof — the message's case and address, its direction and its recorded producer —
+ * is what the repository and the migration's trigger both re-check. A refused or repeated stamp is
+ * reported as the count it is; nothing here guesses at a position.
+ *
+ * Every message of one run carries the same injected instant (`WORKER_CLOCK`), which is the tied
+ * timestamp this lane needs; the label (`WORKER_SEED_LABEL`) names which window of members is being
+ * appended, so an append after a captured high water can never collide with the members below it.
+ */
+async function runSeedChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  const conversationId = expectedConversation();
+  const rawCount = process.env.WORKER_SEED_COUNT?.trim() ?? '';
+  const count = Number(rawCount);
+  if (!Number.isInteger(count) || count < 1 || count > 300) {
+    fatal('WORKER_SEED_COUNT must be one whole number of members, 1-300.');
+  }
+  const label = process.env.WORKER_SEED_LABEL?.trim() || 'seed';
+  if (!/^[a-z0-9-]{1,16}$/u.test(label)) fatal('WORKER_SEED_LABEL must be 1-16 lowercase letters or digits.');
+  const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-seed-'));
+
+  try {
+    const composed = await composeReadFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      fixtureDir,
+      heldReply: null,
+    });
+    try {
+      const store = composed.composition?.store ?? null;
+      if (store === null || typeof store.transaction !== 'function') {
+        throw new Error('the composition did not expose its own store');
+      }
+      // The conversation's own case and private address are read from its row, never supplied by this
+      // child: the stamp and the relation both compare the message against exactly these.
+      const conversation = await store.prisma.conversation.findFirst({
+        where: { companyId: COMPANY_ID, conversationId },
+      });
+      if (conversation === null || conversation.caseId === null) {
+        throw new Error('the conversation has no attached case to stamp members of');
+      }
+      const caseId = conversation.caseId;
+      const address = conversation.address;
+
+      let stamped = 0;
+      let alreadyStamped = 0;
+      const refusals = {};
+      let firstSequence = null;
+      let lastSequence = null;
+      for (let index = 1; index <= count; index += 1) {
+        const messageId = memberMessageId(label, index);
+        const outcome = await store.transaction(COMPANY_ID, async (tx) => {
+          await tx.messages.recordOutbound(
+            {
+              contractVersion: '1.0',
+              messageId,
+              companyId: COMPANY_ID,
+              caseId,
+              to: { channel: 'web_chat', address },
+              createdAt: clock,
+              status: 'sent',
+              content: { kind: 'text', text: memberText(label, index) },
+              resolutionClaim: { kind: 'none' },
+            },
+            { authorKind: 'automation' },
+          );
+          return tx.visibility.stamp({
+            companyId: COMPANY_ID,
+            conversationId,
+            caseId,
+            messageId,
+            role: 'assistant',
+            provenance: 'model_reply',
+          });
+        });
+        if (outcome.kind === 'stamped' || outcome.kind === 'already_stamped') {
+          if (outcome.kind === 'stamped') stamped += 1;
+          else alreadyStamped += 1;
+          const sequence = Number(outcome.sequence);
+          if (firstSequence === null) firstSequence = sequence;
+          lastSequence = sequence;
+        } else {
+          const reason = typeof outcome.reason === 'string' ? outcome.reason : 'unknown_refusal';
+          refusals[reason] = (refusals[reason] ?? 0) + 1;
+        }
+      }
+
+      // The committed high water after this child, and how many members really carry this run's one
+      // instant: a tied timestamp is the fact this lane is built on, so it is read back, not assumed.
+      const after = await store.prisma.conversation.findFirst({
+        where: { companyId: COMPANY_ID, conversationId },
+      });
+      const tiedMembers = await store.prisma.conversationMessageVisibility.count({
+        where: { companyId: COMPANY_ID, conversationId, createdAt: new Date(clock) },
+      });
+      console.log(
+        `READ_SEED ${JSON.stringify({
+          role: ROLE,
+          phase,
+          clock,
+          label,
+          requested: count,
+          stamped,
+          alreadyStamped,
+          refusals,
+          firstSequence,
+          lastSequence,
+          watermark: after === null ? null : Number(after.visibilityCounter),
+          storedAt: new Date(clock).toISOString(),
+          tiedMembers,
         })}`,
       );
     } finally {
@@ -925,11 +1129,13 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
       WORKER_PAGE_LIMIT: extra.limit === undefined || extra.limit === null ? null : `${extra.limit}`,
       WORKER_TEXT_CHOICE: extra.textChoice ?? null,
       WORKER_HELD_MODEL: extra.heldModel ?? null,
+      WORKER_SEED_COUNT: extra.seedCount === undefined || extra.seedCount === null ? null : `${extra.seedCount}`,
+      WORKER_SEED_LABEL: extra.seedLabel ?? null,
       CONVERSATIONS_LOCAL_ASSISTANT_PORT: assistant === null ? null : assistant.port,
       CONVERSATIONS_LOCAL_ASSISTANT_TOKEN: assistant === null ? null : assistant.token,
     }),
   );
-  const prefix = role === '--page' ? 'READ_PAGE ' : 'READ_STATE ';
+  const prefix = role === '--page' ? 'READ_PAGE ' : role === '--seed' ? 'READ_SEED ' : 'READ_STATE ';
   return {
     ok: run.status === 0,
     report: run.json(prefix),
@@ -939,6 +1145,11 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
     operator: run.json('OPERATOR_REPORT '),
     output: boundedOutput(run.output, run.status),
   };
+}
+
+/** One `--seed` child: members appended through the existing repository writers at one injected instant. */
+function runSeed(databaseUrl, ledgerDsn, clock, extra = {}) {
+  return runReadRole('--seed', databaseUrl, ledgerDsn, clock, extra);
 }
 
 /** One direct handoff request of the foundation's own service, in a process of its own. */
@@ -1267,6 +1478,42 @@ async function readProviderLedger(ledgerDsn, challenge) {
       invocations: invocations[0]?.count ?? 0,
       results: results.length,
       outcomes: results.map((row) => row.outcome).sort(),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The conversation's committed transcript membership, read independently on this driver's own
+ * connection.
+ *
+ * This is the oracle the walk is compared against: the same rows the pages were projected from, read
+ * without the composition, the authority, the projection or the cursor. Each member keeps its exact
+ * message identity (so one page's order can be compared member by member), the digest the page reports
+ * for it, its proven role and provenance, and the instant the relation stored. Nothing here is text.
+ */
+async function readMembership(databaseUrl, conversationId) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const conversation = await prisma.conversation.findFirst({
+      where: { companyId: COMPANY_ID, conversationId },
+    });
+    const members = await prisma.conversationMessageVisibility.findMany({
+      where: { companyId: COMPANY_ID, conversationId },
+      orderBy: { sequence: 'asc' },
+    });
+    return {
+      counter: conversation === null ? null : Number(conversation.visibilityCounter),
+      members: members.map((member) => ({
+        sequence: Number(member.sequence),
+        messageId: member.messageId,
+        messageDigest: digest(member.messageId),
+        role: member.role,
+        provenance: member.provenance,
+        createdAt: isoOrNull(member.createdAt),
+      })),
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
@@ -1827,6 +2074,261 @@ async function explicitFirstJourney(application, ledger) {
   );
 }
 
+// ------------------------------------------------------------------------------ the membership lane
+
+/**
+ * One walked page held against the committed slice it must be.
+ *
+ * Membership and order are compared through the page's own per-member digests, the page's single
+ * identity digest and its single instants digest, and the roles through the projection's own enum —
+ * the same three facts the independent readback reports for the same rows, so a page that reordered,
+ * repeated, dropped or re-stamped a member cannot match its slice.
+ */
+function pageMatchesSlice(page, slice) {
+  return (
+    page?.ok === true &&
+    page.count === slice.length &&
+    JSON.stringify(page.memberDigests) === JSON.stringify(slice.map((member) => member.messageDigest)) &&
+    page.idDigest === digest(slice.map((member) => member.messageId).join(':')) &&
+    page.createdAtDigest === digest(slice.map((member) => member.createdAt).join(':')) &&
+    JSON.stringify(page.roles) === JSON.stringify(slice.map((member) => member.role))
+  );
+}
+
+/**
+ * The opt-in membership lane: one already authorized case, `237+` committed members, `37`-member pages.
+ *
+ * The order is the lane's whole point: the case is authorized first through the ordinary children, the
+ * members are committed second through the existing writers, and only then is the first page asked, so
+ * the high water its cursor captures is a real committed order and not a number this driver chose. The
+ * append after that page is what makes the comparison mean something — the same walk must exclude it
+ * *and* the complete walk must equal an independent readback of the rows below it — and the fresh walk
+ * afterwards is what shows the repository's later publication is visible to a walk that starts after it.
+ *
+ * Nothing here probes a foreign identity, tampers with a cursor, replays a paused step or runs an
+ * adversarial flow: every request is the same trusted local customer's, every member is written by a
+ * production writer, and the only facts compared are identities, order, roles, instants and counts.
+ */
+async function membershipWalkJourney(application, ledger) {
+  // 1. The ordinary admission and the case's own authority: the same trusted local customer, the same
+  // proof scope and the same fixture children the read journey spawns, at the same instants.
+  const admission = runAdmission(application.url);
+  check('the trusted smoke admitted one conversation with the proof scope', admission.ok, admission.output);
+  if (!admission.ok) return;
+  const conversationId = admission.conversationId;
+  if (conversationId === null) {
+    check('the admitted conversation is named', false, 'the smoke printed no synthetic C');
+    return;
+  }
+  console.log(`synthetic C=${conversationId}`);
+
+  const prepared = runIssuanceRole('--prepare', application.url, ledger.url, PREPARE_CLOCK);
+  const issued = runIssuanceRole('--issue', application.url, ledger.url, ISSUE_CLOCK);
+  const matched = runProofRole('--submit', application.url, ledger.url, MATCH_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  const completed = runProofRole('--complete', application.url, ledger.url, COMPLETE_CLOCK, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'the ordinary issuance and proof settled one activated challenge and its verified completion for the case',
+    prepared.ok &&
+      prepared.report?.work?.prepared === 1 &&
+      issued.ok &&
+      (issued.report?.issuance?.activated ?? 0) >= 1 &&
+      matched.ok &&
+      matched.report?.outcome === 'verified' &&
+      completed.ok &&
+      completed.report?.kind === 'completed',
+    `${prepared.output} | ${issued.output} | ${matched.output} | ${completed.output}`,
+  );
+  if (!completed.ok) return;
+
+  const authorized = runReadRole('--state', application.url, ledger.url, MEMBERSHIP_WALK_CLOCKS[0], {
+    conversationId,
+    phase: 'membership-authorized',
+  });
+  check(
+    'the case is already authorized before anything is seeded: its attached State is verified and its page is the two committed turns',
+    authorized.ok &&
+      authorized.report?.state?.ok === true &&
+      authorized.report.state.access === 'verified' &&
+      authorized.report.state.verificationState === 'verified' &&
+      authorized.report.page?.ok === true &&
+      authorized.report.page.count === 2,
+    authorized.output,
+  );
+  if (authorized.report?.state?.access !== 'verified') return;
+
+  // 2. The members themselves: one seed child, one tied instant, the repository's own committed order.
+  const seeded = runSeed(application.url, ledger.url, MEMBERSHIP_TIED_CLOCK, {
+    conversationId,
+    seedCount: MEMBERSHIP_SEEDED_MEMBERS,
+    seedLabel: 'seed',
+    phase: 'membership-seed',
+  });
+  const committedBeforeWalk = 2 + MEMBERSHIP_SEEDED_MEMBERS;
+  check(
+    'the membership repository stamped every seeded member in committed order, at one stored instant, and advanced the high water once per member',
+    seeded.ok &&
+      seeded.report?.stamped === MEMBERSHIP_SEEDED_MEMBERS &&
+      seeded.report.alreadyStamped === 0 &&
+      Object.keys(seeded.report.refusals ?? {}).length === 0 &&
+      seeded.report.firstSequence === 3 &&
+      seeded.report.lastSequence === committedBeforeWalk &&
+      seeded.report.watermark === committedBeforeWalk &&
+      seeded.report.storedAt === MEMBERSHIP_TIED_CLOCK &&
+      seeded.report.tiedMembers === MEMBERSHIP_SEEDED_MEMBERS,
+    seeded.output,
+  );
+  if (!seeded.ok) return;
+
+  // 3. The first page of the walk, and the high water its own cursor carries.
+  const first = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_WALK_CLOCKS[0], {
+    conversationId,
+    limit: MEMBERSHIP_PAGE,
+  });
+  const cursor = first.report?.page?.nextCursor ?? null;
+  check(
+    'the first page is 37 projected members and hands out a cursor that captured the committed high water',
+    first.ok &&
+      first.report?.page?.ok === true &&
+      first.report.page.count === MEMBERSHIP_PAGE &&
+      first.report.requestedLimit === MEMBERSHIP_PAGE &&
+      first.report.page.memberDigests.length === MEMBERSHIP_PAGE &&
+      first.report.page.roles.every((role) => role === 'customer' || role === 'assistant') &&
+      typeof cursor === 'string',
+    first.output,
+  );
+  if (cursor === null) return;
+  const pages = [first.report.page];
+
+  // 4. One further valid fixture member, published above the high water that cursor captured.
+  const appended = runSeed(application.url, ledger.url, MEMBERSHIP_APPEND_CLOCK, {
+    conversationId,
+    seedCount: 1,
+    seedLabel: 'later',
+    phase: 'membership-append',
+  });
+  const committedAfterAppend = committedBeforeWalk + 1;
+  check(
+    'one further repository-valid member took the next committed position above the captured high water',
+    appended.ok &&
+      appended.report?.stamped === 1 &&
+      appended.report.firstSequence === committedAfterAppend &&
+      appended.report.watermark === committedAfterAppend &&
+      appended.report.storedAt === MEMBERSHIP_APPEND_CLOCK &&
+      appended.report.tiedMembers === 1,
+    appended.output,
+  );
+  if (!appended.ok) return;
+
+  // 5. The same cursor continued to the end of its walk: every later page inherits the size the walk
+  // was started with, and the walk stops at the null cursor.
+  let next = cursor;
+  for (let index = 1; index < MEMBERSHIP_WALK_CLOCKS.length && next !== null; index += 1) {
+    const page = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_WALK_CLOCKS[index], {
+      conversationId,
+      cursor: next,
+    });
+    if (page.ok !== true || page.report?.page?.ok !== true) {
+      check('every continuation of the walk is a projected page of this case', false, page.output);
+      return;
+    }
+    check(
+      `continuation ${index} inherits the walk's own 37-member size`,
+      page.report.requestedLimit === null && page.report.page.count <= MEMBERSHIP_PAGE,
+      page.output,
+    );
+    pages.push(page.report.page);
+    next = page.report.page.nextCursor;
+  }
+  const walked = pages.flatMap((page) => page.memberDigests ?? []);
+  check(
+    'the walk reaches its own end at a null cursor, having handed out no further position',
+    next === null && pages.length === MEMBERSHIP_WALK_CLOCKS.length && walked.length === committedBeforeWalk,
+    JSON.stringify({ pages: pages.length, members: walked.length, ended: next === null }),
+  );
+
+  // 6. The independent readback of the same rows, and the complete walk held against it.
+  const committed = await readMembership(application.url, conversationId);
+  const belowWater = committed.members.slice(0, committedBeforeWalk);
+  const laterMember = committed.members[committedBeforeWalk] ?? null;
+  const pageSlices = [];
+  for (let offset = 0; offset < walked.length; offset += MEMBERSHIP_PAGE) {
+    pageSlices.push(belowWater.slice(offset, offset + MEMBERSHIP_PAGE));
+  }
+  check(
+    'the complete walk is the committed membership of this conversation, in committed order, page by page',
+    committed.counter === committedAfterAppend &&
+      committed.members.length === committedAfterAppend &&
+      belowWater.length === walked.length &&
+      pageSlices.length === pages.length &&
+      pages.every((page, index) => pageMatchesSlice(page, pageSlices[index])),
+    JSON.stringify({
+      counter: committed.counter,
+      committed: committed.members.length,
+      walked: walked.length,
+      pagesMatched: pages.map((page, index) => pageMatchesSlice(page, pageSlices[index])),
+    }),
+  );
+  check(
+    'no member is reported twice and no page widens a role beyond the two proven ones this case holds',
+    new Set(walked).size === walked.length &&
+      walked.length === committedBeforeWalk &&
+      belowWater.every((member) => member.role === 'customer' || member.role === 'assistant') &&
+      belowWater.every((member, index) => member.sequence === index + 1) &&
+      pages.every((page) => page.count === page.roles.length && page.roles.every((role) =>
+        role === 'customer' || role === 'assistant')),
+    JSON.stringify({ unique: new Set(walked).size, walked: walked.length }),
+  );
+  check(
+    'the seeded window is one tied instant and the later member is a later one, so the order is the committed sequence and not a timestamp',
+    belowWater.filter((member) => member.sequence > 2).every((member) => member.createdAt === MEMBERSHIP_TIED_CLOCK) &&
+      belowWater.filter((member) => member.sequence > 2).length === MEMBERSHIP_SEEDED_MEMBERS &&
+      laterMember !== null &&
+      laterMember.createdAt === MEMBERSHIP_APPEND_CLOCK &&
+      laterMember.sequence === committedAfterAppend &&
+      laterMember.provenance === 'model_reply' &&
+      laterMember.role === 'assistant',
+    JSON.stringify({ later: laterMember, tied: MEMBERSHIP_TIED_CLOCK }),
+  );
+
+  // 7. A fresh walk started after that publication: its own first page captures the newer high water,
+  // and the later member is what its walk ends on.
+  const freshPages = [];
+  let freshNext = null;
+  for (let index = 0; index < MEMBERSHIP_FRESH_CLOCKS.length; index += 1) {
+    const page = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_FRESH_CLOCKS[index], {
+      conversationId,
+      ...(index === 0 ? { limit: MEMBERSHIP_PAGE } : { cursor: freshNext }),
+    });
+    if (page.ok !== true || page.report?.page?.ok !== true) {
+      check('every page of the fresh walk is a projected page of this case', false, page.output);
+      return;
+    }
+    freshPages.push(page.report.page);
+    freshNext = page.report.page.nextCursor;
+    if (freshNext === null) break;
+  }
+  const freshWalked = freshPages.flatMap((page) => page.memberDigests ?? []);
+  check(
+    'a fresh first-page walk after the publication sees the later member: it is the walk\'s last member and its total is one more',
+    freshNext === null &&
+      freshWalked.length === committedAfterAppend &&
+      committed.members.length === committedAfterAppend &&
+      freshWalked.slice(0, walked.length).join(':') === walked.join(':') &&
+      freshWalked[freshWalked.length - 1] === laterMember?.messageDigest &&
+      freshPages[0].count === MEMBERSHIP_PAGE,
+    JSON.stringify({ fresh: freshWalked.length, later: laterMember?.messageDigest ?? null }),
+  );
+
+  note(
+    'this lane claims the membership half of the group only: one trusted local customer, one already authorized case, 236 repository-stamped members at one tied instant and one later member, walked in 37-member pages against an independent readback',
+    'no foreign-identity probe, no cursor tampering, no concurrent insert, no crossed or tampered cursor matrix, no paused step replayed and no separate projection outage: the group stays partial',
+  );
+}
+
 // ------------------------------------------------------------------------------------- main
 
 async function main() {
@@ -2272,13 +2774,15 @@ async function main() {
     'no read of this run asked for a state while a slot was still being decided: `S` is reported with the `checking` state alone, so every State above reports `retrySubmissionId: null`',
   );
   note(
-    'the SQL Seek demonstration over >200 synthetic members is not made here: every member is written by a trusted stamp-backed writer (the case bind, the issued prompt and the model reply), each of which needs a real admitted turn, and this run seeds no visibility row of its own',
+    'the SQL Seek demonstration over >200 synthetic members is not made by this default journey: every member here is written by a trusted stamp-backed writer (the case bind, the issued prompt and the model reply), each of which needs a real admitted turn, and this run seeds no visibility row of its own',
+    'the opt-in `--membership` lane is where a 237+ membership is committed through the transcript membership repository and walked in 37-member pages; it runs on its own fresh pair and changes nothing of this journey',
   );
 }
 
 const ROLE_RUNNERS = {
   '--state': runStateChild,
   '--page': runPageChild,
+  '--seed': runSeedChild,
   '--maintain': runMaintenanceChild,
   '--handoff': runHandoffChild,
   '--operator': runOperatorChild,
@@ -2290,11 +2794,13 @@ async function runMode() {
   const application = checkedDsn('DATABASE_URL');
   const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
   distinctStores(application, ledger);
-  // Each handoff journey drafts through the real assistant, so its two fixture values are a precondition.
-  assistantEndpoint();
   console.log(
     `fixture read acceptance: mode=${MODE} posture=local_fixture company=${COMPANY_ID} endpoint=${ENDPOINT} clock=${ADMISSION_CLOCK}`,
   );
+  // The membership lane drafts nothing, so it needs none of the assistant's two fixture values.
+  if (MODE === '--membership') return membershipWalkJourney(application, ledger);
+  // Each handoff journey drafts through the real assistant, so its two fixture values are a precondition.
+  assistantEndpoint();
   return MODE === '--text-first'
     ? textFirstJourney(application, ledger)
     : explicitFirstJourney(application, ledger);

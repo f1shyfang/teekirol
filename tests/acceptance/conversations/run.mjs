@@ -350,14 +350,20 @@ const GROUPS = [
     name: 'projection-and-pages',
     status: 'partial',
     scope:
-      'The State and Page of one attached case: the pre-case and locked refusals that write nothing, the verified page, a size-one walk whose cursor captures the committed high water, a reply published above that watermark excluded from the continued walk, a repeated cursor answering the same position, the continuation inheriting its bound size and the cursor expiry refusal.',
+      'The State and Page of one attached case: the pre-case and locked refusals that write nothing, the verified page, a size-one walk whose cursor captures the committed high water, a reply published above that watermark excluded from the continued walk, a repeated cursor answering the same position, the continuation inheriting its bound size and the cursor expiry refusal. Its second command, on a pair of its own, is the membership lane: one already authorized case whose 236 predetermined, repository-stamped members all carry one tied instant, walked in 37-member pages against an independent PostgreSQL readback of the same committed rows, with one further valid member published above the captured high water and excluded from that walk, and a fresh first-page walk afterwards reaching it.',
     remaining:
-      'no 237+ seeded tied timestamps, no foreign or unknown provenance rows, no concurrent insert and late attach, no tampered or crossed cursor matrix and no separate projection outage.',
+      'no foreign or unknown provenance rows, no concurrent insert and late attach, no tampered or crossed cursor matrix and no separate projection outage.',
     commands: [
       {
         label: 'fixture read driver',
         argv: [READ_DRIVER],
         dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture read driver (membership walk)',
+        argv: [READ_DRIVER, '--membership'],
+        dsn: { DATABASE_URL: 'membership-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'membership-ledger' },
         consumer: 'offline',
       },
     ],
