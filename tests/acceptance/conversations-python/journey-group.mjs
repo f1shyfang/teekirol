@@ -1,0 +1,278 @@
+/**
+ * The `journey` group: one ordinary mounted case, driven by the installed Python SDK.
+ *
+ * This group is the composition, not a second harness. Everything it needs is an external input the
+ * operator supplies, and everything it observes belongs to the checked-in HTTP fixture driver:
+ *
+ *  * `http-fixture-acceptance.mjs` in this repository is spawned on a compiled tree that is *outside*
+ *    the checkout, with the opt-in switch of its installed Python lane named and nothing else. That
+ *    driver keeps its own preconditions, deterministic assistant, flag-off publication, offline signed
+ *    provisioning, named booking ledger, restart and close, and it takes the read-only observations
+ *    the Python case cannot take for itself;
+ *  * the Python case itself lives in `lifecycle_journey.py` beside this module and is executed by the
+ *    *installed* SDK's own venv interpreter, so what is exercised is the distribution an operator
+ *    installed rather than this tree's `src` layout;
+ *  * the two databases are fresh ones the operator provisions and migrates per scenario. They are
+ *    read from the environment only, never from a flag, and this group prints no DSN, database name,
+ *    credential or subject — only counts, booleans and digests;
+ *  * the ports are the group's own distinct literals (16482 and 16481 by default), so a journey run
+ *    can sit beside a default driver run on 16472/16471 without either binding the other's listener.
+ *
+ * The operator's setup, per scenario, is the driver's own documented one — two fresh loopback
+ * databases, one migrated application database and one empty provider ledger with
+ * `fixture-issuance-ledger.sql` applied — plus a compiled `apps/api/dist` tree and one external
+ * project that installed the packed Node client:
+ *
+ *   pnpm build
+ *   DATABASE_URL=postgresql://...@127.0.0.1:5432/teekirol_conversations_journey \
+ *     pnpm db:migrate:deploy
+ *   psql "postgresql://...@127.0.0.1:5432/teekirol_provider_journey" -v ON_ERROR_STOP=1 \
+ *     -f tests/acceptance/conversations/fixture-issuance-ledger.sql
+ *
+ *   CONVERSATIONS_JOURNEY_APPLICATION_DSN=postgresql://.../teekirol_conversations_journey \
+ *   CONVERSATIONS_JOURNEY_LEDGER_DSN=postgresql://.../teekirol_provider_journey \
+ *     node tests/acceptance/conversations-python/run.mjs journey \
+ *       --repo "$REPO" --sha "$SDK_SHA" \
+ *       --assistant-python /abs/assistant-venv/bin/python \
+ *       --sdk-python /abs/sdk-venv/bin/python \
+ *       --http-consumer /abs/npm-consumer \
+ *       --work /abs/private/scratch --report /abs/private/journey.json
+ *
+ * The compiled tree is this worktree's own `apps/api/dist`, which is why a `--compiled-api` is
+ * refused here instead of being read as the tree that ran.
+ *
+ * Not covered here, and reported as pending rather than attempted: the installed CLI's own loss and
+ * restart scenarios, the item 20 aggregate command, and any mounted observation the accepted contract
+ * does not declare.
+ */
+
+import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+const JOURNEY_RELATIVE = "tests/acceptance/conversations-python";
+/** The one adapter the driver may execute; the switch is this exact repository-relative path. */
+const ADAPTER_RELATIVE = `${JOURNEY_RELATIVE}/lifecycle_journey.py`;
+const DRIVER_RELATIVE = "tests/acceptance/conversations/http-fixture-acceptance.mjs";
+const COMPILED_API_RELATIVE = "apps/api/dist";
+/** The compiled entries the driver starts and provisions with, all inside a build tree. */
+const COMPILED_ENTRIES = [
+  "main.js",
+  "conversations/provision.js",
+  "conversations/database-url.js",
+  "conversations/handoff-copy.js",
+];
+/** The two loopback ports this group binds by default: the driver's own pair is 16472/16471. */
+const DEFAULT_APP_PORT = "16482";
+const DEFAULT_AI_PORT = "16481";
+
+/** What the group leaves to later batches instead of pretending to have run it. */
+export const JOURNEY_PENDING = [
+  "the installed CLI's own loss and restart scenarios",
+];
+
+/** One literal loopback DSN, read from the environment only. */
+function environmentDsn(assert, name) {
+  const raw = process.env[name]?.trim() ?? "";
+  assert(raw !== "", `${name} must name a fresh loopback database (it is never a flag)`);
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    assert(false, `${name} is not a PostgreSQL URL`);
+  }
+  assert(
+    parsed.protocol === "postgresql:" || parsed.protocol === "postgres:",
+    `${name} is not a PostgreSQL URL`,
+  );
+  assert(
+    ["127.0.0.1", "::1", "[::1]"].includes(parsed.hostname),
+    `${name} must name a literal numeric loopback address`,
+  );
+  const database = parsed.pathname.replace(/^\//u, "");
+  assert(database !== "", `${name} names no database`);
+  return { raw, database };
+}
+
+/** One literal loopback port from the environment, or this group's own default. */
+function environmentPort(assert, name, fallback) {
+  const raw = (process.env[name]?.trim() ?? "") || fallback;
+  assert(/^[0-9]{4,5}$/u.test(raw), `${name} must be one decimal loopback port`);
+  const port = Number(raw);
+  assert(port > 0 && port <= 65_535, `${name} is not a port`);
+  return port;
+}
+
+/**
+ * Resolve the group's own inputs: the exact checkout, the installed interpreters, the external Node
+ * installation, a compiled tree, and the operator's fresh database pair.
+ */
+export function resolveJourneyOptions(options, host) {
+  const { assert, inputs } = host;
+  const resolved = {
+    group: options.group,
+    sha: inputs.selected(options, "sha"),
+    repo: path.resolve(inputs.optionalValue(options, "repo") ?? host.repoFromScript),
+    assistantPython: inputs.requiredPath(
+      options,
+      "assistantPython",
+      "the assistant interpreter",
+    ),
+    sdkPython: inputs.requiredPath(
+      options,
+      "sdkPython",
+      "the installed SDK venv interpreter",
+    ),
+    consumer: inputs.requiredPath(
+      options,
+      "consumer",
+      "the external Node consumer directory",
+    ),
+    work: path.resolve(inputs.optionalValue(options, "work") ?? tmpdir()),
+    report: inputs.optionalValue(options, "report"),
+  };
+  resolved.locks = path.join(resolved.repo, "packages/conversations-python/locks");
+  assert(
+    realpathSync(resolved.repo) === realpathSync(host.repoFromScript),
+    `--repo must be the worktree containing this script (${host.repoFromScript})`,
+  );
+  const outsideCheckout = (key, value) =>
+    assert(
+      value !== resolved.repo && !value.startsWith(`${resolved.repo}${path.sep}`),
+      `--${key} must be outside the checkout: ${value}`,
+    );
+  outsideCheckout("http-consumer", resolved.consumer);
+  outsideCheckout("work", resolved.work);
+  assert(
+    /^[0-9a-f]{40}$/u.test(resolved.sha ?? ""),
+    `--sha must be one full 40-character commit id, got ${inputs.shownValue(options, "sha")}`,
+  );
+  for (const [flag, value] of [
+    ["assistant-python", resolved.assistantPython],
+    ["sdk-python", resolved.sdkPython],
+  ]) {
+    assert(existsSync(value), `--${flag} does not exist: ${value}`);
+  }
+  assert(
+    existsSync(
+      path.join(resolved.consumer, "node_modules", "@teekirol", "conversations", "package.json"),
+    ),
+    `${inputs.origin(options, "consumer")} holds no installed Node client: ${resolved.consumer}`,
+  );
+  //: The driver starts this worktree's own compiled tree (`apps/api/dist`), so that is the tree this
+  //: group checks and runs. A caller-supplied build directory is refused rather than silently
+  //: ignored: nothing here may claim to have run a tree it did not start.
+  assert(
+    inputs.optionalValue(options, "compiledApi") === undefined,
+    `${inputs.origin(options, "compiledApi")} is not an input of the journey group: it runs this worktree's own apps/api/dist`,
+  );
+  resolved.compiledApi = path.join(resolved.repo, COMPILED_API_RELATIVE);
+  for (const entry of COMPILED_ENTRIES) {
+    assert(
+      existsSync(path.join(resolved.compiledApi, entry)),
+      `the compiled entry ${entry} is missing from ${resolved.compiledApi}: run \`pnpm build\` first`,
+    );
+  }
+  assert(
+    existsSync(path.join(resolved.repo, ADAPTER_RELATIVE)),
+    `the fixed Python adapter is missing from this checkout: ${ADAPTER_RELATIVE}`,
+  );
+  assert(
+    existsSync(path.join(resolved.repo, DRIVER_RELATIVE)),
+    `the mounted fixture driver is missing from this checkout: ${DRIVER_RELATIVE}`,
+  );
+  const application = environmentDsn(assert, "CONVERSATIONS_JOURNEY_APPLICATION_DSN");
+  const ledger = environmentDsn(assert, "CONVERSATIONS_JOURNEY_LEDGER_DSN");
+  assert(
+    application.database !== ledger.database,
+    "the group needs two different databases: one migrated application database and one provider ledger",
+  );
+  resolved.applicationDsn = application.raw;
+  resolved.ledgerDsn = ledger.raw;
+  resolved.appPort = environmentPort(assert, "CONVERSATIONS_JOURNEY_APP_PORT", DEFAULT_APP_PORT);
+  resolved.aiPort = environmentPort(assert, "CONVERSATIONS_JOURNEY_AI_PORT", DEFAULT_AI_PORT);
+  assert(resolved.appPort !== resolved.aiPort, "the application and assistant ports must differ");
+  return resolved;
+}
+
+/** Count the driver's own check lines, so the group reports what really ran. */
+function summarize(stdout) {
+  const lines = String(stdout ?? "").split("\n");
+  const passed = lines.filter((line) => line.startsWith("PASS  "));
+  const failed = lines.filter((line) => line.startsWith("FAIL  "));
+  return {
+    passed: passed.length,
+    failed: failed.length,
+    pythonChecks: passed.filter((line) => line.startsWith("PASS  python:")).length,
+    firstFailure: failed[0]?.slice(0, 200) ?? null,
+  };
+}
+
+/**
+ * Run the opt-in ordinary Python child on the compiled tree and report its checks.
+ *
+ * The driver is spawned from this group's external work root with a child environment of its own:
+ * the database pair, the interpreter, the external installation, the ports, the fixture root and the
+ * fixed opt-in switch. Nothing of those travels as an argument, so no credential or DSN can reach a
+ * process listing or a recorded command line.
+ */
+export function journeyGroup(options, host) {
+  const { assert, check, progress, state } = host;
+  const checkout = check("journey:checkout", host.checkoutCheck);
+  const source = check("journey:exact-commit", host.exactCommitCheck);
+  if (!checkout || !source) {
+    host.emit({
+      skipped: ["the journey was not attempted because its checkout inputs failed"],
+      pending: [...host.pending, ...JOURNEY_PENDING],
+    });
+    return;
+  }
+
+  const fixtureRoot = mkdtempSync(path.join(state.work, "python-journey-fixture-"));
+  progress(`journey: fixture root ${fixtureRoot}`);
+  const outcome = check("journey:driver", () => {
+    const record = host.run(process.execPath, [path.join(options.repo, DRIVER_RELATIVE)], {
+      cwd: state.work,
+      timeout: 900_000,
+      env: {
+        DATABASE_URL: options.applicationDsn,
+        CONVERSATIONS_FIXTURE_LEDGER_DSN: options.ledgerDsn,
+        CONVERSATIONS_HTTP_CONSUMER_DIR: options.consumer,
+        CONVERSATIONS_HTTP_PYTHON: options.assistantPython,
+        CONVERSATIONS_HTTP_SDK_PYTHON: options.sdkPython,
+        CONVERSATIONS_HTTP_PYTHON_JOURNEY: ADAPTER_RELATIVE,
+        CONVERSATIONS_HTTP_APP_PORT: String(options.appPort),
+        CONVERSATIONS_HTTP_AI_PORT: String(options.aiPort),
+        CONVERSATIONS_HTTP_FIXTURE_ROOT: fixtureRoot,
+      },
+    });
+    const summary = summarize(record.stdout);
+    assert(
+      record.exit === 0,
+      `the mounted Python journey exited ${record.exit}: ${summary.firstFailure ?? "no failing check"}`,
+    );
+    assert(summary.failed === 0, `the mounted Python journey failed a check: ${summary.firstFailure}`);
+    assert(
+      summary.pythonChecks > 0,
+      "the mounted Python journey printed no pass line from its own lane",
+    );
+    return summary;
+  });
+
+  host.emit({
+    pending: [...host.pending, ...JOURNEY_PENDING],
+    inputs: {
+      repo: options.repo,
+      commit: options.sha,
+      assistantPython: options.assistantPython,
+      sdkPython: options.sdkPython,
+      consumer: options.consumer,
+      compiledApi: options.compiledApi,
+      appPort: options.appPort,
+      aiPort: options.aiPort,
+      databases: 2,
+    },
+    source: host.sourceSummary(),
+    journey: outcome ?? null,
+  });
+}

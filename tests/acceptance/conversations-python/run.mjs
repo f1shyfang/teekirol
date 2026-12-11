@@ -2,7 +2,7 @@
 /**
  * Provisional phase 5 acceptance harness for the Conversations Python SDK.
  *
- * Two groups exist. `package`, implemented here, is the external artifact-identity
+ * Three groups exist. `package`, implemented here, is the external artifact-identity
  * group.
  * It first requires the exact supplied commit at HEAD with a clean work tree,
  * because the helper, the hash locks and the consumer sources are read from that
@@ -71,8 +71,8 @@
  * path is refused instead of resolved. The final JSON record goes to stdout and,
  * with `--report PATH`, to that file too.
  *
- * Not in scope, and reported as pending rather than attempted: the mounted
- * endpoints, the item 20 aggregate command, the mounted refusal of a malformed or
+ * Not in scope, and reported as pending rather than attempted: the installed CLI
+ * group, the item 20 aggregate command, the mounted refusal of a malformed or
  * non-token page query, and the installed example run against a real fixture.
  *
  * The second group, `contract`, is the read-only comparison in
@@ -86,6 +86,28 @@
  *     --sdk-python /abs/dev-venv/bin/python \
  *     --http-consumer /abs/consumer --compiled-api /abs/build/apps/api/dist \
  *     --work /abs/private/scratch --report /abs/private/contract.json
+ *
+ * The third group, `journey`, is the mounted composition in `journey-group.mjs`:
+ * it spawns the checked-in HTTP fixture driver in its opt-in installed-Python mode
+ * on a compiled tree, so one ordinary case is driven by the installed Python
+ * distribution while the driver keeps its own assistant, provisioning, restart,
+ * ledger and read-only observations. The operator supplies a fresh database pair
+ * for each scenario in the environment — never on the command line — and the group
+ * binds its own distinct loopback ports, so it can run beside a default driver run:
+ *   cd "$EXTERNAL_SCRATCH"
+ *
+ *   CONVERSATIONS_JOURNEY_APPLICATION_DSN=postgresql://...@127.0.0.1:5432/app_journey \
+ *   CONVERSATIONS_JOURNEY_LEDGER_DSN=postgresql://...@127.0.0.1:5432/provider_journey \
+ *     node "$REPO/tests/acceptance/conversations-python/run.mjs" journey \
+ *       --repo "$REPO" --sha "$SDK_SHA" \
+ *       --assistant-python /abs/assistant-venv/bin/python \
+ *       --sdk-python /abs/sdk-venv/bin/python \
+ *       --http-consumer /abs/consumer \
+ *       --work /abs/private/scratch --report /abs/private/journey.json
+ *
+ * The compiled tree of that group is this worktree's own `apps/api/dist`, built by
+ * `pnpm build` at the exact commit under test, so `--compiled-api` is refused there
+ * instead of being read as the tree that ran.
  */
 
 import { spawnSync } from "node:child_process";
@@ -109,6 +131,7 @@ import {
   contractGroup,
   resolveContractOptions,
 } from "./contract-group.mjs";
+import { JOURNEY_PENDING, journeyGroup, resolveJourneyOptions } from "./journey-group.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ACCEPTANCE_DIR = path.dirname(SCRIPT_PATH);
@@ -142,6 +165,7 @@ const ENV_INPUTS = {
   sdkPython: "CONVERSATIONS_SDK_PYTHON",
   consumer: "CONVERSATIONS_HTTP_CONSUMER_DIR",
   compiledApi: "CONVERSATIONS_COMPILED_API",
+  assistantPython: "CONVERSATIONS_ASSISTANT_PYTHON",
 };
 
 //: The explicit flag of every input, so the parser and the diagnostics share one
@@ -161,10 +185,11 @@ const FLAGS = {
   sdkPython: "--sdk-python",
   consumer: "--http-consumer",
   compiledApi: "--compiled-api",
+  assistantPython: "--assistant-python",
 };
 
 const PENDING = [
-  "final mounted endpoints for the provisional SDK and CLI journeys",
+  "final mounted endpoints for the provisional installed CLI journey",
   "item 20 aggregate command over every group",
   "installed README/example run against a mounted fixture",
 ];
@@ -219,7 +244,7 @@ function parseArguments(argv) {
     assert(value !== undefined && !value.startsWith("--"), `${token} needs a value`);
     options[key] = value;
   }
-  assert(options.group, "one group name is required (package, contract)");
+  assert(options.group, "one group name is required (package, contract, journey)");
   return options;
 }
 
@@ -1662,13 +1687,24 @@ const CONTRACT_HOST = {
   inputs: { selected, requiredPath, optionalValue, origin, shownValue },
 };
 
+/// The journey group reads the same host primitives and adds the two input checks it states first.
+const JOURNEY_HOST = {
+  ...CONTRACT_HOST,
+  checkoutCheck,
+  exactCommitCheck,
+};
+
 function main() {
   const parsed = parseArguments(process.argv.slice(2));
   const options =
-    parsed.group === "contract" ? resolveContractOptions(parsed, CONTRACT_HOST) : resolveOptions(parsed);
+    parsed.group === "contract"
+      ? resolveContractOptions(parsed, CONTRACT_HOST)
+      : parsed.group === "journey"
+        ? resolveJourneyOptions(parsed, JOURNEY_HOST)
+        : resolveOptions(parsed);
   assert(
-    options.group === "package" || options.group === "contract",
-    `group ${options.group} is not implemented here; implemented: package, contract; pending: journey, cli`,
+    options.group === "package" || options.group === "contract" || options.group === "journey",
+    `group ${options.group} is not implemented here; implemented: package, contract, journey; pending: cli`,
   );
   state.options = options;
   state.repo = options.repo;
@@ -1697,6 +1733,14 @@ function main() {
       return;
     }
     contractGroup(options, CONTRACT_HOST);
+    return;
+  }
+
+  if (options.group === "journey") {
+    //: The journey group is the mounted composition: it spawns the checked-in driver in its opt-in
+    //: installed-Python mode on a compiled tree, with a fresh database pair the operator supplied in
+    //: the environment. Nothing of that group runs on the package lane's inputs.
+    journeyGroup(options, JOURNEY_HOST);
     return;
   }
 

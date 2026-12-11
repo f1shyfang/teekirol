@@ -239,22 +239,25 @@ test("the harness documents both invocation forms and every input", () => {
   );
 });
 
-test("both documented invocations change directory before the assignments", () => {
+test("every documented invocation changes directory before the assignments", () => {
   const source = readFileSync(RUNNER, "utf8");
   const header = source.slice(0, source.indexOf("*/"));
   const lines = header
     .split("\n")
     .map((line) => line.replace(/^\s*\*/, "").trimEnd());
   const command = 'node "$REPO/tests/acceptance/conversations-python/run.mjs"';
+  //: Four documented forms name the same entry point: the `package` group's flag form and its
+  //: environment form, the `contract` comparison, and the `journey` composition of the mounted
+  //: fixture. Three of them assign their inputs, so three of them change directory first.
   assert.equal(
     lines.filter((line) => line.includes(command)).length,
-    2,
-    "both documented forms must end in the same node invocation",
+    4,
+    "every documented form must end in the same node invocation",
   );
   assert.equal(
     lines.filter((line) => line.trim() === 'cd "$EXTERNAL_SCRATCH"').length,
-    2,
-    "each form changes directory on a line of its own",
+    3,
+    "each form that assigns its inputs changes directory on a line of its own",
   );
   for (const line of lines) {
     // An assignment prefixed to another command reaches that command only, so the
