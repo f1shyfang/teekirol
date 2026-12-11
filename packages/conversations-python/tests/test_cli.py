@@ -2532,6 +2532,67 @@ def test_the_installed_example_judges_a_proof_by_the_sdk_rule(
         assert "verification" not in stdout
 
 
+#: The one bounded sentence a single interrupt prints in place of a traceback.
+INTERRUPTED_DIAGNOSTIC = "stopped: interrupted"
+
+
+def test_the_installed_example_stops_on_one_interrupt_at_the_hidden_prompt() -> None:
+    """One SIGINT at a held installed prompt ends the example by itself.
+
+    The packaged example runs as a fresh child process, started directly with no
+    fault adapter in front of it. It is given exactly one interrupt and no further
+    input, so it has to reach its own restoration and leave: a synchronous
+    ``readline`` inside the event loop would still be waiting here, which is why
+    both the exit and the elapsed time are asserted. Nothing was typed, so no
+    fresh proof and no bodyless retry may reach the origin, the exact settings and
+    the original blocking mode are back, and the two prompts plus one bounded
+    sentence are the whole of standard error, with no traceback and no raw
+    descriptor or system diagnostic.
+    """
+    with LoopbackFixture(script()) as fixture:
+        console = PtyConsole(
+            origin=fixture.origin,
+            command=(sys.executable, str(installed_example())),
+        )
+        try:
+            assert console.echo_enabled() is True
+            before = terminal_attributes(console._slave)
+            original_blocking = os.get_blocking(console._slave)
+            assert original_blocking is True
+            reach_the_proof_prompt(console)
+            console.wait_for_echo(False)
+            hidden = terminal_attributes(console._slave)
+            started = time.monotonic()
+            console.interrupt()
+            code = console.wait(timeout=5.0)
+            elapsed = time.monotonic() - started
+            after = terminal_attributes(console._slave)
+            blocking_after = os.get_blocking(console._slave)
+        finally:
+            console.close()
+        stdout, stderr = console.stdout(), console.stderr()
+        proof_requests = [
+            entry
+            for entry in fixture.requests
+            if entry["method"] == "POST"
+            and entry["path"].startswith(VERIFICATION_PATH)
+        ]
+    assert not (hidden[3] & termios.ECHO), "the interrupted prompt was hidden"
+    assert elapsed <= 5.0, "one interrupt must end the prompt, not wait for input"
+    assert code == 1, stderr
+    assert after == before, "the exact settings are restored"
+    assert blocking_after is original_blocking, "the original blocking mode is back"
+    assert before[3] & termios.ECHO
+    # Both prompts, then the one bounded sentence, and nothing else at all.
+    assert stderr == (
+        f"message text: {PROOF_PROMPT}{INTERRUPTED_DIAGNOSTIC}\n"
+    ), stderr
+    assert stdout.startswith("conversation ")
+    assert_content_free(stdout, "standard output")
+    assert_content_free(stderr, "standard error")
+    assert proof_requests == [], "no fresh and no retry proof may be sent"
+
+
 @pytest.mark.parametrize("target", TERMINAL_TARGETS)
 @pytest.mark.parametrize("fault", ["setup:fail-always", "setup:changed-fail-always"])
 def test_the_installed_terminal_never_reads_after_a_setup_failure(
@@ -2664,6 +2725,8 @@ def test_the_shipped_example_reports_recovery_without_replaying_input() -> None:
     assert "UNAVAILABLE_MESSAGE" in source
     assert "RESTORE_FAILED_MESSAGE" in source
     assert "termios.tcsetattr" not in source
+    # One interrupt ends the example with a fixed sentence instead of a traceback.
+    assert "stopped: interrupted" in source
     # A durable receipt is followed by a bounded poll, not one final read.
     assert "for attempt in range(POLL_ATTEMPTS)" in source
     # The ambiguous steps point at the installed journaled quickstart.
