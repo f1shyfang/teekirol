@@ -37,8 +37,8 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
 | `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair and both drafting through the separately running trusted assistant (`CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`, required by that group only) | no shared-case race, no transactional fault, no empty/locked/foreign case |
 | `retention` | partial | `retention-acceptance.mjs` (the pre-case admission at 24 hours and 30 days) and, on its own migrated app+ledger pair, `retention-prepared-issuance-acceptance.mjs` (one never-contacted prepared issuance across its 24-hour deadline, the terminal compiled read and one refused fresh `M`) | no cleanup raced with a retry or send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement |
-| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read); `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; `node --test contract-response-matcher.test.mjs` for the one shared body matcher — its benign in-memory type, constraint, composition and error-envelope units, and the same matcher against that installation's own schemas for `Page.nextCursor` and `State.challenge`/`retrySubmissionId`/`handoff`; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
-| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte | the mock Fetch is not a live surface; the CLI stage is opt-in |
+| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read) — including the declared wire bound under the established start key: the exact `{}` DTO padded to 65,536 bytes and streamed as ordinary HTTP chunks is the normal identical replay, and the same well-formed body at 65,537 is the declared `413 payload_too_large` refusal with no admission state — `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; `node --test contract-response-matcher.test.mjs` for the one shared body matcher — its benign in-memory type, constraint, composition and error-envelope units, and the same matcher against that installation's own schemas for `Page.nextCursor` and `State.challenge`/`retrySubmissionId`/`handoff`; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
+| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte — and `node --test offline-cli-journey.test.mjs` on the quickstart from that installation: a normally accepted send whose usual answer is lost, one typed 429 with `Retry-After` on the bodyless retry, a fresh resume that repeats only that retry and finishes the ordinary read, and a lost trusted proof answer resumed with the bodyless proof retry and no code presented again | the responder is that unit's own trusted deterministic loopback peer, so the service that really commits is not contacted and no fixture ledger is read; a live state/resume journey against a provisioned service stays owed, and the operator-provisioned `--cli` stage stays opt-in, so an unrun CLI is never evidence that it passed |
 
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
 session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
@@ -251,6 +251,33 @@ passes the first `tsc` on `PATH` that resolves outside it. If neither exists, no
 the helper reports the missing precondition itself. The offline isolation, the empty npm cache and
 the closed registry are untouched: no workspace tooling is ever substituted for the standalone
 compiler.
+
+### The installed executable, offline
+
+`offline-consumer.sh` can already drive the packaged quickstart against a loopback fixture an
+operator provisioned (`--cli FILE`, with `TEEKIROL_URL`, `TEEKIROL_TOKEN` and `TEEKIROL_SUBJECT`).
+`offline-cli-journey.test.mjs` is the check-in half of that promise: it takes the executable from the
+same external installation (`CONVERSATIONS_OFFLINE_CONSUMER_DIR`, the directory the helper prints or
+the operator names) and answers it from a small `node:http` responder of its own on an ephemeral
+loopback port, with fixed synthetic DTOs. Nothing outside that port is contacted, no `npm`, database
+or service is needed, and the responder is never started from the shell.
+
+Two ordinary journeys are walked, each on its own journal and its own protected `0600` input. The
+first commits a send and drops the usual `202` answer, so the invocation pauses with `status
+commit-unknown` and exit `75` while the journal already names C and M in phase `send`; a fresh resume
+repeats only the bodyless retry and is answered once with a legitimate typed `429` and integer
+`Retry-After`, which pauses again with `status paused` and exit `75` and leaves the same C and M in
+place; the third, fresh resume repeats that bodyless retry once, takes the receipt and reads the
+page, exiting `0`. The message itself is sent exactly once and every later attempt is zero bytes. The
+second journey loses the answer to a trusted proof submission, pauses in phase `proof` with C, M, H
+and S journaled, and resumes with the bodyless proof retry only — the code is never presented a
+second time — then settles the verdict and reads the verified page for exit `0`. Both journeys assert
+their request counts and order, the same identifiers across journals, outputs and request paths, a
+private `0600` journal with no temporary file beside it, and that no output line or journal field
+carries the message text, the code, the bearer token or the subject. Without the installation the
+unit is skipped with that reason and claims nothing; `run.mjs` refuses its command before it starts
+instead, and the group stays **PARTIAL**: the responder is a synthetic peer, not the compiled service
+that really commits, so a live state/resume journey against a provisioned service stays owed.
 
 ### Egress
 

@@ -245,6 +245,7 @@ function responseBodyFacts(schema) {
  *       requiredHeaders: string[],
  *     }>}>,
  *   errorCodeStatus: Record<string, number>,
+ *   maxRequestBytes: number | null,
  *   schema: (name: string) => Record<string, unknown> | null,
  *   resolve: (node: unknown) => unknown,
  *   response: (operationId: string, status: number) => Record<string, unknown> | null,
@@ -258,6 +259,11 @@ export function extractContractFacts(root) {
     ? root.components.schemas
     : {};
   if (Object.keys(declaredSchemas).length === 0) throw artifactRefusal('the artifact declares no schemas');
+
+  // The transport bound the artifact itself declares, if it declares one. A document without it is
+  // still a readable artifact; a lane that needs the number refuses rather than guessing it.
+  const declaredMaxBytes = root['x-teekirol-max-request-bytes'];
+  const maxRequestBytes = Number.isSafeInteger(declaredMaxBytes) && declaredMaxBytes > 0 ? declaredMaxBytes : null;
 
   const errorCodeStatus = {};
   const declaredCodes = root['x-teekirol-error-code-status'];
@@ -326,6 +332,7 @@ export function extractContractFacts(root) {
   return {
     operations,
     errorCodeStatus,
+    maxRequestBytes,
     /** One named schema exactly as the artifact declares it, or null. */
     schema(name) {
       return isRecord(declaredSchemas[name]) ? declaredSchemas[name] : null;

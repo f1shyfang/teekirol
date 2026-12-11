@@ -103,6 +103,7 @@ const PREPARED_RECOVERY_DRIVER = join(HERE, 'http-prepared-recovery-acceptance.m
 const SINGLE_TURN_DRIVER = join(HERE, 'single-turn-acceptance.mjs');
 const PARITY_TEST = join(HERE, 'packaging-artifact-parity.test.mjs');
 const MATCHER_TEST = join(HERE, 'contract-response-matcher.test.mjs');
+const CLI_JOURNEY_TEST = join(HERE, 'offline-cli-journey.test.mjs');
 
 /**
  * The HTTP driver's own optional, non-secret controls, passed through unchanged when the operator
@@ -438,9 +439,9 @@ const GROUPS = [
     name: 'parser-and-contract',
     status: 'partial',
     scope:
-      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation. The mounted pre-activation lane on its own fresh application and provider pair: the trusted seed’s own start, accept and prepare children at one recent anchor, the runtime’s own expiry of that never-claimed intent through the compiled listener’s cadence with no provider contact, the exact old `M`’s `202` recovery precedence, the terminal compiled State (`expired`, no `H` and no `S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own, all held against the same installed artifact. Separately, the deterministic packaging resolution of that artifact — a matching install, a missing artifact, a mismatched artifact, an escaped entry or artifact and a missing candidate, each with its own fixed refusal — as one target-specific unit command that needs no database, service, network or `npm`. Separately again, the one response matcher both mounted drivers hold their bodies against: benign in-memory unit cases for declared JSON type membership (nullable unions, integers, numbers, booleans, arrays distinct from objects), `enum`/`const` on `null` included, required names and closure, `pattern`/`minLength`/`maxLength`, `$ref`/`allOf` intersections, `anyOf` alternatives and one composed operation-local error envelope, plus the same matcher against this installation\'s own `v1.yaml` for `Page.nextCursor` and `State.challenge`, `retrySubmissionId` and `handoff` at their legitimate null and non-null answers and at a wrong scalar or array, an empty cursor, a malformed object, an invalid enum and a missing required property. That unit needs the same installation and interpreter as the lanes above, and no database, service or network. And, separately again, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
+      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation. The same listener also holds the transport bound that contract declares, on the ordinary transport: the exact `{}` start DTO, padded with legal JSON whitespace, streamed as ordinary HTTP chunks under the already established start key at exactly 65,536 wire bytes is the normal identical replay, and the same well-formed body at 65,537 is the declared `413 payload_too_large` refusal held against the installed artifact — neither moving an admission counter nor adding a conversation. The mounted pre-activation lane on its own fresh application and provider pair: the trusted seed’s own start, accept and prepare children at one recent anchor, the runtime’s own expiry of that never-claimed intent through the compiled listener’s cadence with no provider contact, the exact old `M`’s `202` recovery precedence, the terminal compiled State (`expired`, no `H` and no `S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own, all held against the same installed artifact. Separately, the deterministic packaging resolution of that artifact — a matching install, a missing artifact, a mismatched artifact, an escaped entry or artifact and a missing candidate, each with its own fixed refusal — as one target-specific unit command that needs no database, service, network or `npm`. Separately again, the one response matcher both mounted drivers hold their bodies against: benign in-memory unit cases for declared JSON type membership (nullable unions, integers, numbers, booleans, arrays distinct from objects), `enum`/`const` on `null` included, required names and closure, `pattern`/`minLength`/`maxLength`, `$ref`/`allOf` intersections, `anyOf` alternatives and one composed operation-local error envelope, plus the same matcher against this installation\'s own `v1.yaml` for `Page.nextCursor` and `State.challenge`, `retrySubmissionId` and `handoff` at their legitimate null and non-null answers and at a wrong scalar or array, an empty cursor, a malformed object, an invalid enum and a missing required property. That unit needs the same installation and interpreter as the lanes above, and no database, service or network. And, separately again, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
     remaining:
-      'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane and no scoped-audit outage, and the mounted lane is one terminal predecessor rather than positive and negative fixtures for all eight routes. The independent lint stays the operator’s: when its offline interpreter and tooling directory are absent the unit names the exact missing variable and claims no lint result. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
+      'no duplicate-credential lane and no scoped-audit outage, and the mounted lane is one terminal predecessor rather than positive and negative fixtures for all eight routes. The independent lint stays the operator’s: when its offline interpreter and tooling directory are absent the unit names the exact missing variable and claims no lint result. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
     commands: [
       {
         label: 'HTTP fixture driver (wire and contract)',
@@ -480,10 +481,13 @@ const GROUPS = [
     name: 'offline-consumer',
     status: 'partial',
     scope:
-      'The packed tarball installed offline into a fresh project outside the repository, its strict TypeScript consumer compiled against the installed declarations, all eight methods imported and actually invoked, the archive contents and manifest asserted, and — when a protected input file is named — the packaged quickstart state/resume exits with its journal at mode 0600 and no text, code or token in any output.',
+      'The packed tarball installed offline into a fresh project outside the repository, its strict TypeScript consumer compiled against the installed declarations, all eight methods imported and actually invoked, the archive contents and manifest asserted, the same executable quickstart driven from that installation against one trusted deterministic loopback responder of its own — a normally accepted send whose usual answer is lost, one legitimate typed 429 with Retry-After on the bodyless retry, and a fresh resume that repeats only that bodyless retry and finishes the ordinary read; and a lost trusted proof answer resumed with the bodyless proof retry and no code presented again — each with its counted requests, exact pauses and exits, the same C and M, a private 0600 journal and no text, code, token or subject in any output; and, when a protected input file is named, the packaged quickstart state/resume exits against an operator-provisioned loopback fixture.',
     remaining:
-      'the mock Fetch stands in for a live loopback surface, no fixture ledger is read, and the CLI stage is opt-in, so an unrun CLI is never evidence that it passed.',
-    commands: [{ label: 'offline consumer helper', external: 'offline-consumer' }],
+      'the loopback responder is this file\'s own synthetic peer, so the service that really commits is not contacted and no fixture ledger is read; a live state/resume journey against a provisioned service stays owed, the operator-provisioned `--cli` stage stays opt-in so an unrun CLI is never evidence that it passed, and the broader group stays owed.',
+    commands: [
+      { label: 'offline consumer helper', external: 'offline-consumer' },
+      { label: 'installed quickstart over a synthetic loopback responder', argv: ['--test', CLI_JOURNEY_TEST], consumer: 'offline' },
+    ],
   },
 ];
 
@@ -970,6 +974,27 @@ function runExternalUnit(quiet) {
   const result = runOfflineHelper(cliInput === '' ? null : cliInput);
   if (result.output !== undefined && result.output !== '') {
     process.stdout.write(result.output.endsWith('\n') ? result.output : `${result.output}\n`);
+  }
+  // One helper run per invocation: the installation this unit just proved — or the verdict it
+  // refused with — is what the group's other command reuses, so nothing packs or installs twice.
+  // A directory the operator named is theirs and is never replaced by this unit's own verdict.
+  const named = process.env.CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR?.trim() ?? '';
+  if (consumer === null && named === '') {
+    if (result.state === 'passed' && result.dir !== null) {
+      const real = realpathSync(result.dir);
+      consumer = outsideRepository(real)
+        ? { state: 'passed', dir: real }
+        : { state: 'precondition-missing', issue: 'the helper installed the package inside the repository.' };
+    } else {
+      consumer = {
+        state: result.state,
+        issue:
+          result.state === 'precondition-missing'
+            ? 'the installation this command reuses is not available: the offline consumer helper of this selection reported a missing precondition.'
+            : 'the installation this command reuses is not available: the offline consumer helper of this selection did not pass.',
+        output: result.output,
+      };
+    }
   }
   return result;
 }

@@ -63,7 +63,13 @@
  *        documented explicit handoff replayed afterwards — no proof is reissued,
  *      - a second subject of the same credential, for which the conversation is absent.
  *   7. Wire behaviour, authorized: request ids, `no-store`, the start `Location`, and the routine
- *      shape/media/credential/route failures with the contract's statuses and envelope.
+ *      shape/media/credential/route failures with the contract's statuses and envelope. Then the
+ *      contract's own transport bound, under the established start key and with no declared length:
+ *      the exact `{}` request DTO padded with legal JSON whitespace to 65,536 wire bytes, streamed as
+ *      ordinary HTTP chunks, is the normal identical replay — same 201, same conversation, same
+ *      instant, same `Location` — and the same well-formed body one byte over the bound is the
+ *      declared `413 payload_too_large` refusal, judged by the installed artifact. Neither request
+ *      moves an admission counter or adds a conversation.
  *   8. The same surface over ordinary `curl`, on the restarted listener: a second conversation of this
  *      same tenant, credential and subject — with its own caller-chosen start key, message and
  *      submission identities, so nothing of the SDK lane is overwritten — walks start and its
@@ -177,6 +183,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -551,6 +558,14 @@ const CONTRACT = (() => {
   }
 })();
 
+/**
+ * The contract's own request bound, in wire bytes: `x-teekirol-max-request-bytes`.
+ *
+ * It is read from the artifact this run holds every answer against, never kept as a second table,
+ * and a document that declares none is refused by the lane below rather than defaulted here.
+ */
+const WIRE_BOUND = CONTRACT.maxRequestBytes;
+
 /** The shared loopback rule the compiled process itself applies, used before opening anything. */
 const { checkLoopbackDatabaseUrlFor } = apiRequire('./dist/conversations/database-url.js');
 const { DEFAULT_GUARD_SETTINGS } = apiRequire('@teekirol/guardrails');
@@ -754,6 +769,65 @@ async function httpJson(url, init = {}) {
     body = undefined;
   }
   return { status: response.status, headers: response.headers, text, body };
+}
+
+/**
+ * One request whose entity travels as ordinary HTTP chunks, with no declared length.
+ *
+ * The contract's bound is the *streamed* entity as well as a declared one, and this is the only way
+ * to exercise that half: native Fetch and `curl --data-binary` both state a length, so an oversized
+ * entity would be refused before a byte of it was read. Each write here is one piece of the entity,
+ * so the transport frames them and the surface's pre-parser adapter is what measures the stream.
+ *
+ * The answer is read like every other answer of this driver. A transport error is reported as no
+ * answer at all rather than as a failure of the surface, and a refusal that arrives while the tail
+ * of the entity is still queued still settles on the answer that really arrived.
+ */
+function streamedRequest({ path, headers, body, chunkBytes = 4_096 }) {
+  const entity = Buffer.from(body, 'utf8');
+  return new Promise((settle) => {
+    let finished = false;
+    const finish = (answer) => {
+      if (finished) return;
+      finished = true;
+      settle(answer);
+    };
+    const unanswered = { ok: false, status: 0, headers: {}, text: '', body: undefined };
+    const request = httpRequest(
+      {
+        host: HOST,
+        port: APP_PORT,
+        method: 'POST',
+        path,
+        headers: { ...headers, 'transfer-encoding': 'chunked' },
+      },
+      (response) => {
+        const chunks = [];
+        let size = 0;
+        response.on('data', (chunk) => {
+          size += chunk.length;
+          if (size <= CAPTURE_LIMIT) chunks.push(chunk);
+        });
+        response.on('error', () => finish(unanswered));
+        response.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed;
+          try {
+            parsed = text === '' ? undefined : JSON.parse(text);
+          } catch {
+            parsed = undefined;
+          }
+          finish({ ok: true, status: response.statusCode ?? 0, headers: response.headers, text, body: parsed });
+        });
+      },
+    );
+    request.setTimeout(HTTP_TIMEOUT_MS, () => request.destroy(new Error('bound')));
+    request.on('error', () => finish(unanswered));
+    for (let offset = 0; offset < entity.length; offset += chunkBytes) {
+      request.write(entity.subarray(offset, Math.min(entity.length, offset + chunkBytes)));
+    }
+    request.end();
+  });
 }
 
 /** Poll one bounded predicate until it settles or the documented timeout passes. */
@@ -2701,6 +2775,41 @@ async function readObservation(conversationId) {
   }
 }
 
+/**
+ * The admission facts one conversation and its tenant hold, read and never written.
+ *
+ * `Conversation.admissionCounter` is the committed admission order and `visibilityCounter` the
+ * committed visibility order; the tenant-wide count is how many conversations exist at all. A
+ * request the surface refused wrote nothing, so all three are exactly what they were, and no
+ * identifier leaves this function.
+ */
+async function readAdmissionState(conversationId) {
+  const client = new PrismaClient({ datasourceUrl: APPLICATION.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `SELECT "admissionCounter"::int AS admissions, "visibilityCounter"::int AS visibility
+         FROM "Conversation"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+      COMPANY_ID,
+      conversationId,
+    );
+    if (rows.length !== 1) return null;
+    const tenant = await client.$queryRawUnsafe(
+      'SELECT count(*)::int AS count FROM "Conversation" WHERE "companyId" = $1::uuid',
+      COMPANY_ID,
+    );
+    return {
+      admissions: Number(rows[0]?.admissions ?? 0),
+      visibility: Number(rows[0]?.visibility ?? 0),
+      conversations: Number(tenant[0]?.count ?? 0),
+    };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
 // ----------------------------------------------------------------------------------- the phases
 
 /**
@@ -3324,6 +3433,12 @@ async function runSdkJourney({ sdk, firstApplication }) {
   // present a token this run really owns to a case that token does not belong to.
   return {
     conversationId,
+    start: {
+      conversationId: startReceipt.conversationId,
+      createdAt: startReceipt.createdAt,
+      // The `Location` the surface itself answered the established start with, not a recomputation.
+      location: droppedStart?.location ?? null,
+    },
     beforeSecond,
     requested,
     verified,
@@ -3394,6 +3509,104 @@ async function runWireChecks(client) {
   const absent = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${randomUUID()}`, { headers: authorized });
   checkWire('a conversation this caller never started', absent, { operation: 'read', code: 'not_found' });
   check('an absent conversation answers no state fields', absent.body?.error !== undefined && absent.body?.conversationId === undefined);
+}
+
+/** Whether two bounded admission observations are the same facts. */
+function sameAdmissionState(left, right) {
+  return (
+    left.admissions === right.admissions
+    && left.visibility === right.visibility
+    && left.conversations === right.conversations
+  );
+}
+
+/**
+ * Phase: the contract's transport bound, streamed as ordinary HTTP chunks under the established key.
+ *
+ * The entity is the route's exact `{}` request DTO followed by legal JSON whitespace, so it is a
+ * well-formed, authorized start replay at a chosen wire size. At exactly 65,536 bytes the answer is
+ * the ordinary replay: the same 201, the same conversation, the same instant and the canonical
+ * `Location` the start this run already owns answered with. One byte more is the contract's declared
+ * transport refusal — 413 `payload_too_large`, judged by the installed artifact like every other
+ * answer of this driver. Neither request may move admission state: the tenant keeps exactly the
+ * conversations it had, and that conversation's admission and visibility counters stay put.
+ *
+ * Nothing here is malformed or adversarial: both entities are the route's own DTO at one size, sent
+ * by a trusted synthetic client, and the only difference between them is the one byte the contract
+ * names.
+ */
+async function runSizeBoundaryLane(start) {
+  const headers = {
+    authorization: `Bearer ${BEARER}`,
+    'x-teekirol-subject': SUBJECT,
+    'content-type': 'application/json',
+    'idempotency-key': START_KEY,
+  };
+  /** The same well-formed start DTO at one exact wire size: `{}`, then legal JSON whitespace. */
+  const sizedBody = (bytes) => `{}${' '.repeat(bytes - 2)}`;
+
+  if (!Number.isSafeInteger(WIRE_BOUND) || WIRE_BOUND < 2) {
+    check('the artifact declares the request byte bound this lane holds', false, 'no_declared_bound');
+    return;
+  }
+
+  const before = await readAdmissionState(start.conversationId);
+  if (before === null) {
+    check('the database this lane observes is readable', false, 'observation_unavailable');
+    return;
+  }
+
+  const bounded = await streamedRequest({ path: BASE_PATH, headers, body: sizedBody(WIRE_BOUND) });
+  check(
+    `the chunked start replay at ${WIRE_BOUND} wire bytes reached the listener`,
+    bounded.ok && bounded.status !== 0,
+    `status=${bounded.status}`,
+  );
+  checkCurlSuccess(`the start replay at exactly ${WIRE_BOUND} wire bytes`, bounded, 'start');
+  check(
+    'the replay at the bound is the established start, not a second conversation',
+    bounded.body?.conversationId === start.conversationId && bounded.body?.createdAt === start.createdAt,
+  );
+  check(
+    'the replay at the bound carries the Location the established start answered with',
+    typeof start.location === 'string' && bounded.headers.location === start.location,
+    bounded.headers.location ?? 'no_location',
+  );
+  check(
+    'that Location is the canonical path of this conversation',
+    bounded.headers.location === startLocation(start.conversationId),
+    bounded.headers.location ?? 'no_location',
+  );
+  const afterBounded = await readAdmissionState(start.conversationId);
+  check(
+    'the replay at the bound moved no admission state',
+    afterBounded !== null && sameAdmissionState(before, afterBounded),
+    'state_moved',
+  );
+
+  const over = await streamedRequest({ path: BASE_PATH, headers, body: sizedBody(WIRE_BOUND + 1) });
+  check(
+    `the chunked start body at ${WIRE_BOUND + 1} wire bytes reached the listener`,
+    over.ok && over.status !== 0,
+    `status=${over.status}`,
+  );
+  checkCurlFailure(`the same start body at ${WIRE_BOUND + 1} wire bytes`, over, {
+    operation: 'start',
+    code: 'payload_too_large',
+  });
+  check(
+    `the ${WIRE_BOUND + 1}-byte refusal claims no conversation state`,
+    over.body?.error !== undefined
+      && over.body?.conversationId === undefined
+      && over.body?.access === undefined
+      && over.body?.verificationState === undefined,
+  );
+  const afterOver = await readAdmissionState(start.conversationId);
+  check(
+    `the refused ${WIRE_BOUND + 1}-byte body wrote no admission state`,
+    afterOver !== null && sameAdmissionState(before, afterOver),
+    'state_moved',
+  );
 }
 
 // ------------------------------------------------------------------------------------- lifecycle
@@ -3518,10 +3731,13 @@ async function main() {
   // ---- phase 6: the routine wire behaviour, authorized, on the restarted listener.
   await runWireChecks(journey);
 
-  // ---- phase 7: the same surface over ordinary curl, on a second conversation of this fixture.
+  // ---- phase 7: the contract's transport bound, streamed as ordinary chunks under the same key.
+  await runSizeBoundaryLane(journey.start);
+
+  // ---- phase 8: the same surface over ordinary curl, on a second conversation of this fixture.
   const curlLane = await runCurlWireLane({ preCaseCursor: journey.firstPageCursor });
 
-  // ---- phase 8: the read-only observation of what these requests wrote.
+  // ---- phase 9: the read-only observation of what these requests wrote.
   const observation = await readObservation(journey.conversationId);
   const curlObservation = curlLane.conversationId === null ? null : await readObservation(curlLane.conversationId);
   if (observation === null) {
@@ -3626,7 +3842,7 @@ async function main() {
     );
   }
 
-  // ---- phase 9: the opt-in ordinary negative lane, on its own two fresh databases. The listener the
+  // ---- phase 10: the opt-in ordinary negative lane, on its own two fresh databases. The listener the
   // journeys used is closed first: that lane binds the same literal loopback port, so what answers on
   // it has to be the lane's own process rather than the journeys' restarted one. Nothing above is
   // replayed, retried or overwritten — the lane has databases, conversations and identities of its own.
