@@ -19,8 +19,16 @@ import { test } from 'node:test';
  * implementation turns a failed append into its `unavailable` verdict; a policy that received it,
  * and one whose audit transaction threw before that verdict could be built, both owe the same
  * bounded `503 temporarily_unavailable` — never the refusal they could not record, never a partial
- * decision, and never a second write. The same request then answers its ordinary `400` with exactly
- * one decision once the writer records again, so the outage leaves nothing behind.
+ * decision, and never a second write. The same policy, on the same fake store, then answers the same
+ * request's ordinary `400` — with one fresh request id as its only difference — and records exactly
+ * that request's one decision, so the outage leaves nothing behind and the restoration is attributed
+ * to the request that earned it.
+ *
+ * What no approved control can stage is that outage on the mounted surface itself: nothing supported
+ * makes the fixture's real store refuse a refusal append without DDL, a permission change, a bypass
+ * or a corrupted fixture, and all four are excluded. That half is therefore unproven here, and the
+ * independent SQL readings of the audit rows and of admission belong to ordinary mounted responses
+ * only — an answer these injected ports never produce.
  *
  * Its one prerequisite is the compiled API — `pnpm build`, and nothing else. Without it the unit is
  * skipped with that reason and claims nothing.
@@ -41,7 +49,9 @@ const PRINCIPAL = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const KID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const OWNER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const C = '3f0c1a2b-4d5e-4f60-8a71-9b2c3d4e5f60';
+const M = '5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d';
 const REQUEST_ID = '0f8c9a1b-2c3d-4e5f-8a9b-0c1d2e3f4a5b';
+const RESTORED_REQUEST_ID = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
 const NOW = new Date('2026-12-17T09:05:00.000Z');
 
 const ALL_SCOPES = [
@@ -92,20 +102,56 @@ const CONVERSATION = {
   retiredAt: null,
 };
 
-/** The malformed entity of an owned send: a body the shape stage refuses without any service. */
-const MALFORMED = Buffer.from('{"text":', 'utf8');
+/**
+ * The harmless entity of an owned send: a trusted DTO whose `text` is simply absent.
+ *
+ * It needs no proof, no credential of its own and no committed state — the shape stage refuses it
+ * before any service, so it is exactly the traffic a refusal decision is written for.
+ */
+const MISSING_TEXT = Buffer.from(JSON.stringify({ clientMessageId: M }), 'utf8');
 
 const CALLED = 'a dispatched service';
 
 /**
- * One owned request through the compiled policy, with the refusal writer chosen by `writer`.
+ * The one scoped refusal writer these ports are built with, and the decisions it has recorded.
+ *
+ * It stands where the compiled policy's content gate does: the policy hands it the tenant, the
+ * conversation's session or the principal scope, the request's own opaque reference and the reason,
+ * and it records that decision or reports that it could not. `mode` is its whole state, so an outage
+ * and the restoration that follows are the same writer on the same store, and `failures` counts the
+ * attempts it refused so a restored request can never be read as the outage's own record.
+ */
+function createWriter(mode = 'records') {
+  return {
+    mode,
+    decisions: [],
+    failures: 0,
+    async decide(_guard, input) {
+      if (this.mode === 'unavailable') {
+        this.failures += 1;
+        return 'unavailable';
+      }
+      this.decisions.push({
+        companyId: input.companyId,
+        sessionId: input.sessionId ?? null,
+        caseId: input.caseId ?? null,
+        submissionRef: input.submissionRef,
+        reason: input.reason,
+      });
+      return 'recorded';
+    },
+  };
+}
+
+/**
+ * One owned request through the compiled policy, over one stable store and the caller's writer.
  *
  * `budget` and `audit` count the two writes the policy itself makes — the one scoped budget spend of
- * ownership and the one decision of the audit — and every composed service throws if it is reached,
- * so a refusal this file audits can be shown to have dispatched nothing at all.
+ * ownership and the one decision of the audit — and every composed service increments `dispatched`
+ * and throws, so a refusal this file audits can be shown to have admitted nothing at all.
  */
 function policy(writer) {
-  const calls = { budget: 0, grant: 0, lock: 0, audit: 0, reasons: [] };
+  const calls = { budget: 0, grant: 0, lock: 0, audit: 0, dispatched: 0, reasons: [] };
 
   const tx = {
     conversationHttp: {
@@ -136,20 +182,21 @@ function policy(writer) {
 
   const store = {
     transaction: async (_companyId, work) => {
-      if (writer === 'throws' && calls.lock > 0) throw new Error('the audit transaction failed');
+      if (writer.mode === 'throws' && calls.lock > 0) throw new Error('the audit transaction failed');
       return await work(tx);
     },
   };
 
   const contentGate = {
-    refuseInboundWithin: async (_scope, input) => {
+    refuseInboundWithin: async (guard, input) => {
       calls.audit += 1;
       calls.reasons.push(input.reason);
-      return writer === 'unavailable' ? 'unavailable' : 'recorded';
+      return await writer.decide(guard, input);
     },
   };
 
   const dispatched = async () => {
+    calls.dispatched += 1;
     throw new Error(CALLED);
   };
 
@@ -179,8 +226,8 @@ function policy(writer) {
   };
 }
 
-/** Answer the one owned send whose entity is malformed, so the shape stage is what refuses it. */
-async function answer(wire) {
+/** Answer the one owned send whose entity names no text, so the shape stage is what refuses it. */
+async function answer(wire, requestId = REQUEST_ID) {
   return await wire.handle({
     method: 'POST',
     url: `/v1/conversations/${C}/messages`,
@@ -193,10 +240,10 @@ async function answer(wire) {
       'synthetic-audit-subject-0001',
     ]),
     request: {
-      requestId: REQUEST_ID,
+      requestId,
       receivedAt: NOW,
-      wireBytes: MALFORMED,
-      declaredLength: MALFORMED.length,
+      wireBytes: MISSING_TEXT,
+      declaredLength: MISSING_TEXT.length,
       contentType: 'application/json',
       contentEncoding: null,
     },
@@ -204,19 +251,20 @@ async function answer(wire) {
 }
 
 /** The transport facts every answer of this surface carries, whatever its status. */
-function transportFacts(result) {
+function transportFacts(result, requestId = REQUEST_ID) {
   const headers = Object.fromEntries(
     Object.entries(result.headers).map(([name, value]) => [name.toLowerCase(), value]),
   );
-  assert.equal(headers['x-request-id'], REQUEST_ID);
+  assert.equal(headers['x-request-id'], requestId);
   assert.equal(headers['cache-control'], 'no-store');
   assert.match(headers['content-type'], /^application\/json/u);
   assert.deepEqual(Object.keys(JSON.parse(result.body)), ['error']);
   return { headers, envelope: JSON.parse(result.body) };
 }
 
-test('an owned malformed send is answered its 400 and records exactly one refusal decision', OPTIONS, async () => {
-  const { calls, wire } = policy('records');
+test('an owned send whose trusted DTO names no text is answered its 400 and records one refusal decision', OPTIONS, async () => {
+  const writer = createWriter();
+  const { calls, wire } = policy(writer);
   const result = await answer(wire);
 
   assert.equal(result.status, 400);
@@ -225,14 +273,18 @@ test('an owned malformed send is answered its 400 and records exactly one refusa
   assert.equal(envelope.error.code, 'invalid_request');
   assert.equal(envelope.error.requestId, REQUEST_ID);
   assert.equal(headers['retry-after'], undefined);
-  // One budget spend of ownership, one decision of the audit, and nothing composed was reached.
+  // One budget spend of ownership, one decision of the audit, one recorded decision, and nothing
+  // composed was reached.
   assert.equal(calls.budget, 1);
   assert.equal(calls.audit, 1);
+  assert.equal(calls.dispatched, 0);
   assert.deepEqual(calls.reasons, ['invalid_request_shape']);
+  assert.deepEqual(writer.decisions.map((decision) => decision.submissionRef), [REQUEST_ID]);
 });
 
 test('an audit writer that cannot record the refusal answers the bounded 503 and invents no decision', OPTIONS, async () => {
-  const { calls, wire } = policy('unavailable');
+  const writer = createWriter('unavailable');
+  const { calls, wire } = policy(writer);
   const result = await answer(wire);
 
   // The refusal the surface could not record is not given: the answer is the contract's own wait.
@@ -242,8 +294,10 @@ test('an audit writer that cannot record the refusal answers the bounded 503 and
   assert.equal(envelope.error.code, 'temporarily_unavailable');
   assert.equal(envelope.error.requestId, REQUEST_ID);
   assert.equal(headers['retry-after'], '1');
-  // The writer was attempted once and claimed nothing, no composed service ran, and the request's
+  // The writer was attempted once and recorded nothing, no composed service ran, and the request's
   // one budget spend and two locks are the whole of what it did.
+  assert.deepEqual(writer.decisions, []);
+  assert.equal(calls.dispatched, 0);
   assert.equal(calls.audit, 1);
   assert.equal(calls.budget, 1);
   assert.equal(calls.grant, 2);
@@ -251,7 +305,8 @@ test('an audit writer that cannot record the refusal answers the bounded 503 and
 });
 
 test('an audit transaction that throws answers the same bounded 503', OPTIONS, async () => {
-  const { calls, wire } = policy('throws');
+  const writer = createWriter('throws');
+  const { calls, wire } = policy(writer);
   const result = await answer(wire);
 
   assert.equal(result.status, 503);
@@ -260,20 +315,49 @@ test('an audit transaction that throws answers the same bounded 503', OPTIONS, a
   assert.equal(envelope.error.requestId, REQUEST_ID);
   assert.equal(headers['retry-after'], '1');
   // The failed transaction recorded nothing, so no decision is claimed for this refusal.
+  assert.deepEqual(writer.decisions, []);
   assert.equal(calls.audit, 0);
   assert.equal(calls.budget, 1);
+  assert.equal(calls.dispatched, 0);
 });
 
-test('the same request records its one decision again once the writer is back', OPTIONS, async () => {
-  const outage = policy('unavailable');
-  const refused = await answer(outage.wire);
-  assert.equal(refused.status, 503);
+test('one policy answers the outage and then records exactly the restored request\'s decision', OPTIONS, async () => {
+  // One policy, one store and one writer: the restored request differs from the refused one in the
+  // request id the contract makes each request's own opaque reference, and in nothing else.
+  const writer = createWriter('unavailable');
+  const { calls, wire } = policy(writer);
 
-  const restored = policy('records');
-  const result = await answer(restored.wire);
+  const refused = await answer(wire);
+  assert.equal(refused.status, 503);
+  const refusedFacts = transportFacts(refused);
+  assert.deepEqual(Object.keys(refusedFacts.envelope.error), ['code', 'requestId']);
+  assert.equal(refusedFacts.envelope.error.code, 'temporarily_unavailable');
+  assert.equal(refusedFacts.headers['retry-after'], '1');
+  // The failed attempt recorded no decision and dispatched no admission: an answer that was never
+  // given claims nothing, and nothing was admitted beside it.
+  assert.deepEqual(writer.decisions, []);
+  assert.equal(writer.failures, 1);
+  assert.equal(calls.dispatched, 0);
+
+  writer.mode = 'records';
+  const result = await answer(wire, RESTORED_REQUEST_ID);
 
   assert.equal(result.status, 400);
-  assert.equal(JSON.parse(result.body).error.code, 'invalid_request');
-  assert.equal(restored.calls.audit, 1);
-  assert.deepEqual(restored.calls.reasons, ['invalid_request_shape']);
+  const { headers, envelope } = transportFacts(result, RESTORED_REQUEST_ID);
+  assert.equal(envelope.error.code, 'invalid_request');
+  // The restored refusal is the ordinary shape answer: no wait beside it, unlike the 503 pair.
+  assert.equal(headers['retry-after'], undefined);
+  // Exactly one decision, and it is the restored request's own: the tenant, the conversation's
+  // session, no case, that request's reference and the one rule it was refused under.
+  assert.deepEqual(writer.decisions, [
+    {
+      companyId: COMPANY,
+      sessionId: CONVERSATION.sessionId,
+      caseId: null,
+      submissionRef: RESTORED_REQUEST_ID,
+      reason: 'invalid_request_shape',
+    },
+  ]);
+  assert.equal(writer.failures, 1);
+  assert.equal(calls.dispatched, 0);
 });

@@ -117,6 +117,28 @@
  *      `intake_not_committed` and no committed receipt. The lane counts its own three conversations,
  *      their receipts by state and their turn rows, so the two journeys above keep their own
  *      independent counts unchanged.
+ *  11. Optional, with `--parser-contract`, and run between the journey and the wire checks: one
+ *      parser-only block on the conversation C, issued `H`, original `S`, `M` and `K` that journey
+ *      already owns, and only once it is attached to that journey's case. It stops before any
+ *      request when either `H` or `C` is absent or non-canonical, or when that case is not attached.
+ *      Nine responses over the eight operations, each a small harmless body the parser refuses
+ *      before any service: eight plain authorized shape refusals — `[]` on the start and `null` on
+ *      the handoff, `{}` on the exact receipt and proof retries, `{}` on the bodyless read, an
+ *      out-of-bound `limit` on the page, a verification whose code is not a string on the legitimate
+ *      `H`/`S` — each the `400 invalid_request` its operation declares, and one media discriminator
+ *      sent ahead of its JSON twin: the same missing-field send entity as `text/plain` is that
+ *      route's own `415 unsupported_media_type`, while as `application/json` it is that same `400`.
+ *      Each carries a canonical request id no other response of the block carried, `no-store`, no
+ *      `Retry-After` and no challenge. Each is counted as exactly one intake block over the scoped
+ *      count read immediately before it — the case-less start under the refusals recorded before any
+ *      case existed, the other eight under this conversation's exact attached case, the discriminator
+ *      under the encoding rule the media stage declares and the rest under the shape rule, each
+ *      leaving the other rule's count unmoved. No admission or visibility counter and no tenant
+ *      conversation moves, and no dispatch is traced — a call that never happened leaves nothing
+ *      this driver can read. The conversation's receipt, turn, transcript, proof and case audit
+ *      facts are compared whole before and after, its handoff rows, turns and transcript by the
+ *      run's own observation. `run.mjs` passes that flag; no environment variable selects it, it is
+ *      never combined with a mounted mode, and it is never repeated.
  *
  * Setup, with the repository's own commands. The operator provisions one dedicated, migrated
  * application database and one empty provider ledger database, applies the provider's own ledger DDL
@@ -605,14 +627,23 @@ const MOUNTED_MODE_FLAGS = [
   '--mounted-proof-bounds',
   '--mounted-origin-rollout',
 ];
+/** The one opt-in this file reads from its own argv: the parser-only block, never an environment. */
+const PARSER_CONTRACT_FLAG = '--parser-contract';
+const ARGV = process.argv.slice(2);
+const PARSER_FLAGS = ARGV.filter((entry) => entry === PARSER_CONTRACT_FLAG).length;
+if (PARSER_FLAGS > 1) fatal(`${PARSER_CONTRACT_FLAG} is passed at most once.`);
+const PARSER_CONTRACT = PARSER_FLAGS === 1;
 const MODE = (() => {
-  const argv = process.argv.slice(2);
+  const argv = ARGV.filter((entry) => entry !== PARSER_CONTRACT_FLAG);
   if (argv.length === 0) return null;
   if (argv.length !== 1 || !MOUNTED_MODE_FLAGS.includes(argv[0])) {
     fatal(`pass no argument for the full journey, or exactly one of ${MOUNTED_MODE_FLAGS.join(', ')}.`);
   }
   return argv[0];
 })();
+if (PARSER_CONTRACT && MODE !== null) {
+  fatal(`${PARSER_CONTRACT_FLAG} selects the ordinary journey and cannot be combined with a mounted mode.`);
+}
 
 const APP_ORIGIN = `http://${HOST}:${APP_PORT}`;
 const AI_ORIGIN = `http://${HOST}:${AI_PORT}`;
@@ -1800,6 +1831,8 @@ const WIRE_FAILURES = Object.freeze([
   { operation: 'send', code: 'invalid_credential' },
   { operation: 'send', code: 'insufficient_scope' },
   { operation: 'send', code: 'invalid_request' },
+  // The same missing-field entity as a media type this route does not accept: the send's own 415.
+  { operation: 'send', code: 'unsupported_media_type' },
   { operation: 'send_retry', code: 'invalid_request' },
   { operation: 'send_retry', code: 'intake_not_committed' },
   { operation: 'read', code: 'invalid_request' },
@@ -1809,7 +1842,10 @@ const WIRE_FAILURES = Object.freeze([
   { operation: 'read_messages', code: 'invalid_cursor' },
   { operation: 'read_messages', code: 'verification_required' },
   { operation: 'read_messages', code: 'not_found' },
+  { operation: 'verify', code: 'invalid_request' },
   { operation: 'verify', code: 'verification_unavailable' },
+  { operation: 'verify_retry', code: 'invalid_request' },
+  { operation: 'handoff', code: 'invalid_request' },
   { operation: 'handoff', code: 'not_found' },
 ]);
 
@@ -3407,20 +3443,28 @@ async function readAdmissionState(conversationId) {
  * registry. Nothing else in this surface writes one for a refusal, so a count of them before and
  * after a request says exactly what that request recorded.
  *
- * `total` is every intake block of this tenant, and `shape` the ones the body-shape stage refused —
- * the reason the mounted lane's own malformed and non-empty bodies are recorded under. Counts only:
- * no row value, identifier or instant leaves this function.
+ * `total` is every intake block of the scope asked for — the whole tenant when no case is named, one
+ * case's own when one is, and the blocks recorded before any case existed when `caseId` is `null` —
+ * `shape` the ones the body-shape stage refused, and `encoding` the ones the media and coding stage
+ * refused. Counts only: no row value, identifier or instant leaves this function.
  */
-async function readRefusalAudit() {
+async function readRefusalAudit(caseId = undefined) {
   const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  const scope = {
+    companyId: COMPANY_ID,
+    stage: 'intake',
+    outcome: 'block',
+    ...(caseId === undefined ? {} : { caseId }),
+  };
   try {
-    const total = await client.guardDecisionRecord.count({
-      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block' },
-    });
+    const total = await client.guardDecisionRecord.count({ where: scope });
     const shape = await client.guardDecisionRecord.count({
-      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block', winningRule: 'invalid_request_shape' },
+      where: { ...scope, winningRule: 'invalid_request_shape' },
     });
-    return { total, shape };
+    const encoding = await client.guardDecisionRecord.count({
+      where: { ...scope, winningRule: 'unsupported_encoding' },
+    });
+    return { total, shape, encoding };
   } catch {
     return null;
   } finally {
@@ -4067,6 +4111,8 @@ async function runSdkJourney({ sdk, firstApplication }) {
     beforeSecond,
     requested,
     verified,
+    // The exact `H` the surface issued for the challenge this run proved, for the parser block only.
+    challengeId: answerable.challenge.challengeId,
     observedLane,
     firstPageCursor: firstPage.nextCursor,
     application: restarted,
@@ -4261,6 +4307,263 @@ function sameAdmissionState(left, right) {
     left.admissions === right.admissions
     && left.visibility === right.visibility
     && left.conversations === right.conversations
+  );
+}
+
+/**
+ * One parser refusal, judged by its own operation's declared answer and by what it never carries.
+ *
+ * The status, the required headers and the closed envelope are the artifact's; the shape stage owes
+ * no wait and no challenge, and the request id in the header and the envelope are the same value.
+ */
+function checkParserRefusal(label, answer, operation, code) {
+  checkWire(label, answer, { operation, code });
+  check(`${label} carries no wait`, answer.headers.get('retry-after') === null);
+  check(`${label} carries no challenge`, answer.headers.get('www-authenticate') === null);
+}
+
+/**
+ * The durable facts a parser refusal cannot move.
+ *
+ * These are the values `readMountedState` returns: the receipt's own identity, acceptance instant and
+ * witness with its checkpoint and decision bindings, the admission and visibility counters, the
+ * occupied turn, the transcript's rows by role and provenance and its member identities, the
+ * checkpoints those receipts name, the proof scopes, verdicts, completions and continuations, the
+ * case's audit rows by kind, and how many conversations and cases the tenant holds. They are compared
+ * as facts, so the claim is that those rows and counters are unchanged — not that a dispatch was
+ * traced, which no read here can see.
+ *
+ * The tenant's guard decisions are the one group such a request does write, and they are counted per
+ * request by the scoped audit instead, so that group is dropped here and every other group of the
+ * snapshot is compared whole.
+ */
+function parserStableState(state) {
+  if (state === null) return null;
+  const stable = { ...state };
+  delete stable.decisions;
+  return stable;
+}
+
+/**
+ * Phase: the opt-in parser block, after the journey has proved every exact replay.
+ *
+ * Every case is one operation's own rule, on the conversation C, issued `H`, original `S`, `M` and `K`
+ * the journey above already owns, with a small harmless body and nothing else: no credential,
+ * identifier, namespace, cursor or durable-content case, and no second case for one operation. The
+ * stage is decided before any service, so each answer is the parser's own refusal and the one audit
+ * block it owes — never a replay, an admission, a proof verdict or a handoff. No dispatch is traced
+ * here: a service call that never happened leaves no log this driver can read, so what the block
+ * claims is the durable state such a call would have moved, compared before and after, and the
+ * admission counters read unchanged around every request.
+ */
+async function runParserContractBlock(journey) {
+  const conversationId = journey.conversationId;
+  const handle = journey.challengeId;
+  const authorized = { authorization: `Bearer ${BEARER}`, 'x-teekirol-subject': SUBJECT };
+  const json = { ...authorized, 'content-type': 'application/json' };
+  const sendPath = `${BASE_PATH}/${conversationId}/messages`;
+  const proofPath = `${BASE_PATH}/${conversationId}/verification/${handle}/submissions/${SUBMISSION}/retry`;
+  const missingText = JSON.stringify({ clientMessageId: M1 });
+
+  // The block presents the handle `H` the journey issued on the conversation `C` it owns, so those two
+  // identities are its prerequisites: when either is absent or not canonical the block stops here,
+  // before any request, rather than dispatching nine cases it could not attribute.
+  const handleCanonical = UUID.test(handle ?? '');
+  check('the journey issued the canonical handle H this block presents', handleCanonical, 'handle_noncanonical');
+  const conversationCanonical = UUID.test(conversationId ?? '');
+  check('the journey owns the canonical conversation C this block names', conversationCanonical, 'conversation_noncanonical');
+  if (!handleCanonical || !conversationCanonical) return;
+
+  // The eight conversation cases read the scoped audit of the case the journey attached, so that case
+  // is the block's further prerequisite; the start is counted under the tenant's pre-case refusals
+  // instead, and it is the one case that does not need the case at all.
+  const attached = await readMountedState(conversationId);
+  const caseId = attached?.caseId ?? null;
+  const caseAttached = caseId !== null && UUID.test(caseId);
+  check(
+    'the conversation this block names is the journey\'s attached case',
+    caseAttached,
+    'case_unattached',
+  );
+  if (!caseAttached) return;
+
+  const cases = [
+    {
+      label: 'a start under the established key whose entity is a JSON array',
+      operation: 'start',
+      code: 'invalid_request',
+      scope: null,
+      request: () => httpJson(`${APP_ORIGIN}${BASE_PATH}`, {
+        method: 'POST',
+        headers: { ...json, 'idempotency-key': START_KEY },
+        body: '[]',
+      }),
+    },
+    {
+      label: 'the owned send whose missing-field entity declares text/plain',
+      operation: 'send',
+      code: 'unsupported_media_type',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${sendPath}`, {
+        method: 'POST',
+        headers: { ...authorized, 'content-type': 'text/plain' },
+        body: missingText,
+      }),
+    },
+    {
+      label: 'the owned send naming no text',
+      operation: 'send',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${sendPath}`, {
+        method: 'POST',
+        headers: json,
+        body: missingText,
+      }),
+    },
+    {
+      label: 'the exact bodyless receipt retry carrying an entity',
+      operation: 'send_retry',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${sendPath}/${M1}/retry`, {
+        method: 'POST',
+        headers: authorized,
+        body: '{}',
+      }),
+    },
+    {
+      label: 'the owned read carrying an entity and its own media type',
+      operation: 'read',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => requestWithBody({
+        method: 'GET',
+        path: `${BASE_PATH}/${conversationId}`,
+        headers: json,
+        body: '{}',
+      }),
+    },
+    {
+      label: 'the owned page naming a limit outside its bound',
+      operation: 'read_messages',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${sendPath}?limit=101`, { headers: authorized }),
+    },
+    {
+      label: 'a proof on the issued handle whose code is not a string',
+      operation: 'verify',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}/verification`, {
+        method: 'POST',
+        headers: json,
+        // The one wrong value this file sends: a harmless integer where the DTO declares a string.
+        body: JSON.stringify({ challengeId: handle, submissionId: SUBMISSION, code: 1 }),
+      }),
+    },
+    {
+      label: 'the exact bodyless proof retry carrying an entity',
+      operation: 'verify_retry',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${proofPath}`, {
+        method: 'POST',
+        headers: authorized,
+        body: '{}',
+      }),
+    },
+    {
+      label: 'a handoff whose entity is JSON null',
+      operation: 'handoff',
+      code: 'invalid_request',
+      scope: caseId,
+      request: () => httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}/handoff`, {
+        method: 'POST',
+        headers: json,
+        body: 'null',
+      }),
+    },
+  ];
+
+  const before = parserStableState(attached);
+  const observedBefore = await readObservation(conversationId);
+  // The request ids are kept only to prove that no two cases share one, and the answers only as
+  // counts: neither is written anywhere.
+  const requestIds = new Set();
+  const outcomes = {};
+  for (const { label, operation, code, scope, request } of cases) {
+    const auditBefore = await readRefusalAudit(scope);
+    const admissionBefore = await readAdmissionState(conversationId);
+    const answer = await request();
+    checkParserRefusal(label, answer, operation, code);
+    // One row of the rule this refusal is recorded under, counted over the snapshot read immediately
+    // before this request, so no case can be credited with another's decision: the media-type
+    // discriminator is the encoding rule and every other case the shape rule.
+    const auditAfter = await readRefusalAudit(scope);
+    const ruleKey = code === 'unsupported_media_type' ? 'encoding' : 'shape';
+    const otherKey = ruleKey === 'encoding' ? 'shape' : 'encoding';
+    check(
+      `${label} recorded exactly one refusal of its own rule`,
+      auditBefore !== null
+        && auditAfter !== null
+        && auditAfter.total === auditBefore.total + 1
+        && auditAfter[ruleKey] === auditBefore[ruleKey] + 1
+        && auditAfter[otherKey] === auditBefore[otherKey],
+      `total=${auditAfter?.total ?? 'unreadable'} shape=${auditAfter?.shape ?? 'unreadable'} `
+        + `encoding=${auditAfter?.encoding ?? 'unreadable'}`,
+    );
+    const requestId = answer.headers.get('x-request-id');
+    check(
+      `${label} carries a canonical request id no other case of this block carried`,
+      typeof requestId === 'string' && UUID.test(requestId) && !requestIds.has(requestId),
+    );
+    if (typeof requestId === 'string' && UUID.test(requestId)) requestIds.add(requestId);
+    outcomes[answer.status] = (outcomes[answer.status] ?? 0) + 1;
+    const admissionAfter = await readAdmissionState(conversationId);
+    check(
+      `${label} moved neither this conversation nor its tenant`,
+      admissionBefore !== null && admissionAfter !== null && sameAdmissionState(admissionBefore, admissionAfter),
+      'state_moved',
+    );
+  }
+  const after = parserStableState(await readMountedState(conversationId));
+  check(
+    'the parser block left the receipt, turn, transcript, proof and case audit rows as it found them',
+    before !== null && after !== null && JSON.stringify(before) === JSON.stringify(after),
+    'state_moved',
+  );
+  // The handoff rows are not part of that snapshot, so the run's own observation counts them.
+  const observedAfter = await readObservation(conversationId);
+  check(
+    'the parser block left the conversation\'s handoff rows, turns and transcript as it found them',
+    observedBefore !== null
+      && observedAfter !== null
+      && JSON.stringify(observedBefore) === JSON.stringify(observedAfter),
+    observedAfter === null ? 'observation_unavailable' : 'state_moved',
+  );
+
+  // A failed contributing check above means the block did not hold, so it writes no sample: the count
+  // is stated instead and any earlier parser-block file is left where it is.
+  if (failed !== 0) {
+    console.log(`observation parser-block written=false contributing_checks_failed=${failed}`);
+    return;
+  }
+
+  // The block's own bounded sample, kept only where the run's retained root was named: the number of
+  // cases, their counts by numeric answer, and digests — never a raw identifier.
+  const sample = {
+    conversation: digest(conversationId),
+    case: digest(caseId),
+    cases: cases.length,
+    outcomes,
+  };
+  const path = writeMountedObservationFile('http-fixture-parser-block-observation.json', sample);
+  console.log(
+    path === null
+      ? `observation parser-block cases=${sample.cases} outcomes=${JSON.stringify(outcomes)}`
+      : `observation parser-block written=true digest=${digest(readFileSync(path, 'utf8'))}`,
   );
 }
 
@@ -8632,6 +8935,9 @@ async function main() {
   // The journey restarts this process itself, so what it started is what the close has to stop.
   const journey = await runSdkJourney({ sdk, firstApplication: flagOn });
   untrackApplication(flagOn);
+
+  // ---- phase 5b: the opt-in parser block, on the identifiers the journey has just proved.
+  if (PARSER_CONTRACT) await runParserContractBlock(journey);
 
   // ---- phase 6: the routine wire behaviour, authorized, on the restarted listener.
   await runWireChecks(journey);
