@@ -33,8 +33,13 @@ import {
   type FixtureProofResultLookup,
   type FixtureProofResultQuery,
 } from '../fixture-proof.js';
+import { heldReplyMessageId, type HeldTurnView } from '../held-reply.js';
 import type { ConversationIssuanceService } from '../issuance-service.js';
-import { ConversationProofService, identityVerifiedEventId } from '../proof-service.js';
+import {
+  ConversationProofService,
+  identityVerifiedEventId,
+  type ConversationHeldReplySeam,
+} from '../proof-service.js';
 import {
   COMPANY_A,
   ENDPOINT,
@@ -74,6 +79,7 @@ const RESERVATION_B = 'cccccccc-2222-4222-8222-222222222222';
 const OTHER_VERIFICATION = 'dddddddd-1111-4111-8111-111111111111';
 const HANDLE = 'fxh_synthetic_proof_handle_value_never_printed';
 const ANSWER = 'fixture-answer-246813';
+const HELD_TEXT = 'I need to move my appointment to Friday.';
 
 const START = new Date('2030-01-01T00:00:00.000Z');
 const DEADLINE = new Date('2030-01-01T00:15:00.000Z');
@@ -145,6 +151,32 @@ class World {
   providerAvailable = true;
   /** A link another verification already holds for this case's channel, when a test sets one. */
   foreignLink: { readonly verificationId: string } | null = null;
+  /**
+   * The proof's own policy-limited deadline, apart from the challenge's: the scope a held continuation
+   * resumes carries the window it was granted under, and an ordinary clock past it is not a refusal of
+   * the receipt the turn arrived on.
+   */
+  scopeExpiresAt = DEADLINE;
+  /** The guard revision in force: what a view is projected under and what a dispatch re-reads. */
+  revision = 1;
+  /** The guard fences the continuation pass took, so a re-proof can be located before the draft. */
+  fences = 0;
+  /** The guard's current-revision review of the stored inbound: kept, or withheld as its own decision. */
+  reviewWithholds = false;
+  /**
+   * Where the world moves between the projection and the dispatch check, if it does: the revision in
+   * force advances, or the clock passes the proof's own deadline. Both are ordinary drift, applied in the
+   * projection's last read, so only a check taken after it can see them.
+   */
+  movesBeforeDispatch: 'none' | 'revision' | 'deadline' = 'none';
+  /** The stored message rows this world holds, keyed by message id. */
+  readonly messages = new Map<string, Record<string, unknown>>();
+  /** The replies recorded and the transcript members stamped by the publication half. */
+  readonly replies: string[] = [];
+  readonly stamps: string[] = [];
+  /** Every view the model port was handed, and whether it was handed one inside a row transaction. */
+  readonly views: HeldTurnView[] = [];
+  modelInsideTransaction = false;
 
   readonly slots: SlotRow[] = [];
   readonly verdicts: { readonly slot: SlotRow; readonly verdict: ApiProofVerdict }[] = [];
@@ -202,7 +234,7 @@ class World {
       challengeAlias: CHALLENGE_ALIAS,
       issueKey: ISSUE_KEY,
       attemptLimit: this.attemptLimit,
-      expiresAt: DEADLINE,
+      expiresAt: this.scopeExpiresAt,
       recordedAt: START,
     };
   }
@@ -309,7 +341,13 @@ class World {
       owner: { kind: 'automation' },
       request: { details: {} },
       participants: [],
-      linkedChannels: [],
+      // The durable links this world's completions wrote: the case read authority is proved on exactly
+      // the link of this conversation's own channel and address.
+      linkedChannels: this.links.map((link) => ({
+        channelAddress: { channel: link.channel, address: link.address },
+        linkedAt: link.linkedAt.toISOString(),
+        verificationId: link.verificationId,
+      })),
     } as unknown as ServiceCase;
   }
 
@@ -682,6 +720,34 @@ function transactionScope(world: World): ConciergeTransactionScope {
         world.challengeScoped = true;
         return world.scope();
       },
+      /**
+       * The conversation's own challenge, as the shared case read authority reads it: both the authority
+       * and the held resume name exactly this conversation's record.
+       */
+      async readConversationChallenge() {
+        world.log.push('proof:readConversationChallenge');
+        return {
+          challengeAlias: CHALLENGE_ALIAS,
+          caseId: CASE_ID,
+          clientMessageId: CLIENT_MESSAGE_ID,
+          verificationId: VERIFICATION_ID,
+          expiresAt: DEADLINE,
+          issuanceState: world.intentState,
+          activatedAt: START,
+          promptedAt: START,
+          verificationStatus: world.verificationStatus,
+          pendingReservationId: null,
+          pendingAttemptNumber: null,
+          pendingSubmissionId: null,
+          pendingSubmissionExpiresAt: null,
+          verifiedSubmissionId: null,
+        };
+      },
+      /** The proof's own scope: its exact verification and the deadline it was granted under. */
+      async readScope() {
+        world.log.push('proof:readScope');
+        return world.scope();
+      },
       async readSubmission(input: { readonly submissionId: string }) {
         world.log.push('proof:readSubmission');
         const slot = world.slotOf(input.submissionId);
@@ -838,6 +904,36 @@ function transactionScope(world: World): ConciergeTransactionScope {
     origin: {
       async read() {
         return world.origin();
+      },
+    },
+    guard: {
+      settings: {
+        async fence() {
+          world.log.push('guard:fence');
+          world.fences += 1;
+        },
+        async readActive() {
+          world.log.push('guard:readActive');
+          return { companyId: COMPANY_A, revision: world.revision };
+        },
+      },
+    },
+    messages: {
+      async findById(_companyId: string, messageId: string) {
+        world.log.push('messages:findById');
+        return world.messages.get(messageId) ?? null;
+      },
+      async recordOutbound(message: { readonly messageId: string }) {
+        world.log.push('messages:recordOutbound');
+        world.replies.push(message.messageId);
+        return message;
+      },
+    },
+    visibility: {
+      async stamp(input: { readonly messageId: string }) {
+        world.log.push('visibility:stamp');
+        world.stamps.push(input.messageId);
+        return { kind: 'stamped' as const, sequence: 3n };
       },
     },
     audit: {
@@ -1034,6 +1130,74 @@ function buildConnector(world: World): FixtureProofConnector {
       };
     },
   };
+}
+
+/**
+ * The held-turn reply seam, as a composition injects it.
+ *
+ * The model and the guard's publication are the continuation pass's two slow steps; the projection's last
+ * read is where a test lets the world move, because it is the only instant between the two field reviews
+ * and the dispatch check that exists there.
+ */
+function buildHeldReply(world: World): ConversationHeldReplySeam {
+  const seam = {
+    model: {
+      async draft(view: HeldTurnView) {
+        world.log.push('model');
+        world.views.push(view);
+        world.modelInsideTransaction = world.openTransactions !== 0;
+        return { kind: 'reply' as const, text: 'Synthetic reply from the local fixture.' };
+      },
+    },
+    publication: {
+      async publish() {
+        return null;
+      },
+      async publishWithOrigin(_scope: unknown, message: { readonly messageId: string }) {
+        world.log.push('publication:publish');
+        return { kind: 'admitted' as const, origin: 'original' as const, message };
+      },
+    },
+    projection: {
+      async readRevision() {
+        world.log.push('revision');
+        // The revision this view is projected under, read before the world moves: a pass that moved it
+        // here reports the projected revision and only a later check can see the change.
+        const revision = world.revision;
+        if (world.movesBeforeDispatch === 'revision') world.revision = revision + 1;
+        if (world.movesBeforeDispatch === 'deadline') world.setClock(now(120));
+        world.movesBeforeDispatch = 'none';
+        return revision;
+      },
+      async reviewMessage(input: { readonly text: string }) {
+        world.log.push('review-message');
+        if (world.reviewWithholds) return { kind: 'withhold' as const };
+        return { kind: 'keep' as const, text: input.text };
+      },
+      async reviewCaseRequestSummary(input: { readonly text: string }) {
+        world.log.push('review-summary');
+        return { kind: 'keep' as const, text: input.text };
+      },
+    },
+    directory: {
+      async describe() {
+        return {
+          kind: 'found' as const,
+          ownership: {
+            companyId: COMPANY_A,
+            resourceType: 'booking' as const,
+            resourceId: 'aaaaaaaa-9999-4999-8999-999999999999',
+            ownerActorIds: [OWNER_ID],
+            registeredContacts: [],
+          },
+        };
+      },
+      async subjectsForContact() {
+        return [OWNER_ID];
+      },
+    },
+  };
+  return seam as unknown as ConversationHeldReplySeam;
 }
 
 /** The issuance service's three judgements this path needs, on the world's committed rows. */
@@ -1379,4 +1543,130 @@ test('a verified retry of a grant whose window has closed answers the closed cha
   assert.equal(world.lookups.length, 0);
   assert.equal(world.slots.length, 1);
   assert.equal(world.turnOpen, true);
+});
+
+/**
+ * The world one held continuation resumes on.
+ *
+ * It is built through the service itself: one correct submission at one instant reserves its slot, grants
+ * once, completes the identity and queues the continuation this pass runs. The held turn's own admitted
+ * inbound is then the stored row the receipt names, at this conversation's private address on this case,
+ * exactly as the intake's checkpoint would have written it.
+ */
+async function heldWorld(moves: World['movesBeforeDispatch'] = 'none'): Promise<World> {
+  const world = new World();
+  world.setClock(now(60));
+  const { service, authorization, subject } = harness({ world });
+  const granted = await service.submit({ ...submitRequest(), authorization, subject });
+  assert.equal(granted.ok === true && granted.kind === 'verdict' ? granted.outcome : null, 'verified');
+  assert.equal(world.completions[0]?.state, 'completed');
+  assert.equal(world.continuations[0]?.state, 'queued');
+
+  world.messages.set(MESSAGE_ID, {
+    messageId: MESSAGE_ID,
+    delivery: {
+      channel: 'web_chat',
+      deliveryId: CLIENT_MESSAGE_ID,
+      receivedAt: START.toISOString(),
+      provider: 'web-chat',
+      authenticated: true,
+      attempts: 1,
+    },
+    from: { channel: 'web_chat', address: ADDRESS },
+    caseId: CASE_ID,
+    contentType: 'text',
+    text: HELD_TEXT,
+  });
+  world.held = true;
+  world.movesBeforeDispatch = moves;
+  return world;
+}
+
+test('a held continuation re-proves its dispatch authority and drafts one reply for it', async () => {
+  const world = await heldWorld();
+  const { service } = harness({ world, seams: { heldReply: buildHeldReply(world) } });
+  const fencesBeforePass = world.fences;
+
+  const summary = await service.tick();
+
+  assert.deepEqual(summary, { scanned: 1, paused: 0, absent: 0, replied: 1, withheld: 0 });
+  // One view, one draft, one reply — and the model was handed its view with no row transaction open.
+  assert.equal(world.views.length, 1);
+  assert.equal(world.modelInsideTransaction, false);
+  assert.deepEqual(world.views[0], {
+    channel: 'web_chat',
+    caseId: CASE_ID,
+    conversationId: CONVERSATION_ID,
+    messageId: MESSAGE_ID,
+    requestedAt: now(60).toISOString(),
+    text: HELD_TEXT,
+    requestSummary: null,
+  });
+  // The exact re-proof is taken after both fields were reviewed and the revision was read, and before the
+  // draft: the fence and the scope read that prove it sit between the two.
+  const reviewed = world.log.lastIndexOf('revision');
+  const fence = world.log.indexOf('guard:fence', reviewed);
+  const scope = world.log.indexOf('proof:readScope', reviewed);
+  const model = world.log.indexOf('model');
+  assert.ok(reviewed >= 0, 'the revision in force was read after the two fields were reviewed');
+  assert.ok(scope > reviewed && fence > scope, 'the dispatch check read the proof and then the revision');
+  assert.ok(model > fence, 'the model was called only after the dispatch check had proved the view');
+  // Three fences and no fewer: the projection's own, the dispatch check's and the publication's — the
+  // publication half therefore keeps its independent proof of the revision it publishes under.
+  assert.equal(world.fences - fencesBeforePass, 3);
+  assert.ok(world.log.indexOf('publication:publish') > model, 'the reply is published after the draft');
+
+  // The reply is this turn's own message, stamped as this conversation's assistant turn, and the
+  // continuation, the held link and the occupied turn move with it.
+  assert.deepEqual(world.replies, [
+    heldReplyMessageId({
+      companyId: COMPANY_A,
+      conversationId: CONVERSATION_ID,
+      clientMessageId: CLIENT_MESSAGE_ID,
+      challengeAlias: CHALLENGE_ALIAS,
+    }),
+  ]);
+  assert.deepEqual(world.stamps, world.replies);
+  assert.equal(world.continuations[0]?.state, 'completed');
+  assert.equal(world.held, false);
+  assert.equal(world.turnOpen, false);
+});
+
+test('a revision or a proof deadline that moves while the fields are reviewed stops the draft', async () => {
+  for (const moves of ['revision', 'deadline'] as const) {
+    const world = await heldWorld(moves);
+    // The drifted instant is still inside the receipt, the credential, the conversation and the case: what
+    // moved is the rule the view was projected under — the guard revision, or the proof's own window.
+    if (moves === 'deadline') world.scopeExpiresAt = now(90);
+
+    const { service } = harness({ world, seams: { heldReply: buildHeldReply(world) } });
+    const summary = await service.tick();
+
+    assert.deepEqual(
+      summary,
+      { scanned: 1, paused: 1, absent: 0, replied: 0, withheld: 0 },
+      `${moves}: the continuation pauses instead of drafting`,
+    );
+    assert.equal(world.views.length, 0, `${moves}: the model was never handed a view`);
+    assert.equal(world.log.includes('model'), false, `${moves}: no draft was asked for`);
+    assert.equal(world.replies.length, 0, `${moves}: nothing was published`);
+    assert.equal(world.stamps.length, 0, `${moves}: nothing was stamped`);
+    // Nothing was written and nothing was closed: the continuation is due again for a pass that reads the
+    // queue as it then stands, and the held link and turn are still this turn's.
+    assert.equal(world.continuations[0]?.state, 'queued');
+    assert.equal(world.held, true);
+    assert.equal(world.turnOpen, true);
+
+    const reviewed = world.log.lastIndexOf('revision');
+    if (moves === 'revision') {
+      // The guard's revision moved after the projected one was read, so the fenced re-read is what refuses.
+      assert.equal(world.revision, 2);
+      assert.ok(world.log.indexOf('guard:fence', reviewed) > reviewed);
+    } else {
+      // The proof's own deadline closed before the revision fence was taken, so the scope read is the last
+      // thing this pass saw.
+      assert.equal(world.log.indexOf('guard:fence', reviewed), -1);
+      assert.ok(world.log.indexOf('proof:readScope', reviewed) > reviewed);
+    }
+  }
 });

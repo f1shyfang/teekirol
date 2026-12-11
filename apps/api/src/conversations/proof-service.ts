@@ -42,15 +42,16 @@
  *     candidate is decided on its own rows under the conversation's session lock. With no held-reply seam
  *     composed nothing runs and every candidate stays `queued` with a bounded reason; with one composed,
  *     the turn's admitted text *and* the case's request summary are each re-checked under the revision in
- *     force, under their own stable field keys, one safe view is drafted by the model port with no
- *     transaction open, and the reply is published — guarded, stamped as this conversation's model turn,
- *     its continuation finished and its held link and turn released — in one later transaction that proves
- *     the same authority, the same proof and the same revision again at a fresh instant. The legacy model
- *     gateway, a booking mutation, a proposal and a placeholder outcome are never reached. The one transfer
- *     this path can make is the customer's own request for an adviser: a `request_handoff` draft is written
- *     by the ordinary handoff intake in that same fenced transaction and answered with the app's fixed
- *     sentence about the queue item it left — never with the model's own text, and never unless the queue
- *     item and its answer commit together.
+ *     force, under their own stable field keys, the whole authority and the exact prepared binding are
+ *     demanded once more in a last short transaction immediately before the draft, one safe view is
+ *     drafted by the model port with no transaction open, and the reply is published — guarded, stamped
+ *     as this conversation's model turn, its continuation finished and its held link and turn released —
+ *     in one later transaction that proves the same authority, the same proof and the same revision again
+ *     at a fresh instant. The legacy model gateway, a booking mutation, a proposal and a placeholder
+ *     outcome are never reached. The one transfer this path can make is the customer's own request for an
+ *     adviser: a `request_handoff` draft is written by the ordinary handoff intake in that same fenced
+ *     transaction and answered with the app's fixed sentence about the queue item it left — never with
+ *     the model's own text, and never unless the queue item and its answer commit together.
  *
  * A terminal verdict — `locked` when the last allowed attempt mismatched, `expired` when the check
  * crossed the deadline — withholds in the same transaction that records it: the intent is terminated
@@ -1138,16 +1139,18 @@ export class ConversationProofService {
   /**
    * One queued continuation, decided under its conversation's own session lock.
    *
-   * Five steps, and no row transaction is held across the ones that must not share one: a short projection
+   * Six steps, and no row transaction is held across the ones that must not share one: a short projection
    * that proves the authority on the rows it locks and reads the turn's stored text and the case's summary as
    * two undecided candidates; the gate's current-revision review of *each* of those fields, with its own
    * stable field key and with no transaction open, because the gate reads the revision in force itself; a
    * re-read of the revision in force after that projection, so a view decided under one revision is never
-   * dispatched under another; the model, with no transaction and no lock; and a last short transaction that
-   * proves the same authority, the same proof and the same guard revision again at a fresh instant before it
-   * publishes the reply, stamps it, finishes the continuation and releases the exact held link and turn. A
-   * reply therefore never commits under an authority, a proof or a revision that lapsed while the fields were
-   * reviewed or the model was drafting it.
+   * dispatched under another; one more short transaction that re-proves the whole dispatch authority and the
+   * exact prepared binding on freshly locked rows, as the last thing before the draft; the model, with no
+   * transaction and no lock; and a last short transaction that proves the same authority, the same proof and
+   * the same guard revision again at a fresh instant before it publishes the reply, stamps it, finishes the
+   * continuation and releases the exact held link and turn. A view is therefore never handed to a model under
+   * an authority, a proof or a revision that lapsed while the fields were reviewed, and a reply never commits
+   * under one that lapsed while the draft was written.
    */
   private async advance(candidate: ContinuationCandidate): Promise<ConversationContinuationOutcome> {
     return this.sessionLock(candidate.companyId, candidate.address, async () => {
@@ -1230,6 +1233,18 @@ export class ConversationProofService {
       if (revisionAfterProjection !== held.revision) {
         return this.pausedContinuation(candidate, 'revision_drift');
       }
+
+      // 2d. The whole dispatch authority and the exact prepared binding, demanded once more on freshly
+      // locked rows as the last thing before the draft: the credential, the receipt, the grant, the proof,
+      // the hold, the case authority, the case, the resource and the guard revision that the projection
+      // proved can all have moved while the two fields were reviewed and the revision was read, and the
+      // model's own input cannot be taken back by the publication refusal that would follow it. The
+      // publication half keeps its own independent proofs; this one only stops a view from reaching the
+      // model at all.
+      const dispatched = await this.store.transaction(candidate.companyId, (tx) =>
+        this.reproveDispatchInTransaction(tx, candidate, held),
+      );
+      if (dispatched !== null) return dispatched;
 
       // 3. The model, with no lock and no transaction: it is handed the closed view and nothing else.
       const view: HeldTurnView = {
@@ -1462,6 +1477,109 @@ export class ConversationProofService {
   }
 
   /**
+   * The dispatch half: the whole authority and the exact prepared binding, proved on the rows a fresh short
+   * transaction locks, as the last thing before the model is handed the view.
+   *
+   * A continuation is prepared in one transaction and answered outside it: the gate's review of the stored
+   * text, its review of the case summary and the re-read of the revision all run with no row lock held, and
+   * only the model after them decides whether anything will ever be written. An authority that lapses in
+   * that gap is not the publication half's to catch, because model input already delivered cannot be taken
+   * back by a publication refusal. So the same judgement the projection and the publication take is taken
+   * here, once more, at this transaction's own instant: the receipt's current bound kid with live read *and*
+   * send, the conversation's retention and the live admission, the continuation still queued under a
+   * completed grant, this composition's proven automation case with its exact hold still active, the shared
+   * case read authority — origin, owner, address, case, resource, actor and the completed audit — the proof's
+   * own policy-limited scope and deadline, the fence-guarded guard revision the view was projected under, and
+   * the prepared identity itself: another kid, intent, verification, case or held message is not the view this
+   * pass projects.
+   *
+   * `null` is the answer that the projected view still stands; anything else is the pause this pass stands
+   * for, having drafted nothing. The transaction ends before the model is called, so no row lock and no fence
+   * of this check is held across the draft; the conversation's session lock around the whole pass is the
+   * caller's, and its lifecycle is exactly what it was.
+   */
+  private async reproveDispatchInTransaction(
+    tx: ConciergeTransactionScope,
+    candidate: ContinuationCandidate,
+    held: PreparedHeldTurn,
+  ): Promise<ConversationContinuationOutcome | null> {
+    const seam = this.heldReply;
+    if (seam === null) return this.pausedContinuation(candidate, 'projection_unavailable');
+    const lock = await this.lockHeldResume(tx, candidate);
+    if (lock.kind === 'settled') return lock.outcome;
+    const { conversation, intent } = lock;
+    // The rows the view was written for: a resume that locked another kid, another intent, another
+    // verification, another case or another held message is not this pass's view, whatever else it proves.
+    const identity = this.preparedIdentityRefusal(lock, held);
+    if (identity !== null) return this.pausedContinuation(candidate, identity);
+
+    // The instant is sampled after the locks, so every window below judges the rows this transaction holds.
+    const at = this.now();
+    // The hold this continuation resumes, on the stored intent: the case is still this composition's proven
+    // automation case, the intent is still active and its proof's policy-limited window still open.
+    const revalidated = await this.issuance.revalidateHeldContinuationInTransaction(tx, intent);
+    if (revalidated.kind !== 'held') return this.pausedContinuation(candidate, 'case_unproven');
+    // The shared attached-case read authority, decided on this same locked conversation at this instant: the
+    // actor who may be shown the case is not implied by the case still being this composition's.
+    const authority = await readConversationCaseAuthority(tx, seam.directory, { conversation, at });
+    if (!authority.ok) return this.pausedContinuation(candidate, 'case_unproven');
+    // The proof itself: both live scopes say nothing about the exact verification and the deadline it was
+    // granted under, so the scope is read again and compared with the one the view carries.
+    const scope = await tx.proof.readScope({
+      companyId: candidate.companyId,
+      conversationId: candidate.conversationId,
+      challengeAlias: candidate.challengeAlias,
+    });
+    if (
+      scope === null ||
+      scope.verificationId !== held.verificationId ||
+      scope.expiresAt.getTime() <= at.getTime()
+    ) {
+      return this.pausedContinuation(candidate, 'proof_not_live');
+    }
+    // The revision this view was projected under, fenced and read last: a publication that landed while the
+    // two fields were reviewed makes the view one nobody projected under the rules now in force.
+    await tx.guard.settings.fence(candidate.companyId);
+    const active = await tx.guard.settings.readActive(candidate.companyId);
+    if ((active?.revision ?? 0) !== held.revision) {
+      return this.pausedContinuation(candidate, 'revision_drift');
+    }
+    return null;
+  }
+
+  /**
+   * The exact prepared identity, compared on rows a fresh transaction has locked.
+   *
+   * A view is projected once and then answered outside that transaction, so both the dispatch check and the
+   * publication demand the same rows of the binding they lock: the kid is the credential the view was proven
+   * for, the issuance intent is the hold it resumes, the held message is the inbound it carries and the case
+   * is the one it names. The intent's verification is then the proof the view was earned on, so a *currently
+   * valid* proof of the same case is never mistaken for this one.
+   *
+   * `heldMessageId` is the message the answer belongs to: the publication passes the id its view names, which
+   * is the held message unless the view itself has changed. `null` is the answer that the identity still
+   * stands.
+   */
+  private preparedIdentityRefusal(
+    locked: Extract<HeldResumeLock, { readonly kind: 'locked' }>,
+    held: PreparedHeldTurn,
+    heldMessageId: string = held.messageId,
+  ): ConversationContinuationPause | null {
+    if (
+      locked.kid.kidId !== held.kidId ||
+      locked.intent.intentId !== held.intentId ||
+      locked.receipt.messageId !== heldMessageId ||
+      locked.conversation.caseId !== held.caseId
+    ) {
+      return 'binding_changed';
+    }
+    if (locked.intent.verificationId !== held.verificationId || locked.conversation.caseId === null) {
+      return 'case_unproven';
+    }
+    return null;
+  }
+
+  /**
    * The omission transaction: the same authority, proved first, and then the terminal withholding itself.
    *
    * It exists as a transaction of its own because the decision that ends the turn — the gate's review of the
@@ -1515,17 +1633,12 @@ export class ConversationProofService {
 
     // The exact rows the model was handed a view of: another kid, another challenge, another intent, another
     // case or another held message means this draft is not this turn's answer, so it is discarded unread.
-    if (
-      kid.kidId !== held.kidId ||
-      intent.intentId !== held.intentId ||
-      receipt.messageId !== view.messageId ||
-      conversation.caseId !== held.caseId
-    ) {
-      return this.pausedContinuation(candidate, 'binding_changed');
-    }
-    if (intent.verificationId !== held.verificationId || conversation.caseId === null) {
-      return this.pausedContinuation(candidate, 'case_unproven');
-    }
+    const identity = this.preparedIdentityRefusal(lock, held, view.messageId);
+    if (identity !== null) return this.pausedContinuation(candidate, identity);
+    // The identity has already refused a held turn without a case; restating it here keeps every read below
+    // on one string, and adds no second rule about which case this reply belongs to.
+    const caseId = conversation.caseId;
+    if (caseId === null) return this.pausedContinuation(candidate, 'case_unproven');
     const revalidated = await this.issuance.revalidateHeldContinuationInTransaction(tx, intent);
     if (revalidated.kind !== 'held') return this.pausedContinuation(candidate, 'case_unproven');
 
@@ -1556,7 +1669,7 @@ export class ConversationProofService {
     if (draft !== null && draft.kind === 'request_handoff') {
       handoff = await HandoffIntakeService.requestConversationHandoff(tx, {
         companyId: candidate.companyId,
-        caseId: conversation.caseId,
+        caseId,
         actorId: authority.subjectActorId,
         at,
       });
@@ -1581,7 +1694,7 @@ export class ConversationProofService {
         ? null
         : heldReplyMessage({
             companyId: candidate.companyId,
-            caseId: conversation.caseId,
+            caseId,
             address: conversation.address,
             inReplyToMessageId: view.messageId,
             messageId: heldReplyMessageId({
@@ -1691,7 +1804,7 @@ export class ConversationProofService {
     const stamped = await tx.visibility.stamp({
       companyId: candidate.companyId,
       conversationId: candidate.conversationId,
-      caseId: conversation.caseId,
+      caseId,
       messageId: reply.messageId,
       role: 'assistant',
       provenance: 'model_reply',
