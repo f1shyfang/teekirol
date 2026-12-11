@@ -3182,11 +3182,19 @@ model ConversationIssuanceIntent {
 /// The protected metadata of one activated challenge: the actual fixture provider handle.
 ///
 /// It is its own relation on purpose. The handle is the value the next phase submits the customer's
-/// proof against, so it has to be kept; but a general intent lookup, a DTO or a diagnostic must never
-/// be able to project it. The store therefore reaches this table only through the one insert of the
-/// activation statement and the one explicit `readProtectedHandle` read, the row is write-once, and
-/// the migration refuses a handle whose form is not a bounded fixture handle. Nothing here holds a
-/// code, a proof, a contact, a subject or any legacy file metadata.
+/// proof against, so it has to be kept while the challenge is answerable; but a general intent lookup,
+/// a DTO or a diagnostic must never be able to project it. The store therefore reaches this table only
+/// through the one insert of the activation statement, the one explicit `readProtectedHandle` read and
+/// the one guarded disposal below, the row is write-once, and the migration refuses a handle whose form
+/// is not a bounded fixture handle. Nothing here holds a code, a proof, a contact, a subject or any
+/// legacy file metadata.
+///
+/// Retention removes the payload, never the history: once the intent has ended terminally, its own
+/// admission has been spent at or after that terminal instant and the challenge's proof work is
+/// settled, the exact row is deleted by one guarded statement, and the migration refuses a terminal
+/// intent a new payload. The intent, its identities, its stage, the receipt's identity and decision and
+/// every audit row are the evidence that survives, so the routing payload is gone while the record of
+/// what happened is not.
 model ConversationIssuanceHandle {
   /// The one intent this handle was activated for; never a second.
   intentId        String   @id @db.Uuid

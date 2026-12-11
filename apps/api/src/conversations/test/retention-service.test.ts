@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import type {
   ConciergeStore,
   ConciergeTransactionScope,
+  HandleRetentionCandidate,
   IntakeConversation,
   IntakeReceipt,
   IssuanceIntent,
@@ -104,7 +105,7 @@ interface ConversationRow {
   retiredAt: Date | null;
 }
 
-/** One stored issuance intent, narrowed to the facts the withholding reads and moves. */
+/** One stored issuance intent, narrowed to the facts the withholding and the disposal read. */
 interface IntentRow {
   intentId: string;
   companyId: string;
@@ -115,6 +116,10 @@ interface IntentRow {
   state: 'prepared' | 'contacting' | 'active' | 'expired' | 'unavailable';
   generation: number;
   expiresAt: Date;
+  /** When the provider accepted this challenge; a terminal row keeps the instant it was bound at. */
+  activatedAt?: Date | null;
+  /** When the challenge ended terminally; the row keeps it, and the disposal requires it. */
+  terminalAt?: Date | null;
 }
 
 /**
@@ -137,6 +142,13 @@ interface World {
   /** The conversation's sole occupied turn, as `(conversation, message)`. */
   turns: { conversationId: string; clientMessageId: string }[];
   intents: IntentRow[];
+  /**
+   * The protected payload relation, by the intent each payload was bound to.
+   *
+   * The value itself is deliberately not modelled: nothing this pass reads, writes or reports may carry
+   * it, so the model only ever knows whether a payload is present for an intent.
+   */
+  handles: string[];
   /** The `heldVerificationId` of the exact inbound delivery, while a challenge holds the turn. */
   held: Set<string>;
   records: Map<string, 'pending' | 'succeeded' | 'expired' | 'abandoned'>;
@@ -161,6 +173,10 @@ interface World {
     cursors: (string | null)[];
     /** The first row of each replay page this model handed back, for a walk's own order. */
     rows: (string | null)[];
+    /** The instants the payload cleanup page was judged at, and the keyset it was asked from. */
+    handles: Date[];
+    handleCursors: (string | null)[];
+    handleRows: (string | null)[];
   };
 }
 
@@ -171,6 +187,7 @@ function world(overrides: Partial<World> = {}): World {
     receipts: [],
     turns: [],
     intents: [],
+    handles: [],
     held: new Set<string>(),
     records: new Map<string, 'pending' | 'succeeded' | 'expired' | 'abandoned'>(),
     pendingSlots: new Set<string>(),
@@ -183,7 +200,15 @@ function world(overrides: Partial<World> = {}): World {
     log: [],
     openTransactions: 0,
     sessionDepth: 0,
-    scans: { replay: [], retirement: [], cursors: [], rows: [] },
+    scans: {
+      replay: [],
+      retirement: [],
+      cursors: [],
+      rows: [],
+      handles: [],
+      handleCursors: [],
+      handleRows: [],
+    },
     ...overrides,
   } as World;
 }
@@ -247,17 +272,32 @@ function intentRow(options: {
   readonly state?: IntentRow['state'];
   readonly expiresAt?: Date;
   readonly generation?: number;
+  readonly activatedAt?: Date | null;
+  readonly terminalAt?: Date | null;
+  readonly intentId?: string;
+  readonly clientMessageId?: string;
 } = {}): IntentRow {
+  const state = options.state ?? 'active';
+  // Every row of this model is an issued challenge unless it is explicitly still unclaimed: a stage
+  // past the first issue claim carries the provider's acceptance, and a terminal row keeps it.
+  const activatedAt =
+    options.activatedAt === undefined
+      ? state === 'prepared' || state === 'contacting'
+        ? null
+        : ACCEPTED_AT
+      : options.activatedAt;
   return {
-    intentId: INTENT,
+    intentId: options.intentId ?? INTENT,
     companyId: COMPANY,
     conversationId: CONVERSATION,
-    clientMessageId: CLIENT_MESSAGE,
+    clientMessageId: options.clientMessageId ?? CLIENT_MESSAGE,
     caseId: CASE,
     verificationId: VERIFICATION,
-    state: options.state ?? 'active',
+    state,
     generation: options.generation ?? 1,
     expiresAt: options.expiresAt ?? CHALLENGE_AT,
+    activatedAt,
+    ...(options.terminalAt === undefined ? {} : { terminalAt: options.terminalAt }),
   };
 }
 
@@ -306,8 +346,8 @@ function copyIntent(row: IntentRow): IssuanceIntent {
     state: row.state,
     generation: row.generation,
     contactingAt: null,
-    activatedAt: row.state === 'active' ? ACCEPTED_AT : null,
-    terminalAt: null,
+    activatedAt: row.activatedAt ?? null,
+    terminalAt: row.terminalAt ?? null,
     promptedAt: row.state === 'active' ? ACCEPTED_AT : null,
     startedAt: ACCEPTED_AT,
     expiresAt: row.expiresAt,
@@ -605,6 +645,7 @@ function transactionScope(state: World): ConciergeTransactionScope {
           return { kind: 'unchanged' as const, intent: copyIntent(row) };
         }
         row.state = input.state;
+        row.terminalAt = state.at;
         return { kind: 'advanced' as const, intent: copyIntent(row) };
       },
       async clearHeld(input: { verificationId: string; clientMessageId: string }) {
@@ -623,6 +664,93 @@ function transactionScope(state: World): ConciergeTransactionScope {
             ),
         );
         return state.turns.length < before;
+      },
+      async readHandleRetentionCandidates(input: {
+        at: Date;
+        after?: { spentAt: Date; conversationId: string; clientMessageId: string };
+        limit?: number;
+      }) {
+        state.log.push('scan:handles');
+        state.scans.handles.push(input.at);
+        state.scans.handleCursors.push(
+          input.after === undefined ? null : input.after.clientMessageId,
+        );
+        const matched = state.handles
+          .map((intentId) => {
+            const row = state.intents.find((entry) => entry.intentId === intentId);
+            if (row === undefined) return null;
+            if (row.state !== 'expired' && row.state !== 'unavailable') return null;
+            if (row.terminalAt === null || row.terminalAt === undefined) return null;
+            if (row.activatedAt === null || row.activatedAt === undefined) return null;
+            const stored = receiptOf(row.conversationId, row.clientMessageId);
+            if (stored === null || stored.state !== 'spent' || stored.disposedAt === null) return null;
+            if (stored.disposedAt.getTime() > input.at.getTime()) return null;
+            if (row.terminalAt.getTime() > stored.disposedAt.getTime()) return null;
+            const owner = state.conversations.find(
+              (entry) => entry.conversationId === row.conversationId,
+            );
+            if (owner === undefined) return null;
+            return {
+              companyId: COMPANY,
+              principalId: PRINCIPAL,
+              ownerId: owner.ownerId,
+              address: owner.address,
+              conversationId: row.conversationId,
+              clientMessageId: row.clientMessageId,
+              intentId: row.intentId,
+              terminalAt: row.terminalAt,
+              spentAt: stored.disposedAt,
+            };
+          })
+          .filter((row): row is NonNullable<typeof row> => row !== null)
+          .filter((row) => {
+            if (input.after === undefined) return true;
+            const spent = row.spentAt.getTime() - input.after.spentAt.getTime();
+            if (spent !== 0) return spent > 0;
+            if (row.conversationId !== input.after.conversationId) {
+              return row.conversationId > input.after.conversationId;
+            }
+            return row.clientMessageId > input.after.clientMessageId;
+          })
+          .sort((left, right) => {
+            const spent = left.spentAt.getTime() - right.spentAt.getTime();
+            if (spent !== 0) return spent;
+            if (left.conversationId !== right.conversationId) {
+              return left.conversationId.localeCompare(right.conversationId);
+            }
+            return left.clientMessageId.localeCompare(right.clientMessageId);
+          });
+        const page = input.limit === undefined ? matched : matched.slice(0, input.limit);
+        state.scans.handleRows.push(page[0]?.clientMessageId ?? null);
+        return page;
+      },
+      async disposeHandle(input: {
+        intentId: string;
+        conversationId: string;
+        clientMessageId: string;
+        at: Date;
+      }) {
+        state.log.push('dispose:handle');
+        if (!state.handles.includes(input.intentId)) return { kind: 'absent' as const };
+        const row = state.intents.find((entry) => entry.intentId === input.intentId);
+        if (row === undefined) return { kind: 'retained' as const };
+        // The migration's predicate, restated: a terminal activated intent, a spent receipt whose own
+        // instant is at or after the terminal stage and no later than the judged instant, and no proof
+        // work of this challenge still owed.
+        if (row.state !== 'expired' && row.state !== 'unavailable') return { kind: 'retained' as const };
+        if (row.terminalAt === null || row.terminalAt === undefined) return { kind: 'retained' as const };
+        if (row.activatedAt === null || row.activatedAt === undefined) return { kind: 'retained' as const };
+        const stored = receiptOf(input.conversationId, input.clientMessageId);
+        if (stored === null || stored.state !== 'spent' || stored.disposedAt === null) {
+          return { kind: 'retained' as const };
+        }
+        if (stored.disposedAt.getTime() > input.at.getTime()) return { kind: 'retained' as const };
+        if (row.terminalAt.getTime() > stored.disposedAt.getTime()) return { kind: 'retained' as const };
+        if (state.pendingSlots.has(input.clientMessageId) || state.completions.has(input.clientMessageId)) {
+          return { kind: 'retained' as const };
+        }
+        state.handles = state.handles.filter((entry) => entry !== input.intentId);
+        return { kind: 'disposed' as const };
       },
     },
     verifications: {
@@ -674,6 +802,7 @@ function retentionStore(state: World): ConciergeStore {
     | 'fingerprints'
     | 'continuations'
     | 'audits'
+    | 'handles'
   >;
   const snapshot = (): Snapshot => ({
     conversations: structuredClone(state.conversations),
@@ -686,6 +815,7 @@ function retentionStore(state: World): ConciergeStore {
     fingerprints: [...state.fingerprints],
     continuations: structuredClone(state.continuations),
     audits: structuredClone(state.audits),
+    handles: [...state.handles],
   });
   const store = {
     async transaction<T>(_companyId: string, work: (tx: ConciergeTransactionScope) => Promise<T>) {
@@ -776,6 +906,11 @@ test('a pre-case admission past its recovery window is spent, released and its o
     retired: 0,
     retirementsReplayed: 0,
     retirementsPaused: 0,
+    scannedHandles: 0,
+    handlesDisposed: 0,
+    handlesRetained: 0,
+    handlesReplayed: 0,
+    handlesPaused: 0,
   });
 
   // The receipt keeps its identity, admission order, decision and disposition and loses only its
@@ -974,6 +1109,11 @@ test('the retirement deadline stamps one column once and a repeated pass writes 
     retired: 2,
     retirementsReplayed: 0,
     retirementsPaused: 0,
+    scannedHandles: 0,
+    handlesDisposed: 0,
+    handlesRetained: 0,
+    handlesReplayed: 0,
+    handlesPaused: 0,
   });
   for (const row of state.conversations) {
     assert.equal(row.retiredAt?.getTime(), at.getTime());
@@ -1090,6 +1230,11 @@ test('a recent admission is closed at its conversation’s 30-day deadline, not 
     retired: 1,
     retirementsPaused: 0,
     retirementsReplayed: 0,
+    scannedHandles: 0,
+    handlesDisposed: 0,
+    handlesRetained: 0,
+    handlesReplayed: 0,
+    handlesPaused: 0,
   });
 
   // The exact turn and the recoverable payload of that admission are closed: the slot, the witness,
@@ -1263,4 +1408,283 @@ test('a bounded walk keeps its keyset position across ticks and wraps at the end
   assert.equal(wrapped.deferred, 1);
   assert.equal(state.scans.cursors.at(-1), null);
   assert.equal(state.scans.rows.at(-1), CLIENT_MESSAGE);
+});
+
+test('the disposal removes the activated payload last, after the challenge ended and the receipt was spent', async () => {
+  const state = world({ at: RETIRE_AT });
+  state.conversations.push(conversation({ caseId: CASE }));
+  const recent = receipt({ acceptedAt: new Date(RETIRE_AT.getTime() - 60 * 60 * 1000) });
+  state.receipts.push(recent);
+  state.turns.push({ conversationId: CONVERSATION, clientMessageId: CLIENT_MESSAGE });
+  state.checkpoints.push(CHECKPOINT);
+  state.fingerprints.push(`intake:${DECISION}`);
+  state.intents.push(intentRow({ state: 'active', expiresAt: CHALLENGE_AT }));
+  state.handles.push(INTENT);
+  state.held.add(VERIFICATION);
+  state.records.set(VERIFICATION, 'pending');
+  const { retention } = harness(state);
+
+  const summary = bounded(await retention.tick());
+
+  assert.equal(summary.spent, 1);
+  assert.equal(summary.withheld, 1);
+  assert.equal(summary.handlesDisposed, 1);
+  assert.equal(summary.handlesRetained, 0);
+  // The payload of exactly this challenge is physically gone, and the row that describes the challenge
+  // is not: the intent, its stage and its identities are the history.
+  assert.deepEqual(state.handles, []);
+  assert.equal(state.intents[0]?.state, 'expired');
+  assert.equal(state.intents[0]?.terminalAt?.getTime(), RETIRE_AT.getTime());
+  assert.equal(state.receipts[0]?.state, 'spent');
+  assert.equal(state.receipts[0]?.disposedAt?.getTime(), RETIRE_AT.getTime());
+  // One withdrawal in the audit, and nothing that would read a payload back.
+  assert.equal(state.audits.length, 1);
+  assert.equal(state.audits[0]?.kind, 'verification_withheld');
+  // The order is the one the migration requires: terminal stage, then the spend, then the payload.
+  const ended = state.log.indexOf('terminate:expired');
+  const spent = state.log.indexOf('spend');
+  const disposed = state.log.indexOf('dispose:handle');
+  assert.ok(ended >= 0 && spent > ended && disposed > spent, state.log.join(','));
+
+  // A repeat removes nothing twice: the payload has already gone and the receipt is spent.
+  const second = bounded(await retention.tick());
+  assert.equal(second.spent, 0);
+  assert.equal(second.handlesDisposed, 0);
+  assert.deepEqual(state.handles, []);
+  assert.equal(state.audits.length, 1);
+});
+
+test('a challenge that still owes proof work keeps its payload, and the disposal writes nothing', async () => {
+  const state = world({ at: RETIRE_AT });
+  state.conversations.push(conversation({ caseId: CASE }));
+  const recent = receipt({ acceptedAt: new Date(RETIRE_AT.getTime() - 60 * 60 * 1000) });
+  state.receipts.push(recent);
+  state.turns.push({ conversationId: CONVERSATION, clientMessageId: CLIENT_MESSAGE });
+  state.checkpoints.push(CHECKPOINT);
+  state.intents.push(intentRow({ state: 'active', expiresAt: CHALLENGE_AT }));
+  state.handles.push(INTENT);
+  // A counted slot the provider may still answer: the deadline and repair passes own it.
+  state.pendingSlots.add(CLIENT_MESSAGE);
+  const { retention } = harness(state);
+
+  const summary = bounded(await retention.tick());
+
+  assert.equal(summary.deferred, 1);
+  assert.equal(summary.spent, 0);
+  assert.equal(summary.handlesDisposed, 0);
+  assert.deepEqual(state.handles, [INTENT]);
+  assert.equal(state.intents[0]?.state, 'active');
+  assert.equal(state.receipts[0]?.state, 'accepted');
+  assert.ok(!state.log.includes('dispose:handle'));
+});
+
+test('a previous-version terminal, spent payload is cleaned up by its own bounded walk', async () => {
+  const at = new Date(RETIRE_AT.getTime() + 2 * 60 * 60 * 1000);
+  const state = world({ at });
+  state.conversations.push(conversation({ caseId: CASE }));
+  // Exactly what an earlier binary left: the challenge ended, the admission was spent, the payload
+  // stayed — and no accepted-receipt scan will ever offer this admission again.
+  const spent = receipt({ state: 'spent' });
+  spent.checkpointId = null;
+  spent.disposedAt = RETIRE_AT;
+  state.receipts.push(spent);
+  state.intents.push(
+    intentRow({ state: 'expired', expiresAt: CHALLENGE_AT, terminalAt: RETIRE_AT }),
+  );
+  state.handles.push(INTENT);
+  const { retention } = harness(state);
+
+  const summary = bounded(await retention.tick());
+
+  assert.deepEqual(summary, {
+    scannedReplay: 0,
+    spent: 0,
+    released: 0,
+    withheld: 0,
+    deferred: 0,
+    replayed: 0,
+    paused: 0,
+    // The conversation is past its own 30-day deadline at this instant, so the retirement half stamps
+    // it in the same pass; the payload cleanup is independent of that and removes only the payload.
+    scannedRetirements: 1,
+    retired: 1,
+    retirementsReplayed: 0,
+    retirementsPaused: 0,
+    scannedHandles: 1,
+    handlesDisposed: 1,
+    handlesRetained: 0,
+    handlesReplayed: 0,
+    handlesPaused: 0,
+  });
+  assert.deepEqual(state.handles, []);
+  // Everything the challenge is evidence of survives: the stage, its instants, the receipt's identity
+  // and decision, and the disposition that spent it.
+  assert.equal(state.intents[0]?.state, 'expired');
+  assert.equal(state.intents[0]?.terminalAt?.getTime(), RETIRE_AT.getTime());
+  assert.equal(state.receipts[0]?.state, 'spent');
+  assert.equal(state.receipts[0]?.messageId, MESSAGE);
+  assert.equal(state.receipts[0]?.decisionId, DECISION);
+  // The walk only removes payloads: it ends no challenge, spends no receipt and writes no audit.
+  assert.deepEqual(state.audits, []);
+  assert.ok(!state.log.some((line) => line.startsWith('terminate:')));
+
+  const second = bounded(await retention.tick());
+  assert.equal(second.scannedHandles, 0);
+  assert.equal(second.handlesDisposed, 0);
+  assert.deepEqual(state.handles, []);
+});
+
+test('an active challenge of a spent admission keeps its payload, and the walk does not end it', async () => {
+  const at = new Date(RETIRE_AT.getTime() + 2 * 60 * 60 * 1000);
+  const state = world({ at });
+  state.conversations.push(conversation({ caseId: CASE }));
+  const spent = receipt({ state: 'spent' });
+  spent.checkpointId = null;
+  spent.disposedAt = RETIRE_AT;
+  state.receipts.push(spent);
+  // Live, activated and still readable: the cleanup leaves it exactly as it stands.
+  state.intents.push(intentRow({ state: 'active', expiresAt: CHALLENGE_AT }));
+  state.handles.push(INTENT);
+  const { retention } = harness(state);
+
+  const summary = bounded(await retention.tick());
+
+  assert.equal(summary.scannedHandles, 0);
+  assert.equal(summary.handlesDisposed, 0);
+  assert.deepEqual(state.handles, [INTENT]);
+  assert.equal(state.intents[0]?.state, 'active');
+});
+
+test('a succeeded challenge keeps its payload until the challenge itself ends', async () => {
+  const state = world({ at: REPLAY_AT });
+  state.conversations.push(conversation({ caseId: CASE }));
+  state.receipts.push(receipt());
+  state.intents.push(intentRow({ state: 'active', expiresAt: CHALLENGE_AT }));
+  state.handles.push(INTENT);
+  // The proof succeeded: the completion is recorded history and the challenge is still answerable.
+  state.verifiedCompletions.add(CLIENT_MESSAGE);
+  const { retention } = harness(state);
+
+  const summary = bounded(await retention.tick());
+
+  assert.equal(summary.handlesDisposed, 0);
+  assert.equal(summary.scannedHandles, 0);
+  assert.deepEqual(state.handles, [INTENT]);
+  assert.equal(state.intents[0]?.state, 'active');
+  assert.equal(state.receipts[0]?.state, 'accepted');
+});
+
+test('the payload walk keeps its keyset position across ticks and wraps at the end of its backlog', async () => {
+  const at = new Date(RETIRE_AT.getTime() + 2 * 60 * 60 * 1000);
+  const state = world({ at });
+  state.conversations.push(conversation({ caseId: CASE }));
+  const first = receipt({ state: 'spent' });
+  first.checkpointId = null;
+  first.disposedAt = RETIRE_AT;
+  const second = receipt({
+    clientMessageId: OTHER_CLIENT_MESSAGE,
+    state: 'spent',
+  });
+  second.checkpointId = null;
+  second.disposedAt = new Date(RETIRE_AT.getTime() + 60 * 1000);
+  state.receipts.push(first, second);
+  state.intents.push(
+    intentRow({ state: 'expired', expiresAt: CHALLENGE_AT, terminalAt: RETIRE_AT }),
+    intentRow({
+      state: 'unavailable',
+      expiresAt: CHALLENGE_AT,
+      terminalAt: RETIRE_AT,
+      activatedAt: ACCEPTED_AT,
+      intentId: VERIFICATION,
+      clientMessageId: OTHER_CLIENT_MESSAGE,
+    }),
+  );
+  state.handles.push(INTENT, VERIFICATION);
+  const store = retentionStore(state);
+  const retention = new ConversationRetentionService({
+    store,
+    withChatSession: sessionLock(state),
+    companyId: COMPANY,
+    endpoint: ENDPOINT,
+    scanLimit: 1,
+    passes: 1,
+    now: () => state.at,
+  });
+
+  const pages = [] as Record<string, number>[];
+  for (let tick = 0; tick < 3; tick += 1) pages.push(bounded(await retention.tick()));
+
+  assert.deepEqual(
+    pages.map((summary) => [summary.scannedHandles, summary.handlesDisposed]),
+    [
+      [1, 1],
+      [1, 1],
+      [0, 0],
+    ],
+  );
+  // Each tick resumed after the row the one before it read, in the order the spend recorded.
+  assert.deepEqual(state.scans.handleCursors, [null, CLIENT_MESSAGE, OTHER_CLIENT_MESSAGE]);
+  assert.deepEqual(state.scans.handleRows, [CLIENT_MESSAGE, OTHER_CLIENT_MESSAGE, null]);
+  assert.deepEqual(state.handles, []);
+});
+
+test('a cleanup whose rows no longer stand as the page read them writes nothing', async () => {
+  const at = new Date(RETIRE_AT.getTime() + 2 * 60 * 60 * 1000);
+  const state = world({ at });
+  state.conversations.push(conversation({ caseId: CASE }));
+  const spent = receipt({ state: 'spent' });
+  spent.checkpointId = null;
+  spent.disposedAt = RETIRE_AT;
+  state.receipts.push(spent);
+  state.intents.push(
+    intentRow({ state: 'expired', expiresAt: CHALLENGE_AT, terminalAt: RETIRE_AT }),
+  );
+  state.handles.push(INTENT);
+  // A store whose page hands back a row whose receipt moved: the cleanup must refuse it, not act.
+  const store = retentionStore(state);
+  const shifted: HandleRetentionCandidate[] = [
+    {
+      companyId: COMPANY,
+      principalId: PRINCIPAL,
+      ownerId: OWNER,
+      address: ADDRESS,
+      conversationId: CONVERSATION,
+      clientMessageId: CLIENT_MESSAGE,
+      intentId: INTENT,
+      terminalAt: RETIRE_AT,
+      spentAt: new Date(RETIRE_AT.getTime() - 60 * 60 * 1000),
+    },
+  ];
+  const movingStore = {
+    async transaction<T>(companyId: string, work: (tx: ConciergeTransactionScope) => Promise<T>) {
+      return store.transaction(companyId, (tx) => {
+        const scope = {
+          ...tx,
+          issuance: {
+            ...tx.issuance,
+            async readHandleRetentionCandidates() {
+              return shifted;
+            },
+          },
+        } as ConciergeTransactionScope;
+        return work(scope);
+      });
+    },
+  } as unknown as ConciergeStore;
+  const retention = new ConversationRetentionService({
+    store: movingStore,
+    withChatSession: sessionLock(state),
+    companyId: COMPANY,
+    endpoint: ENDPOINT,
+    now: () => state.at,
+  });
+
+  const summary = bounded(await retention.tick());
+
+  assert.equal(summary.scannedHandles, 1);
+  assert.equal(summary.handlesDisposed, 0);
+  assert.equal(summary.handlesReplayed, 1);
+  assert.equal(summary.handlesRetained, 0);
+  assert.deepEqual(state.handles, [INTENT]);
+  assert.equal(state.receipts[0]?.disposedAt?.getTime(), RETIRE_AT.getTime());
 });

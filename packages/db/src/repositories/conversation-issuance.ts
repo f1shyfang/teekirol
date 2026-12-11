@@ -342,6 +342,92 @@ export interface TerminalUnactivatedIssuance {
   readonly expiresAt: Date;
 }
 
+/**
+ * One activated challenge's protected payload that is already due for disposal, or `null`-shaped work
+ * a later pass reads again.
+ *
+ * Every value is a fact the disposal must re-read and compare: the tenant tuple a pass locks, the
+ * conversation's own private address, the admitted message, the exact lifecycle identity and the two
+ * instants that decide whether the payload may go — when the challenge ended terminally and when the
+ * admission was spent. The payload itself is deliberately absent: a page never carries the value it
+ * qualifies for removal, so no log, no report and no caller outside this module can see it.
+ */
+export interface HandleRetentionCandidate {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  /** The conversation's private stored address: the key of the session lock a pass takes. */
+  readonly address: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  /** The exact lifecycle identity of the terminal intent whose payload this is. */
+  readonly intentId: string;
+  /** When that challenge ended terminally; the exact instant the payload stopped being readable. */
+  readonly terminalAt: Date;
+  /**
+   * When the admission was spent, as the receipt itself records it.
+   *
+   * This is the durable due evidence: the spend only happens once the earlier of the receipt's own
+   * recovery deadline and the conversation's retirement deadline has passed, and the instant it
+   * recorded is immutable, so no pass has to guess a window that is no longer stored.
+   */
+  readonly spentAt: Date;
+}
+
+/**
+ * The position one page of previous-version payloads stopped at, in the scan's own committed order.
+ *
+ * It is the last row the caller was handed — the spent instant plus the row's own remaining keys —
+ * never a count, so a pass that is retried neither loses nor repeats work, and a payload that cannot
+ * be removed yet is still read again by a later pass.
+ */
+export interface HandleRetentionCursor {
+  readonly spentAt: Date;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+}
+
+export interface ReadHandleRetentionCandidatesInput {
+  readonly companyId: string;
+  /** The configured endpoint this pass serves; part of every candidate's principal. */
+  readonly endpoint: string;
+  /** The instant the page is judged at: only payloads already due at or before it are returned. */
+  readonly at: Date;
+  /** The last row of the previous page; omitted for the first page. */
+  readonly after?: HandleRetentionCursor;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/** The exact terminal, spent, activated payload the caller is asking to remove. */
+export interface DisposeIssuanceHandleInput {
+  readonly companyId: string;
+  readonly intentId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  /**
+   * The instant the disposal is judged at.
+   *
+   * It is never earlier than the instant the admission was actually spent: the in-transaction
+   * disposal passes the exact spent instant the receipt recorded, and the previous-version scan
+   * passes the deterministic clock it read under its own lock.
+   */
+  readonly at: Date;
+}
+
+/**
+ * The outcome of one guarded removal.
+ *
+ * `disposed` is the only answer that changed a row. `absent` is a payload another pass — or this one,
+ * on a repeat — already removed, and `retained` is a row that is still there because it is not this
+ * call's work: a live stage, an accepted receipt, a reversed chronology or proof work the app still
+ * owes. Nothing is written for either.
+ */
+export type DisposeIssuanceHandleResult =
+  | { readonly kind: 'disposed' }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'retained' };
+
 /** The exact occupied turn slot to release: one company, one conversation, one message. */
 export interface IssuanceTurnReleaseInput {
   readonly companyId: string;
@@ -433,6 +519,45 @@ export interface ConversationIssuanceRepository {
    * that never activated.
    */
   readProtectedHandle(intentId: string): Promise<string | null>;
+  /**
+   * A bounded, non-locking page of previous-version payloads that are already due for disposal.
+   *
+   * One row is one activated challenge's protected handle whose intent already ended terminally, whose
+   * own admission is already `spent`, and whose spent instant is at or before the instant the page is
+   * judged at — the shape an earlier binary leaves on disk, because its disposal ended the challenge
+   * and spent the receipt without removing the payload, and no scan of accepted receipts can ever
+   * reach it again. The page orders by that immutable spent instant, so a payload that cannot be
+   * removed yet cannot starve the work behind it, and it carries no handle value: every row is only a
+   * candidate the disposal re-reads under the conversation's own session lock.
+   *
+   * The read is deliberately not decided by settlement. A counted slot the provider may still answer
+   * or a completion the app still owes keeps the payload exactly where it is, and that is judged from
+   * the rows in the short transaction, not from a page.
+   */
+  readHandleRetentionCandidates(
+    input: ReadHandleRetentionCandidatesInput,
+  ): Promise<HandleRetentionCandidate[]>;
+  /**
+   * Remove one exact protected payload, once it is provably due, or report that it is not this call's.
+   *
+   * The statement names the whole tuple — company, intent, conversation, message — and matches only a
+   * payload whose intent ended terminally after activation, whose persisted conversation carries that
+   * same tenant tuple and still has the case the intent was prepared for, whose case still carries the
+   * proven `conversations_v1` read-and-handoff origin, whose own *original* receipt is `spent` no later
+   * than the instant passed in, whose terminal instant precedes that spend, whose spend is at or after
+   * the earlier of the receipt's own `replayExpiresAt` and the conversation's `retireAt`, and whose
+   * challenge holds no pending slot, no outstanding completion and no queued continuation. Those
+   * conditions are repeated in the guarded DDL trigger of the relation, so a writer that reaches the
+   * table directly cannot remove a payload this call could not, and a row that fails one of them
+   * matches nothing here rather than raising. Nothing else is written: the intent, its identities, its
+   * terminal stage, the receipt's identity and decision and every audit row are the history they
+   * already are.
+   *
+   * A removal this call does not qualify is answered `retained` and committed as a no-op, and a repeat
+   * or a restart answers `absent`. Neither is an error: a payload that has already gone cannot go
+   * again, and an intent can never be reactivated, so it cannot be recreated either.
+   */
+  disposeHandle(input: DisposeIssuanceHandleInput): Promise<DisposeIssuanceHandleResult>;
   /**
    * Update the case's verification summary to the challenge this intent activated.
    *
@@ -558,6 +683,19 @@ interface CandidateRow {
   readonly generation: number;
   readonly expiresAt: Date;
   readonly due: string;
+}
+
+/** One previous-version payload the scan hands back: the tuple, the two instants, and no handle. */
+interface HandleRetentionRow {
+  readonly intentId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly address: string;
+  readonly terminalAt: Date;
+  readonly disposedAt: Date;
 }
 
 /** The prepared tuple, then the lifecycle. The protected handle is never part of it. */
@@ -944,6 +1082,168 @@ export function createConversationIssuanceRepository(
       return row === undefined ? null : row.protectedHandle;
     },
 
+    async readHandleRetentionCandidates(input) {
+      assertCompany(context, input.companyId);
+      const endpoint = scanEndpoint(
+        input.companyId,
+        input.endpoint,
+        'the handle retention scan needs the endpoint it serves',
+      );
+      const at = assertInstant(input.at);
+      const limit = candidateScanLimit(input.limit);
+      const after = input.after;
+
+      // The page is one read of this company's activated payloads, driven from the relation that has
+      // to be swept: one row per activated challenge whose payload has not been removed yet. The
+      // conversation is joined for the tenant tuple a pass locks and for its private address, the
+      // principal for the endpoint this composition serves, and the receipt for the disposition and
+      // the spent instant that decide whether the payload is due.
+      //
+      // Due means both halves have already happened, in the order the application writes them: the
+      // challenge ended terminally (`terminalAt`) and the admission was spent at or after it
+      // (`disposedAt`). The spent instant is the receipt's own immutable record, so no pass has to
+      // guess a recovery window that is no longer the one the receipt was admitted under, and no pass
+      // can extend one. Nothing is filtered by proof work here: a payload the app still owes work for
+      // stays a candidate a later pass reads again, exactly as the due pages of the two deadlines do.
+      //
+      // The seek is the row comparison over the same three columns the order names, so a page that
+      // follows a cursor is the exact continuation of the page before it.
+      const seek =
+        after === undefined
+          ? Prisma.empty
+          : Prisma.sql`AND (r."disposedAt", i."conversationId", i."clientMessageId")
+              > (${assertInstant(after.spentAt).toISOString()}::timestamptz,
+                 ${after.conversationId}::uuid, ${after.clientMessageId}::uuid)`;
+      const rows = await tx.$queryRaw<HandleRetentionRow[]>(Prisma.sql`
+        SELECT i."intentId", i."companyId", i."principalId", c."ownerId", i."conversationId",
+               i."clientMessageId", c."address", i."terminalAt", r."disposedAt"
+        FROM "ConversationIssuanceHandle" h
+        JOIN "ConversationIssuanceIntent" i
+          ON i."intentId" = h."intentId"
+        JOIN "Conversation" c
+          ON c."companyId" = i."companyId"
+         AND c."principalId" = i."principalId"
+         AND c."conversationId" = i."conversationId"
+        JOIN "ConversationPrincipal" p
+          ON p."companyId" = c."companyId"
+         AND p."principalId" = c."principalId"
+        JOIN "ConversationReceipt" r
+          ON r."companyId" = i."companyId"
+         AND r."principalId" = i."principalId"
+         AND r."conversationId" = i."conversationId"
+         AND r."clientMessageId" = i."clientMessageId"
+        WHERE i."companyId" = ${companyId}::uuid
+          AND p."endpoint" = ${endpoint}
+          AND i."state" IN ('expired', 'unavailable')
+          AND i."terminalAt" IS NOT NULL
+          AND i."activatedAt" IS NOT NULL
+          AND r."state" = 'spent'
+          AND r."disposedAt" IS NOT NULL
+          AND r."disposedAt" <= ${at.toISOString()}::timestamptz
+          AND i."terminalAt" <= r."disposedAt"
+          ${seek}
+        ORDER BY r."disposedAt", i."conversationId", i."clientMessageId"
+        LIMIT ${limit}`);
+      return rows.map(toHandleRetentionCandidate);
+    },
+
+    async disposeHandle(input) {
+      assertCompany(context, input.companyId);
+      assertCanonicalUuid(input.intentId, 'a handle disposal names the exact intent');
+      const at = assertInstant(input.at);
+
+      // One statement, one exact row, scoped to this company: the payload is removed only while every
+      // fact the application judged it on is still the fact on disk. The intent is terminal and was
+      // activated; its conversation is the same persisted tenant tuple and still carries the case the
+      // intent was prepared for; that case still carries the proven origin this product writes; its own
+      // original receipt of this exact `(C, M)` is `spent` no later than the instant passed in, that
+      // spend is at or after the terminal instant, and it is at or after the earlier of the deadline the
+      // receipt was admitted under and the conversation's retirement deadline — both read from the rows
+      // themselves; and the challenge holds neither a counted slot the provider may still answer, nor an
+      // outstanding completion the app still owes its history, nor a queued continuation of its own
+      // `(C, M, H)`. The guarded DDL trigger repeats the same conditions, so a writer that bypasses this
+      // statement cannot remove more than it could, and a row that does not qualify is left exactly as
+      // it stands.
+      const disposed = await tx.$executeRaw(Prisma.sql`
+        DELETE FROM "ConversationIssuanceHandle" h
+        USING "ConversationIssuanceIntent" i, "Conversation" c, "ConversationReceipt" r
+        WHERE h."intentId" = i."intentId"
+          AND i."companyId" = ${companyId}::uuid
+          AND i."intentId" = ${input.intentId}::uuid
+          AND i."conversationId" = ${input.conversationId}::uuid
+          AND i."clientMessageId" = ${input.clientMessageId}::uuid
+          AND i."state" IN ('expired', 'unavailable')
+          AND i."activatedAt" IS NOT NULL
+          AND i."terminalAt" IS NOT NULL
+          AND c."companyId" = i."companyId"
+          AND c."conversationId" = i."conversationId"
+          AND c."principalId" = i."principalId"
+          AND c."caseId" = i."caseId"
+          AND EXISTS (
+            SELECT 1
+            FROM "CaseOriginRecord" o
+            WHERE o."companyId" = i."companyId"
+              AND o."caseId" = i."caseId"
+              AND o."origin" = 'conversations_v1'
+              AND o."classification" = 'proven'
+              AND o."capability" = 'read_and_handoff'
+          )
+          AND r."companyId" = i."companyId"
+          AND r."principalId" = i."principalId"
+          AND r."conversationId" = i."conversationId"
+          AND r."clientMessageId" = i."clientMessageId"
+          AND r."messageId" IS NOT NULL
+          AND r."acceptedAt" IS NOT NULL
+          AND r."admissionOrdinal" IS NOT NULL
+          AND r."decisionId" IS NOT NULL
+          AND r."state" = 'spent'
+          AND r."disposedAt" IS NOT NULL
+          AND r."replayExpiresAt" IS NOT NULL
+          AND r."disposedAt" <= ${at.toISOString()}::timestamptz
+          AND i."terminalAt" <= r."disposedAt"
+          AND r."disposedAt" >= LEAST(r."replayExpiresAt", c."retireAt")
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "VerificationAttemptReservation" v
+            WHERE v."companyId" = i."companyId"
+              AND v."verificationId" = i."verificationId"
+              AND v."outcome" = 'pending'::"VerificationAttemptOutcome"
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "ConversationProofCompletion" pc
+            WHERE pc."companyId" = i."companyId"
+              AND pc."verificationId" = i."verificationId"
+              AND pc."state" = 'outstanding'
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM "ConversationContinuation" n
+            WHERE n."companyId" = i."companyId"
+              AND n."conversationId" = i."conversationId"
+              AND n."clientMessageId" = i."clientMessageId"
+              AND n."challengeAlias" = i."challengeAlias"
+              AND n."state" = 'queued'
+          )`);
+      if (disposed === 1) return { kind: 'disposed' };
+      if (disposed > 1) {
+        throw conflict('a handle disposal matched more than one protected payload', {
+          intentId: input.intentId,
+        });
+      }
+
+      // Nothing was removed: either the payload has already gone — this pass's own repeat, or another
+      // pass — or it is still there because it is not this call's work. The presence of the row is the
+      // whole distinction, and it is read inside the same transaction the caller already holds.
+      const present = await tx.$queryRaw<{ present: boolean }[]>(Prisma.sql`
+        SELECT EXISTS (
+          SELECT 1
+          FROM "ConversationIssuanceHandle" h
+          WHERE h."intentId" = ${input.intentId}::uuid
+        ) AS "present"`);
+      return present[0]?.present === true ? { kind: 'retained' } : { kind: 'absent' };
+    },
+
     async syncCaseVerification(input) {
       assertCompany(context, input.companyId);
       assertCanonicalUuid(input.verificationId, 'a case summary names the exact challenge');
@@ -1266,6 +1566,26 @@ function assertStageShape(row: IntentRow, state: IssuanceIntentState): void {
   }
 }
 
+/**
+ * One scanned payload, as the candidate this module's callers act on.
+ *
+ * The handle value never enters it: the page names the exact tuple and the two instants, and the
+ * guarded delete re-reads the row itself.
+ */
+function toHandleRetentionCandidate(row: HandleRetentionRow): HandleRetentionCandidate {
+  return {
+    companyId: row.companyId,
+    principalId: row.principalId,
+    ownerId: row.ownerId,
+    address: row.address,
+    conversationId: row.conversationId,
+    clientMessageId: row.clientMessageId,
+    intentId: row.intentId,
+    terminalAt: row.terminalAt,
+    spentAt: row.disposedAt,
+  };
+}
+
 function toCandidate(row: CandidateRow): IssuanceCandidate {
   if (!INTENT_STATES.has(row.state)) {
     throw contractViolation('a due issuance candidate is in a stage this release does not know', {
@@ -1326,6 +1646,19 @@ function assertInstant(value: Date): Date {
     throw contractViolation('an issuance transition needs the instant it happened at', {});
   }
   return value;
+}
+
+/**
+ * The configured endpoint a scan serves, refused rather than defaulted when it is not one.
+ *
+ * The same rule the intake namespace's two retention pages apply: a page is one composition's work, so
+ * a caller that names no endpoint is refused before the predicate is built.
+ */
+function scanEndpoint(companyId: string, endpoint: string, message: string): string {
+  if (typeof endpoint !== 'string' || endpoint.length === 0) {
+    throw contractViolation(message, { companyId });
+  }
+  return endpoint;
 }
 
 function assertGeneration(value: number): number {

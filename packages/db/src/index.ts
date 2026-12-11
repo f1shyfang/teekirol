@@ -158,6 +158,10 @@ export type {
 export type {
   ActivateIssuanceInput,
   ConversationIssuanceRepository,
+  DisposeIssuanceHandleInput,
+  DisposeIssuanceHandleResult,
+  HandleRetentionCandidate,
+  HandleRetentionCursor,
   InsertPreparedIssuanceInput,
   InsertPreparedIssuanceResult,
   IssuanceCandidate,
@@ -175,6 +179,7 @@ export type {
   LockIssuanceTargetInput,
   LockIssuanceTargetResult,
   PreparedIssuanceIntent,
+  ReadHandleRetentionCandidatesInput,
   ReadIssuanceCandidatesInput,
   RetiredIssuance,
   RetiredIssuanceLookupInput,

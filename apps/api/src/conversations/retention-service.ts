@@ -1,7 +1,10 @@
 import type {
   ConciergeStore,
   ConciergeTransactionScope,
+  HandleRetentionCandidate,
+  HandleRetentionCursor,
   IntakeConversation,
+  IntakeReceipt,
   ReplayRetentionCandidate,
   ReplayRetentionCursor,
   RetirementCandidate,
@@ -90,6 +93,22 @@ export interface ConversationRetentionSummary {
   readonly retirementsReplayed: number;
   /** Retirement candidates whose rows did not stand as the page read them. */
   readonly retirementsPaused: number;
+  /** Previous-version protected payloads this pass read from the tenant-scoped cleanup page. */
+  readonly scannedHandles: number;
+  /**
+   * Activated, terminal, spent protected payloads this pass physically removed.
+   *
+   * Both halves of the pass are counted here: the disposal that ends a challenge and spends its receipt
+   * removes that admission's own payload in the same commit, and the cleanup page removes the payloads
+   * an earlier binary left behind.
+   */
+  readonly handlesDisposed: number;
+  /** Candidate payloads left in place because proof work is still owed, or the rows do not qualify. */
+  readonly handlesRetained: number;
+  /** Candidate payloads another pass had already removed: nothing was written. */
+  readonly handlesReplayed: number;
+  /** Cleanup candidates whose rows did not stand as the page read them: nothing was written. */
+  readonly handlesPaused: number;
 }
 
 export interface ConversationRetentionServiceOptions {
@@ -116,7 +135,13 @@ const MAX_PASSES = 16;
 
 /** What one replay candidate settled. Only `spent` changed a row. */
 type ReplayDecision =
-  | { readonly kind: 'spent'; readonly released: boolean; readonly withheld: boolean }
+  | {
+      readonly kind: 'spent';
+      readonly released: boolean;
+      readonly withheld: boolean;
+      /** Whether that admission's own protected payload was removed in the same commit. */
+      readonly handleDisposed: boolean;
+    }
   /** Still owed proof work, or already disposed of: nothing was written. */
   | { readonly kind: 'deferred' }
   /** Another pass disposed of it, or the rows are no longer this pass's work. */
@@ -126,6 +151,9 @@ type ReplayDecision =
 
 /** What one retirement candidate settled. Only `retired` changed a row. */
 type RetirementDecision = 'retired' | 'replayed' | 'paused';
+
+/** What one cleanup candidate settled. Only `disposed` changed a row. */
+type HandleDecision = 'disposed' | 'retained' | 'replayed' | 'paused';
 
 /**
  * The pass, its bounds and its own in-flight/stop fences.
@@ -157,6 +185,12 @@ export class ConversationRetentionService {
    */
   private replayCursor: ReplayRetentionCursor | null = null;
   private retirementCursor: RetirementCursor | null = null;
+  /**
+   * The same cross-tick keyset position for the payload cleanup, keyed by the instant the receipt was
+   * spent — the only order a previous-version payload can be walked in, because the recovery window a
+   * spent receipt was admitted under is not the window the pass is due on any more.
+   */
+  private handleCursor: HandleRetentionCursor | null = null;
 
   constructor(options: ConversationRetentionServiceOptions) {
     if (typeof options.companyId !== 'string' || options.companyId.length === 0) {
@@ -199,6 +233,7 @@ export class ConversationRetentionService {
    */
   private async drain(): Promise<ConversationRetentionSummary> {
     const replay = await this.drainReplay();
+    const handles = await this.drainHandles();
     const retirement = await this.drainRetirement();
     return {
       scannedReplay: replay.scanned,
@@ -212,6 +247,11 @@ export class ConversationRetentionService {
       retired: retirement.retired,
       retirementsReplayed: retirement.replayed,
       retirementsPaused: retirement.paused,
+      scannedHandles: handles.scanned,
+      handlesDisposed: replay.handlesDisposed + handles.disposed,
+      handlesRetained: handles.retained,
+      handlesReplayed: handles.replayed,
+      handlesPaused: handles.paused,
     };
   }
 
@@ -224,6 +264,7 @@ export class ConversationRetentionService {
     deferred: number;
     replayed: number;
     paused: number;
+    handlesDisposed: number;
   }> {
     let scanned = 0;
     let spent = 0;
@@ -232,6 +273,7 @@ export class ConversationRetentionService {
     let deferred = 0;
     let replayed = 0;
     let paused = 0;
+    let handlesDisposed = 0;
     // The tick resumes where the previous one stopped, so a page of candidates that cannot be
     // progressed now is not read as the same head forever.
     let cursor = this.replayCursor ?? undefined;
@@ -265,6 +307,7 @@ export class ConversationRetentionService {
             spent += 1;
             if (decided.released) released += 1;
             if (decided.withheld) withheld += 1;
+            if (decided.handleDisposed) handlesDisposed += 1;
             break;
           case 'deferred':
             deferred += 1;
@@ -294,7 +337,7 @@ export class ConversationRetentionService {
       }
     }
 
-    return { scanned, spent, released, withheld, deferred, replayed, paused };
+    return { scanned, spent, released, withheld, deferred, replayed, paused, handlesDisposed };
   }
 
   /** The 30-day half: bounded pages of due conversations, each retired under its own lock. */
@@ -387,6 +430,11 @@ export class ConversationRetentionService {
    * 5. The repository disposes of the admission itself — slot, receipt, checkpoint, fingerprints —
    *    and its own compare-and-set re-checks the row this transaction already holds. A crossed state
    *    is thrown rather than committed, so a retirement can never stand without its disposal.
+   * 6. Last, and only after the spent state is written, the challenge's own protected payload is
+   *    removed by the store's guarded statement. It is judged at the instant the receipt recorded, so
+   *    the removal can never precede the disposal it belongs to, and the rows that make the challenge
+   *    the history it is — the intent, its identities, the receipt's decision and the audit — are not
+   *    touched at all.
    */
   private async disposeInTransaction(
     tx: ConciergeTransactionScope,
@@ -450,7 +498,62 @@ export class ConversationRetentionService {
       // moved underneath it: the challenge retirement must not commit without the disposal.
       throw crossedDisposal(spent.kind, candidate);
     }
-    return { kind: 'spent', released: spent.releasedTurn || withheld.releasedTurn, withheld: withheld.withheld };
+    // The protected routing payload goes last, in this same commit and after the spent state: the
+    // challenge has ended, the receipt has lost its payload, witness and retry binding, and the row the
+    // payload hangs off is the one this transaction already holds.
+    const handleDisposed = await this.disposeHandleInTransaction(
+      tx,
+      candidate,
+      spent.receipt,
+      withheld.intentId,
+      at,
+    );
+    return {
+      kind: 'spent',
+      released: spent.releasedTurn || withheld.releasedTurn,
+      withheld: withheld.withheld,
+      handleDisposed,
+    };
+  }
+
+  /**
+   * Remove the protected payload of the challenge this transaction just ended, after its receipt was
+   * spent.
+   *
+   * Nothing else is deleted and nothing is invented: the store's own guarded statement names the exact
+   * `(company, intent, conversation, message)` and matches only a payload whose intent is terminal after
+   * activation, whose conversation and current case are the ones that intent names, whose case keeps the
+   * proven origin this product binds, whose original receipt is `spent` no earlier than the earlier of
+   * the receipt's own immutable deadline and the conversation's retirement deadline, whose terminal
+   * instant precedes that spend and whose challenge owes neither proof work nor a queued continuation —
+   * the conditions this transaction has already established, restated as the predicate the migration
+   * enforces. It is judged at the receipt's own recorded spent instant, or at the instant this pass
+   * sampled when that is later, so the statement can never claim an instant earlier than the disposal it
+   * belongs to.
+   *
+   * A payload the statement does not remove is not an error: it is answered `retained` (the row is not
+   * this call's, so no proof window is prolonged and no routing is restored) and the cleanup page reads
+   * it again on a later pass. The intent, its identities, its terminal stage and the receipt's identity
+   * and decision are the history that survives; only the secret-bearing payload is gone.
+   */
+  private async disposeHandleInTransaction(
+    tx: ConciergeTransactionScope,
+    candidate: ReplayRetentionCandidate,
+    receipt: IntakeReceipt,
+    intentId: string | null,
+    at: Date,
+  ): Promise<boolean> {
+    if (intentId === null) return false;
+    const spentAt = receipt.disposedAt;
+    const judgedAt = spentAt !== null && spentAt.getTime() > at.getTime() ? spentAt : at;
+    const disposed = await tx.issuance.disposeHandle({
+      companyId: candidate.companyId,
+      intentId,
+      conversationId: candidate.conversationId,
+      clientMessageId: candidate.clientMessageId,
+      at: judgedAt,
+    });
+    return disposed.kind === 'disposed';
   }
 
   /**
@@ -468,9 +571,9 @@ export class ConversationRetentionService {
     conversation: IntakeConversation,
     candidate: ReplayRetentionCandidate,
     at: Date,
-  ): Promise<{ releasedTurn: boolean; withheld: boolean }> {
+  ): Promise<{ releasedTurn: boolean; withheld: boolean; intentId: string | null }> {
     const caseId = conversation.caseId;
-    if (caseId === null) return { releasedTurn: false, withheld: false };
+    if (caseId === null) return { releasedTurn: false, withheld: false, intentId: null };
 
     // The case anchor, its immutable origin and the exact intent of this `(C, M)`, in the order
     // every case-scoped writer takes them. Nothing is re-pointed: an intent this transaction did not
@@ -482,9 +585,9 @@ export class ConversationRetentionService {
       caseId,
     });
     const intent = target.intent;
-    if (intent === null) return { releasedTurn: false, withheld: false };
+    if (intent === null) return { releasedTurn: false, withheld: false, intentId: null };
     if (intent.companyId !== candidate.companyId || intent.conversationId !== candidate.conversationId) {
-      return { releasedTurn: false, withheld: false };
+      return { releasedTurn: false, withheld: false, intentId: null };
     }
 
     const ended = await withholdTerminalIntent(tx, {
@@ -497,7 +600,163 @@ export class ConversationRetentionService {
       }),
       at,
     });
-    return { releasedTurn: ended.releasedTurn, withheld: !ended.alreadyTerminal };
+    // The exact intent this transaction ended is carried back so the payload of that same row — and no
+    // other — is the one the disposal removes after the spend.
+    return { releasedTurn: ended.releasedTurn, withheld: !ended.alreadyTerminal, intentId: intent.intentId };
+  }
+
+  /**
+   * The payload half: bounded pages of previous-version protected payloads, each removed under its own
+   * session lock.
+   *
+   * A binary that ended a challenge and spent its admission without removing the payload left exactly
+   * this row behind, and no scan of accepted receipts can ever read it again: the receipt is already
+   * `spent`, so the disposal half of this pass will never offer the admission a second time. The
+   * cleanup is therefore its own bounded walk over the relation that still holds the payload, ordered
+   * by the immutable instant each receipt was spent — the due evidence the spend itself recorded.
+   *
+   * Every row is only a candidate. The transaction that acts on it takes the conversation's own session
+   * lock, locks the conversation, its case anchor and its exact intent in the order every case-scoped
+   * writer takes them, re-reads the receipt, compares the spent instant the page carried, and only then
+   * asks the store's guarded statement to remove the payload. A row that moved, a conversation that
+   * lost its case, an intent another writer replaced and a payload the statement refuses are each
+   * answered without writing anything, and the keyset position moves past every row the page carried,
+   * so a row that cannot be progressed now can never starve the rows behind it. A repeated or
+   * restarted pass removes nothing twice: the second read finds no payload and counts it as replayed.
+   */
+  private async drainHandles(): Promise<{
+    scanned: number;
+    disposed: number;
+    retained: number;
+    replayed: number;
+    paused: number;
+  }> {
+    let scanned = 0;
+    let disposed = 0;
+    let retained = 0;
+    let replayed = 0;
+    let paused = 0;
+    let cursor = this.handleCursor ?? undefined;
+
+    for (let pass = 0; pass < this.passes; pass += 1) {
+      const at = this.now();
+      const page = await this.store.transaction(this.companyId, (tx) =>
+        tx.issuance.readHandleRetentionCandidates({
+          companyId: this.companyId,
+          endpoint: this.endpoint,
+          at,
+          limit: this.scanLimit,
+          ...(cursor === undefined ? {} : { after: cursor }),
+        }),
+      );
+      scanned += page.length;
+      if (page.length === 0) {
+        this.handleCursor = null;
+        break;
+      }
+
+      for (const candidate of page) {
+        // A cleanup never dies on one candidate: a race, a seam failure or an error is one more paused
+        // row, which a later pass reads as it then stands.
+        const decided = await this.cleanupHandle(candidate).catch((): HandleDecision => 'paused');
+        switch (decided) {
+          case 'disposed':
+            disposed += 1;
+            break;
+          case 'retained':
+            retained += 1;
+            break;
+          case 'replayed':
+            replayed += 1;
+            break;
+          case 'paused':
+            paused += 1;
+            break;
+        }
+      }
+
+      const last = page[page.length - 1] as HandleRetentionCandidate;
+      cursor = {
+        spentAt: last.spentAt,
+        conversationId: last.conversationId,
+        clientMessageId: last.clientMessageId,
+      };
+      this.handleCursor = cursor;
+      if (page.length < this.scanLimit) {
+        this.handleCursor = null;
+        break;
+      }
+    }
+
+    return { scanned, disposed, retained, replayed, paused };
+  }
+
+  /**
+   * Remove one already-due payload under its conversation's own session lock.
+   *
+   * The lock is the same one the admission, the send and the disposal half take, and it is taken
+   * outside every row transaction. Inside, the instant is sampled after the lock and the rows are
+   * re-read: the conversation through its whole tenant tuple and private address, the case anchor and
+   * origin in the case-scoped writer's order, the exact intent of this `(C, M)`, and the receipt the
+   * page's spent instant came from. A payload is only ever removed for the intent this transaction
+   * itself read, and only while that intent has already ended terminally — a live challenge of a spent
+   * admission is left as it stands, because ending a challenge is the disposal half's decision and never
+   * this cleanup's.
+   */
+  private cleanupHandle(candidate: HandleRetentionCandidate): Promise<HandleDecision> {
+    return this.sessionLock(candidate.companyId, candidate.address, () =>
+      this.store.transaction(candidate.companyId, async (tx) => {
+        const conversation = await tx.intake.lockCaseConversation({
+          companyId: candidate.companyId,
+          principalId: candidate.principalId,
+          ownerId: candidate.ownerId,
+          conversationId: candidate.conversationId,
+          address: candidate.address,
+        });
+        if (conversation === null) return 'replayed';
+        const caseId = conversation.caseId;
+        if (caseId === null) return 'replayed';
+
+        const target = await tx.issuance.lockTarget({
+          companyId: candidate.companyId,
+          conversationId: candidate.conversationId,
+          clientMessageId: candidate.clientMessageId,
+          caseId,
+        });
+        const intent = target.intent;
+        if (intent === null || intent.intentId !== candidate.intentId) return 'replayed';
+
+        const at = this.now();
+        const receipt = await tx.intake.readReceipt({
+          companyId: candidate.companyId,
+          principalId: candidate.principalId,
+          conversationId: candidate.conversationId,
+          clientMessageId: candidate.clientMessageId,
+        });
+        if (receipt === null || receipt.state !== 'spent') return 'replayed';
+        if (receipt.disposedAt === null) return 'replayed';
+        // The row this pass judged due is the row it read: a different spent instant is a row that
+        // moved, and an instant still ahead of this transaction's own clock is not due yet.
+        if (receipt.disposedAt.getTime() !== candidate.spentAt.getTime()) return 'replayed';
+        if (receipt.disposedAt.getTime() > at.getTime()) return 'replayed';
+
+        const disposed = await tx.issuance.disposeHandle({
+          companyId: candidate.companyId,
+          intentId: intent.intentId,
+          conversationId: candidate.conversationId,
+          clientMessageId: candidate.clientMessageId,
+          at,
+        });
+        switch (disposed.kind) {
+          case 'disposed':
+            return 'disposed';
+          case 'retained':
+            return 'retained';
+          case 'absent':
+            return 'replayed';
+        }
+      }),
+    );
   }
 
   /** Retire one due conversation under its own session lock, stamping one column once. */

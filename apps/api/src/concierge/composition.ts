@@ -1241,9 +1241,13 @@ export async function createConciergeComposition(
         conversationsRetention = await conversations.retention.tick();
         if (conversationsRetention !== null) {
           const retained = conversationsRetention;
-          if (retained.scannedReplay > 0 || retained.scannedRetirements > 0) {
+          if (
+            retained.scannedReplay > 0 ||
+            retained.scannedRetirements > 0 ||
+            retained.scannedHandles > 0
+          ) {
             log(
-              `concierge conversations: retention scanned ${retained.scannedReplay} expired admission(s) and ${retained.scannedRetirements} due conversation(s), spent ${retained.spent}, released ${retained.released}, withheld ${retained.withheld}, deferred ${retained.deferred}, replayed ${retained.replayed}, paused ${retained.paused}, retired ${retained.retired}, retirements replayed ${retained.retirementsReplayed}, retirements paused ${retained.retirementsPaused}`,
+              `concierge conversations: retention scanned ${retained.scannedReplay} expired admission(s) and ${retained.scannedRetirements} due conversation(s), spent ${retained.spent}, released ${retained.released}, withheld ${retained.withheld}, deferred ${retained.deferred}, replayed ${retained.replayed}, paused ${retained.paused}, retired ${retained.retired}, retirements replayed ${retained.retirementsReplayed}, retirements paused ${retained.retirementsPaused}, payloads scanned ${retained.scannedHandles}, disposed ${retained.handlesDisposed}, retained ${retained.handlesRetained}, payloads replayed ${retained.handlesReplayed}, payloads paused ${retained.handlesPaused}`,
             );
           }
         }
