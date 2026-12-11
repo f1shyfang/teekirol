@@ -901,9 +901,10 @@ export class PipeTransport implements Transport {
   }
 
   /**
-   * Accepts the legacy handshake. Any well-formed 2025-era claim is passed
-   * through so the SDK counter-offers its own first legacy revision
-   * (`2025-11-25`), while a modern claim never enters a legacy handshake.
+   * Accepts the legacy handshake. A well-formed date claim is passed through so
+   * the SDK counter-offers its own first legacy revision (`2025-11-25`) unless
+   * the claim names it; the claim's date is not a cutoff, and a modern claim
+   * never enters a legacy handshake.
    */
   private planLegacyInitialize(params: Record<string, unknown> | undefined): RequestPlan {
     // A pinned modern connection takes no handshake, and no revision metadata
@@ -911,9 +912,6 @@ export class PipeTransport implements Transport {
     if (this.era === 'modern') return { kind: 'reply', reply: invalidParams() };
     const requested = params?.['protocolVersion'];
     if (!isRevisionClaim(requested)) return { kind: 'reply', reply: invalidParams() };
-    if (requested >= MODERN_REVISION) {
-      return { kind: 'reply', reply: unsupportedRevision(requested) };
-    }
     if (this.legacyOpened) return { kind: 'reply', reply: invalidRequest() };
     if (!isPlainObject(params?.['capabilities'])) return { kind: 'reply', reply: invalidParams() };
     if (!envelopeClientInfo.safeParse(params?.['clientInfo']).success) {
@@ -991,14 +989,17 @@ export class PipeTransport implements Transport {
    * Legacy application traffic is served only after `notifications/initialized`
    * has been delivered; anything earlier is refused locally.
    *
-   * `ping` is application traffic here too. Delivered before the handshake, the
-   * SDK would classify it as a claim-less legacy opening and pin an instance
-   * before the client chose its era.
+   * `ping` is the lifecycle liveness request, which the legacy revision allows
+   * during initialization, so it is served as soon as this process has written
+   * its `initialize` result. Refusing the earlier one keeps the SDK from
+   * classifying a claim-less ping as the legacy opening: that would pin an
+   * instance before the client chose its era.
    */
   private blockedBeforeInitialized(method: string): boolean {
     if (this.era === 'modern') return false;
     if (method === 'initialize') return false;
-    return !this.legacyInitialized;
+    if (this.legacyInitialized) return false;
+    return method !== 'ping' || !this.legacyReady;
   }
 
   /**

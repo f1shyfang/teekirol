@@ -66,7 +66,10 @@ SERVER_IDENTITY = {"name": "@teekirol/mcp", "version": "0.1.0"}
 LEGACY_REVISION = "2025-11-25"
 MODERN_REVISION = "2026-07-28"
 SUPPORTED_REVISIONS = ["2026-07-28", "2025-11-25"]
-UNSUPPORTED_DISCOVERY = "2027-01-01"
+# One future date claimed in both opening shapes: the legacy `initialize` is
+# counter-offered 2025-11-25, while a modern envelope is refused as unsupported.
+FUTURE_REVISION = "2027-01-01"
+UNSUPPORTED_DISCOVERY = FUTURE_REVISION
 UNSUPPORTED_PINNED = "2027-02-02"
 
 VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -106,6 +109,8 @@ CONTROLLED_PATHS = (
 
 CASE_ORDER = (
     "legacy_catalog",
+    "legacy_ping_before_initialized",
+    "legacy_future_version",
     "modern_catalog",
     "modern_restart",
     "modern_inline_first",
@@ -198,12 +203,12 @@ def modern(identifier: Any, method: str, params: dict[str, Any] | None = None) -
     return request(identifier, method, {"_meta": meta, **supplied})
 
 
-def initialize(identifier: Any) -> dict[str, Any]:
+def initialize(identifier: Any, protocol_version: str = LEGACY_REVISION) -> dict[str, Any]:
     return request(
         identifier,
         "initialize",
         {
-            "protocolVersion": LEGACY_REVISION,
+            "protocolVersion": protocol_version,
             "capabilities": {},
             "clientInfo": {"name": "teekirol-installed-harness", "version": HARNESS_VERSION},
         },
@@ -937,6 +942,26 @@ def check_discovery(checks: Checks, reply: dict[str, Any], identifier: Any, pref
     checks.expect("instructions" not in result, f"{prefix}_NO_INSTRUCTIONS")
 
 
+def check_legacy_initialization(
+    checks: Checks,
+    reply: dict[str, Any],
+    identifier: Any,
+    prefix: str,
+) -> None:
+    """One legacy handshake result: the pinned revision, identity and capability."""
+    checks.equal(reply.get("jsonrpc"), "2.0", f"{prefix}_JSONRPC")
+    checks.equal(reply.get("id"), identifier, f"{prefix}_ID")
+    checks.expect("error" not in reply, f"{prefix}_NO_ERROR")
+    result = reply.get("result")
+    if not checks.expect(isinstance(result, dict), f"{prefix}_RESULT"):
+        return
+    checks.equal(sorted(result), ["capabilities", "protocolVersion", "serverInfo"], f"{prefix}_KEYS")
+    checks.equal(result.get("protocolVersion"), LEGACY_REVISION, f"{prefix}_VERSION")
+    checks.equal(result.get("capabilities"), ADVERTISED_CAPABILITIES, f"{prefix}_CAPABILITIES")
+    checks.equal(result.get("serverInfo"), SERVER_IDENTITY, f"{prefix}_IDENTITY")
+    checks.expect("_meta" not in result, f"{prefix}_NO_META")
+
+
 # --- oracle ------------------------------------------------------------------
 
 
@@ -1033,17 +1058,12 @@ class Harness:
     def case_legacy_catalog(self, checks: Checks) -> None:
         def body(wire: Wire, checks: Checks) -> None:
             wire.send([initialize(1)])
-            reply = wire.read_frame(time.monotonic() + FRAME_DEADLINE)
-            checks.equal(reply.get("jsonrpc"), "2.0", "LEGACY_INIT_JSONRPC")
-            checks.equal(reply.get("id"), 1, "LEGACY_INIT_ID")
-            checks.expect("error" not in reply, "LEGACY_INIT_NO_ERROR")
-            result = reply.get("result")
-            if checks.expect(isinstance(result, dict), "LEGACY_INIT_RESULT"):
-                checks.equal(sorted(result), ["capabilities", "protocolVersion", "serverInfo"], "LEGACY_INIT_KEYS")
-                checks.equal(result.get("protocolVersion"), LEGACY_REVISION, "LEGACY_INIT_VERSION")
-                checks.equal(result.get("capabilities"), ADVERTISED_CAPABILITIES, "LEGACY_INIT_CAPABILITIES")
-                checks.equal(result.get("serverInfo"), SERVER_IDENTITY, "LEGACY_INIT_IDENTITY")
-                checks.expect("_meta" not in result, "LEGACY_INIT_NO_META")
+            check_legacy_initialization(
+                checks,
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                1,
+                "LEGACY_INIT",
+            )
 
             wire.send([initialized(), request(2, "tools/list")])
             tools = check_tools(checks, wire.read_frame(time.monotonic() + FRAME_DEADLINE), "legacy", 2, "LEGACY_LIST")
@@ -1059,6 +1079,65 @@ class Harness:
             checks.digest = digest_of(applications)
             self.oracle.verify(checks, tools, applications)
             checks.equal(checks.responses, 8, "LEGACY_RESPONSE_COUNT")
+            wire.finish(checks)
+
+        self._session(checks, body)
+
+    def case_legacy_ping_before_initialized(self, checks: Checks) -> None:
+        """A claim-less ping inside the legacy exchange is answered, correlated `{}`."""
+
+        def body(wire: Wire, checks: Checks) -> None:
+            wire.send([initialize(1)])
+            check_legacy_initialization(
+                checks,
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                1,
+                "PING_INIT",
+            )
+            # The liveness request belongs to the handshake window and the
+            # binding requires an empty success result, before the client has
+            # sent notifications/initialized.
+            wire.send([request(2, "ping")])
+            checks.equal(
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                {"jsonrpc": "2.0", "id": 2, "result": {}},
+                "PING_EARLY_RESULT",
+            )
+            wire.send([initialized(), request(3, "tools/list")])
+            check_tools(
+                checks,
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                "legacy",
+                3,
+                "PING_LIST",
+            )
+            wire.quiet()
+            checks.equal(checks.responses, 3, "PING_RESPONSE_COUNT")
+            wire.finish(checks)
+
+        self._session(checks, body)
+
+    def case_legacy_future_version(self, checks: Checks) -> None:
+        """A well-formed future date opens the legacy path and is counter-offered."""
+
+        def body(wire: Wire, checks: Checks) -> None:
+            wire.send([initialize(1, FUTURE_REVISION)])
+            check_legacy_initialization(
+                checks,
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                1,
+                "FUTURE_INIT",
+            )
+            wire.send([initialized(), request(2, "tools/list")])
+            check_tools(
+                checks,
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                "legacy",
+                2,
+                "FUTURE_LIST",
+            )
+            wire.quiet()
+            checks.equal(checks.responses, 2, "FUTURE_RESPONSE_COUNT")
             wire.finish(checks)
 
         self._session(checks, body)
@@ -1205,6 +1284,31 @@ class Harness:
 
     def case_version_retry(self, checks: Checks) -> None:
         def body(wire: Wire, checks: Checks) -> None:
+            # The same future date in the modern envelope shape is refused
+            # exactly: a modern-shaped handshake never reaches the legacy
+            # counter-offer.
+            wire.send(
+                [
+                    request(
+                        0,
+                        "initialize",
+                        {
+                            "_meta": {VERSION_KEY: FUTURE_REVISION, CAPABILITIES_KEY: {}},
+                            "capabilities": {},
+                            "clientInfo": {"name": "teekirol-installed-harness", "version": HARNESS_VERSION},
+                        },
+                    )
+                ]
+            )
+            check_protocol_error(
+                checks,
+                wire.read_frame(time.monotonic() + FRAME_DEADLINE),
+                0,
+                -32022,
+                "Unsupported protocol version",
+                "RETRY_UNSUPPORTED_INITIALIZE",
+                {"requested": FUTURE_REVISION, "supported": SUPPORTED_REVISIONS},
+            )
             wire.send(
                 [request(1, "server/discover", {"_meta": {VERSION_KEY: UNSUPPORTED_DISCOVERY, CAPABILITIES_KEY: {}}})]
             )
@@ -1272,7 +1376,7 @@ class Harness:
                 "RETRY_FINAL_CALL",
             )
             wire.quiet()
-            checks.equal(checks.responses, 15, "RETRY_RESPONSE_COUNT")
+            checks.equal(checks.responses, 16, "RETRY_RESPONSE_COUNT")
             wire.finish(checks)
 
         self._session(checks, body)

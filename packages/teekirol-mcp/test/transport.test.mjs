@@ -258,9 +258,9 @@ function cancellation(id) {
   return notification('notifications/cancelled', { requestId: id });
 }
 
-function legacyInitialize(id) {
+function legacyInitialize(id, protocolVersion = LEGACY_REVISION) {
   return request(id, 'initialize', {
-    protocolVersion: LEGACY_REVISION,
+    protocolVersion,
     capabilities: {},
     clientInfo: { name: 'transport-test', version: '1.0.0' },
   });
@@ -1093,33 +1093,84 @@ test('discards queued and retained complete requests at a clean EOF', async () =
 
 // --- legacy era gates -------------------------------------------------------
 
-test('refuses legacy application calls until initialized, including ping', async () => {
+test('serves a legacy ping coalesced with its initialize once the result is written', async () => {
   const harness = createHarness();
   await harness.transport.start();
-  harness.stdin.push(encode(legacyInitialize(1)));
+
+  // One chunk carries the handshake and the liveness request the client sends
+  // next, before it has seen the negotiated revision.
+  harness.stdin.push(encode(legacyInitialize(1), request(2, 'ping')));
   await flush();
 
-  assert.deepEqual(harness.delivered.map((message) => message.method), ['initialize']);
+  assert.deepEqual(
+    harness.delivered.map((message) => message.method),
+    ['initialize'],
+    'the ping waits for the handshake result',
+  );
+  assert.equal(harness.transport.snapshot().queued, 1);
+
   settleWrite(harness.transport.send(result(1, { protocolVersion: LEGACY_REVISION })));
+  await flush();
+
+  assert.deepEqual(
+    harness.delivered.map((message) => message.method),
+    ['initialize', 'ping'],
+    'the admitted ping is dispatched as soon as the result is written',
+  );
+  assert.equal(harness.transport.snapshot().queued, 0);
+  assert.equal(
+    harness.transport.snapshot().initialized,
+    false,
+    'the liveness request needs no notifications/initialized',
+  );
+
+  settleWrite(harness.transport.send(result(2, {})));
+  await flush();
+  assert.deepEqual(harness.stdout.messages, [
+    result(1, { protocolVersion: LEGACY_REVISION }),
+    result(2, {}),
+  ]);
+  assert.equal(harness.transport.snapshot().active, null);
+  await harness.transport.close();
+});
+
+test('refuses legacy application calls before initialized and an unopened ping', async () => {
+  const harness = createHarness();
+  await harness.transport.start();
+
+  // A claim-less ping with no handshake at all would pin an SDK instance as the
+  // legacy opening, so it is refused locally.
+  harness.stdin.push(encode(request(1, 'ping')));
+  await flush();
+  assert.equal(harness.delivered.length, 0, 'nothing is dispatched without a handshake');
+  assert.deepEqual(harness.stdout.messages, [
+    { jsonrpc: '2.0', id: 1, error: { code: -32600, message: 'Invalid Request' } },
+  ]);
+
+  harness.stdin.push(encode(legacyInitialize(2)));
+  await flush();
+  settleWrite(harness.transport.send(result(2, { protocolVersion: LEGACY_REVISION })));
   await flush();
   assert.equal(harness.transport.snapshot().initialized, false);
 
   harness.stdin.push(
     encode(
-      request(2, 'ping'),
       request(3, 'tools/list'),
       request(4, 'tools/call', { name: TOOL_NAMES[3], arguments: {} }),
     ),
   );
   await flush();
 
-  assert.equal(harness.delivered.length, 1, 'nothing is dispatched before initialized');
+  assert.deepEqual(
+    harness.delivered.map((message) => message.method),
+    ['initialize'],
+    'application calls wait for initialized',
+  );
   assert.deepEqual(
     harness.stdout.messages
-      .slice(1)
+      .slice(2)
       .map((message) => [message.id, message.error.code, message.error.message]),
     [
-      [2, -32600, 'Invalid Request'],
       [3, -32600, 'Invalid Request'],
       [4, -32600, 'Invalid Request'],
     ],
@@ -1143,6 +1194,43 @@ test('refuses legacy application calls until initialized, including ping', async
   settleWrite(harness.transport.send(result(5, {})));
   await flush();
   assert.equal(harness.transport.snapshot().active, null);
+  await harness.transport.close();
+});
+
+test('passes a well-formed legacy initialize date through to the SDK', async () => {
+  // The claim's date says nothing about the request shape: a future date and
+  // the modern revision's own date both reach the SDK, which counter-offers.
+  for (const claimed of ['2027-01-01', MODERN_REVISION]) {
+    const harness = createHarness();
+    await harness.transport.start();
+
+    harness.stdin.push(encode(legacyInitialize(1, claimed)));
+    await flush();
+
+    assert.deepEqual(
+      harness.delivered.map((message) => [message.method, message.params.protocolVersion]),
+      [['initialize', claimed]],
+      `the adapter adds no revision verdict for ${claimed}`,
+    );
+    assert.equal(harness.stdout.writes.length, 0, 'no local version error is written');
+    assert.equal(harness.transport.snapshot().era, 'legacy');
+
+    settleWrite(harness.transport.send(result(1, { protocolVersion: LEGACY_REVISION })));
+    await flush();
+    assert.equal(harness.transport.snapshot().era, 'legacy');
+    await harness.transport.close();
+  }
+
+  // The date form is still client validation, not a revision cutoff.
+  const harness = createHarness();
+  await harness.transport.start();
+  harness.stdin.push(encode(legacyInitialize(1, '2027-19-01')));
+  await flush();
+  assert.equal(harness.delivered.length, 0);
+  assert.deepEqual(harness.stdout.messages, [
+    { jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Invalid params' } },
+  ]);
+  await harness.transport.close();
 });
 
 test('a refused initialize never marks the connection ready', async () => {
