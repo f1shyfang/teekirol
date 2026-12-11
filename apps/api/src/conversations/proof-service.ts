@@ -1488,10 +1488,12 @@ export class ConversationProofService {
    * here, once more, at this transaction's own instant: the receipt's current bound kid with live read *and*
    * send, the conversation's retention and the live admission, the continuation still queued under a
    * completed grant, this composition's proven automation case with its exact hold still active, the shared
-   * case read authority — origin, owner, address, case, resource, actor and the completed audit — the proof's
-   * own policy-limited scope and deadline, the fence-guarded guard revision the view was projected under, and
-   * the prepared identity itself: another kid, intent, verification, case or held message is not the view this
-   * pass projects.
+   * case read authority — origin, owner, address, case, resource, actor and the completed audit, which has to
+   * be this view's exact verification and the intent's exact actor — the proof's own policy-limited scope and
+   * deadline, the fence-guarded guard revision the view was projected under, and the prepared identity
+   * itself: another kid, intent, verification, case or held message is not the view this pass projects. The
+   * clock is then taken once more at the end of the transaction, after the fence: the receipt, the retention
+   * window, both grant halves and the proof's deadline are judged again at the instant the transaction ends.
    *
    * `null` is the answer that the projected view still stands; anything else is the pause this pass stands
    * for, having drafted nothing. The transaction ends before the model is called, so no row lock and no fence
@@ -1507,7 +1509,7 @@ export class ConversationProofService {
     if (seam === null) return this.pausedContinuation(candidate, 'projection_unavailable');
     const lock = await this.lockHeldResume(tx, candidate);
     if (lock.kind === 'settled') return lock.outcome;
-    const { conversation, intent } = lock;
+    const { principal, kid, conversation, receipt, intent } = lock;
     // The rows the view was written for: a resume that locked another kid, another intent, another
     // verification, another case or another held message is not this pass's view, whatever else it proves.
     const identity = this.preparedIdentityRefusal(lock, held);
@@ -1523,6 +1525,15 @@ export class ConversationProofService {
     // actor who may be shown the case is not implied by the case still being this composition's.
     const authority = await readConversationCaseAuthority(tx, seam.directory, { conversation, at });
     if (!authority.ok) return this.pausedContinuation(candidate, 'case_unproven');
+    // The exact prepared proof and the intent's own actor: an authority this case still admits under
+    // another verification, or for another subject than the one the hold names, is not the authority the
+    // view was prepared with.
+    if (
+      authority.verificationId !== held.verificationId ||
+      authority.subjectActorId !== intent.subjectActorId
+    ) {
+      return this.pausedContinuation(candidate, 'case_unproven');
+    }
     // The proof itself: both live scopes say nothing about the exact verification and the deadline it was
     // granted under, so the scope is read again and compared with the one the view carries.
     const scope = await tx.proof.readScope({
@@ -1543,6 +1554,26 @@ export class ConversationProofService {
     const active = await tx.guard.settings.readActive(candidate.companyId);
     if ((active?.revision ?? 0) !== held.revision) {
       return this.pausedContinuation(candidate, 'revision_drift');
+    }
+    // The clock is sampled once more at the end of the transaction, because acquiring the fence above and
+    // reading the revision took time of its own: the receipt, the retention window, both grant halves and
+    // the proof's policy-limited deadline are judged again at the instant this transaction ends, so a
+    // window that closed while the fence was waited for stops the view here rather than reaching a model.
+    const finalAt = this.now();
+    if (!isLiveReceipt(receipt, finalAt)) {
+      return this.pausedContinuation(candidate, 'receipt_not_live');
+    }
+    if (lockedConversationRefusal(conversation, finalAt) !== null) {
+      return this.pausedContinuation(candidate, 'conversation_not_live');
+    }
+    if (
+      lockedGrantRefusal(principal, kid, READ_SCOPE, finalAt) !== null ||
+      lockedGrantRefusal(principal, kid, SEND_SCOPE, finalAt) !== null
+    ) {
+      return this.pausedContinuation(candidate, 'grant_not_live');
+    }
+    if (scope.expiresAt.getTime() <= finalAt.getTime()) {
+      return this.pausedContinuation(candidate, 'proof_not_live');
     }
     return null;
   }
