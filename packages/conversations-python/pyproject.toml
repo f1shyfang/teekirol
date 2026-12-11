@@ -30,6 +30,7 @@ teekirol-conversations-quickstart = "teekirol_conversations.cli:main"
 include = [
   "src/teekirol_conversations/__init__.py",
   "src/teekirol_conversations/_contract.py",
+  "src/teekirol_conversations/_terminal.py",
   "src/teekirol_conversations/cli.py",
   "src/teekirol_conversations/client.py",
   "src/teekirol_conversations/errors.py",

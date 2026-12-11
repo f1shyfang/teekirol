@@ -24,6 +24,7 @@ import json
 import os
 import pathlib
 import pty
+import select
 import signal
 import subprocess
 import sys
@@ -424,9 +425,10 @@ class ConsoleProcess:
 class PtyConsole:
     """The installed console attached to a real pseudo-terminal.
 
-    The terminal state is inspected through a duplicate of the slave descriptor
-    the child reads, so an echo setting can be observed while the process runs and
-    after it has gone.
+    The terminal state is inspected through its own copy of the slave descriptor
+    the child reads, so the exact settings can be observed while the process runs
+    and after it has gone. ``command`` replaces the console executable, which is
+    how the test-only terminal-fault launcher reaches the same installed entry.
     """
 
     def __init__(
@@ -434,13 +436,18 @@ class PtyConsole:
         *arguments: str,
         origin: str,
         environment: Mapping[str, str] | None = None,
+        command: Sequence[str] | None = None,
     ) -> None:
         self._master, self._slave = pty.openpty()
         selected = dict(isolated_environment(origin))
         if environment:
             selected.update(environment)
+        argv = [str(console_executable()), *arguments] if command is None else [
+            *command,
+            *arguments,
+        ]
         self.process = subprocess.Popen(
-            [str(console_executable()), *arguments],
+            argv,
             stdin=self._slave,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -503,6 +510,14 @@ class PtyConsole:
                 return
             time.sleep(0.01)
         raise AssertionError("the expected prompt did not appear in time")
+
+    def wait_for_stdout(self, needle: str, timeout: float = 20.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if needle in self.stdout():
+                return
+            time.sleep(0.01)
+        raise AssertionError("the expected output did not appear in time")
 
     def wait_for_echo(self, enabled: bool, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
@@ -752,6 +767,157 @@ else:
 '''
 
 
+TERMINAL_LAUNCHER_SOURCE = '''"""Test-only terminal-fault launcher for the installed console and the example.
+
+It reaches the shipped entry point or the packaged example with ``runpy``, so the
+imports, prompts, journal and HTTP path are the installed ones, and it rebinds only
+``termios.tcsetattr`` in its own process. The log records event slugs plus the kind
+of call (``setup`` or ``restore``, read from the saved ``ECHO`` bit), its ordinal
+and the injected action; it never records a descriptor, a setting, an input line or
+a credential. The ``changed-fail-always`` action applies the real call first and
+only then reports a failure, which is the documented partial change: the settings
+really did change, so nothing but a bounded repair can put them back.
+"""
+
+import errno
+import json
+import os
+import runpy
+import sys
+import termios
+
+LOG = os.environ["TEEKIROL_TEST_TERMINAL_LOG"]
+FAULT = os.environ.get("TEEKIROL_TEST_TERMINAL_FAULT", "")
+TARGET = os.environ["TEEKIROL_TEST_TERMINAL_TARGET"]
+
+tcsetattr_original = termios.tcsetattr
+counters = {"setup": 0, "restore": 0}
+#: The two native shapes of one interrupted call, both injected exactly once.
+INTERRUPTING_ACTIONS = ("interrupt-once", "interrupt-native-once")
+
+
+def log(event, **fields):
+    entry = {"event": event}
+    entry.update(fields)
+    with open(LOG, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\\n")
+
+
+def action(kind):
+    which, _, how = FAULT.partition(":")
+    return how if which == kind else ""
+
+
+def tcsetattr_(descriptor, when, attributes, *args, **kwargs):
+    hidden = not bool(attributes[3] & termios.ECHO)
+    kind = "setup" if hidden else "restore"
+    counters[kind] += 1
+    ordinal = counters[kind]
+    how = action(kind)
+    applied = how if (how == "fail-always" or ordinal == 1) else None
+    log("setattr", kind=kind, ordinal=ordinal, action=applied)
+    if how == "changed-fail-always":
+        # The documented partial change: the settings really did change and the
+        # call still reported a failure, so only a bounded repair can put them back.
+        tcsetattr_original(descriptor, when, attributes, *args, **kwargs)
+        raise OSError(errno.EIO, "synthetic terminal failure")
+    if how == "fail-always" or (
+        how in INTERRUPTING_ACTIONS + ("fail-once",) and ordinal == 1
+    ):
+        if how == "interrupt-once":
+            raise InterruptedError(errno.EINTR, "synthetic interrupt")
+        if how == "interrupt-native-once":
+            raise termios.error(errno.EINTR, "synthetic interrupt")
+        raise OSError(errno.EIO, "synthetic terminal failure")
+    return tcsetattr_original(descriptor, when, attributes, *args, **kwargs)
+
+
+termios.tcsetattr = tcsetattr_
+
+sys.argv = [os.path.basename(TARGET)] + sys.argv[1:]
+log("start", fault=FAULT or None)
+try:
+    runpy.run_path(TARGET, run_name="__main__")
+except SystemExit as exit_code:
+    code = exit_code.code
+    if isinstance(code, str):
+        # The interpreter prints such a message itself; do the same so a fixed
+        # diagnostic reaches stderr unchanged through this wrapper.
+        sys.stderr.write(code + "\\n")
+        sys.stderr.flush()
+        code = 1
+    code = 0 if code is None else code if isinstance(code, int) else 1
+    log("exit", code=code)
+    sys.exit(code)
+else:
+    log("exit", code=0)
+'''
+
+
+def install_terminal_launcher(directory: pathlib.Path | str) -> pathlib.Path:
+    """Write the test-only terminal-fault launcher into a private directory."""
+    path = pathlib.Path(directory) / "terminal_launcher.py"
+    path.write_text(TERMINAL_LAUNCHER_SOURCE, encoding="utf-8")
+    return path
+
+
+def installed_example() -> pathlib.Path:
+    """The packaged example inside this environment's installed wheel."""
+    from importlib import resources
+
+    located = resources.files("teekirol_conversations").joinpath(
+        "examples/support_conversation.py"
+    )
+    return pathlib.Path(str(located)).resolve()
+
+
+def terminal_environment(
+    *, target: pathlib.Path | str, log_path: pathlib.Path | str, fault: str
+) -> dict[str, str]:
+    """The three variables the test-only terminal launcher reads."""
+    return {
+        "TEEKIROL_TEST_TERMINAL_TARGET": str(target),
+        "TEEKIROL_TEST_TERMINAL_LOG": str(log_path),
+        "TEEKIROL_TEST_TERMINAL_FAULT": fault,
+    }
+
+
+def terminal_events(log_path: pathlib.Path | str) -> list[dict[str, Any]]:
+    """Read the bounded launcher log of one terminal-fault run."""
+    path = pathlib.Path(log_path)
+    if not path.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            entries.append(json.loads(line))
+    return entries
+
+
+def queued_input(descriptor: int, timeout: float = 2.0) -> bytes:
+    """Whatever is still queued on a pseudo-terminal, read without hanging.
+
+    It is used to show that a failed setup never consumed the protected line: the
+    bytes are still there after the child has gone.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            ready, _, _ = select.select([descriptor], [], [], 0.05)
+        except OSError:
+            return b""
+        if not ready:
+            continue
+        try:
+            return os.read(descriptor, 4096)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return b""
+    return b""
+
+
 def install_launcher(directory: pathlib.Path | str) -> pathlib.Path:
     """Write the test launcher into a private directory."""
     path = pathlib.Path(directory) / "fault_launcher.py"
@@ -905,6 +1071,11 @@ def terminal_pair() -> tuple[int, int]:
 
 def echo_enabled(descriptor: int) -> bool:
     return bool(termios.tcgetattr(descriptor)[3] & termios.ECHO)
+
+
+def terminal_attributes(descriptor: int) -> list[Any]:
+    """The exact seven-member terminal setting tuple of one descriptor."""
+    return list(termios.tcgetattr(descriptor))
 
 
 def hold_directory_lock(path: pathlib.Path | str) -> int:

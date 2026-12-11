@@ -274,9 +274,10 @@ def streamed_response(
 class _BodyStream(httpx.AsyncByteStream):
     """One eager body whose close is the only interesting behaviour."""
 
-    def __init__(self, payload: bytes, *, stall: bool) -> None:
+    def __init__(self, payload: bytes, *, stall: bool, pause: float = 0.0) -> None:
         self._payload = payload
         self._stall = stall
+        self._pause = pause
         self.attempted = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -286,6 +287,8 @@ class _BodyStream(httpx.AsyncByteStream):
         self.attempted = True
         if self._stall:
             await asyncio.sleep(30.0)
+        elif self._pause:
+            await asyncio.sleep(self._pause)
         raise httpx.ReadError("synthetic close failure")
 
 
@@ -295,23 +298,130 @@ def uncloseable_response(
     status: int = 200,
     headers: dict[str, str] | None = None,
     stall: bool = False,
+    pause: float = 0.0,
 ) -> httpx.Response:
     """A response whose stream fails or hangs the moment it is closed.
 
     ``stream=`` is used deliberately: ``content=`` would wrap the stream, and the
-    point of these cases is the SDK's own close, not the reader's.
+    point of these cases is the SDK's own close, not the reader's. ``stall`` holds
+    the close far past any budget and ``pause`` holds it for one short delay, so a
+    close fault can be produced either well inside or just past the deadline.
     """
     merged = {"content-type": "application/json", "x-request-id": REQUEST_ID}
     if headers is not None:
         merged.update(headers)
     return httpx.Response(
-        status, stream=_BodyStream(payload, stall=stall), headers=merged
+        status, stream=_BodyStream(payload, stall=stall, pause=pause), headers=merged
     )
 
 
+class _FailingStream(httpx.AsyncByteStream):
+    """One body whose first chunk arrives and whose second read fails."""
+
+    def __init__(self, payload: bytes, *, close_ok: bool) -> None:
+        self._payload = payload
+        self._close_ok = close_ok
+        self.attempted = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._payload
+        raise httpx.ReadError("synthetic stream reset")
+
+    async def aclose(self) -> None:
+        self.attempted = True
+        if not self._close_ok:
+            raise httpx.ReadError("synthetic close failure")
+
+
+def broken_stream_response(
+    payload: bytes,
+    *,
+    status: int = 200,
+    close_ok: bool = True,
+) -> httpx.Response:
+    """A response that delivers part of a body and then fails on the next read."""
+    merged = {"content-type": "application/json", "x-request-id": REQUEST_ID}
+    return httpx.Response(
+        status, stream=_FailingStream(payload, close_ok=close_ok), headers=merged
+    )
+
+
+class _ChunkedFailingCloseStream(httpx.AsyncByteStream):
+    """One body delivered in several chunks whose close always fails."""
+
+    def __init__(self, chunks: tuple[bytes, ...]) -> None:
+        self._chunks = chunks
+        self.attempted = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.attempted = True
+        raise httpx.ReadError("synthetic close failure")
+
+
+def compressed_close_fault_response(
+    payload: bytes, *, split: int = 1
+) -> httpx.Response:
+    """A gzip body split into two raw chunks whose stream close then fails.
+
+    The split matters: HTTPX closes the stream before its content decoder flushes,
+    so this is the case where a close fault must not truncate the decoded body.
+    """
+    merged = {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "x-request-id": REQUEST_ID,
+    }
+    chunks = (payload[:split], payload[split:])
+    return httpx.Response(
+        200, stream=_ChunkedFailingCloseStream(chunks), headers=merged
+    )
+
+
+class _EagerStream(httpx.AsyncByteStream):
+    """One eager body whose close is uninteresting."""
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self.attempted = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._payload
+
+    async def aclose(self) -> None:
+        self.attempted = True
+
+
+def preclosed_response(payload: bytes) -> httpx.Response:
+    """A response HTTPX already records as closed with its body still unread.
+
+    ``is_closed`` is exactly what HTTPX itself sets before it asks a stream to
+    close, so this is the state of a response whose stream was closed early; its
+    byte iterator must refuse to read rather than produce a body.
+    """
+    merged = {"content-type": "application/json", "x-request-id": REQUEST_ID}
+    response = httpx.Response(200, stream=_EagerStream(payload), headers=merged)
+    response.is_closed = True
+    return response
+
+
 def close_attempted(response: httpx.Response) -> bool:
-    """True when the response's private stream had its close attempted."""
-    return bool(getattr(response.stream, "attempted", False))
+    """True when the response's own private stream had its close attempted.
+
+    The client installs a transparent delegate around the stream it was given so
+    that a close fault cannot be mistaken for a read fault, so the innermost
+    delegate is what records the attempt.
+    """
+    stream: object = response.stream
+    for _ in range(2):
+        inner = getattr(stream, "_stream", None)
+        if inner is None:
+            break
+        stream = inner
+    return bool(getattr(stream, "attempted", False))
 
 
 class ScriptedClock:

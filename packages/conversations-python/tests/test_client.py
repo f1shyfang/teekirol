@@ -45,13 +45,17 @@ from sdk_support import (
     TOKEN,
     WIRE_CODE_STATUS,
     Recorder,
+    broken_stream_response,
     close_attempted,
+    compressed_close_fault_response,
+    envelope,
     error_response,
     fixed,
     json_response,
     locked_state_body,
     make_client,
     page_body,
+    preclosed_response,
     raw_response,
     receipt_body,
     run,
@@ -1332,7 +1336,13 @@ def test_a_redirect_stream_that_cannot_be_closed_is_still_a_bounded_failure() ->
     assert recorder.count == 1
 
 
-def test_a_stalled_close_on_a_refused_redirect_stays_inside_the_budget() -> None:
+def test_a_stalled_close_on_a_refused_post_redirect_is_an_abort() -> None:
+    """The SDK's own deadline covers cleanup, so expiry outranks the redirect.
+
+    This is the review's reproduction: a POST refused with 307 whose stream close
+    then spends the whole remaining budget. The client's own timeout wins and the
+    write keeps its ambiguous boundary; the refused destination is never visited.
+    """
     response = uncloseable_response(
         b"", status=307, headers={"location": "https://synthetic.invalid/x"}, stall=True
     )
@@ -1340,18 +1350,273 @@ def test_a_stalled_close_on_a_refused_redirect_stays_inside_the_budget() -> None
 
     async def scenario() -> ConversationsError:
         async with make_client(recorder, timeout=0.1) as client:
-            with pytest.raises(ConversationsNetworkError) as caught:
+            with pytest.raises(ConversationsAbortError) as caught:
+                await client.request_handoff(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    started = time.monotonic()
+    error = run(scenario())
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, "cleanup must not wait for a stalled close"
+    assert error.code == "aborted"
+    assert error.status == 0
+    assert error.commit_unknown is True
+    assert error.operation == "requestHandoff"
+    assert error.__context__ is None
+    assert error.__cause__ is None
+    assert "synthetic.invalid" not in str(error)
+    assert "synthetic.invalid" not in repr(error)
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_stalled_close_on_a_refused_get_redirect_is_an_abort_without_a_commit() -> None:
+    response = uncloseable_response(
+        b"", status=302, headers={"location": "https://synthetic.invalid/x"}, stall=True
+    )
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=0.1) as client:
+            with pytest.raises(ConversationsAbortError) as caught:
                 await client.get_conversation(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    error = run(scenario())
+    assert error.code == "aborted"
+    assert error.status == 0
+    assert error.commit_unknown is False
+    assert error.operation == "getConversation"
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_close_fault_that_races_the_deadline_is_an_abort() -> None:
+    """A close failure just past the deadline reports the timeout, not the close."""
+    response = uncloseable_response(
+        b'{"messages": [], "nextCursor": null}', status=200, pause=0.3
+    )
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=0.1) as client:
+            with pytest.raises(ConversationsAbortError) as caught:
+                await client.list_messages(conversation_id=CONVERSATION_ID)
         return caught.value
 
     started = time.monotonic()
     error = run(scenario())
     elapsed = time.monotonic() - started
     assert elapsed < 2.0
+    assert error.code == "aborted"
+    assert error.commit_unknown is False
+    assert error.operation == "listMessages"
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_complete_answer_survives_an_ordinary_close_fault() -> None:
+    """Every byte arrived and validated: an ordinary close fault keeps the page.
+
+    HTTPX closes the stream itself once the body is exhausted, so this fault is
+    raised by that trailing close and not by a read. The decoded body is complete,
+    the deadline still holds, and the caller gets the validated record.
+    """
+    payload = json.dumps(page_body()).encode("utf-8")
+    response = uncloseable_response(payload, status=200)
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> object:
+        async with make_client(recorder, timeout=30) as client:
+            return await client.list_messages(conversation_id=CONVERSATION_ID)
+
+    page = run(scenario())
+    assert isinstance(page, MessagePage)
+    assert len(page.messages) == 2
+    assert page.next_cursor == CURSOR
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_trusted_temporary_unavailability_verdict_survives_a_close_fault() -> None:
+    """A trusted 503 keeps its ambiguity, with or without an ordinary close fault."""
+    body = json.dumps(envelope("temporarily_unavailable")).encode("utf-8")
+    response = uncloseable_response(body, status=503)
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=30) as client:
+            with pytest.raises(ConversationsError) as caught:
+                await client.send_message(
+                    conversation_id=CONVERSATION_ID,
+                    client_message_id=CLIENT_MESSAGE_ID,
+                    text=TEXT,
+                )
+        return caught.value
+
+    error = run(scenario())
+    assert error.status == 503
+    assert error.code == "temporarily_unavailable"
+    assert error.commit_unknown is True
+    assert error.request_id == REQUEST_ID
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_complete_but_invalid_body_with_a_close_fault_is_an_invalid_response() -> None:
+    response = uncloseable_response(b'{"messages": [', status=200)
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=30) as client:
+            with pytest.raises(ConversationsResponseError) as caught:
+                await client.list_messages(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    error = run(scenario())
+    assert error.status == 200
+    assert error.code == "invalid_response"
+    assert error.commit_unknown is False
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_read_fault_after_a_partial_body_is_a_network_failure() -> None:
+    """A fault while the response is still open is a read fault, not a close fault."""
+    response = broken_stream_response(b'{"messages": [', status=200)
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=30) as client:
+            with pytest.raises(ConversationsNetworkError) as caught:
+                await client.list_messages(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    error = run(scenario())
     assert error.code == "network_error"
     assert error.status == 0
     assert error.commit_unknown is False
+    assert error.__context__ is None
+    assert error.__cause__ is None
     assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_streamed_body_is_still_decoded_before_it_is_validated() -> None:
+    """The streamed read keeps HTTPX's decoding, exactly as ``aread`` would."""
+    import gzip
+
+    payload = gzip.compress(json.dumps(page_body()).encode("utf-8"))
+    response, closed = streamed_response(
+        (payload,), status=200, headers={"content-encoding": "gzip"}
+    )
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> object:
+        async with make_client(recorder, timeout=30) as client:
+            return await client.list_messages(conversation_id=CONVERSATION_ID)
+
+    page = run(scenario())
+    assert isinstance(page, MessagePage)
+    assert [message.message_id for message in page.messages] == [
+        MESSAGE_ID,
+        MESSAGE_ID_UPPER,
+    ]
+    assert closed["value"] is True
+    assert recorder.count == 1
+
+
+def test_a_compressed_body_survives_a_close_fault_before_the_decoder_flush() -> None:
+    """HTTPX closes the raw stream before the decoder flushes; the page survives.
+
+    The body arrives in two raw chunks and the stream then fails to close, so the
+    fault lands exactly between the last chunk and the decoder and chunker flush.
+    A completely read, validated answer keeps its record.
+    """
+    import gzip
+
+    payload = gzip.compress(json.dumps(page_body()).encode("utf-8"))
+    response = compressed_close_fault_response(payload, split=len(payload) - 4)
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> object:
+        async with make_client(recorder, timeout=30) as client:
+            return await client.list_messages(conversation_id=CONVERSATION_ID)
+
+    page = run(scenario())
+    assert isinstance(page, MessagePage)
+    assert len(page.messages) == 2
+    assert page.next_cursor == CURSOR
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_decode_fault_before_a_close_fault_is_a_read_failure() -> None:
+    """A body that is not the encoding it claims stays a read failure.
+
+    The bytes arrive in two chunks and the stream then fails to close, so a close
+    disposition exists for the same attempt. It must not turn the decoder's own
+    error into a usable, if invalid, body.
+    """
+    payload = json.dumps(page_body()).encode("utf-8")
+    response = compressed_close_fault_response(payload, split=4)
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=30) as client:
+            with pytest.raises(ConversationsNetworkError) as caught:
+                await client.list_messages(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    error = run(scenario())
+    assert error.code == "network_error"
+    assert error.status == 0
+    assert error.commit_unknown is False
+    assert error.__context__ is None
+    assert error.__cause__ is None
+    assert close_attempted(response) is True
+    assert recorder.count == 1
+
+
+def test_a_preclosed_unread_stream_is_never_a_completed_response() -> None:
+    """A stream that is already closed is a read failure, not an empty answer."""
+    response = preclosed_response(json.dumps(page_body()).encode("utf-8"))
+    recorder = Recorder(fixed(response))
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=30) as client:
+            with pytest.raises(ConversationsNetworkError) as caught:
+                await client.list_messages(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    error = run(scenario())
+    assert error.code == "network_error"
+    assert error.status == 0
+    assert error.commit_unknown is False
+    assert error.operation == "listMessages"
+    assert error.__context__ is None
+    assert error.__cause__ is None
+    assert close_attempted(response) is False
+    assert recorder.count == 1
+
+
+def test_a_close_that_exhausts_the_budget_aborts_even_after_a_valid_read() -> None:
+    """The remaining time is checked after cleanup, before the record is returned."""
+    recorder = Recorder(fixed(json_response(200, page_body())))
+    # 0.0 start, 1.0 before dispatch, 100.0 in the close, then past the budget.
+    clock = ScriptedClock(0.0, 1.0, 100.0)
+
+    async def scenario() -> ConversationsError:
+        async with make_client(recorder, timeout=30, _clock=clock) as client:
+            with pytest.raises(ConversationsAbortError) as caught:
+                await client.list_messages(conversation_id=CONVERSATION_ID)
+        return caught.value
+
+    error = run(scenario())
+    assert error.code == "aborted"
+    assert error.status == 0
+    assert error.commit_unknown is False
+    assert error.operation == "listMessages"
     assert recorder.count == 1
 
 
