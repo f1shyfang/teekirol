@@ -59,6 +59,46 @@ replayed.
 | `pages` | the read driver's guarded pagination fixtures only |
 | `regression` | `node tests/acceptance/run.mjs --quiet`, the repository's standard local regression |
 
+## Explicit optional entries
+
+Two prepared-issuance drivers are documented commands that `run.mjs` never selects, never maps to a
+group and never counts: each prints `OPTIONAL_ENTRY` and its own `COVERAGE` line, and neither changes
+any group's standing. Both use the same two slots, so they are run one at a time.
+
+| Entry | Scope |
+| --- | --- |
+| `retention-prepared-issuance-acceptance.mjs` | one never-contacted prepared issuance across its 24-hour deadline, composed programmatically: preparation, the disposal's terminal withholding, the compiled terminal State and one refused fresh `M`, with the provider's own ledger counted before and after |
+| `http-prepared-recovery-acceptance.mjs` | **the mounted regression of the same predecessor**: the trusted seed's own `--step start`, `--step accept` and `--step prepare` children at one recent anchor, the runtime's own expiry of that never-claimed intent through the compiled listener's cadence (no provider contact), then the exact old `M`'s `202` recovery precedence, the terminal compiled State (`expired`, no `H`/`S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own |
+
+`http-prepared-recovery-acceptance.mjs` reuses the seed driver's steps with two variables the default
+journey never sets: `WORKER_CLOCK` (one explicit instant in the recent past, so the intent's own
+deadline has passed while its 24-hour cutoff has not) and `WORKER_SCOPE_CEILING` (the four approved
+wire scopes, because the compiled listener refuses a ceiling that cannot serve its eight declared
+operations). Its own exact prerequisites are:
+
+```sh
+pnpm build                          # apps/api/dist: the compiled listener and provisioner
+export DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_prepared_mount
+export CONVERSATIONS_FIXTURE_LEDGER_DSN=postgresql://postgres:postgres@127.0.0.1:5432/teekirol_prepared_mount_ledger
+pnpm db:migrate:deploy              # including the Conversations HTTP budget migration
+psql "$CONVERSATIONS_FIXTURE_LEDGER_DSN" -v ON_ERROR_STOP=1 \
+  -f tests/acceptance/conversations/fixture-issuance-ledger.sql
+export CONVERSATIONS_HTTP_PYTHON=/abs/python          # uvicorn, fastapi and PyYAML
+export CONVERSATIONS_HTTP_CONSUMER_DIR=/abs/consumer  # an installation of @teekirol/conversations
+# optional, non-secret HTTP controls
+export CONVERSATIONS_PREPARED_APP_PORT=16482
+export CONVERSATIONS_PREPARED_AI_PORT=16481
+node tests/acceptance/conversations/http-prepared-recovery-acceptance.mjs
+```
+
+It needs `curl`, two different literal-loopback databases, an application database that is freshly
+migrated and holds no provisioned kid for its tenant, and the fixture ledger's four tables. It reads
+its contract from the same **installed** artifact as the mounted HTTP driver — that package's own
+`openapi/v1.yaml`, proved the checked-in candidate byte for byte — and holds every mounted answer
+against that operation's declared status, required headers and closed schema. It creates no database,
+applies no schema, writes no SQL of its own, starts no external endpoint and prints no text,
+credential, DSN, key or row value.
+
 ## Environment
 
 Every variable is a scratch **loopback** database this run only reads and writes through the

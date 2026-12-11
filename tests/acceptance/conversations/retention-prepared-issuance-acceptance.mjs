@@ -96,6 +96,13 @@
  * zero-provider claim is read where the provider would have recorded it, not inferred from the
  * application's rows.
  *
+ * The same `--step start`, `--step accept` and `--step prepare` children are the trusted seed of the
+ * mounted lane in `http-prepared-recovery-acceptance.mjs`: that driver hands them one explicit
+ * `WORKER_CLOCK` in the recent past and the opt-in `WORKER_SCOPE_CEILING` naming the four approved
+ * wire scopes (this file's own journey states no such variable and provisions the three scopes
+ * above), then mounts the compiled listener over the predecessor they leave behind. Nothing of this
+ * file's own parent journey is invoked there, and nothing of that lane runs here.
+ *
  * Exit `0` means every assertion passed, `1` means one failed (including a database that is not empty
  * for this company), `2` means a precondition is missing (a build artifact, a loopback DSN, two
  * distinct databases, or an uninitialized ledger). The databases are never created, migrated or dropped
@@ -240,7 +247,34 @@ const FRESH_CLIENT_MESSAGE_ID = '33333333-3333-4333-8333-333333333333';
 /** The smoke's own `standard` safe text: fixed here, never supplied as an argument. */
 const MESSAGE_TEXT = 'Synthetic smoke message: I would like to move my appointment.';
 /** The three scopes an admission and its bodyless retry need: no proof scope is installed. */
-const SCOPES = ['conversations:start', 'conversations:send', 'conversations:read'];
+const DEFAULT_SCOPES = Object.freeze(['conversations:start', 'conversations:send', 'conversations:read']);
+
+/**
+ * The scope ceiling this run provisions, and the one bounded way another lane may widen it.
+ *
+ * The default is the three scopes above and nothing else, so this file's own journey is unchanged.
+ * The mounted-regression lane (`http-prepared-recovery-acceptance.mjs`) seeds its predecessor here
+ * and then mounts the compiled listener, and that listener's own boot refuses a ceiling that does
+ * not approve every scope its eight declared operations need — `conversations:verify` included. So
+ * the ceiling is opt-in through one explicit variable naming an exact subset of the four approved
+ * wire scopes: a value outside that set, an empty value or a duplicate is refused before anything
+ * is provisioned, and no other value of this process's environment is read.
+ */
+const APPROVED_SCOPES = Object.freeze([...DEFAULT_SCOPES, 'conversations:verify']);
+const SCOPES = (() => {
+  const raw = process.env.WORKER_SCOPE_CEILING?.trim() ?? '';
+  if (raw === '') return [...DEFAULT_SCOPES];
+  const wanted = raw.split(',').map((scope) => scope.trim());
+  if (
+    wanted.some((scope) => scope === '' || !APPROVED_SCOPES.includes(scope)) ||
+    new Set(wanted).size !== wanted.length
+  ) {
+    fatal(
+      `WORKER_SCOPE_CEILING must be a comma-separated subset of ${APPROVED_SCOPES.join(', ')} with no duplicates.`,
+    );
+  }
+  return wanted;
+})();
 const SUBJECT = 'synthetic-subject-0001';
 const OPERATOR_ACTOR_ID = 'eeeeeeee-0000-4000-8000-000000000001';
 const AI_ORIGIN = 'http://127.0.0.1:18000';
