@@ -1,0 +1,37 @@
+{
+  "schema": "accepted-contract-pin/1",
+  "group": "test_accepted_contract",
+  "about": [
+    "The explicit accepted-contract technical pin for this Python/API pair.",
+    "This file is written out by hand from the accepted composition and is never",
+    "derived from the commit under test, the OpenAPI artifact in the working tree,",
+    "or any generated output. The package gate and the phase 6 contract group both",
+    "read it, compare it against the actual Git object, and refuse anything that is",
+    "not byte-identical to these values. The superseded revision is retained as",
+    "provenance: the frozen phase 3 baseline stays readable and keeps its own pin.",
+    "No value here is a secret, a credential or a live-service reference."
+  ],
+  "api_base_commit": "42809b39fc0c86ab066543eb8e69edec450745e2",
+  "combined_replay_commit": "519fcca9bf7c4c9040e4874ec86bf61d79b62db6",
+  "contract": {
+    "path": "packages/conversations/openapi/v1.yaml",
+    "openapi": "3.1.0",
+    "info_version": "0.1.0",
+    "contract_status": "preview",
+    "git_blob": "7b731571fd1c132d8cfd2bc4639ce26032336828",
+    "sha256": "bc0d195864cf0c4ef929af6754e7bd1f97dfe8d5b8b5d6c8f0a3868c14c10c9d",
+    "bytes": 72938
+  },
+  "superseded": {
+    "status": "frozen phase 3 baseline, retained as provenance and still checked",
+    "contract": {
+      "path": "packages/conversations/openapi/v1.yaml",
+      "openapi": "3.1.0",
+      "info_version": "0.1.0",
+      "contract_status": "preview",
+      "git_blob": "43c5aa1c45f108a6864777f9358818098933b15c",
+      "sha256": "cb62e77d0b74fc9b9684b59386ef633bc9ba2e03308d537e002376ae9703040b",
+      "bytes": 71291
+    }
+  }
+}

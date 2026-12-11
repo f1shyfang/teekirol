@@ -2,7 +2,8 @@
 /**
  * Provisional phase 5 acceptance harness for the Conversations Python SDK.
  *
- * One group is implemented here: `package`, the external artifact-identity group.
+ * Two groups exist. `package`, implemented here, is the external artifact-identity
+ * group.
  * It first requires the exact supplied commit at HEAD with a clean work tree,
  * because the helper, the hash locks and the consumer sources are read from that
  * tree, then stages the tracked package twice from that commit, builds and compares
@@ -34,11 +35,13 @@
  *
  * Those are two independent identities. `--sha` is the commit under test, which
  * has to be exactly what `git rev-parse HEAD` reports in this work tree, while
- * `--contract-blob` is the independently reviewed frozen YAML blob, written above
- * as the literal `43c5aa1c45f108a6864777f9358818098933b15c` so it can never be
- * derived from the commit under test. A commit that changed the contract is
- * refused instead of silently accepted. The working directory must be outside the
- * checkout, and so must `--work`.
+ * `--contract-blob` is the independently reviewed YAML blob, written above as the
+ * literal `43c5aa1c45f108a6864777f9358818098933b15c` so it can never be derived
+ * from the commit under test. A blob is read one of two ways and nothing else: it
+ * is the frozen phase 3 baseline recorded by the reviewed toolchain lock, or it is
+ * the revision the hand-written `accepted-contract.json` pin at that commit names,
+ * in its own bytes, digest, length and provenance. Anything else is refused. The
+ * working directory must be outside the checkout, and so must `--work`.
  *
  * Every input is also accepted through the environment variable named beside it in
  * `ENV_INPUTS`, so the same invocation can be written without any path on the
@@ -69,8 +72,20 @@
  * with `--report PATH`, to that file too.
  *
  * Not in scope, and reported as pending rather than attempted: the mounted
- * endpoints, the item 20 accepted composition and contract, the compiled decoder
- * observations, and the installed example run against a real fixture.
+ * endpoints, the item 20 aggregate command, the mounted refusal of a malformed or
+ * non-token page query, and the installed example run against a real fixture.
+ *
+ * The second group, `contract`, is the read-only comparison in
+ * `contract-group.mjs`: it drives both installed clients over the fixed vectors,
+ * captures what each one dispatches and reads those bytes back with this
+ * checkout's compiled server decoder. It needs the same exact clean commit and
+ * these four paths, all of which must exist:
+ *
+ *   node "$REPO/tests/acceptance/conversations-python/run.mjs" contract \
+ *     --repo "$REPO" --sha "$SDK_SHA" --contract-blob "$CONTRACT_BLOB" \
+ *     --sdk-python /abs/dev-venv/bin/python \
+ *     --http-consumer /abs/consumer --compiled-api /abs/build/apps/api/dist \
+ *     --work /abs/private/scratch --report /abs/private/contract.json
  */
 
 import { spawnSync } from "node:child_process";
@@ -89,6 +104,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  CONTRACT_PENDING,
+  contractGroup,
+  resolveContractOptions,
+} from "./contract-group.mjs";
+
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ACCEPTANCE_DIR = path.dirname(SCRIPT_PATH);
 const CONSUMERS_DIR = path.join(ACCEPTANCE_DIR, "consumers");
@@ -98,6 +119,8 @@ const HELPER_RELATIVE = `${PACKAGE_RELATIVE}/tools/build_dist.py`;
 const LOCKS_RELATIVE = `${PACKAGE_RELATIVE}/locks`;
 const CONTRACT_RELATIVE = "packages/conversations/openapi/v1.yaml";
 const CONTRACT_STAGE_PATH = "src/teekirol_conversations/openapi/v1.yaml";
+const ACCEPTANCE_RELATIVE = "tests/acceptance/conversations-python";
+const PIN_RELATIVE = `${ACCEPTANCE_RELATIVE}/accepted-contract.json`;
 const LANES = ["312", "314"];
 const CLOSURES = ["runtime", "dev"];
 //: The consumer sources are staged byte-for-byte into the private external work
@@ -116,6 +139,9 @@ const ENV_INPUTS = {
   python312: "CONVERSATIONS_PYTHON_312",
   python314: "CONVERSATIONS_PYTHON_314",
   python311: "CONVERSATIONS_PYTHON_311",
+  sdkPython: "CONVERSATIONS_SDK_PYTHON",
+  consumer: "CONVERSATIONS_HTTP_CONSUMER_DIR",
+  compiledApi: "CONVERSATIONS_COMPILED_API",
 };
 
 //: The explicit flag of every input, so the parser and the diagnostics share one
@@ -132,12 +158,14 @@ const FLAGS = {
   python312: "--python-312",
   python314: "--python-314",
   python311: "--python-311",
+  sdkPython: "--sdk-python",
+  consumer: "--http-consumer",
+  compiledApi: "--compiled-api",
 };
 
 const PENDING = [
   "final mounted endpoints for the provisional SDK and CLI journeys",
-  "item 20 accepted composition, contract blob and aggregate command",
-  "compiled server decoder observations for both installed SDKs",
+  "item 20 aggregate command over every group",
   "installed README/example run against a mounted fixture",
 ];
 
@@ -191,7 +219,7 @@ function parseArguments(argv) {
     assert(value !== undefined && !value.startsWith("--"), `${token} needs a value`);
     options[key] = value;
   }
-  assert(options.group, "one group name is required (package)");
+  assert(options.group, "one group name is required (package, contract)");
   return options;
 }
 
@@ -458,23 +486,143 @@ function inspectInterpreter(interpreter, expression) {
   return JSON.parse(run(interpreter, ["-I", "-c", expression], { exit: 0 }).stdout);
 }
 
+function blobAt(commit, relative) {
+  return git(["rev-parse", `${commit}:${relative}`], { exit: 0 }).stdout.trim();
+}
+
+function readBlob(blob) {
+  return run("git", ["-C", state.repo, "cat-file", "blob", blob], {
+    exit: 0,
+    binary: true,
+  }).buffer;
+}
+
+function isAncestor(ancestor, descendant) {
+  const result = run(
+    "git",
+    ["-C", state.repo, "merge-base", "--is-ancestor", ancestor, descendant],
+    { env: { GIT_OPTIONAL_LOCKS: "0" } },
+  );
+  assert(
+    result.exit === 0 || result.exit === 1,
+    `git merge-base --is-ancestor exited ${result.exit}`,
+  );
+  return result.exit === 0;
+}
+
+const PIN_SCHEMA = "accepted-contract-pin/1";
+const PIN_GROUP = "test_accepted_contract";
+
+//: Resolve the one reviewed identity the supplied `--contract-blob` names.
+//:
+//: The frozen baseline stays exactly as it was: the reviewed toolchain lock is
+//: the authority and nothing new is read. The accepted revision is an opt-in
+//: through the same required input, and it is only accepted when the technical
+//: pin committed at the commit under test agrees with the supplied blob, the
+//: actual bytes and their digest, when the pin's own provenance commits are real
+//: ancestors of the commit under test, and when the pin keeps the frozen
+//: baseline as its superseded block. A blob that is neither is refused.
+function resolveReviewedPin(commit, blob, contractSha256, contractBytes) {
+  const frozen = state.toolchain.contract;
+  if (blob === frozen.gitBlob) {
+    assert(
+      contractSha256 === frozen.sha256,
+      `the frozen contract at that commit is ${contractSha256}, reviewed ${frozen.sha256}`,
+    );
+    assert(
+      contractBytes === frozen.bytes,
+      `the frozen contract is ${contractBytes} bytes, reviewed ${frozen.bytes}`,
+    );
+    return {
+      mode: "frozen",
+      source: `${LOCKS_RELATIVE}/toolchain.json`,
+      gitBlob: frozen.gitBlob,
+      sha256: frozen.sha256,
+      bytes: frozen.bytes,
+    };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(readBlob(blobAt(commit, PIN_RELATIVE)).toString("utf8"));
+  } catch (error) {
+    throw new HarnessError(
+      `the supplied --contract-blob is neither the frozen blob nor pinned by ${PIN_RELATIVE} ` +
+        `at that commit: ${error.message}`,
+    );
+  }
+  assert(payload.schema === PIN_SCHEMA, `the accepted pin declares schema ${payload.schema}`);
+  assert(payload.group === PIN_GROUP, `the accepted pin belongs to group ${payload.group}`);
+  const accepted = payload.contract ?? {};
+  assert(accepted.path === CONTRACT_RELATIVE, `the accepted pin names ${accepted.path}`);
+  assert(
+    accepted.openapi === "3.1.0" &&
+      accepted.info_version === "0.1.0" &&
+      accepted.contract_status === "preview",
+    "the accepted pin does not describe the reviewed contract revision",
+  );
+  assert(
+    accepted.git_blob === blob,
+    `the supplied --contract-blob ${blob} is not the accepted pin blob ${accepted.git_blob}`,
+  );
+  assert(
+    accepted.sha256 === contractSha256,
+    `the accepted contract at that commit is ${contractSha256}, pinned ${accepted.sha256}`,
+  );
+  assert(
+    accepted.bytes === contractBytes,
+    `the accepted contract is ${contractBytes} bytes, pinned ${accepted.bytes}`,
+  );
+  for (const key of ["api_base_commit", "combined_replay_commit"]) {
+    const value = payload[key];
+    assert(
+      typeof value === "string" && /^[0-9a-f]{40}$/.test(value),
+      `the accepted pin records no ${key}`,
+    );
+    assert(
+      isAncestor(value, commit),
+      `the pin's ${key} ${value} is not an ancestor of --sha ${commit}`,
+    );
+  }
+  const superseded = payload.superseded?.contract ?? {};
+  assert(
+    superseded.git_blob === frozen.gitBlob &&
+      superseded.sha256 === frozen.sha256 &&
+      superseded.bytes === frozen.bytes,
+    "the accepted pin does not keep the frozen baseline as its superseded block",
+  );
+  return {
+    mode: "accepted",
+    source: PIN_RELATIVE,
+    gitBlob: accepted.git_blob,
+    sha256: accepted.sha256,
+    bytes: accepted.bytes,
+    apiBaseCommit: payload.api_base_commit,
+    combinedReplayCommit: payload.combined_replay_commit,
+  };
+}
+
 function resolveSource() {
   const commit = git(["rev-parse", "--verify", `${state.options.sha}^{commit}`], { exit: 0 })
     .stdout.trim();
   assert(commit === state.options.sha, `--sha resolves to ${commit}`);
-  const blob = git(["rev-parse", `${commit}:${CONTRACT_RELATIVE}`], { exit: 0 }).stdout.trim();
+  const blob = blobAt(commit, CONTRACT_RELATIVE);
   assert(
     blob === state.options.contractBlob,
     `the contract blob at that commit is ${blob}, not the supplied one`,
   );
   const epoch = Number(git(["show", "-s", "--format=%ct", commit], { exit: 0 }).stdout.trim());
   assert(Number.isInteger(epoch) && epoch > 0, `the commit time is not a usable epoch: ${epoch}`);
-  const contract = run("git", ["-C", state.repo, "cat-file", "blob", blob], {
-    exit: 0,
-    binary: true,
-  });
-  const contractSha256 = createHash("sha256").update(contract.buffer).digest("hex");
-  return { commit, blob, epoch, contractSha256, contractBytes: contract.buffer.length };
+  const contract = readBlob(blob);
+  const contractSha256 = createHash("sha256").update(contract).digest("hex");
+  const pin = resolveReviewedPin(commit, blob, contractSha256, contract.length);
+  return {
+    commit,
+    blob,
+    epoch,
+    contractSha256,
+    contractBytes: contract.length,
+    pin,
+  };
 }
 
 function resolveLanes() {
@@ -745,8 +893,8 @@ function verifyFacts(kind, facts, artifact, stage) {
     `${label} carries contract ${facts.contract.sha256}`,
   );
   assert(
-    facts.contract.size === state.toolchain.contract.bytes,
-    `${label} contract is ${facts.contract.size} bytes, reviewed ${state.toolchain.contract.bytes}`,
+    facts.contract.size === state.source.contractBytes,
+    `${label} contract is ${facts.contract.size} bytes, reviewed ${state.source.contractBytes}`,
   );
   const readme = Object.entries(facts.resources).find(([member]) => member.endsWith("README.md"));
   assert(readme && readme[1].size > 1000, `${label} carries no README`);
@@ -1414,46 +1562,149 @@ function verifyFloor(reference) {
   });
 }
 
-function main() {
-  const options = resolveOptions(parseArguments(process.argv.slice(2)));
+//: Both groups read the same tree and the same reviewed source, so the gate that
+//: proves that identity is written once and shared.
+function checkoutCheck() {
+  // The helper, the hash locks, the reviewed toolchain and the consumer sources
+  // are all read from this work tree, so the gate starts by requiring the exact
+  // supplied commit at HEAD with nothing staged, modified or untracked.
+  const head = git(["rev-parse", "--verify", "HEAD"], { exit: 0 }).stdout.trim();
+  const status = git(["status", "--porcelain=v1", "-uall"], { exit: 0 }).stdout;
+  const entries = status.split("\n").filter((line) => line.length > 0);
+  const clean = entries.length === 0;
+  state.checkout = { head, expectedHead: state.options.sha, clean, entries: entries.length };
   assert(
-    options.group === "package",
-    `group ${options.group} is not implemented here; implemented: package; pending: contract, journey, cli`,
+    head === state.options.sha,
+    `the repository HEAD is ${head}, not the supplied --sha ${state.options.sha}`,
+  );
+  assert(
+    clean,
+    `the repository work tree is not clean (${entries.length} entries): ${entries.slice(0, 8).join(" | ")}`,
+  );
+  return state.checkout;
+}
+
+function sourceSummary() {
+  if (!state.source) return null;
+  return {
+    commit: state.source.commit,
+    contractBlob: state.source.blob,
+    contractSha256: state.source.contractSha256,
+    contractBytes: state.source.contractBytes,
+    sourceEpoch: state.source.epoch,
+    sourceEpochUtc: new Date(state.source.epoch * 1000).toISOString(),
+    pinMode: state.source.pin.mode,
+    pinSource: state.source.pin.source,
+  };
+}
+
+function exactCommitCheck() {
+  //: `resolveSource` already refused anything the resolved pin does not
+  //: describe, in either mode, so this check reports the identity it read.
+  state.source = resolveSource();
+  return sourceSummary();
+}
+
+//: Write the one JSON record of a group run and set the exit status from it, so
+//: both groups report through exactly the same shape.
+function emit(report) {
+  const rendered = `${JSON.stringify(
+    {
+      group: state.options.group,
+      stage: "provisional",
+      provisional: true,
+      generatedAt: new Date().toISOString(),
+      cwd: process.cwd(),
+      cwdIsExternal:
+        process.cwd() !== state.repo && !process.cwd().startsWith(`${state.repo}${path.sep}`),
+      workRoot: state.work,
+      checkout: state.checkout ?? null,
+      ...report,
+      runs: runs.slice(-40),
+      checks,
+      failures,
+      summary: {
+        passed: checks.filter((item) => item.status === "pass").length,
+        failed: checks.filter((item) => item.status === "fail").length,
+      },
+    },
+    null,
+    2,
+  )}\n`;
+  if (state.options.report) {
+    writeFileSync(state.options.report, rendered);
+    progress(`report ${state.options.report}`);
+  }
+  process.stdout.write(rendered);
+  if (failures.length > 0) {
+    progress(`${failures.length} check(s) failed`);
+    process.exitCode = 1;
+    return;
+  }
+  progress("all executed phase 5 checks passed; mounted groups remain pending");
+}
+
+//: What the contract group may use of this harness, so the comparison stays in its
+//: own module while the git, subprocess and reporting primitives stay here.
+const CONTRACT_HOST = {
+  assert,
+  check,
+  progress,
+  run,
+  emit,
+  blobAt,
+  readBlob,
+  sourceSummary,
+  state,
+  HarnessError,
+  pending: PENDING,
+  repoFromScript: REPO_FROM_SCRIPT,
+  inputs: { selected, requiredPath, optionalValue, origin, shownValue },
+};
+
+function main() {
+  const parsed = parseArguments(process.argv.slice(2));
+  const options =
+    parsed.group === "contract" ? resolveContractOptions(parsed, CONTRACT_HOST) : resolveOptions(parsed);
+  assert(
+    options.group === "package" || options.group === "contract",
+    `group ${options.group} is not implemented here; implemented: package, contract; pending: journey, cli`,
   );
   state.options = options;
   state.repo = options.repo;
-  state.uv = options.uv;
-  state.helper = options.helper;
-  state.wheelhouses = options.wheelhouses;
-  state.bootstrap = options.bootstrap;
-  state.locks = options.locks;
-  state.toolchain = JSON.parse(readFileSync(path.join(options.locks, "toolchain.json"), "utf8"));
-  state.work = mkdtempSync(path.join(options.work, "conversations-python-package-"));
+  state.locks = options.locks ?? path.join(options.repo, LOCKS_RELATIVE);
+  state.toolchain = JSON.parse(readFileSync(path.join(state.locks, "toolchain.json"), "utf8"));
+  state.work = mkdtempSync(path.join(options.work, `conversations-python-${options.group}-`));
   state.home = path.join(state.work, "home");
   state.tmp = path.join(state.work, "tmp");
   mkdirSync(state.home, { recursive: true });
   mkdirSync(state.tmp, { recursive: true });
   progress(`work root ${state.work}`);
 
-  check("inputs:checkout", () => {
-    // The helper, the hash locks, the reviewed toolchain and the consumer sources
-    // are all read from this work tree, so the gate starts by requiring the exact
-    // supplied commit at HEAD with nothing staged, modified or untracked.
-    const head = git(["rev-parse", "--verify", "HEAD"], { exit: 0 }).stdout.trim();
-    const status = git(["status", "--porcelain=v1", "-uall"], { exit: 0 }).stdout;
-    const entries = status.split("\n").filter((line) => line.length > 0);
-    const clean = entries.length === 0;
-    state.checkout = { head, expectedHead: state.options.sha, clean, entries: entries.length };
-    assert(
-      head === state.options.sha,
-      `the repository HEAD is ${head}, not the supplied --sha ${state.options.sha}`,
-    );
-    assert(
-      clean,
-      `the repository work tree is not clean (${entries.length} entries): ${entries.slice(0, 8).join(" | ")}`,
-    );
-    return state.checkout;
-  });
+  if (options.group === "contract") {
+    check("inputs:checkout", checkoutCheck);
+    check("inputs:exact-commit", exactCommitCheck);
+    if (failures.length > 0) {
+      //: The comparisons read the source and vectors these two checks resolve, so a
+      //: failure there stops the group instead of reading a commit never proved.
+      progress("inputs failed; the contract comparisons are skipped");
+      emit({
+        skipped: [
+          `the contract comparisons were not attempted because these input checks failed: ${failures.join(", ")}`,
+        ],
+        pending: [...PENDING, ...CONTRACT_PENDING],
+      });
+      return;
+    }
+    contractGroup(options, CONTRACT_HOST);
+    return;
+  }
+
+  state.uv = options.uv;
+  state.helper = options.helper;
+  state.wheelhouses = options.wheelhouses;
+  state.bootstrap = options.bootstrap;
+  check("inputs:checkout", checkoutCheck);
   check("inputs:uv", () => {
     const version = run(state.uv, ["--version"], { exit: 0 }).stdout.trim();
     const sha256 = sha256File(state.uv);
@@ -1476,30 +1727,7 @@ function main() {
     state.consumers = stageConsumers();
     return state.consumers;
   });
-  check("inputs:exact-commit", () => {
-    state.source = resolveSource();
-    assert(
-      state.source.contractSha256 === state.toolchain.contract.sha256,
-      `the contract at that commit is ${state.source.contractSha256}, ` +
-        `reviewed ${state.toolchain.contract.sha256}`,
-    );
-    assert(
-      state.source.blob === state.toolchain.contract.gitBlob,
-      "the contract blob at that commit is not the reviewed blob",
-    );
-    assert(
-      state.source.contractBytes === state.toolchain.contract.bytes,
-      `the contract is ${state.source.contractBytes} bytes, reviewed ${state.toolchain.contract.bytes}`,
-    );
-    return {
-      commit: state.source.commit,
-      contractBlob: state.source.blob,
-      contractSha256: state.source.contractSha256,
-      contractBytes: state.source.contractBytes,
-      sourceEpoch: state.source.epoch,
-      sourceEpochUtc: new Date(state.source.epoch * 1000).toISOString(),
-    };
-  });
+  check("inputs:exact-commit", exactCommitCheck);
   check("inputs:lanes", () => {
     state.lanes = resolveLanes();
     return state.lanes.map((lane) => ({
@@ -1564,16 +1792,7 @@ function main() {
     if (built[0]) verifyFloor(built[0]);
   }
 
-  const report = {
-    group: "package",
-    stage: "provisional",
-    provisional: true,
-    generatedAt: new Date().toISOString(),
-    cwd: process.cwd(),
-    cwdIsExternal:
-      process.cwd() !== state.repo && !process.cwd().startsWith(`${state.repo}${path.sep}`),
-    workRoot: state.work,
-    checkout: state.checkout ?? null,
+  emit({
     consumers: state.consumers ?? null,
     inputs: {
       repo: state.repo,
@@ -1584,16 +1803,7 @@ function main() {
       uv: state.options.uv,
       interpreters: state.options.python,
     },
-    source: state.source
-      ? {
-          commit: state.source.commit,
-          contractBlob: state.source.blob,
-          contractSha256: state.source.contractSha256,
-          contractBytes: state.source.contractBytes,
-          sourceEpoch: state.source.epoch,
-          sourceEpochUtc: new Date(state.source.epoch * 1000).toISOString(),
-        }
-      : null,
+    source: sourceSummary(),
     inventories: state.inventories ?? null,
     lanes: (state.lanes ?? []).map((lane) => ({
       id: lane.id,
@@ -1626,27 +1836,8 @@ function main() {
     })),
     consumes: consumed,
     skipped,
-    runs: runs.slice(-40),
-    checks,
-    failures,
     pending: PENDING,
-    summary: {
-      passed: checks.filter((item) => item.status === "pass").length,
-      failed: checks.filter((item) => item.status === "fail").length,
-    },
-  };
-  const rendered = `${JSON.stringify(report, null, 2)}\n`;
-  if (state.options.report) {
-    writeFileSync(state.options.report, rendered);
-    progress(`report ${state.options.report}`);
-  }
-  process.stdout.write(rendered);
-  if (failures.length > 0) {
-    progress(`${failures.length} check(s) failed`);
-    process.exitCode = 1;
-    return;
-  }
-  progress("all executed phase 5 checks passed; mounted groups remain pending");
+  });
 }
 
 main();
