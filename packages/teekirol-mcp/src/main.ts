@@ -99,7 +99,9 @@ function writeDiagnostic(sink: Writable, line: string): void {
         return;
       }
       // Node emits that `'error'` right after this callback and the guard has
-      // to outlive the emission, so it is re-armed for one more turn.
+      // to outlive the emission, so it is re-armed for one more turn, dropping
+      // any guard the failed write left attached.
+      sink.off('error', settle);
       sink.once('error', settle);
       rearm();
     });
