@@ -114,7 +114,8 @@ function manualClock() {
  * A writable whose callback and `drain` the test fires by hand, in either order,
  * plus a `synchronous` mode that runs both while `write` is still returning.
  * `trackBuffer` makes `writableLength` behave like Node's own buffer: a chunk
- * counts until its callback flushes it.
+ * counts until its callback flushes it, and `emitError: false` reports a failed
+ * write through its callback alone, with no stream event at all.
  */
 class ControlledOutput extends EventEmitter {
   constructor(options = {}) {
@@ -123,6 +124,7 @@ class ControlledOutput extends EventEmitter {
     this.synchronous = options.synchronous ?? false;
     this.writableLength = options.writableLength ?? 0;
     this.trackBuffer = options.trackBuffer ?? false;
+    this.emitError = options.emitError ?? true;
     this.writes = [];
     this.trace = [];
     this.reentered = 0;
@@ -164,8 +166,9 @@ class ControlledOutput extends EventEmitter {
       this.trace.push('failure');
       if (typeof callback === 'function') callback(error);
       // Node reports the failed write to the callback first and emits the
-      // stream's own 'error' event on its next tick.
-      process.nextTick(() => this.emit('error', error));
+      // stream's own 'error' event on its next tick; a suppressed error never
+      // reaches the stream at all.
+      if (this.emitError) process.nextTick(() => this.emit('error', error));
     };
     this.trace.push('write');
     this.writes.push(entry);
@@ -526,6 +529,65 @@ test('refuses an oversized payload before serializing it and keeps bounded frame
   await large.transport.close();
 });
 
+test('sizes every escaped field exactly and still refuses the frame at the budget', async () => {
+  const max = transportSource.MAX_OUTPUT_BYTES;
+  // Escape-bearing members make a raw byte count short of the real encoding,
+  // and the member keys make a key-plus-four floor long of it. Each bounded
+  // field is measured with its own encoding, so this frame is sized exactly a
+  // few bytes under the budget and accepted instead of refused.
+  const members = {};
+  for (let index = 0; index < 512; index += 1) {
+    members[`m${index}`] = `q"uote\n\ttab\\slash \u00fcn\u00efcode ${index}`;
+  }
+  const headroom = 8;
+  const skeleton = result(1, { tools: [], members, pad: '' });
+  const pad = 'x'.repeat(max - headroom - (Buffer.byteLength(JSON.stringify(skeleton)) + 1));
+  const message = result(1, { tools: [], members, pad });
+  const exact = Buffer.byteLength(JSON.stringify(message)) + 1;
+  assert.equal(exact, max - headroom, 'the frame sits a few bytes under the budget');
+
+  const harness = createHarness({ synchronous: false, trackBuffer: true });
+  await harness.transport.start();
+  harness.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+
+  const write = settleWrite(harness.transport.send(message));
+  await flush();
+  assert.equal(write.state, 'pending', 'the near-limit frame is accepted, not refused');
+  assert.equal(harness.transport.isClosed, false);
+  assert.equal(harness.transport.snapshot().reservedBytes, exact, 'the whole frame is reserved');
+  assert.equal(harness.stdout.frames[0].length, headroom, 'the slice fills the credit above the frame');
+
+  // Every slice fits the credit Node has left, and Node's own buffer never
+  // carries the retained total past the budget.
+  for (let slice = 0; slice < 16; slice += 1) {
+    assert.ok(harness.stdout.writableLength <= max - exact, 'the buffered chunk fits the credit left');
+    assert.ok(harness.transport.snapshot().outstandingBytes <= max);
+    assert.equal(harness.transport.snapshot().reservedBytes, exact, 'the frame stays reserved');
+    harness.stdout.writes.at(-1).complete();
+    await flush();
+    assert.equal(harness.stdout.frames.at(-1).length, headroom, 'the credit returns with the callback');
+  }
+
+  await harness.transport.close();
+  await flush();
+  assert.equal(write.state, 'rejected', 'the closed writer rejects its pending frame');
+
+  // The same frame eight bytes longer sits exactly at the budget: the exact
+  // preflight refuses it before any slice starts.
+  const over = createHarness({ synchronous: false, trackBuffer: true });
+  await over.transport.start();
+  over.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+  const refused = settleWrite(over.transport.send(result(1, { tools: [], members, pad: `${pad}xxxxxxxx` })));
+  await flush();
+  assert.equal(refused.state, 'rejected', 'a frame at the budget is refused');
+  assert.equal(over.stdout.writes.length, 0, 'no oversized write starts');
+  assert.equal(over.transport.isClosed, true);
+  assert.deepEqual(over.diagnostics, ['TRANSPORT_FAILURE']);
+  assert.equal(over.pendingTimers(), 0);
+});
+
 test('waits for the callback and a required drain in both orders', async () => {
   const callbackFirst = createHarness({ accepted: false, synchronous: false });
   await callbackFirst.transport.start();
@@ -710,6 +772,50 @@ test('a failed slice waits for the stream error event before teardown', async ()
   assert.deepEqual(harness.diagnostics, ['TRANSPORT_FAILURE'], 'one fixed diagnostic');
   assert.equal(harness.closedCount(), 1);
   assert.equal(harness.stdout.listenerCount('error'), 0, 'the error listener is gone');
+  assert.equal(harness.stdout.listenerCount('drain'), 0, 'the drain listener is gone');
+  assert.equal(harness.stdin.listenerCount('readable'), 0);
+  assert.equal(harness.pendingTimers(), 0);
+  assert.deepEqual(harness.transport.snapshot(), {
+    era: 'modern',
+    queued: 0,
+    active: null,
+    outstandingBytes: 0,
+    reservedBytes: 0,
+    inputBytes: 0,
+    initialized: false,
+    paused: false,
+    closed: true,
+  });
+  assert.equal(harness.stdout.writes.length, 1, 'no slice is issued after the failure');
+});
+
+test('a callback-only write failure removes its stdout error guard', async () => {
+  // This output reports the failed write through the callback and never emits
+  // the stream's own 'error', so the one-shot guard would stay on the stream.
+  const harness = createHarness({ synchronous: false, emitError: false });
+  await harness.transport.start();
+  harness.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+  const write = settleWrite(harness.transport.send(result(1, { tools: [] })));
+  await flush();
+  assert.equal(harness.stdout.writes.length, 1);
+
+  const failure = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+  harness.stdout.writes[0].fail(failure);
+
+  // The failed write closes the transport synchronously and never settles a
+  // successful slice; the guard is already waiting for the event Node would
+  // emit on its next tick.
+  assert.equal(harness.transport.isClosed, true, 'the failed write closes synchronously');
+  assert.notEqual(write.state, 'resolved', 'a failed slice never settles a success');
+  assert.deepEqual(harness.diagnostics, ['TRANSPORT_FAILURE'], 'one fixed diagnostic');
+  assert.equal(harness.closedCount(), 1);
+  assert.equal(harness.stdout.listenerCount('error'), 1, 'the guard waits for the event');
+
+  await flush();
+  assert.equal(write.state, 'rejected', 'the pending frame genuinely rejects');
+  assert.ok(write.value instanceof Error);
+  assert.equal(harness.stdout.listenerCount('error'), 0, 'the guard is removed when no event comes');
   assert.equal(harness.stdout.listenerCount('drain'), 0, 'the drain listener is gone');
   assert.equal(harness.stdin.listenerCount('readable'), 0);
   assert.equal(harness.pendingTimers(), 0);

@@ -270,19 +270,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Exact UTF-8 bytes `JSON.stringify` spends on one string, both quotes included. */
+function encodedStringLength(value: string): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
 /**
- * Lower bound of the UTF-8 length `JSON.stringify` produces for `value`.
+ * Length `JSON.stringify` produces for `value`, measured from the fixed wire
+ * primitives and the known outbound structure before the whole frame exists.
  *
- * Strings are measured in raw bytes, because every escape JSON adds is at
- * least as long as the bytes it replaces, and members JSON would skip count as
- * zero, so this is never above the real encoding. A payload that cannot fit
- * even at its floor is refused before the minified frame and its Buffer are
- * assembled; the exact size is still measured and enforced after
- * serialization, so the budget itself does not move.
+ * Every bounded field is measured on its own, so the minified frame and its
+ * Buffer are never built to find out that they cannot fit: a string is sized by
+ * serializing that one string, which counts its quotes and every escape
+ * exactly, and an object member adds its serialized key plus one byte for the
+ * colon. Members JSON would skip count as zero, values that are not fixed wire
+ * primitives below the depth cap count as zero, so the result stays a lower
+ * bound for anything the transport did not construct itself. The exact size is
+ * still measured and enforced after serialization, so the budget does not move.
  */
 function minimumEncodedLength(value: unknown, depth = 0): number {
   if (depth > 32) return 0;
-  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8') + 2;
+  if (typeof value === 'string') return encodedStringLength(value);
   if (typeof value === 'number') return Number.isFinite(value) ? String(value).length : 4;
   if (typeof value === 'boolean') return value ? 4 : 5;
   if (value === null) return 4;
@@ -298,8 +306,8 @@ function minimumEncodedLength(value: unknown, depth = 0): number {
   let first = true;
   for (const [key, member] of Object.entries(value)) {
     if (member === undefined || typeof member === 'function' || typeof member === 'symbol') continue;
-    const keyBytes = Buffer.byteLength(key, 'utf8');
-    total += (first ? 0 : 1) + keyBytes + 4 + minimumEncodedLength(member, depth + 1);
+    const keyBytes = encodedStringLength(key) + 1;
+    total += (first ? 0 : 1) + keyBytes + minimumEncodedLength(member, depth + 1);
     first = false;
   }
   return total;
@@ -507,6 +515,8 @@ export class PipeTransport implements Transport {
   private reservedBytes = 0;
   private lastProgressAt = 0;
   private watchdog: unknown;
+  /** Pending `setImmediate` that drops the one-shot stdout error guard. */
+  private guardRemoval: unknown;
 
   private raw: Buffer = EMPTY;
 
@@ -1186,8 +1196,11 @@ export class PipeTransport implements Transport {
       // A failed write must not advance the frame or release its credit. Node
       // runs this callback before it emits the stream's own 'error' event for
       // the same write, so one guarded listener has to outlive the teardown
-      // that follows and take that single event.
+      // that follows and take that single event. A stream that reports the
+      // failure through the callback alone emits nothing, so the guard is also
+      // scheduled for removal instead of staying on the stream for good.
       this.stdout.once('error', this.swallowSliceError);
+      this.guardRemoval = setImmediate(this.dropSliceErrorGuard);
       this.fail('TRANSPORT_FAILURE');
       return;
     }
@@ -1264,13 +1277,36 @@ export class PipeTransport implements Transport {
    * would otherwise receive it, so Node would raise that event as an unhandled
    * exception: a stack on stderr and a nonzero exit instead of the one fixed
    * diagnostic. This one-shot guard outlives the teardown by exactly that
-   * pending event, and `once` removes it when the event arrives. The failure
-   * itself, its single diagnostic and the close are unchanged: still one turn,
-   * still bounded, still no listener or timer left behind.
+   * pending event, `once` removes it when the event arrives, and a scheduled
+   * immediate removes it when the failure was reported through the callback
+   * alone. The failure itself, its single diagnostic and the close are
+   * unchanged: still one turn, still bounded, still no listener or timer left
+   * behind.
    */
   private readonly swallowSliceError = (): void => {
-    // The transport has already reported this failure and closed.
+    // The transport has already reported this failure and closed, and `once`
+    // has removed this listener; the scheduled removal is now redundant.
+    this.clearGuardRemoval();
   };
+
+  /**
+   * Drops the one-shot guard when no stream error is ever emitted.
+   *
+   * A stream that reports the failed write only through the callback leaves the
+   * guard listening, so the next immediate removes it. The failed write still
+   * closed the transport synchronously in that same turn and never settled a
+   * successful slice.
+   */
+  private readonly dropSliceErrorGuard = (): void => {
+    this.guardRemoval = undefined;
+    this.stdout.off('error', this.swallowSliceError);
+  };
+
+  private clearGuardRemoval(): void {
+    if (this.guardRemoval === undefined) return;
+    clearImmediate(this.guardRemoval as ReturnType<typeof setImmediate>);
+    this.guardRemoval = undefined;
+  }
 
   // --- teardown -------------------------------------------------------------
 
