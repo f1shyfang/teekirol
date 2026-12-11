@@ -12,10 +12,13 @@
  *
  * What one run proves, in order:
  *
- *   1. Preconditions. The compiled artifacts exist, the external consumer resolves the installed
- *      package entry *inside its own* `node_modules/@teekirol/conversations`, the configured Python
+ *   1. Preconditions. The compiled artifacts exist; the external consumer resolves the installed
+ *      package entry *inside its own* `node_modules/@teekirol/conversations`, and that package's own
+ *      `openapi/v1.yaml` — canonicalized, contained by the same install — is byte for byte the
+ *      checked-in candidate artifact, so a missing, escaped or mismatched installed contract ends the
+ *      run here and the checkout's copy is never loaded in its place; the configured Python
  *      interpreter can import its assistant service and its own PyYAML (the `yaml` the repository's
- *      `uvicorn[standard]` requirement supplies, which loads the checked-in contract), and both DSNs
+ *      `uvicorn[standard]` requirement supplies, which loads that installed contract), and both DSNs
  *      name a literal numeric loopback address and two different databases. The operator applies the
  *      provider ledger's own existing DDL (`fixture-issuance-ledger.sql`) with `psql` — see Setup —
  *      and this driver then only *reads* that ledger to prove its four tables are there, so it never
@@ -73,9 +76,11 @@
  *      Each child `curl` reads its authorization header from a private `0600` config file and its body
  *      bytes from stdin, so no secret, proof or sent text is ever an argument or an output line. Every
  *      answer's status,
- *      declared headers, DTO names, allowed values and error envelope are compared with the checked-in
- *      `packages/conversations/openapi/v1.yaml`, which that same interpreter loads through PyYAML's
- *      safe loader in `lib/contract-artifact.mjs`; the routine refusals that lane also makes are the
+ *      declared headers, DTO names, allowed values, `$ref` targets and `allOf` intersections are
+ *      compared with the `openapi/v1.yaml` the installed package itself ships — already proved equal
+ *      to `packages/conversations/openapi/v1.yaml`, which is only ever the candidate this run
+ *      compares against — loaded by that same interpreter through PyYAML's safe loader in
+ *      `lib/contract-artifact.mjs`; the routine refusals that lane also makes are the
  *      missing credential with its Bearer challenge, an insufficient scope, an absent subject, a
  *      wrong media type, malformed JSON, an undeclared field, a body on a bodyless request and an
  *      absent conversation. That same lane also reads the transcript of the conversation it has just
@@ -174,16 +179,23 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { readContractArtifact } from './lib/contract-artifact.mjs';
+import { InstalledArtifactRefusal, resolveInstalledContractArtifact } from './lib/installed-artifact.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
 const AI_DIR = join(ROOT, 'apps/ai-service');
 const LEDGER_DDL = join(ROOT, 'tests/acceptance/conversations/fixture-issuance-ledger.sql');
-const CONTRACT_ARTIFACT = join(ROOT, 'packages/conversations/openapi/v1.yaml');
+/**
+ * The approved candidate contract: the only bytes an installation may ship.
+ *
+ * It is read here as a comparison input, never as a fallback: the contract this run holds its own
+ * answers against is the one beside the installed client (see the precondition below).
+ */
+const CANDIDATE_ARTIFACT = join(ROOT, 'packages/conversations/openapi/v1.yaml');
 const apiRequire = createRequire(join(API_DIR, 'package.json'));
 
 // ------------------------------------------------------------------ reporting and bounded failure
@@ -476,32 +488,65 @@ for (const [label, path] of [
   if (!existsSync(path)) fatal(`the compiled artifact ${label} is missing. Run \`pnpm build\` first.`);
 }
 if (!existsSync(LEDGER_DDL)) fatal('the provider ledger DDL is missing from this checkout.');
-if (!existsSync(CONTRACT_ARTIFACT)) fatal('the checked-in Conversations OpenAPI artifact is missing from this checkout.');
+if (!existsSync(CANDIDATE_ARTIFACT)) fatal('the checked-in Conversations OpenAPI artifact is missing from this checkout.');
 
 /**
  * The interpreter this run's assistant is started with, and the one that loads the artifact below.
  *
- * It is required here, before the contract, because the same interpreter does both: its own PyYAML
- * (supplied by the repository's `uvicorn[standard]` requirement) loads the checked-in artifact, so
- * no YAML grammar is carried in this driver.
+ * It is required here, before the contract and before the installation is resolved, because the same
+ * interpreter does both: its own PyYAML (supplied by the repository's `uvicorn[standard]` requirement)
+ * loads the installed artifact, so no YAML grammar is carried in this driver.
  */
 const PYTHON = requiredVariable('CONVERSATIONS_HTTP_PYTHON');
 if (!existsSync(PYTHON)) fatal('CONVERSATIONS_HTTP_PYTHON must name an existing interpreter.');
 
 /**
+ * The external project's installation, and the contract that installation really ships.
+ *
+ * The order is the finding: the external package is resolved first — inside its own
+ * `node_modules/@teekirol/conversations`, with the entry the consumer's own resolution names — and
+ * only then is its own `openapi/v1.yaml` read, canonicalized and contained by that same install.
+ * Those installed bytes are compared with the checked-in candidate before a single fact is taken
+ * from them, and a missing, escaped, unreadable or mismatched artifact ends this run here. There is
+ * no fallback: the checkout's copy is never loaded in place of the installed one, so what this run
+ * holds the surface against is the artifact a partner's install carries.
+ *
+ * `digest` and `candidateDigest` are the same value by construction; the digest is printed below, so
+ * the evidence names the exact bytes this run compared rather than asserting equality in prose.
+ */
+const CONSUMER_DIR = requiredVariable('CONVERSATIONS_HTTP_CONSUMER_DIR');
+const INSTALLATION = (() => {
+  try {
+    return resolveInstalledContractArtifact({
+      consumerDir: CONSUMER_DIR,
+      repositoryRoot: ROOT,
+      candidatePath: CANDIDATE_ARTIFACT,
+    });
+  } catch (error) {
+    if (error instanceof InstalledArtifactRefusal) {
+      return fatal(`the external installation is refused (${error.code}): ${error.message}.`);
+    }
+    return fatal(`the external installation could not be resolved (${error?.code ?? error?.name ?? 'error'}).`);
+  }
+})();
+
+/** The real published entry a partner imports, resolved inside the installation above. */
+const CONSUMER_ENTRY = INSTALLATION.entry;
+
+/**
  * The contract this run holds its own answers against, read once before anything starts.
  *
- * The facts come from the checked-in artifact (`packages/conversations/openapi/v1.yaml`), loaded by
- * the configured interpreter's own safe YAML loader, so the expected statuses, response header
- * names, DTO names and allowed values are the published ones rather than a second table kept beside
- * them. A loader that cannot place the artifact refuses here: a parity check against a half-read
- * contract would only prove itself.
+ * The facts come from the *installed* artifact, loaded by the configured interpreter's own safe YAML
+ * loader, so the expected statuses, response header names, DTO names, allowed values, `$ref` targets
+ * and `allOf` intersections are the published ones rather than a second table kept beside them. A
+ * loader that cannot place the artifact refuses here: a parity check against a half-read contract
+ * would only prove itself.
  */
 const CONTRACT = (() => {
   try {
-    return readContractArtifact({ path: CONTRACT_ARTIFACT, interpreter: PYTHON });
+    return readContractArtifact({ path: INSTALLATION.artifactPath, interpreter: PYTHON });
   } catch {
-    return fatal('the checked-in Conversations OpenAPI artifact could not be read by CONVERSATIONS_HTTP_PYTHON.');
+    return fatal('the installed Conversations OpenAPI artifact could not be read by CONVERSATIONS_HTTP_PYTHON.');
   }
 })();
 
@@ -558,43 +603,6 @@ const EXTRA = (() => {
     fatal('the extra lane must name two fresh databases of its own, not DATABASE_URL or the provider ledger.');
   }
   return { application: extraApplication, ledger: extraLedger };
-})();
-
-/**
- * The external project's installed package, resolved and proved to be inside its own install.
- *
- * This is the real published entry a partner imports, not a workspace path: a resolution that lands
- * in this repository or outside `node_modules/@teekirol/conversations` is refused rather than
- * exercised.
- */
-const CONSUMER_DIR = requiredVariable('CONVERSATIONS_HTTP_CONSUMER_DIR');
-const CONSUMER_ENTRY = (() => {
-  let consumerRoot;
-  try {
-    consumerRoot = realpathSync(CONSUMER_DIR);
-  } catch {
-    return fatal('CONVERSATIONS_HTTP_CONSUMER_DIR is not an existing directory.');
-  }
-  if (consumerRoot === ROOT || consumerRoot.startsWith(`${ROOT}${sep}`)) {
-    fatal('CONVERSATIONS_HTTP_CONSUMER_DIR must be a real directory outside the repository.');
-  }
-  const installRoot = join(consumerRoot, 'node_modules', '@teekirol', 'conversations');
-  let installed;
-  try {
-    installed = realpathSync(installRoot);
-  } catch {
-    return fatal('the consumer project has no installed @teekirol/conversations.');
-  }
-  let entry;
-  try {
-    entry = realpathSync(createRequire(join(consumerRoot, 'package.json')).resolve('@teekirol/conversations'));
-  } catch {
-    return fatal('the consumer project does not resolve @teekirol/conversations.');
-  }
-  if (!entry.startsWith(`${installed}${sep}`)) {
-    return fatal('the resolved @teekirol/conversations entry is outside the consumer install.');
-  }
-  return entry;
 })();
 
 /**
@@ -1239,10 +1247,11 @@ function pathMatchesTemplate(path, suffixes) {
 }
 
 /**
- * Compare this driver's own expectations with the checked-in artifact before any request is made.
+ * Compare this driver's own expectations with the installed artifact before any request is made.
  *
- * The driver spells the eight operations out for its own routing and observation; the artifact
- * spells the published contract out for a partner. These checks are where the two have to agree —
+ * The driver spells the eight operations out for its own routing and observation; the artifact the
+ * installation ships — already proved the checked-in candidate byte for byte — spells the published
+ * contract out for a partner. These checks are where the two have to agree —
  * method, success status, path template, the two headers every declared answer requires, the
  * `Location` of the start receipt, one declared DTO per body, and the response each asserted refusal
  * is declared by. The artifact's global code map is compared too, but only as a consistency check
@@ -3522,8 +3531,21 @@ function readBookingLedger() {
 
 async function main() {
   const sdk = await loadConsumerSdk();
-  check('the consumer resolves the installed package inside its own node_modules', existsSync(CONSUMER_ENTRY));
   check('the installed package is the published client', typeof sdk.ConversationsClient === 'function');
+
+  // The contract this run holds every answer against is the installed package's own artifact: the
+  // precondition above resolved it inside the installation and refused anything but the checked-in
+  // candidate, and what is observed here is that the facts in hand came from that file and not from
+  // the checkout's copy. The digests are printed so the evidence names the exact bytes compared.
+  check(
+    'the contract this run holds is the installed artifact, not the checkout copy',
+    INSTALLATION.artifactPath !== CANDIDATE_ARTIFACT && Object.keys(CONTRACT.operations).length === 8,
+    `operations=${Object.keys(CONTRACT.operations).length}`,
+  );
+  console.log(
+    `contract  installed=true bytes=${INSTALLATION.size} sha256=${INSTALLATION.digest}`
+      + ` candidate_sha256=${INSTALLATION.candidateDigest}`,
+  );
 
   // The artifact is the expectation of the lane below, so it is compared with this file before a
   // listener exists rather than after a request has been made.

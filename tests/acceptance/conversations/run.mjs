@@ -69,6 +69,7 @@ const HERE = resolve(SELF, '..');
 const ROOT = resolve(HERE, '..', '..', '..');
 const REHEARSAL = join(HERE, 'rehearse-cutover.sh');
 const OFFLINE_CONSUMER = join(HERE, 'offline-consumer.sh');
+const OPENAPI_LINT = join(HERE, 'openapi-lint.sh');
 const LOCAL_REGRESSION = join(ROOT, 'tests', 'acceptance', 'run.mjs');
 const PACKAGE_DIR = join(ROOT, 'packages', 'conversations');
 const HTTP_DRIVER = join(HERE, 'http-fixture-acceptance.mjs');
@@ -348,9 +349,9 @@ const GROUPS = [
     name: 'parser-and-contract',
     status: 'partial',
     scope:
-      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the checked-in OpenAPI artifact: statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation.',
+      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation; and, separately, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
     remaining:
-      'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage and no OpenAPI 3.1 lint beyond the artifact reader that loads the contract. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
+      'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane and no scoped-audit outage. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
     commands: [
       {
         label: 'HTTP fixture driver (wire and contract)',
@@ -359,6 +360,12 @@ const GROUPS = [
         consumer: 'http',
         python: true,
         passthrough: HTTP_PASSTHROUGH,
+      },
+      {
+        label: 'independent OpenAPI 3.1 lint and operation parity',
+        argv: ['bash', OPENAPI_LINT],
+        lint: true,
+        passthrough: ['CONVERSATIONS_OPENAPI_LINT_NODE'],
       },
     ],
   },
@@ -721,6 +728,41 @@ function runCommand(unitName, command, quiet) {
     env.CONVERSATIONS_HTTP_PYTHON = python;
   }
 
+  if (command.lint === true) {
+    const python = process.env.CONVERSATIONS_OPENAPI_LINT_PYTHON?.trim() ?? '';
+    if (python === '') {
+      return {
+        state: 'precondition-missing',
+        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHON is required: the independent lint is an offline interpreter of the operator\'s, not this repository\'s own reader.',
+        variable: 'CONVERSATIONS_OPENAPI_LINT_PYTHON',
+      };
+    }
+    if (!isAbsolute(python) || !existsSync(python)) {
+      return {
+        state: 'precondition-missing',
+        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHON must be an existing absolute interpreter path.',
+        variable: 'CONVERSATIONS_OPENAPI_LINT_PYTHON',
+      };
+    }
+    const tooling = process.env.CONVERSATIONS_OPENAPI_LINT_PYTHONPATH?.trim() ?? '';
+    if (tooling === '') {
+      return {
+        state: 'precondition-missing',
+        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH is required: the offline directory that provides openapi_spec_validator and yaml.',
+        variable: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH',
+      };
+    }
+    if (!isAbsolute(tooling)) {
+      return {
+        state: 'precondition-missing',
+        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH must be an absolute directory path.',
+        variable: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH',
+      };
+    }
+    env.CONVERSATIONS_OPENAPI_LINT_PYTHON = python;
+    env.CONVERSATIONS_OPENAPI_LINT_PYTHONPATH = tooling;
+  }
+
   for (const name of command.passthrough ?? []) {
     const value = process.env[name];
     if (typeof value === 'string' && value.trim() !== '') env[name] = value.trim();
@@ -797,6 +839,10 @@ function requiredVariables(unit) {
   for (const command of unit.commands) {
     for (const slot of Object.values(command.dsn ?? {})) names.add(slotVariable(unit.name, slot));
     if (command.python === true) names.add('CONVERSATIONS_HTTP_PYTHON');
+    if (command.lint === true) {
+      names.add('CONVERSATIONS_OPENAPI_LINT_PYTHON');
+      names.add('CONVERSATIONS_OPENAPI_LINT_PYTHONPATH');
+    }
   }
   return [...names].sort();
 }
@@ -848,6 +894,9 @@ function listUnits() {
       'CONVERSATIONS_ACCEPTANCE_CLI_INPUT and the optional lines above are the operator\'s to set;\n' +
       'without the first, the external SDK is packed and installed by the checked-in offline helper\n' +
       'once per run, and that offline install depends on host-enforced egress isolation.\n' +
+      'CONVERSATIONS_OPENAPI_LINT_PYTHON and CONVERSATIONS_OPENAPI_LINT_PYTHONPATH name the offline\n' +
+      'interpreter and tooling directory of the independent contract lint: both are the operator\'s,\n' +
+      'both are required by that unit, and neither is defaulted to anything in this checkout.\n' +
       'TSC names the standalone TypeScript compiler the offline helper compiles the consumer with:\n' +
       'set it to an absolute compiler outside this checkout, or the runner passes the first tsc on\n' +
       'PATH that resolves outside. The pass is explicit because pnpm prepends this workspace\'s\n' +

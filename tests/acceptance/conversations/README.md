@@ -37,8 +37,8 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
 | `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair | no shared-case race, no transactional fault, no empty/locked/foreign case |
 | `retention` | partial | `retention-acceptance.mjs` | no cleanup raced with a retry or send, no candidate matrix |
-| `parser-and-contract` | partial | `http-fixture-acceptance.mjs` | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
-| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball | the mock Fetch is not a live surface; the CLI stage is opt-in |
+| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read), plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
+| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte | the mock Fetch is not a live surface; the CLI stage is opt-in |
 
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
 session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
@@ -77,6 +77,11 @@ export CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR=/abs/consumer  # optional: reuse an
 export CONVERSATIONS_ACCEPTANCE_CLI_INPUT=/abs/protected    # optional: 0600 stdin for the CLI stage
 export TSC=/abs/path/to/tsc                                 # standalone compiler the helper must use
 
+# independent contract lint: an offline interpreter and tooling directory, both the operator's
+export CONVERSATIONS_OPENAPI_LINT_PYTHON=/abs/python           # imports openapi_spec_validator, yaml
+export CONVERSATIONS_OPENAPI_LINT_PYTHONPATH=/abs/offline/tools
+export CONVERSATIONS_OPENAPI_LINT_NODE=/abs/node               # optional, defaults to `node`
+
 # optional, non-secret HTTP controls, forwarded unchanged to the driver
 export CONVERSATIONS_HTTP_APP_PORT=16472
 export CONVERSATIONS_HTTP_AI_PORT=16471
@@ -87,6 +92,26 @@ export CONVERSATIONS_HTTP_FIXTURE_ROOT=/abs/private/evidence
 review: it must already exist and be private (`0700` or stricter), and it holds the run's bounded
 observation file and the named booking ledger. Nothing here creates, empties or defaults it, and it
 carries no secret — the same option is documented in the HTTP driver's own header.
+
+### The contract, and where it is read from
+
+The mounted driver loads the contract from the **installation**, not from this checkout: it resolves
+the external consumer's own `node_modules/@teekirol/conversations`, then that package's own
+`openapi/v1.yaml` (both canonicalized and contained by the install), and refuses a missing, escaped or
+mismatched artifact instead of falling back to the checkout's copy. Those installed bytes must be the
+checked-in `packages/conversations/openapi/v1.yaml` byte for byte; the run prints the artifact's
+SHA-256 as evidence, and `offline-consumer.sh` asserts the same parity as part of the install. A
+second, independent gate — `openapi-lint.sh` — validates the contract as OpenAPI 3.1 with an offline
+validator the operator provisions and compares the operations it declares with the operations the
+compiled client actually issues, so neither the reader that drives the wire assertions nor this
+repository's own Python environment is the only opinion of the document. When that tooling is absent,
+the unit reports the exact missing variable through `CONVERSATIONS_OPENAPI_LINT_PYTHON` and
+`CONVERSATIONS_OPENAPI_LINT_PYTHONPATH`; no lint result is claimed.
+
+The ordinary packaging behaviour of that resolver — a matching install, a missing artifact, a
+mismatched artifact, an escaped entry or artifact, a missing candidate — is covered deterministically
+by `packaging-artifact-parity.test.mjs`, which needs no database, service, network or `npm` and runs
+in the repository's own local suite (`node tests/acceptance/run.mjs`, `pnpm test`).
 
 Before a unit runs: `pnpm build`, `pnpm db:migrate:deploy` against that unit's application
 database, and `psql … -f tests/acceptance/conversations/fixture-issuance-ledger.sql` against each

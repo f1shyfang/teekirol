@@ -25,7 +25,10 @@
 #      request from the provided tarball. No ancestor of the project may hold a
 #      `node_modules` or a workspace manifest, so nothing can resolve upwards. The
 #      installed layout is then asserted: one package, one lock entry, resolved from
-#      the tarball, no second copy and no symlink back into the checkout.
+#      the tarball, no second copy and no symlink back into the checkout. The installed
+#      `openapi/v1.yaml` is then compared with this checkout's candidate artifact byte
+#      for byte — the mounted drivers load that installed file as a partner's contract
+#      — and a missing, stale or repacked document is refused here.
 #   4. `consumer.mts` — written by this helper — imports only the public package name
 #      and touches all eight public methods and their types, and is compiled with
 #      `--strict --noEmit` against the installed declarations. The compiled package is
@@ -40,7 +43,7 @@
 #      when the flag is absent; an unrun CLI is never evidence that it passed.
 #
 # Requirements: Node 22+, npm, standalone tsc (PATH or `TSC=/abs/path/to/tsc`), GNU
-# coreutils (mktemp, tar, sha256sum, stat) and TMPDIR outside this repository.
+# coreutils (mktemp, tar, sha256sum, cmp, stat) and TMPDIR outside this repository.
 #
 # Exit codes: 0 every stage that ran passed; 1 an assertion failed; 2 a precondition is
 # missing. On failure the scratch directory is always kept for inspection.
@@ -369,6 +372,27 @@ if (problems.length !== 0) {
 console.log(`installed: ${manifest.name}@${manifest.version} only, resolved from ${path.basename(resolved)}`);
 LAYOUT
 ok 'the external project holds exactly one package, resolved from the provided tarball'
+
+# ------------------------------------------------------- installed contract parity
+#
+# The mounted drivers load the contract *from this installation* as the artifact a partner receives,
+# so the installed copy has to be the checked-in candidate byte for byte. A stale, rewritten or
+# repacked document is a packaging defect and is refused here, on the install itself, rather than
+# discovered later as a diverging wire assertion by a driver that would then be reading the wrong
+# document. The digest is printed as evidence; the verdict is the byte comparison.
+
+CANDIDATE_CONTRACT="$ROOT/packages/conversations/openapi/v1.yaml"
+[ -f "$CANDIDATE_CONTRACT" ] || refuse "the checked-in candidate contract is missing: $CANDIDATE_CONTRACT"
+INSTALLED_CONTRACT="$INSTALLED/openapi/v1.yaml"
+[ -f "$INSTALLED_CONTRACT" ] || fail install 'the installed package carries no openapi/v1.yaml'
+CANDIDATE_CONTRACT_SHA="$(sha256sum -- "$CANDIDATE_CONTRACT" | cut -d' ' -f1)"
+INSTALLED_CONTRACT_SHA="$(sha256sum -- "$INSTALLED_CONTRACT" | cut -d' ' -f1)"
+[ -n "$CANDIDATE_CONTRACT_SHA" ] && [ -n "$INSTALLED_CONTRACT_SHA" ] \
+  || fail digest 'the installed or the candidate contract has no SHA-256 digest'
+if ! cmp -s -- "$CANDIDATE_CONTRACT" "$INSTALLED_CONTRACT"; then
+  fail install "the installed contract is not the checked-in candidate (installed $INSTALLED_CONTRACT_SHA, candidate $CANDIDATE_CONTRACT_SHA)"
+fi
+ok "installed contract is the checked-in candidate byte for byte (sha256 $INSTALLED_CONTRACT_SHA)"
 
 # Fixed-string and extended-regex scans over the installed tree; a match is a failure.
 scan_installed() {
