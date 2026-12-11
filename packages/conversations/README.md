@@ -117,6 +117,7 @@ Recovery never invents a new identifier and never retransmits a request body:
 | Proof response lost | calls only `POST /C/verification/H/submissions/S/retry` |
 | `409 intake_not_committed` | checks State, retires M, then asks for fresh text under a fresh M |
 | `409 verification_unavailable` | checks State, retires H/S, then asks for a fresh code under a fresh S |
+| `429 rate_limited` on a write | exits 75 with the saved phase and identifiers unchanged, so the next `--resume` uses only the bodyless retry (or repeats the identical K); nothing is resent |
 | Adviser request already open | reports the durable `requested` or `accepted` handoff and exits 0 |
 
 The start is attempted under K before any message text is requested, so a lost
@@ -133,8 +134,10 @@ complete success, and a handoff is reported only when it already exists.
 ### Input, output and exit codes
 
 Message text is read from standard input; the verification code is read from the
-same protected stream, or from a hidden raw-mode prompt when standard input is a
-terminal, and is never echoed, logged or persisted. With a piped fixture the
+same protected stream, or from a raw-mode prompt when standard input is a
+terminal. Neither value is ever echoed, logged or persisted: the prompt is
+written to standard error and nothing typed is written back, so a redirected
+standard error cannot capture customer text. With a piped fixture the
 queued lines survive across prompts. Prompts and bounded diagnostics go to
 standard error. Standard output carries only counts, public receipt identifiers
 and statuses:

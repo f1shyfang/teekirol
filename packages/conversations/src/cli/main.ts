@@ -20,8 +20,10 @@
  * (temporary file, fsync, rename, parent-directory fsync) at mode 0600.
  *
  * Standard output carries only public counts, receipt identifiers and statuses.
- * Prompts and bounded diagnostics go to standard error. The verification code is
- * read from protected input and is never echoed, logged or persisted.
+ * Prompts and bounded diagnostics go to standard error; neither stream ever
+ * carries the message text or the verification code, so a redirected standard
+ * error cannot capture what the customer typed. The code is read from protected
+ * input and is never echoed, logged or persisted.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -459,8 +461,9 @@ async function whileBudget<T>(signal: AbortSignal, wait: Promise<T>): Promise<T>
  * long-lived async iterator, so lines queued behind an earlier prompt are kept
  * for the next one instead of being dropped. Values are never echoed.
  *
- * An interactive terminal prompts on standard error and reads the proof code in
- * raw mode with echo suppressed, so a shoulder-surfer never sees it.
+ * An interactive terminal prompts on standard error and reads raw mode with the
+ * terminal's echo suppressed, so neither the message text nor the proof code is
+ * ever written back to a stream that could be redirected or captured.
  *
  * Every wait is bounded by the invocation deadline: the reader is closed and the
  * terminal restored before the run reports paused, resumable work.
@@ -481,11 +484,11 @@ class InputReader {
   }
 
   text(): Promise<string | null> {
-    return this.#read('message text: ', false, MAX_MESSAGE_TEXT_UTF16_UNITS);
+    return this.#read('message text (not echoed): ', MAX_MESSAGE_TEXT_UTF16_UNITS);
   }
 
   code(): Promise<string | null> {
-    return this.#read('verification code (not echoed): ', true, MAX_VERIFICATION_CODE_UTF16_UNITS);
+    return this.#read('verification code (not echoed): ', MAX_VERIFICATION_CODE_UTF16_UNITS);
   }
 
   close(): void {
@@ -495,7 +498,7 @@ class InputReader {
     this.#stdin.pause?.();
   }
 
-  async #read(prompt: string, hidden: boolean, limit: number): Promise<string | null> {
+  async #read(prompt: string, limit: number): Promise<string | null> {
     // Never start a prompt the budget has already ended.
     if (this.#signal.aborted) {
       throw pausedInput();
@@ -505,7 +508,7 @@ class InputReader {
       value = await whileBudget(
         this.#signal,
         this.#interactive
-          ? readTerminalLine(this.#stdin, this.#stderr, prompt, hidden, this.#signal)
+          ? readTerminalLine(this.#stdin, this.#stderr, prompt, this.#signal)
           : this.#readProtected(prompt),
       );
     } catch (error) {
@@ -545,15 +548,16 @@ interface RawCapableStdin {
 }
 
 /**
- * One raw-mode terminal line. The value is echoed only when it is not hidden,
- * and the terminal is restored on a completed line, on an interrupt and when
+ * One raw-mode terminal line. Nothing typed is written back: not a character,
+ * not an erase sequence. Only the prompt and a line break reach standard error,
+ * so a shoulder-surfer and a redirected diagnostic both see the input as a
+ * secret. The terminal is restored on a completed line, on an interrupt and when
  * the invocation budget ends the wait.
  */
 function readTerminalLine(
   stdin: CliStdin,
   stderr: Writable,
   prompt: string,
-  hidden: boolean,
   signal: AbortSignal,
 ): Promise<string | null> {
   const raw = stdin as unknown as RawCapableStdin;
@@ -605,16 +609,10 @@ function readTerminalLine(
         if (character === '\u007f' || character === '\b') {
           if (value.length > 0) {
             value = value.slice(0, -1);
-            if (!hidden) {
-              stderr.write('\b \b');
-            }
           }
           continue;
         }
         value += character;
-        if (!hidden) {
-          stderr.write(character);
-        }
       }
     };
 
@@ -738,8 +736,9 @@ function toExit(error: unknown): CliExit {
 }
 
 /**
- * Map a typed SDK failure to an exit. An ambiguous write stays resumable; a
- * definitive refusal that needs a person or new input is not retried here.
+ * Map a typed SDK failure to an exit. An ambiguous write stays resumable, a
+ * rate-limited write pauses with its saved phase untouched, and a definitive
+ * refusal that needs a person or new input is not retried here.
  */
 function translateConversationsError(error: ConversationsError): CliExit {
   const where = `${error.operation ?? 'client'}`;
@@ -750,6 +749,11 @@ function translateConversationsError(error: ConversationsError): CliExit {
   switch (error.code) {
     case 'temporarily_unavailable':
       return paused('paused', 'paused: the service is temporarily unavailable; --resume continues');
+    case 'rate_limited':
+      // A 429 answers without taking the request: the saved phase and the exact
+      // identifiers still describe the next step, so the bodyless retry (or the
+      // identical start key) is what `--resume` repeats. Nothing is resent here.
+      return paused('paused', 'paused: the service is rate limiting this client; --resume continues');
     case 'turn_pending':
       return paused('paused', 'paused: another turn occupies the conversation; --resume continues');
     case 'aborted':

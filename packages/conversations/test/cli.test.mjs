@@ -13,6 +13,8 @@
  * - an interrupted run resumes with identical identifiers and never
  *   retransmits a message body or a proof code;
  * - a bodyless retry is the only recovery for an ambiguous send or proof;
+ * - a rate-limited write pauses at exit 75 with its saved phase and identifiers
+ *   unchanged, so recovery never resends message text or a proof code;
  * - an unavailable replay verdict never causes a second code-bearing call under
  *   the original submission ID;
  * - a verified page exits 0 without opening an adviser request, and a handoff is
@@ -45,6 +47,8 @@ const SUBJECT = 'synthetic-cli-subject-01';
 const CONVERSATION = '2c9b7a10-5d3e-4f8a-9b62-0d4c1e7a35f8';
 const CHALLENGE = 'c1a2b3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
 const MESSAGE = '7a3f2b91-0c6d-4e58-b3a9-1f2d4c6e8a07';
+const SAVED_MESSAGE = 'd4c1b9a2-7e35-4c68-9f10-2a4b6c8d0e13';
+const SAVED_SUBMISSION = 'e5d2c0b3-8f46-4d79-a021-3b5c7d9e1f24';
 const REQUEST_ID = '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d';
 const CREATED_AT = '2025-01-15T09:30:00.000Z';
 const ACCEPTED_AT = '2025-01-15T09:30:02.417Z';
@@ -194,6 +198,64 @@ function protectedInput(lines, hold) {
     stdin.end();
   }
   return stdin;
+}
+
+/**
+ * An in-memory terminal: the quickstart sees `isTTY`, raw mode and `data` events
+ * exactly as it would on a real one. Each queued line is typed into the prompt
+ * that is open when it is requested, split into chunks and ended with the
+ * terminal's carriage return. Nothing is written back by the terminal itself, so
+ * any echo of a typed line can only come from the process under test.
+ */
+function interactiveTerminal(lines = []) {
+  const modes = [];
+  const listeners = new Set();
+  const queued = [...lines];
+  const terminal = {
+    isTTY: true,
+    isRaw: false,
+    setRawMode(mode) {
+      modes.push(mode);
+      this.isRaw = mode;
+      return this;
+    },
+    setEncoding() {
+      return this;
+    },
+    resume() {
+      return this;
+    },
+    pause() {
+      return this;
+    },
+    on(event, listener) {
+      if (event !== 'data') {
+        return this;
+      }
+      listeners.add(listener);
+      const line = queued.shift();
+      if (line !== undefined) {
+        const chunks = [line.slice(0, 3), line.slice(3)].filter((chunk) => chunk.length > 0);
+        queueMicrotask(() => {
+          if (!listeners.has(listener)) {
+            return;
+          }
+          for (const chunk of chunks) {
+            listener(chunk);
+          }
+          listener('\r');
+        });
+      }
+      return this;
+    },
+    removeListener(event, listener) {
+      if (event === 'data') {
+        listeners.delete(listener);
+      }
+      return this;
+    },
+  };
+  return { terminal, modes, activeListeners: () => listeners.size };
 }
 
 async function invoke({
@@ -842,7 +904,7 @@ test('bounds a paused prompt by the invocation budget and keeps resumable state'
 
   assert.equal(ran.exitCode, 75);
   assert.match(ran.stdout, /^status paused$/m);
-  assert.match(ran.stderr, /^message text: /m, 'the prompt is written before the wait');
+  assert.match(ran.stderr, /^message text \(not echoed\): /m, 'the prompt is written before the wait');
   assert.match(ran.stderr, /--resume continues/);
   assert.equal(ran.calls.some((call) => call.key === `POST ${MESSAGES_PATH}`), false);
   const saved = readJournal(path);
@@ -852,33 +914,9 @@ test('bounds a paused prompt by the invocation budget and keeps resumable state'
   assertContentFree(ran.stderr, 'standard error');
 });
 
-test('restores the terminal when the budget ends a hidden prompt', async () => {
+test('restores the terminal when the budget ends an unanswered prompt', async () => {
   const path = journalPath();
-  const modes = [];
-  const terminal = {
-    isTTY: true,
-    isRaw: false,
-    setRawMode(mode) {
-      modes.push(mode);
-      this.isRaw = mode;
-      return this;
-    },
-    setEncoding() {
-      return this;
-    },
-    resume() {
-      return this;
-    },
-    pause() {
-      return this;
-    },
-    on() {
-      return this;
-    },
-    removeListener() {
-      return this;
-    },
-  };
+  const { terminal, modes, activeListeners } = interactiveTerminal();
   const stdout = collector();
   const stderr = collector();
   const { fetch } = transport({
@@ -898,8 +936,9 @@ test('restores the terminal when the budget ends a hidden prompt', async () => {
   assert.equal(exitCode, 75);
   assert.deepEqual(modes, [true, false], 'raw mode is entered once and always restored');
   assert.equal(terminal.isRaw, false);
-  assert.match(stderr.text(), /^message text: \n/, 'the prompt is written, and nothing typed is echoed');
+  assert.match(stderr.text(), /^message text \(not echoed\): \n/, 'the prompt is written, and nothing typed is echoed');
   assert.equal(stdout.text().includes('status paused'), true);
+  assert.equal(activeListeners(), 0, 'the raw-mode listener is removed when the wait ends');
 });
 
 test('stops at the invocation budget and keeps resumable state', async () => {
@@ -927,4 +966,170 @@ test('stops at the invocation budget and keeps resumable state', async () => {
   assert.equal(saved.c, CONVERSATION);
   assert.match(saved.m, UUID_V4);
   assertContentFree(readFileSync(path, 'utf8'), 'the journal');
+});
+
+// ------------------------------------------------------- typed terminal input
+
+test('never writes typed terminal input to standard output or standard error', async () => {
+  const path = journalPath();
+  const { terminal, modes, activeListeners } = interactiveTerminal([MESSAGE_TEXT, VERIFY_CODE]);
+  const stdout = collector();
+  const stderr = collector();
+  const { calls, fetch } = transport({
+    [`POST ${START_PATH}`]: json(201, { conversationId: CONVERSATION, createdAt: CREATED_AT }),
+    [`POST ${MESSAGES_PATH}`]: (sent) =>
+      json(202, receipt(JSON.parse(sent[sent.length - 1].body).clientMessageId)),
+    [`GET ${conversationPath}`]: [json(200, answerable()), json(200, verified())],
+    [`POST ${VERIFICATION_PATH}`]: json(200, { outcome: 'verified' }),
+    [`GET ${MESSAGES_PATH}`]: json(200, emptyPage()),
+  });
+
+  const exitCode = await runCli({
+    argv: ['--state', path],
+    environment: ENVIRONMENT,
+    stdin: terminal,
+    stdout,
+    stderr,
+    fetch,
+  });
+
+  assert.equal(exitCode, 0, stderr.text());
+
+  // Both lines reach their request body exactly once...
+  const sentMessages = calls.filter((call) => call.key === `POST ${MESSAGES_PATH}`);
+  assert.equal(sentMessages.length, 1);
+  assert.equal(JSON.parse(sentMessages[0].body).text, MESSAGE_TEXT);
+  const sentProofs = calls.filter((call) => call.key === `POST ${VERIFICATION_PATH}`);
+  assert.equal(sentProofs.length, 1);
+  assert.equal(JSON.parse(sentProofs[0].body).code, VERIFY_CODE);
+
+  // ...and appear on no stream: each prompt is followed by a line break only, so
+  // a redirected standard error captures nothing the customer typed.
+  assert.match(stderr.text(), /^message text \(not echoed\): \n/m);
+  assert.match(stderr.text(), /^verification code \(not echoed\): \n/m);
+  assertContentFree(stdout.text(), 'standard output');
+  assertContentFree(stderr.text(), 'standard error');
+
+  // The terminal is restored after each line and no listener outlives the run.
+  assert.deepEqual(modes, [true, false, true, false], 'each raw-mode entry is restored');
+  assert.equal(terminal.isRaw, false);
+  assert.equal(activeListeners(), 0);
+});
+
+// --------------------------------------------------------- rate-limited writes
+
+test('pauses a rate-limited bodyless message retry with the phase and IDs unchanged', async () => {
+  const path = journalPath();
+  const saved = baseJournal({ phase: 'send', c: CONVERSATION, m: SAVED_MESSAGE });
+  writeJournal(path, saved);
+
+  const ran = await invoke({
+    argv: ['--resume', path],
+    lines: [],
+    script: {
+      [`POST ${retryMessagePath(SAVED_MESSAGE)}`]: failure(429, 'rate_limited', {
+        'retry-after': '7',
+      }),
+    },
+  });
+
+  assert.equal(ran.exitCode, 75, 'a typed 429 pauses instead of failing');
+  assert.match(ran.stdout, /^status paused$/m);
+  assert.match(ran.stderr, /--resume continues/);
+  assert.equal(ran.stderr.includes('status=429'), false, 'the typed rate limit is not a hard failure');
+  assert.deepEqual(
+    ran.calls.map((call) => call.key),
+    [`POST ${retryMessagePath(SAVED_MESSAGE)}`],
+    'the rate-limited retry is not repeated in place',
+  );
+  assert.equal(ran.calls[0].body, undefined, 'the retry carries zero body bytes');
+  assert.deepEqual(readJournal(path), saved, 'the phase and the exact identifiers are unchanged');
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+});
+
+test('pauses a rate-limited bodyless proof retry without retiring the pair', async () => {
+  const path = journalPath();
+  const saved = baseJournal({
+    phase: 'proof',
+    c: CONVERSATION,
+    m: SAVED_MESSAGE,
+    h: CHALLENGE,
+    s: SAVED_SUBMISSION,
+  });
+  writeJournal(path, saved);
+
+  const ran = await invoke({
+    argv: ['--resume', path],
+    lines: [],
+    script: {
+      [`POST ${retryProofPath(CHALLENGE, SAVED_SUBMISSION)}`]: failure(429, 'rate_limited', {
+        'retry-after': '11',
+      }),
+    },
+  });
+
+  assert.equal(ran.exitCode, 75);
+  assert.match(ran.stdout, /^status paused$/m);
+  assert.deepEqual(ran.calls.map((call) => call.key), [
+    `POST ${retryProofPath(CHALLENGE, SAVED_SUBMISSION)}`,
+  ]);
+  assert.equal(ran.calls[0].body, undefined, 'the retry carries zero body bytes');
+  assert.deepEqual(readJournal(path), saved, 'the exact H and S stay journaled for the next resume');
+});
+
+test('pauses a rate-limited submission and resumes with only the bodyless retry', async () => {
+  const path = journalPath();
+  const first = await invoke({
+    argv: ['--state', path],
+    lines: [MESSAGE_TEXT, VERIFY_CODE],
+    script: {
+      [`POST ${START_PATH}`]: json(201, { conversationId: CONVERSATION, createdAt: CREATED_AT }),
+      [`POST ${MESSAGES_PATH}`]: (calls) =>
+        json(202, receipt(JSON.parse(calls[calls.length - 1].body).clientMessageId)),
+      [`GET ${conversationPath}`]: json(200, answerable()),
+      [`POST ${VERIFICATION_PATH}`]: failure(429, 'rate_limited', { 'retry-after': '3' }),
+    },
+  });
+
+  assert.equal(first.exitCode, 75);
+  assert.match(first.stdout, /^status paused$/m);
+  assert.equal(
+    first.calls.filter((call) => call.key === `POST ${VERIFICATION_PATH}`).length,
+    1,
+    'the code is submitted once and never repeated in place',
+  );
+  const pausedJournal = readJournal(path);
+  assert.equal(pausedJournal.phase, 'proof');
+  assert.equal(pausedJournal.c, CONVERSATION);
+  assert.equal(pausedJournal.h, CHALLENGE);
+  assert.match(pausedJournal.s, UUID_V4);
+  assertContentFree(readFileSync(path, 'utf8'), 'the journal');
+
+  const second = await invoke({
+    argv: ['--resume', path],
+    lines: [],
+    script: {
+      [`POST ${retryProofPath(pausedJournal.h, pausedJournal.s)}`]: json(200, {
+        outcome: 'verified',
+      }),
+      [`GET ${conversationPath}`]: json(200, verified()),
+      [`GET ${MESSAGES_PATH}`]: json(200, emptyPage()),
+    },
+  });
+
+  assert.equal(second.exitCode, 0, second.stderr);
+  assert.equal(second.calls[0].key, `POST ${retryProofPath(pausedJournal.h, pausedJournal.s)}`);
+  assert.equal(second.calls[0].body, undefined, 'the retry carries zero body bytes');
+  assert.equal(
+    second.calls.some((call) => call.key === `POST ${VERIFICATION_PATH}`),
+    false,
+    'the proof is never retransmitted by recovery',
+  );
+  assert.deepEqual(readJournal(path), {
+    origin: ORIGIN,
+    phase: 'read',
+    k: pausedJournal.k,
+    c: CONVERSATION,
+    m: pausedJournal.m,
+  });
 });
