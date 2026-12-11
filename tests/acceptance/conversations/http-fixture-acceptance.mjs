@@ -98,7 +98,9 @@
  *      in that root, and a read that answers `ENOENT` there is reported as the truthful record that
  *      this run realized no booking write. With no root named, or an inspection that failed for any
  *      other reason, the ledger is reported unmeasured and the absence claim is skipped rather than
- *      passed.
+ *      passed. When a shared booking fixture is named instead, that local file is not this run's
+ *      evidence at all — the composed provider is another process — so the absence claim is reported
+ *      unmeasured there and the fixture's own recorder is measured as described above.
  *  10. The opt-in ordinary negative lane, when the operator names its own two fresh databases. An
  *      ordinary customer is locked out: one fresh message is admitted, the challenge it issued is
  *      answered with the three documented wrong answers the default profile allows (200 `mismatched`
@@ -171,6 +173,37 @@
  *                                      `--mounted-first-writer`'s races, and refused if it repeats
  *                                      another port of this run
  *
+ * The one optional measurement outside this run's own processes is a *shared* booking fixture: a
+ * separate compiled provider process on its own literal loopback port, with its own insert-only
+ * invocation ledger in a database of its own. It is named all or none, and when it is named the
+ * compiled application is composed against it (`CONCIERGE_SHARED_BOOKING_FIXTURE=1`) and this driver
+ * measures it on its own connections:
+ *
+ *   CONVERSATIONS_HTTP_BOOKING_URL         the shared fixture's literal http://127.0.0.1:<port>
+ *   CONVERSATIONS_HTTP_BOOKING_TOKEN       that process's own synthetic bearer, at least 32 characters,
+ *                                          never a credential of this run
+ *   CONVERSATIONS_HTTP_BOOKING_AUDITOR_DSN a read-only role on an isolated database that is neither
+ *                                          this unit's application database nor its provider ledger
+ *   CONVERSATIONS_HTTP_BOOKING_RUN_ID      the uuid every ledger row of this run is scoped to
+ *   CONVERSATIONS_HTTP_BOOKING_STATE_FILE  the fixture's own snapshot, an absolute path inside an
+ *                                          existing private (0700) directory. It is read, never
+ *                                          written, created or emptied here
+ *
+ * Once as a baseline, and again after each supported step in the order the two lanes take them — the
+ * SDK lane's genuine held booking reply and its own adviser request with its replay, then the `curl`
+ * lane's ordinary verified booking read, the booking change it declined in text and its explicit
+ * authorized handoff with its replay — this driver samples two distinct facts. The projected prestate,
+ * which is the run's: authenticated readiness with its recorder ready for this run's uuid, the ordinary
+ * booking read of the seeded booking, the fixture's own realized operations, charges and counters or an
+ * honestly observed absence, and the rows this run's own scope of the invocation ledger holds on the
+ * auditor connection. The per-case claim, which belongs to one lane: the application's own proposal and
+ * operation counts, in one statement scoped to this company, the sampling step's own conversation and
+ * the case that conversation is bound to — the SDK lane's two samples read its case and the `curl`
+ * lane's three read its own, independently, and every one of them is required to be zero. The
+ * invocation ledger is the run's and is never attributed to either case. Both are supplied-or-nothing:
+ * with all five variables named every read has to answer, and a snapshot that appears or disappears is
+ * a failed state check. Nothing of the recorder reaches a child environment.
+ *
  * Three explicit modes replace the journey below, each selected by naming exactly one of them on the
  * command line, each on its own pair, each with its own fixed identities and its own deterministic
  * assistant. `--mounted-intake` exercises the admitted send's dropped `202` and its committed
@@ -231,7 +264,7 @@ import {
 import { request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { contractShapeIssues, declaredAnswer } from './lib/contract-answers.mjs';
@@ -356,7 +389,7 @@ const CURL_DECLINE_TEXT = 'Could I change my appointment to a later time on Frid
  * guarded reply has to state, and it is compared as substrings of that reply, so no assertion depends
  * on how the app phrases its own sentence.
  */
-const { PILOT_BOOKING } = apiRequire('@teekirol/integrations');
+const { BOOKING_HTTP_ADAPTER_CONTRACT, PILOT_BOOKING } = apiRequire('@teekirol/integrations');
 const BOOKING_APPOINTMENT = Object.freeze({
   date: PILOT_BOOKING.fromSlot.date,
   startTime: PILOT_BOOKING.fromSlot.startTime,
@@ -804,6 +837,71 @@ function pair() {
   if (activePair === null) fatal('this lane needs an application database and a provider ledger.');
   return activePair;
 }
+
+// ------------------------------------------------------- the shared booking fixture measurement
+
+/**
+ * The optional, all-or-none measurement of an independently provisioned shared booking fixture.
+ *
+ * A synthetic shared fixture is a separate compiled provider process on its own loopback port with its
+ * own insert-only invocation ledger, so the application is handed its origin, its bearer and the flag
+ * that selects it and nothing else: never the recorder's DSN, its recording key or the auditor
+ * credential. With none of the five variables named this resolves to `null`, every function below
+ * returns at its first line, and the journeys run exactly as they did.
+ */
+const SHARED_BOOKING_VARIABLES = [
+  'CONVERSATIONS_HTTP_BOOKING_URL',
+  'CONVERSATIONS_HTTP_BOOKING_TOKEN',
+  'CONVERSATIONS_HTTP_BOOKING_AUDITOR_DSN',
+  'CONVERSATIONS_HTTP_BOOKING_RUN_ID',
+  'CONVERSATIONS_HTTP_BOOKING_STATE_FILE',
+];
+
+/** The one origin spelling the compiled process itself accepts for a shared fixture. */
+const SHARED_BOOKING_ORIGIN = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/u;
+const SHARED_BOOKING_TOKEN_MINIMUM = 32;
+const SHARED_BOOKING_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const SHARED_BOOKING_LEDGER = 'acceptance_booking_invocation';
+
+const SHARED_BOOKING = (() => {
+  const named = SHARED_BOOKING_VARIABLES.filter((variable) => (process.env[variable]?.trim() ?? '') !== '');
+  if (named.length === 0) return null;
+  if (named.length !== SHARED_BOOKING_VARIABLES.length) {
+    const missing = SHARED_BOOKING_VARIABLES.filter((variable) => !named.includes(variable));
+    return fatal(`the shared booking fixture is measured all or none: ${missing.join(', ')} must be named too.`);
+  }
+  const origin = process.env.CONVERSATIONS_HTTP_BOOKING_URL.trim();
+  if (!SHARED_BOOKING_ORIGIN.test(origin)) {
+    fatal('CONVERSATIONS_HTTP_BOOKING_URL must be a literal http://127.0.0.1:<port> origin, with no credentials, path, query or fragment.');
+  }
+  const token = process.env.CONVERSATIONS_HTTP_BOOKING_TOKEN.trim();
+  if (token.length < SHARED_BOOKING_TOKEN_MINIMUM) {
+    fatal(`CONVERSATIONS_HTTP_BOOKING_TOKEN must be at least ${SHARED_BOOKING_TOKEN_MINIMUM} characters: the shared fixture has no default bearer.`);
+  }
+  const borrowed = [OPERATOR_TOKEN, AI_SERVICE_TOKEN, VERIFICATION_CODE, KID_SECRET, READ_ONLY_KID_SECRET, BEARER, READ_ONLY_BEARER];
+  if (borrowed.includes(token)) {
+    fatal('CONVERSATIONS_HTTP_BOOKING_TOKEN must be the shared fixture\'s own synthetic bearer, not a credential of this run.');
+  }
+  const auditor = checkedDsn('CONVERSATIONS_HTTP_BOOKING_AUDITOR_DSN');
+  if (JOURNEY_PAIR !== null && [JOURNEY_PAIR.application.database, JOURNEY_PAIR.ledger.database].includes(auditor.database)) {
+    fatal('CONVERSATIONS_HTTP_BOOKING_AUDITOR_DSN must name a database of its own: the invocation ledger is read through neither this unit\'s application store nor its provider ledger.');
+  }
+  const runId = process.env.CONVERSATIONS_HTTP_BOOKING_RUN_ID.trim();
+  if (!SHARED_BOOKING_UUID.test(runId)) fatal('CONVERSATIONS_HTTP_BOOKING_RUN_ID must be a uuid: every ledger row is scoped to one run.');
+  const stateFile = process.env.CONVERSATIONS_HTTP_BOOKING_STATE_FILE.trim();
+  if (!isAbsolute(stateFile)) fatal('CONVERSATIONS_HTTP_BOOKING_STATE_FILE must be an absolute path.');
+  const stateRoot = dirname(stateFile);
+  let stateRootPrivate = false;
+  try {
+    stateRootPrivate = statSync(stateRoot).isDirectory() && (statSync(stateRoot).mode & 0o077) === 0;
+  } catch {
+    stateRootPrivate = false;
+  }
+  if (!stateRootPrivate) {
+    fatal('CONVERSATIONS_HTTP_BOOKING_STATE_FILE must be named inside an existing private (0700 or stricter) fixture directory.');
+  }
+  return { origin, token, auditor, runId, stateFile, stateRoot };
+})();
 
 /**
  * The opt-in ordinary negative lane's own pair of fresh databases, or null when it is not opted in.
@@ -1316,6 +1414,17 @@ function conversationFixtureEnv() {
     // never creates it: an absent ledger is the truthful record that this run realized no booking
     // write, and a present one is the fixture's own evidence a coordinator reads afterwards.
     ...(RETAINED_ROOT === null ? {} : { CONCIERGE_BOOKING_FIXTURE_FILE: join(RETAINED_ROOT, BOOKING_FIXTURE_NAME) }),
+    // With a shared fixture measured, the compiled process is handed that process's origin and bearer
+    // and the flag that selects it — and nothing else of the measurement. The recorder's DSN, its
+    // recording key and the auditor's credential stay out of every child environment, and the compiled
+    // configuration refuses the first two rather than defaulting them.
+    ...(SHARED_BOOKING === null
+      ? {}
+      : {
+        CONCIERGE_SHARED_BOOKING_FIXTURE: '1',
+        CONCIERGE_SHARED_BOOKING_FIXTURE_URL: SHARED_BOOKING.origin,
+        CONCIERGE_SHARED_BOOKING_FIXTURE_TOKEN: SHARED_BOOKING.token,
+      }),
   };
 }
 
@@ -2263,6 +2372,11 @@ async function runCurlWireLane({ preCaseCursor = null } = {}) {
     digest(statusReply?.text ?? ''),
   );
 
+  // ---- the shared fixture, after this lane's ordinary verified booking read: the second case read the
+  // same provider, so the prestate is still the baseline's, and this lane's own case is asked for its own
+  // counts — never the SDK lane's.
+  await checkpointSharedBooking('the ordinary verified booking read', conversationId);
+
   // ---- one ordinary verified follow-up asking for a change this channel cannot make: the reply is the
   // fixed guarded decline, which refuses the change, says nothing was changed and offers an adviser as an
   // option. It is not a referral, so no request exists afterwards — the explicit one below is the first.
@@ -2315,6 +2429,10 @@ async function runCurlWireLane({ preCaseCursor = null } = {}) {
   );
   // Neither answer requested a person: the request is still the explicit one the route below writes, and
   // an offer of an adviser inside a sentence is not that request.
+  //
+  // ---- the shared fixture, after the booking change this channel declined in text: a refusal that
+  // offers an adviser is the path that must have proposed and realized nothing.
+  await checkpointSharedBooking('the booking change text decline', conversationId);
   const stateBeforeHandoff = await curlRequest({
     label: 'state-before-explicit-handoff',
     method: 'GET',
@@ -2370,6 +2488,10 @@ async function runCurlWireLane({ preCaseCursor = null } = {}) {
     stateAfterHandoff.body?.handoff?.status ?? 'no_handoff',
   );
   check('the State keeps the proved case authority', stateAfterHandoff.body?.access === 'verified');
+
+  // ---- the shared fixture, after the explicit authorized handoff and its replay: the one request this
+  // case makes and its idempotent answer, neither of which reaches the provider.
+  await checkpointSharedBooking('the explicit authorized handoff and its replay', conversationId);
 
   // ---- the refusals this surface has to make, all of them ordinary requests.
   const unauthenticated = await curlRequest({
@@ -3660,6 +3782,11 @@ async function runSdkJourney({ sdk, firstApplication }) {
     digest(firstReplyText),
   );
 
+  // ---- the shared fixture, after the first genuine booking observation of this run: the reply just read
+  // was drafted from the provider's own answer. This is also the first checkpoint that can resolve the
+  // case, so it names the scope the later ones compare against.
+  await checkpointSharedBooking('the held booking reply', conversationId);
+
   // ---- the protected page and its cursor: the continuation inherits the bound size.
   const firstPage = await client.listMessages({ conversationId, limit: 1 });
   check('a bounded first page answers exactly its bound', firstPage.messages.length === 1, `messages=${firstPage.messages.length}`);
@@ -3822,6 +3949,10 @@ async function runSdkJourney({ sdk, firstApplication }) {
   const afterReplay = await client.getConversation({ conversationId });
   check('the replayed request is the same one the turn wrote', afterReplay.handoff?.status === 'requested');
   check('the replayed request changed no verification state', afterReplay.verificationState === 'verified');
+
+  // ---- the shared fixture, after this lane's own adviser request and its idempotent replay: sampled on
+  // this conversation, so the SDK case's counts are its own and the `curl` lane's case is not counted.
+  await checkpointSharedBooking('the explicit SDK adviser request and its replay', conversationId);
 
   // ---- an ordinary second subject of the same credential: the records are absent.
   // Its own lane, so the absence of a conversation is never confused with the answers of the subject
@@ -8017,6 +8148,13 @@ function inspectionReason(error) {
  * so a run that named no root cannot earn a pass for a file it never looked at.
  */
 function checkNoBookingWrite(prefix, claim) {
+  // A shared fixture is composed instead of the in-process simulator, so this run's own snapshot file
+  // is not the record of what the provider did: the recorder read below is, and this claim is reported
+  // unmeasured here rather than passed on a file nothing of this run writes.
+  if (SHARED_BOOKING !== null) {
+    console.log(`SKIP  ${prefix}: ${claim} (the composed provider is the shared fixture's: its realized state is measured by the recorder, not by this run's snapshot file)`);
+    return { named: RETAINED_ROOT !== null, observed: 'unmeasured', reason: 'shared_fixture_measured_elsewhere' };
+  }
   const ledger = readBookingLedger();
   if (ledger.observed === 'present') {
     check(`${prefix}: ${claim}`, false, `ledger_present bytes=${ledger.bytes}`);
@@ -8026,6 +8164,357 @@ function checkNoBookingWrite(prefix, claim) {
     console.log(`SKIP  ${prefix}: ${claim} (booking ledger unmeasured: ${safeDetail(ledger.reason)})`);
   }
   return ledger;
+}
+
+// ---------------------------------------------------- the shared fixture's four bounded measurements
+
+/**
+ * What the shared fixture's own snapshot holds, as bounded counts, or that it was not observed.
+ *
+ * `present` needs the version 1 shape `LocalBookingFixtureStore` refuses to load without, so a
+ * half-written or foreign file is `unmeasured` rather than a zero; `absent` needs the directory around
+ * the path observed as a directory. Counts and the seeding booking's revision leave this function, no
+ * booking text, slot or charge amount.
+ */
+function readSharedBookingState() {
+  const root = SHARED_BOOKING.stateRoot;
+  let rootIntact = false;
+  try {
+    rootIntact = lstatSync(root).isDirectory();
+  } catch {
+    rootIntact = false;
+  }
+  let bytes;
+  try {
+    bytes = lstatSync(SHARED_BOOKING.stateFile).size;
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return rootIntact
+        ? { observed: 'absent', rootIntact: true }
+        : { observed: 'unmeasured', reason: 'fixture_root_unobservable' };
+    }
+    return { observed: 'unmeasured', reason: inspectionReason(error) };
+  }
+  let snapshot;
+  try {
+    snapshot = JSON.parse(readFileSync(SHARED_BOOKING.stateFile, 'utf8'));
+  } catch {
+    return { observed: 'unmeasured', reason: 'state_unparsable' };
+  }
+  const arrays = ['services', 'bookings', 'slots', 'quotes', 'operations'];
+  const counters = ['availabilityRevision', 'sequence', 'referenceSequence'];
+  if (
+    typeof snapshot !== 'object' || snapshot === null || Array.isArray(snapshot)
+    || snapshot.version !== 1
+    || !arrays.every((field) => Array.isArray(snapshot[field]))
+    || !counters.every((field) => typeof snapshot[field] === 'number' && Number.isFinite(snapshot[field]))
+  ) {
+    return { observed: 'unmeasured', reason: 'state_not_a_version_1_snapshot' };
+  }
+  const rows = snapshot.bookings;
+  const seeded = rows.find((row) => row?.bookingId === PILOT_BOOKING.bookingId) ?? null;
+  return {
+    observed: 'present',
+    bytes,
+    seeded: seeded !== null,
+    revision: seeded === null ? 0 : Number(seeded.revision ?? 0),
+    charges: rows.reduce((total, row) => total + (Array.isArray(row?.charges) ? row.charges.length : 0), 0),
+    operations: snapshot.operations.length,
+    availabilityRevision: Number(snapshot.availabilityRevision),
+    sequence: Number(snapshot.sequence),
+    referenceSequence: Number(snapshot.referenceSequence),
+  };
+}
+
+/**
+ * The rows this run's own scope of the invocation ledger holds, on the isolated read-only auditor
+ * connection. `null` is an unreadable ledger, never a zero: this driver holds no write path into it.
+ */
+async function readSharedBookingInvocations() {
+  const client = new PrismaClient({ datasourceUrl: SHARED_BOOKING.auditor.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `SELECT count(*)::int AS count FROM "${SHARED_BOOKING_LEDGER}" WHERE "run_id" = $1::uuid`,
+      SHARED_BOOKING.runId,
+    );
+    return rows.length === 1 ? Number(rows[0]?.count ?? 0) : null;
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The application's own proposal and operation counts for the case one conversation is bound to.
+ *
+ * One statement on this driver's connection, scoped three ways: this company, this conversation and the
+ * case that conversation carries. Either lane's conversation answers only its own case, so no lane's
+ * numbers can stand in for the other's and no scope is carried between calls. The conversation has to
+ * exist exactly once and to be bound to a case, or the read is unreadable rather than zero. Counts
+ * only: no identifier, parameter or digest leaves this function.
+ */
+async function readCaseBookingCounts(conversationId) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `WITH bound AS (
+         SELECT "caseId"
+           FROM "Conversation"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+       )
+       SELECT (SELECT count(*) FROM bound)::int AS conversations,
+              (SELECT count(*) FROM bound WHERE "caseId" IS NOT NULL)::int AS bound_cases,
+              (SELECT count(*)::int
+                 FROM "ActionProposalRecord" r
+                WHERE r."companyId" = $1::uuid
+                  AND r."caseId" = (SELECT "caseId" FROM bound)) AS proposals,
+              (SELECT count(*)::int
+                 FROM "Operation" o
+                WHERE o."companyId" = $1::uuid
+                  AND o."caseId" = (SELECT "caseId" FROM bound)) AS operations`,
+      COMPANY_ID,
+      conversationId,
+    );
+    if (rows.length !== 1) return null;
+    if (Number(rows[0]?.conversations ?? 0) !== 1 || Number(rows[0]?.bound_cases ?? 0) !== 1) return null;
+    return {
+      proposals: Number(rows[0]?.proposals ?? 0),
+      operations: Number(rows[0]?.operations ?? 0),
+    };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * One instant of the measurement: authenticated readiness with its recorder, the authenticated
+ * ordinary booking read, the fixture's own snapshot, this run's ledger rows and — when a conversation
+ * was named — that conversation's own bound case's counts, and nothing of any other case.
+ *
+ * The GET carries `BOOKING_HTTP_ADAPTER_CONTRACT.headers.company`, the header the fixture requires of
+ * every route but its readiness, and the booking it answers has to be this run's seeded one.
+ */
+async function observeSharedBooking(conversationId = null) {
+  if (SHARED_BOOKING === null) return null;
+  const authorization = { authorization: `Bearer ${SHARED_BOOKING.token}` };
+  const ask = async (path, headers) => {
+    try {
+      return await httpJson(`${SHARED_BOOKING.origin}${path}`, { headers });
+    } catch {
+      return null;
+    }
+  };
+  const ready = await ask('/readyz', authorization);
+  const answer = await ask(`/v1/bookings/${encodeURIComponent(PILOT_BOOKING.bookingId)}`, {
+    ...authorization,
+    [BOOKING_HTTP_ADAPTER_CONTRACT.headers.company]: COMPANY_ID,
+  });
+  const booking = answer?.status === 200 && typeof answer.body === 'object' ? answer.body : null;
+  return {
+    status: ready?.status ?? 0,
+    ready: ready?.status === 200 && ready.body?.status === 'ready',
+    recorderReady: ready?.body?.recorder === 'ready' && ready?.body?.runId === SHARED_BOOKING.runId,
+    booking: booking === null
+      ? null
+      : {
+        bookingId: booking.bookingId ?? null,
+        companyId: booking.companyId ?? null,
+        status: booking.status ?? null,
+        revision: Number(booking.revision ?? 0),
+        date: booking.slot?.date ?? null,
+        startTime: booking.slot?.startTime ?? null,
+        feeMinor: Number(booking.changeFee?.amountMinor ?? -1),
+        currency: booking.changeFee?.currency ?? null,
+      },
+    state: readSharedBookingState(),
+    invocations: await readSharedBookingInvocations(),
+    app: conversationId === null ? null : await readCaseBookingCounts(conversationId),
+  };
+}
+
+/** The shared fixture's booking observation, as the one line a checkpoint prints. */
+const sharedBookingDetail = (observation) => (observation.booking === null
+  ? 'booking=absent'
+  : `booking_revision=${observation.booking.revision} fee_minor=${observation.booking.feeMinor} status=${observation.booking.status}`);
+
+/** The shared fixture's own snapshot, as the one line a checkpoint prints. */
+const sharedBookingStateDetail = (state) => (state.observed === 'present'
+  ? `operations=${state.operations} charges=${state.charges} revision=${state.revision}`
+    + ` availability_revision=${state.availabilityRevision} sequence=${state.sequence}`
+    + ` reference_sequence=${state.referenceSequence}`
+  : `state=${state.observed}`);
+
+/** Whether the fixture answers this run's own seeded prestate: its booking, still at revision 1. */
+const seededPrestate = (booking) => booking !== null
+  && booking.bookingId === PILOT_BOOKING.bookingId
+  && booking.companyId === COMPANY_ID
+  && booking.status === 'confirmed'
+  && booking.revision === 1
+  && booking.date === PILOT_BOOKING.fromSlot.date
+  && booking.startTime === PILOT_BOOKING.fromSlot.startTime
+  && booking.feeMinor === PILOT_BOOKING.feeMinor
+  && booking.currency === PILOT_BOOKING.currency;
+
+/** Whether two booking observations agree on every field this run holds the fixture to. */
+const sameSeededPrestate = (left, right) => (left === null || right === null
+  ? left === right
+  : left.bookingId === right.bookingId
+    && left.companyId === right.companyId
+    && left.status === right.status
+    && left.revision === right.revision
+    && left.date === right.date
+    && left.startTime === right.startTime
+    && left.feeMinor === right.feeMinor
+    && left.currency === right.currency);
+
+/** What the measurement keeps between samples: the baseline read, and no case of any lane. */
+const sharedBooking = { baseline: null };
+
+/**
+ * The baseline, before any request of the journey reaches the surface under test.
+ *
+ * The five variables are named together, so none of these reads may be reported unmeasured: readiness
+ * with its recorder ready for this run's uuid, the read that proves the seeded booking at revision 1,
+ * the snapshot or an observed absence, and a readable ledger with no row of this run in it.
+ */
+async function baselineSharedBooking() {
+  if (SHARED_BOOKING === null) return null;
+  const observation = await observeSharedBooking();
+  check('the shared fixture answers its authenticated readiness', observation.ready, `status=${observation.status}`);
+  check(
+    'the fixture reports its recorder ready for this run\'s uuid',
+    observation.recorderReady,
+    `status=${observation.status}`,
+  );
+  check('the authenticated ordinary booking read proves the seeded prestate', seededPrestate(observation.booking), sharedBookingDetail(observation));
+  if (observation.state.observed === 'present') {
+    check('the shared fixture\'s own snapshot holds the seeded booking', observation.state.seeded, sharedBookingStateDetail(observation.state));
+    check(
+      'the seeded snapshot reports no realized operation, charge or second revision',
+      observation.state.operations === 0
+        && observation.state.charges === 0
+        && observation.state.revision === 1,
+      sharedBookingStateDetail(observation.state),
+    );
+  } else if (observation.state.observed === 'absent') {
+    // Absence is evidence only here: the directory was observed and the read above proved the seed.
+    check('the named fixture root was observed without a snapshot, and the seeded prestate is proved', true);
+  } else {
+    check('the named snapshot is a readable version 1 snapshot', false, `state=${observation.state.observed}`);
+  }
+  check(
+    'this run\'s invocation ledger is readable and holds no row yet',
+    observation.invocations === 0,
+    `rows=${observation.invocations ?? 'unreadable'}`,
+  );
+  sharedBooking.baseline = observation;
+  return observation;
+}
+
+/**
+ * The prestate half of one sample, scored against the baseline: the fixture still answers, its ordinary
+ * booking read is the baseline's, its own snapshot is the same kind with the same counters, and this
+ * run's ledger holds the same number of rows.
+ *
+ * A state that changed kind — a file that appeared or disappeared during these read-only paths — is a
+ * failed state check, never a skip. The invocation ledger is this run's, scoped to its uuid and to no
+ * case, so it is compared here and never attributed to a lane.
+ */
+function checkSharedBookingPrestate(label, observation) {
+  const baseline = sharedBooking.baseline;
+  check(`${label}: the shared fixture still answers its authenticated readiness`, observation.ready, `status=${observation.status}`);
+  check(`${label}: its recorder is still ready for this run's uuid`, observation.recorderReady, `status=${observation.status}`);
+  check(
+    `${label}: the ordinary booking read answers the same unchanged prestate`,
+    sameSeededPrestate(observation.booking, baseline.booking),
+    sharedBookingDetail(observation),
+  );
+  const kindChanged = observation.state.observed !== baseline.state.observed;
+  check(
+    `${label}: the fixture's own snapshot is observed exactly as the baseline observed it`,
+    !kindChanged && observation.state.observed !== 'unmeasured',
+    sharedBookingStateDetail(observation.state),
+  );
+  if (!kindChanged && observation.state.observed === 'present') {
+    check(
+      `${label}: the shared fixture realized no operation, no charge and no counter movement`,
+      observation.state.operations === baseline.state.operations
+        && observation.state.charges === baseline.state.charges
+        && observation.state.revision === baseline.state.revision
+        && observation.state.availabilityRevision === baseline.state.availabilityRevision
+        && observation.state.sequence === baseline.state.sequence
+        && observation.state.referenceSequence === baseline.state.referenceSequence,
+      sharedBookingStateDetail(observation.state),
+    );
+  }
+  check(
+    `${label}: the fixture's own invocation ledger is readable and took no row`,
+    observation.invocations !== null && observation.invocations === baseline.invocations,
+    `rows=${observation.invocations ?? 'unreadable'}`,
+  );
+}
+
+/**
+ * One checkpoint, after one supported step, for the case that step belongs to.
+ *
+ * It adds no traffic of its own beyond the two ordinary reads of the fixture. `conversationId` is always
+ * the actual conversation of the lane that made the step, named at the call site: the counts below are
+ * read for that conversation's bound case and for no other, so the SDK and `curl` lanes are measured
+ * independently and neither has to share a conversation for the other to be sampled. Nothing is carried
+ * between checkpoints, so each one stands alone and requires zero proposals and zero operations for its
+ * own case rather than a delta from the first case it happened to see.
+ */
+async function checkpointSharedBooking(label, conversationId) {
+  if (SHARED_BOOKING === null) return null;
+  if (sharedBooking.baseline === null) fatal('a shared booking fixture checkpoint needs its own baseline.');
+  if (typeof conversationId !== 'string') {
+    fatal('a shared booking fixture checkpoint needs the conversation of the case it is sampled for.');
+  }
+  const observation = await observeSharedBooking(conversationId);
+  checkSharedBookingPrestate(label, observation);
+  check(
+    `${label}: this case's own proposal and operation counts are readable`,
+    observation.app !== null,
+    'unreadable',
+  );
+  check(
+    `${label}: this case has proposed and realized no booking operation`,
+    observation.app !== null && observation.app.proposals === 0 && observation.app.operations === 0,
+    observation.app === null
+      ? 'unreadable'
+      : `proposals=${observation.app.proposals} operations=${observation.app.operations}`,
+  );
+  return observation;
+}
+
+/**
+ * The last sample's per-lane cases, each on its own conversation and each required to be zero.
+ *
+ * This is the same claim every checkpoint makes, made once more for both lanes by name, so the closing
+ * summary names an SDK result and a `curl` result rather than one scope standing for the run.
+ */
+async function checkFinalSharedBookingCases(conversations) {
+  if (SHARED_BOOKING === null) return null;
+  const cases = {};
+  for (const [lane, label] of [['sdk', 'SDK'], ['curl', 'curl']]) {
+    const conversationId = conversations[lane];
+    const counts = typeof conversationId === 'string' ? await readCaseBookingCounts(conversationId) : null;
+    cases[lane] = counts;
+    check(
+      `the end of the ordinary journey: the ${label} case's own proposal and operation counts are readable`,
+      counts !== null,
+      typeof conversationId === 'string' ? 'unreadable' : 'no_conversation',
+    );
+    check(
+      `the end of the ordinary journey: the ${label} case has proposed and realized no booking operation`,
+      counts !== null && counts.proposals === 0 && counts.operations === 0,
+      counts === null ? 'unreadable' : `proposals=${counts.proposals} operations=${counts.operations}`,
+    );
+  }
+  return cases;
 }
 
 async function main() {
@@ -8088,6 +8577,10 @@ async function main() {
   await requireFreePorts();
   await requireFreshApplicationDatabase();
   await requireProviderLedgerTables();
+
+  // ---- the shared fixture's baseline, when one was named: before any request of this run reaches the
+  // surface under test, so what the checkpoints compare is the prestate nothing here has touched.
+  await baselineSharedBooking();
 
   // ---- a deterministic assistant with its held-reply fixture, on its own literal loopback port.
   const assistant = startAssistant({ label: 'assistant', port: AI_PORT, heldReply: true });
@@ -8193,6 +8686,47 @@ async function main() {
     // truthful record that this normal fixture realized no booking write.
     const bookingLedger = checkNoBookingWrite('the normal fixture', 'realized no booking write');
 
+    // ---- the shared fixture, sampled once more after every lane of this run answered: the same
+    // prestate the baseline read, and then each lane's own case, read on that lane's own conversation.
+    // The invocation ledger stays a run-level count here, beside the two cases and never as either.
+    const sharedFinal = SHARED_BOOKING === null ? null : await observeSharedBooking();
+    if (sharedFinal !== null) {
+      checkSharedBookingPrestate('the end of the ordinary journey', sharedFinal);
+    }
+    const sharedCases = SHARED_BOOKING === null
+      ? null
+      : await checkFinalSharedBookingCases({ sdk: journey.conversationId, curl: curlLane.conversationId });
+    const sharedSummary = SHARED_BOOKING === null || sharedFinal === null
+      ? { measured: false }
+      : {
+        measured: true,
+        ready: sharedFinal.ready,
+        recorderReady: sharedFinal.recorderReady,
+        booking: sharedFinal.booking,
+        state: sharedFinal.state.observed === 'present'
+          ? {
+            observed: 'present',
+            seeded: sharedFinal.state.seeded,
+            operations: sharedFinal.state.operations,
+            charges: sharedFinal.state.charges,
+            revision: sharedFinal.state.revision,
+            availabilityRevision: sharedFinal.state.availabilityRevision,
+            sequence: sharedFinal.state.sequence,
+            referenceSequence: sharedFinal.state.referenceSequence,
+          }
+          : { observed: sharedFinal.state.observed },
+        invocations: sharedFinal.invocations,
+        cases: {
+          sdk: sharedCases?.sdk ?? null,
+          curl: sharedCases?.curl ?? null,
+        },
+        baseline: {
+          booking: sharedBooking.baseline?.booking ?? null,
+          state: sharedBooking.baseline?.state.observed ?? 'unmeasured',
+          invocations: sharedBooking.baseline?.invocations ?? null,
+        },
+      };
+
     const path = writeObservationFile({
       label: 'conversations-http-fixture',
       statuses: {
@@ -8220,6 +8754,7 @@ async function main() {
       },
       effects: {
         bookingLedger: bookingLedger.observed,
+        sharedFixture: sharedSummary,
       },
     });
     console.log(
@@ -8227,6 +8762,21 @@ async function main() {
         ? `observation  transcript=${roles.join('|')} handoffs=${observation.handoffs} turns=${observation.pendingTurns}`
         : `observation  written=true digest=${digest(readFileSync(path, 'utf8'))}`,
     );
+    if (sharedSummary.measured) {
+      // The bounded measurement, in the same form it is written: counts and states, never a booking,
+      // a charge, an operation key or a credential.
+      console.log(
+        `shared fixture  booking_revision=${sharedSummary.booking?.revision ?? 'absent'}`
+          + ` state=${sharedSummary.state.observed}`
+          + ` invocations=${sharedSummary.invocations ?? 'unmeasured'}`
+          + ` sdk_proposals=${sharedSummary.cases.sdk?.proposals ?? 'unmeasured'}`
+          + ` sdk_operations=${sharedSummary.cases.sdk?.operations ?? 'unmeasured'}`
+          + ` curl_proposals=${sharedSummary.cases.curl?.proposals ?? 'unmeasured'}`
+          + ` curl_operations=${sharedSummary.cases.curl?.operations ?? 'unmeasured'}`,
+      );
+    } else {
+      console.log('shared fixture  unmeasured=no_shared_fixture_named');
+    }
   }
 
   // ---- phase 10: the opt-in ordinary negative lane, on its own two fresh databases. The listener the

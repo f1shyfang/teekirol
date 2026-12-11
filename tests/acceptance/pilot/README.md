@@ -30,6 +30,8 @@ The rehearsal starts its own API, web, and AI processes. Use available loopback 
 
 The runner creates a fixture verification code and local service and operator tokens. It writes booking, chat session, and verification data to a temporary directory, which it removes when finished. Set `CONCIERGE_FIXTURE_DIR` to an empty directory to retain the files for inspection.
 
+`PILOT_POSITIVE_ONLY=1 pnpm test:pilot` runs the confirmed booking change, stops and restarts the API, and repeats the confirmation in the same customer session. Set `CONCIERGE_FIXTURE_DIR` to a dedicated empty directory for the rehearsal. If you provision a standalone synthetic booking fixture, use its own fresh state file at `booking-fixture.json` in that directory. Give the API only the shared fixture flag, loopback URL and fixture bearer. Read connector invocation counts separately through the recorder's read-only audit connection.
+
 ## Evidence
 
 The rehearsal retries a stored inbound message after an API restart, including two simultaneous submissions. It also restores a missing reply to a paid confirmation and checks the original booking reference and fee. It verifies that a question about deciding later leaves the booking alone, that a withdrawn offer stays withdrawn across restart and reselection, and that an expired browser session hides prior messages until the customer verifies again.

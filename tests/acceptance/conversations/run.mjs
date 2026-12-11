@@ -163,6 +163,21 @@ const HTTP_PASSTHROUGH = [
 const PREPARED_PASSTHROUGH = ['CONVERSATIONS_PREPARED_APP_PORT', 'CONVERSATIONS_PREPARED_AI_PORT'];
 
 /**
+ * The booking-fence group's optional shared-fixture measurement, forwarded to that group's one command
+ * and to nothing else: the fixture's origin and its own synthetic bearer, a read-only auditor role on an
+ * isolated database, the uuid this run's ledger rows are scoped to and the fixture's own snapshot path.
+ * The driver refuses a half-named set. Nothing is resolved, created or printed here, and the recorder's
+ * DSN and recording key are not on this list.
+ */
+const BOOKING_MEASUREMENT_PASSTHROUGH = [
+  'CONVERSATIONS_HTTP_BOOKING_URL',
+  'CONVERSATIONS_HTTP_BOOKING_TOKEN',
+  'CONVERSATIONS_HTTP_BOOKING_AUDITOR_DSN',
+  'CONVERSATIONS_HTTP_BOOKING_RUN_ID',
+  'CONVERSATIONS_HTTP_BOOKING_STATE_FILE',
+];
+
+/**
  * The mounted CLI mode's own three optional, non-secret loopback ports: the compiled listener, the
  * deterministic assistant and the response observer this unit places between the installed binary and
  * that listener. The driver refuses a busy port and any pair that is not distinct, and nothing here
@@ -325,9 +340,10 @@ const GROUPS = [
     name: 'booking-fence',
     status: 'partial',
     scope:
-      "The ordinary appointment and booking observations the compiled HTTP fixture driver already makes: the held turn whose guarded reply states the configured booking's own date, start time and zone from the trusted fixture seed, the verified follow-up that asks when the appointment is and is answered from that same seed, the later follow-up asking for a change this channel cannot make and its fixed guarded decline that offers an adviser and requests nothing, the documented explicit adviser request with its idempotent replay as the case's only request, and — when a private retained root is named — the truthful record that this run realized no booking write at all, or a ledger reported unmeasured and skipped instead when no such path was named.",
+      "The ordinary appointment and booking observations the compiled HTTP fixture driver already makes: the held turn whose guarded reply states the configured booking's own date, start time and zone from the trusted fixture seed, the verified follow-up that asks when the appointment is and is answered from that same seed, the later follow-up asking for a change this channel cannot make and its fixed guarded decline that offers an adviser and requests nothing, the documented explicit adviser request with its idempotent replay as the case's only request, and — when a private retained root is named — the truthful record that this run realized no booking write at all, or a ledger reported unmeasured and skipped instead when no such path was named. "
+      + 'That same command also measures an independently provisioned shared fixture when this group alone is given the five optional, all-or-none values CONVERSATIONS_HTTP_BOOKING_URL (a literal http://127.0.0.1:<port> origin), CONVERSATIONS_HTTP_BOOKING_TOKEN (its own synthetic bearer), CONVERSATIONS_HTTP_BOOKING_AUDITOR_DSN (read-only, on an isolated database), CONVERSATIONS_HTTP_BOOKING_RUN_ID (a uuid) and CONVERSATIONS_HTTP_BOOKING_STATE_FILE (its own snapshot, in a private directory, read and never written here). The compiled application is handed only that origin, that bearer and the selecting flag, never the recorder\'s DSN, its recording key or the auditor credential. Once as a baseline before any request and again after each supported step, in the order the two lanes take them — the SDK lane\'s genuine held booking reply and its own adviser request with its idempotent replay, then the curl lane\'s ordinary verified booking read, the booking change it declined in text and its explicit authorized handoff with its replay — the driver samples the run\'s projected prestate (authenticated readiness with its recorder ready for this run\'s uuid, the ordinary booking read of the seeded booking, the fixture\'s own operations, charges and counters or an honestly observed absence) and, distinctly, the per-case claim: the application\'s own proposal and operation counts in one statement scoped to the company, that step\'s own conversation and the case it is bound to, so the SDK lane\'s case is counted at its two steps and the curl lane\'s at its three, each required to be zero on its own conversation with no count carried between checkpoints, with this run\'s invocation-ledger rows compared run-wide and never attributed to a case. Every one of those reads has to answer: a snapshot that appears or disappears during these read-only paths fails the state check, and a fixture that stops answering fails the run.',
     remaining:
-      'the group’s broader invocation, operator, recovery and legacy matrix stays owed: the model/text/direct/held/legacy-cross-entry paths, the lookup-only synthetic found and late projection lanes, the manual-outcome route with an eligible operator for the API and legacy controls, the per-path fixture invocation ledger comparison and the one legacy confirmed change with its matching provider reference and single charge after restart are unrun here. Legacy Pilot, Team and Coach commands are separate lanes, and no external or production provider is provisioned.',
+      'the group’s broader invocation, operator, recovery and legacy matrix stays owed: the manual-outcome route with an eligible operator for the API and legacy controls, the engine paths that would propose and execute a change, the reconciliation of an operation this fixture never realized, the model/text/direct/held/legacy-cross-entry invocation counts, the lookup-only synthetic found and late projection lanes, and the one legacy confirmed change with its matching provider reference and single charge after restart are unrun here. The shared fixture measurement claims only what it observed of the paths above: it realizes no booking write, so it proves a zero delta and claims nothing about a change that was applied, about a charge that was taken or about an operation that was reconciled. Legacy Pilot, Team and Coach commands remain separate lanes, and no external or production provider is provisioned.',
     commands: [
       {
         label: 'HTTP fixture driver (ordinary appointment, decline, handoff and zero booking)',
@@ -335,7 +351,7 @@ const GROUPS = [
         dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
         consumer: 'http',
         python: true,
-        passthrough: HTTP_PASSTHROUGH,
+        passthrough: [...HTTP_PASSTHROUGH, ...BOOKING_MEASUREMENT_PASSTHROUGH],
       },
     ],
   },

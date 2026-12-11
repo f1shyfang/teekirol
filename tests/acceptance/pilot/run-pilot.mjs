@@ -30,6 +30,12 @@
  *   pnpm build
  *   DATABASE_URL=postgresql://... pnpm test:pilot
  *
+ * `PILOT_POSITIVE_ONLY=1` runs the positive path alone: the confirmed change and the restart that
+ * reopens and repeats it, on the real web chat, API and fixture, with a graceful stop instead of a
+ * kill and no negative probe or unrelated scenario. It requires `CONCIERGE_FIXTURE_DIR`, so the
+ * fixture state and the chat session file outlive the process for another reader. Anything it does
+ * not run is not claimed.
+ *
  * Exit code 0 means every local assertion passed. Any other exit code is a failure, and the
  * failing assertion is printed with the value it saw.
  */
@@ -61,6 +67,15 @@ const OPERATOR_TOKEN = `pilot-operator-${randomUUID()}`;
 const AI_TOKEN = `pilot-ai-${randomUUID()}`;
 /** The token the API presents to the AI service. */
 let serviceToken = AI_TOKEN;
+
+/**
+ * The positive-only flag: the confirmed change and the restart that reopens and repeats it, without a
+ * failed verification, a missing acknowledgement or any unrelated scenario, and with a graceful stop.
+ */
+const POSITIVE_ONLY = (process.env.PILOT_POSITIVE_ONLY?.trim() ?? '') === '1';
+/** The retained fixture state and the chat session file, which the restart reopens. */
+const RETAINED_FIXTURE_DIR = process.env.CONCIERGE_FIXTURE_DIR?.trim() ?? '';
+const SESSION_FILE_NAME = 'chat-sessions.json';
 
 const results = [];
 let failures = 0;
@@ -267,6 +282,10 @@ function requireEnvironment() {
     console.error('See tests/acceptance/pilot/README.md for the local database commands.');
     process.exit(2);
   }
+  if (POSITIVE_ONLY && RETAINED_FIXTURE_DIR === '') {
+    console.error('PILOT_POSITIVE_ONLY=1 requires CONCIERGE_FIXTURE_DIR: the retained fixture state and the chat session file have to outlive the process.');
+    process.exit(2);
+  }
   if (!existsSync(join(API_DIR, 'dist/main.js'))) {
     console.error('apps/api/dist/main.js is missing. Run `pnpm build` first.');
     process.exit(2);
@@ -289,6 +308,9 @@ function apiEnvironment(fixtureDir, overrides = {}) {
     CONCIERGE_AI_URL: AI_URL,
     CONCIERGE_AI_SERVICE_TOKEN: serviceToken,
     CONCIERGE_FIXTURE_DIR: fixtureDir,
+    // The positive-only path names the session store itself, inside the retained directory, so the
+    // restarted process reopens the conversation the stopped one issued.
+    ...(POSITIVE_ONLY ? { CONCIERGE_CHAT_SESSION_FILE: join(fixtureDir, SESSION_FILE_NAME) } : {}),
     PORT: String(API_PORT),
     ...overrides,
   };
@@ -498,8 +520,10 @@ async function confirmedChangeScenario(fixtureDir) {
   const action = field(page.body, 'action') ?? 'booking.update';
 
   assertEqual('the operator sees an opened request before verification', (await caseHistoryStep(caseId)).step, 'request_opened');
-  await submit(session, { intent: 'verify', caseId, action, code: 'invalid' });
-  assertEqual('a failed verification leaves the opening milestone intact', (await caseHistoryStep(caseId)).step, 'request_opened');
+  if (!POSITIVE_ONLY) {
+    await submit(session, { intent: 'verify', caseId, action, code: 'invalid' });
+    assertEqual('a failed verification leaves the opening milestone intact', (await caseHistoryStep(caseId)).step, 'request_opened');
+  }
   const verified = await submit(session, { intent: 'verify', caseId, action, code: VERIFICATION_CODE });
   assertEqual('a correct code is accepted', verified.status, 302);
   assertEqual('the correct code advances the verification milestone', (await caseHistoryStep(caseId)).step, 'identity_verified');
@@ -528,18 +552,20 @@ async function confirmedChangeScenario(fixtureDir) {
 
   // The acknowledgement is a page-level field error: the action refuses the submission and
   // the page it returns has to say which field needs it. Nothing reaches the backend.
-  const unacknowledged = await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest });
-  assertEqual('a confirmation without the acknowledgement is refused', unacknowledged.status, 400);
-  assertIncludes(
-    'the page shows the field error the action returned',
-    textOf(unacknowledged.body),
-    'Confirm that you accept the effects to continue.',
-  );
-  assertEqual(
-    'the refused confirmation wrote nothing',
-    chargesFor(readLedger(fixtureDir), operationKey).length,
-    0,
-  );
+  if (!POSITIVE_ONLY) {
+    const unacknowledged = await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest });
+    assertEqual('a confirmation without the acknowledgement is refused', unacknowledged.status, 400);
+    assertIncludes(
+      'the page shows the field error the action returned',
+      textOf(unacknowledged.body),
+      'Confirm that you accept the effects to continue.',
+    );
+    assertEqual(
+      'the refused confirmation wrote nothing',
+      chargesFor(readLedger(fixtureDir), operationKey).length,
+      0,
+    );
+  }
 
   const confirmed = await submit(session, {
     intent: 'confirm',
@@ -549,8 +575,12 @@ async function confirmedChangeScenario(fixtureDir) {
     acknowledge: 'on',
   });
   if (confirmed.status !== 302) {
-    console.error('DEBUG confirm', confirmed.status, confirmed.body.slice(0, 200));
-    for (const handle of children) console.error(`DEBUG ${handle.label} log\n` + handle.log.join('').slice(-4000));
+    if (POSITIVE_ONLY) {
+      note(`diagnostic: the confirmation answered ${confirmed.status} instead of 302; no child output is dumped in positive-only mode`);
+    } else {
+      console.error('DEBUG confirm', confirmed.status, confirmed.body.slice(0, 200));
+      for (const handle of children) console.error(`DEBUG ${handle.label} log\n` + handle.log.join('').slice(-4000));
+    }
   }
   assertEqual('the confirmation is accepted', confirmed.status, 302);
 
@@ -567,13 +597,15 @@ async function confirmedChangeScenario(fixtureDir) {
   assertEqual('the operation cites the backend reference', detail.operations[0]?.externalReference, reference);
   check('the case is resolved', detail.status === 'resolved', `status ${detail.status}`);
 
-  // The customer has not seen the result yet: the caller kills the API here, which is the
+  // The customer has not seen the result yet: the caller replaces the API process here, which is the
   // "it dropped after the change was submitted" case.
   return { session, caseId, proposalId, parametersDigest, reference, operationKey };
 }
 
 async function restartScenario(fixtureDir, state) {
-  note('gate 6: the API was killed after confirmation, then restarted');
+  note(POSITIVE_ONLY
+    ? 'gate 6: the API was stopped gracefully after confirmation, then restarted'
+    : 'gate 6: the API was killed after confirmation, then restarted');
 
   // The customer reopens the page with the same cookie after the process was replaced: the
   // session lives in the durable session file, and the case lives in PostgreSQL.
@@ -586,6 +618,13 @@ async function restartScenario(fixtureDir, state) {
   const detail = await operatorCase(state.caseId);
   assertEqual('the restart added no second operation', detail.operations.length, 1);
   assertEqual('the operation is still confirmed', detail.operations[0]?.status, 'confirmed');
+  if (POSITIVE_ONLY) {
+    assertEqual(
+      'the restarted operator detail still cites the backend reference',
+      detail.operations[0]?.externalReference,
+      state.reference,
+    );
+  }
 
   // A repeat confirmation for a write the record already holds must not charge twice.
   const repeat = await submit(state.session, {
@@ -604,6 +643,13 @@ async function restartScenario(fixtureDir, state) {
   assertEqual('the repeat confirmation added no second fee', chargesFor(ledger, state.operationKey).length, 1);
   const again = await operatorCase(state.caseId);
   assertEqual('the repeat confirmation added no second operation', again.operations.length, 1);
+  if (POSITIVE_ONLY) {
+    assertEqual(
+      'the operator detail still cites the backend reference after the replay',
+      again.operations[0]?.externalReference,
+      state.reference,
+    );
+  }
   check('the case stays resolved after the repeat', again.status === 'resolved', `status ${again.status}`);
 }
 
@@ -897,8 +943,10 @@ async function main() {
       note(`using the AI service already running at ${AI_URL}`);
     }
 
-    await baselineGates(fixtureDir);
-    await aiGates();
+    if (!POSITIVE_ONLY) {
+      await baselineGates(fixtureDir);
+      await aiGates();
+    }
 
     console.log('\npilot: starting the API and the web app');
     api = start('api', process.execPath, ['dist/main.js'], { cwd: API_DIR, env: apiEnvironment(fixtureDir) });
@@ -909,19 +957,28 @@ async function main() {
     });
     await waitFor('the web app', `${WEB_URL}/concierge/chat`, 60_000, (response) => response.status !== 500);
 
-    await interruptedDeliveryScenario(restartApi);
-    await withdrawnOfferScenario(fixtureDir, restartApi);
+    if (!POSITIVE_ONLY) {
+      await interruptedDeliveryScenario(restartApi);
+      await withdrawnOfferScenario(fixtureDir, restartApi);
+    }
     const state = await confirmedChangeScenario(fixtureDir);
-    // Kill the process the way a crash would: the write is already in the backend and the
-    // customer has not seen the result yet.
-    note('pilot: killing the API after the confirmed write, then restarting it');
-    await stop(api, 'SIGKILL');
+    // Replace the process after the write reached the backend: by a kill, which is a crash, or — on the
+    // positive-only path — by the ordinary stop an operator uses.
+    if (POSITIVE_ONLY) {
+      note('pilot: stopping the API normally after the confirmed write, then restarting it');
+      await stop(api);
+    } else {
+      note('pilot: killing the API after the confirmed write, then restarting it');
+      await stop(api, 'SIGKILL');
+    }
     await restartApi();
     await restartScenario(fixtureDir, state);
-    await expiredSessionScenario(state);
-    await freshChatScenario(state);
-    await lostSlotScenario(fixtureDir, restartApi);
-    await handoffScenario(fixtureDir);
+    if (!POSITIVE_ONLY) {
+      await expiredSessionScenario(state);
+      await freshChatScenario(state);
+      await lostSlotScenario(fixtureDir, restartApi);
+      await handoffScenario(fixtureDir);
+    }
   } finally {
     for (const handle of [...children]) await stop(handle);
     if (createdFixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
@@ -929,17 +986,30 @@ async function main() {
 
   console.log('');
   const passed = results.filter((row) => row.ok).length;
-  console.log(`${passed} of ${results.length} pilot checks passed.`);
+  console.log(POSITIVE_ONLY
+    ? `${passed} of ${results.length} positive-only checks passed.`
+    : `${passed} of ${results.length} pilot checks passed.`);
   if (failures > 0) {
     console.log('\nStill unverified in this run: the five live channels, the Australian number, and any provider sandbox. See tests/acceptance/RESULTS.md.');
     process.exitCode = 1;
     return;
   }
-  console.log('Booking, continuity, duplicate confirmation, lost availability and operator handoff all held locally.');
-  console.log('This is not launch-gate evidence: no provider, telephony number or sandbox was contacted.');
+  if (POSITIVE_ONLY) {
+    console.log('The confirmed booking change, the graceful restart that reopened it and the repeat confirmation held locally.');
+  } else {
+    console.log('Booking, continuity, duplicate confirmation, lost availability and operator handoff all held locally.');
+    console.log('This is not launch-gate evidence: no provider, telephony number or sandbox was contacted.');
+  }
 }
 
 main().catch((error) => {
+  if (POSITIVE_ONLY) {
+    // The FAIL lines above name the assertion and the value it saw. Child output and the thrown
+    // message stay unprinted here, so this mode reports one fixed diagnosis.
+    console.error('positive-only pilot run failed: see the FAIL lines above.');
+    process.exitCode = 1;
+    return;
+  }
   console.error(`pilot rehearsal failed: ${error instanceof Error ? error.message : String(error)}`);
   for (const handle of children) {
     const log = handle.log.join('').trim();
