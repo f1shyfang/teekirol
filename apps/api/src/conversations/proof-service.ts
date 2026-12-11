@@ -148,6 +148,20 @@ const PROOF_MAX_UNITS = 200;
 const DEFAULT_SCAN_LIMIT = 16;
 const MAX_SCAN_LIMIT = 64;
 
+/**
+ * The bounded schedule one paused continuation is postponed by.
+ *
+ * A pass that could not run a queued row writes the instant it may be attempted again, derived from the
+ * number of pauses that row has already counted: the base doubles with each pause up to a cap, and the
+ * cap is the longest any row waits. Both are fixed here rather than configurable, because they are the
+ * fairness bound of this queue and not a tuning knob: a row can be retried again within the cap, and no
+ * row can be postponed for longer than it.
+ */
+const CONTINUATION_PAUSE_BASE_MS = 15_000;
+const CONTINUATION_PAUSE_MAX_MS = 5 * 60_000;
+/** The number of doublings the base is exponentiated by before the cap decides anyway. */
+const CONTINUATION_PAUSE_MAX_DOUBLINGS = 16;
+
 /** One whole proof submission: the credential, the subject, the tuple and the offered code. */
 export interface ConversationProofSubmitRequest {
   readonly authorization: string | null | undefined;
@@ -250,6 +264,17 @@ export type ConversationContinuationPause =
   | 'case_unproven'
   | 'continuation_retired'
   | 'completion_outstanding'
+  /**
+   * A pass re-scheduled this exact row while this one was deciding it, so the schedule this pass read is
+   * no longer the row's own. Nothing is dispatched and nothing is written: the row's newer schedule is the
+   * one that stands, and the pass that wrote it owns the next attempt.
+   */
+  | 'schedule_moved'
+  /**
+   * The row's own bounded schedule has not come round at this pass's instant. It is not due yet, so it is
+   * left exactly as it stands for the pass its schedule names.
+   */
+  | 'schedule_pending'
   /**
    * The exact hold this grant was earned on was released terminally — the challenge's intent was
    * expired, withheld or locked. Nothing may run for a window that has closed, so the queued
@@ -1111,33 +1136,75 @@ export class ConversationProofService {
   }
 
   /**
-   * One bounded pass over the queued continuations, with the authority each one needs re-read.
+   * One bounded, fair pass over the queued continuations, with the authority each one needs re-read.
    *
-   * The scan takes no lock and decides nothing; each candidate is then decided in short transactions of
-   * its own, under the conversation's session lock, and this pass reports what those decisions were: a
-   * published reply, a terminal withholding, one more paused row or a candidate that was gone. Running a
-   * candidate through the legacy model gateway, a booking mutation or a placeholder outcome is exactly what
-   * this service must not do, and nothing here reaches any of them.
+   * The page is the one the queue's own schedule makes due at this pass's single sampled instant, in a
+   * total order: the row that has been waiting longest for an attempt goes first, and the row's identity
+   * decides inside one instant. The scan takes no lock and decides nothing, and its transaction ends
+   * before any session lock is waited for: the candidates it names are only candidates, and each one is
+   * decided in short transactions of its own under its conversation's session lock.
+   *
+   * A candidate that could not run is not left where it stood. It is re-scheduled — a short transaction of
+   * its own, compare-and-set against the generation this pass read — so it leaves the page until its own
+   * bounded instant comes round and the work behind it is read by the next pass. That is the whole
+   * fairness of this queue: it is bounded per pass, it advances by persisted due instants, and it never
+   * needs a scan that walks past the same oldest rows forever. A schedule move that loses its
+   * compare-and-set wrote nothing, which is the correct answer: another pass, an explicit authorized
+   * rebind or a terminal move already decided that row.
+   *
+   * The pass reports what its decisions were: a published reply, a terminal withholding, one more paused
+   * row or a candidate that was gone. Running a candidate through the legacy model gateway, a booking
+   * mutation or a placeholder outcome is exactly what this service must not do, and nothing here reaches
+   * any of them.
    */
   async tick(): Promise<ConversationContinuationSummary> {
+    const at = this.now();
     const candidates = await this.store.transaction(this.companyIdValue, (tx) =>
-      tx.proof.readDueContinuations({ companyId: this.companyIdValue, limit: this.scanLimit }),
+      tx.proof.readDueContinuations({ companyId: this.companyIdValue, at, limit: this.scanLimit }),
     );
     let paused = 0;
     let absent = 0;
     let replied = 0;
     let withheld = 0;
     for (const candidate of candidates) {
-      // A pass never dies on one candidate: a race or a seam failure is one more paused row, and the
-      // next pass reads the queue as it then stands.
+      // A pass never dies on one candidate: a race or a seam failure is one more paused row, whose own
+      // schedule is moved out of this pass's way exactly like an ordinary pause.
       const outcome = await this.advance(candidate).catch(() => null);
-      if (outcome === null) paused += 1;
-      else if (outcome.kind === 'absent') absent += 1;
+      if (outcome === null || outcome.kind === 'paused') {
+        paused += 1;
+        await this.pause(candidate).catch(() => null);
+      } else if (outcome.kind === 'absent') absent += 1;
       else if (outcome.kind === 'replied') replied += 1;
-      else if (outcome.kind === 'withheld') withheld += 1;
-      else paused += 1;
+      else withheld += 1;
     }
     return { scanned: candidates.length, paused, absent, replied, withheld };
+  }
+
+  /**
+   * Re-schedule one candidate this pass could not run, against the generation it read.
+   *
+   * The counted pauses of the row, one more than the candidate carried, cap the wait: the row is due again
+   * after the base doubled that many times, and never later than the cap. The move is a compare-and-set on
+   * `(state = queued, scheduleVersion = <the candidate's>)`, so it lands only on the row this pass actually
+   * read: a row another pass has already re-scheduled, a row an explicit authorized rebind has reset to be
+   * immediately eligible, and a row that reached a terminal state all refuse it and nothing is written.
+   * The instant is sampled here, after the attempt, so a long attempt is charged against the row rather
+   * than against the pass that started it.
+   */
+  private async pause(candidate: ContinuationCandidate): Promise<void> {
+    const attemptCount = candidate.attemptCount + 1;
+    const dueAt = continuationPauseDueAt(this.now(), attemptCount);
+    await this.store.transaction(candidate.companyId, (tx) =>
+      tx.proof.pauseContinuation({
+        companyId: candidate.companyId,
+        conversationId: candidate.conversationId,
+        clientMessageId: candidate.clientMessageId,
+        challengeAlias: candidate.challengeAlias,
+        expectedScheduleVersion: candidate.scheduleVersion,
+        attemptCount,
+        dueAt,
+      }),
+    );
   }
 
   /**
@@ -1377,6 +1444,18 @@ export class ConversationProofService {
     const continuation = await tx.proof.readContinuation(key);
     if (continuation === null || continuation.state !== 'queued') {
       return this.settledPaused(candidate, 'continuation_retired');
+    }
+    // The row's own schedule, read on the locked rows at this transaction's instant: the continuation has
+    // to be the one this pass read — same generation — and it has to be due now. A generation this pass
+    // did not read means another pass or an explicit authorized rebind re-scheduled the row while this one
+    // waited, so the schedule that stands is not this pass's to act on, and a row that is not due yet is
+    // left for the pass its own bounded instant names. Neither is a refusal of the work: both are pauses
+    // that write nothing at all.
+    if (continuation.scheduleVersion !== candidate.scheduleVersion) {
+      return this.settledPaused(candidate, 'schedule_moved');
+    }
+    if (continuation.dueAt === null || continuation.dueAt.getTime() > at.getTime()) {
+      return this.settledPaused(candidate, 'schedule_pending');
     }
     const completion = await tx.proof.readCompletion(key);
     if (completion === null || completion.state !== 'completed') {
@@ -3361,6 +3440,20 @@ function completionOutcome(
     completed: decided.completed,
     continuationQueued: decided.continuationQueued,
   };
+}
+
+/**
+ * The instant one continuation paused `attemptCount` times is next due at.
+ *
+ * It is a pure function of the count and the instant the pause was decided, so two processes that pause
+ * the same row at the same instant derive the same schedule: the base doubles with each counted pause up
+ * to a fixed number of doublings, and the cap bounds every wait however many pauses a row collects. No
+ * randomness and no jitter are involved, so a schedule is reproducible from the row alone.
+ */
+function continuationPauseDueAt(at: Date, attemptCount: number): Date {
+  const doublings = Math.min(Math.max(attemptCount, 1), CONTINUATION_PAUSE_MAX_DOUBLINGS) - 1;
+  const delay = Math.min(CONTINUATION_PAUSE_BASE_MS * 2 ** doublings, CONTINUATION_PAUSE_MAX_MS);
+  return new Date(at.getTime() + delay);
 }
 
 /** One whole integer option, or its default; anything else is a construction fault. */

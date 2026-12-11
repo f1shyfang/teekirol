@@ -123,6 +123,10 @@ interface ContinuationRow {
   state: 'queued' | 'completed' | 'retired';
   retiredAt: Date | null;
   completedAt: Date | null;
+  /** The persisted schedule: when this row may be attempted, how often it paused, its generation. */
+  dueAt: Date | null;
+  attemptCount: number;
+  scheduleVersion: number;
 }
 
 interface LinkRow {
@@ -182,6 +186,15 @@ class World {
   readonly verdicts: { readonly slot: SlotRow; readonly verdict: ApiProofVerdict }[] = [];
   readonly completions: CompletionRow[] = [];
   readonly continuations: ContinuationRow[] = [];
+  /** Every schedule move a pass tried to write, landed or refused by its compare-and-set. */
+  readonly schedules: {
+    readonly conversationId: string;
+    readonly clientMessageId: string;
+    readonly challengeAlias: string;
+    readonly expectedScheduleVersion: number;
+    readonly dueAt: Date;
+    readonly attemptCount: number;
+  }[] = [];
   readonly links: LinkRow[] = [];
   readonly audits: AuditEvent[] = [];
   /** The provider's own typed answers, keyed by correlation. Never a proof, a hash or a handle. */
@@ -383,6 +396,7 @@ class World {
       verdicts: this.verdicts,
       completions: this.completions,
       continuations: this.continuations,
+      schedules: this.schedules,
       links: this.links,
       audits: this.audits,
       status: this.verificationStatus,
@@ -450,6 +464,14 @@ class World {
         ...row,
         queuedAt: instant(row.queuedAt),
         retiredAt: optionalInstant(row.retiredAt),
+        dueAt: optionalInstant(row.dueAt),
+      })),
+    );
+    this.schedules.length = 0;
+    this.schedules.push(
+      ...((state.schedules ?? []) as World['schedules'][number][]).map((entry) => ({
+        ...entry,
+        dueAt: instant(entry.dueAt),
       })),
     );
     this.links.length = 0;
@@ -491,8 +513,11 @@ function transactionScope(world: World): ConciergeTransactionScope {
           conversation: world.conversation(),
         };
       },
-      async lockWorkBinding() {
+      async lockWorkBinding(input: { readonly conversationId: string }) {
         world.log.push('intake:lockWorkBinding');
+        // This world models exactly one conversation's rows: a candidate of any other conversation is one
+        // whose binding this composition cannot resolve, which is its own pause.
+        if (input.conversationId !== CONVERSATION_ID) return { kind: 'conversation_not_found' as const };
         return {
           kind: 'locked' as const,
           principal: world.principal(),
@@ -783,11 +808,27 @@ function transactionScope(world: World): ConciergeTransactionScope {
         }
         return { kind: 'spent' as const, outcome: slot.outcome };
       },
-      async readDueContinuations() {
+      /**
+       * The persisted queue's own page: queued rows whose schedule is due at this pass's instant, in one
+       * total order — due instant first, then the row's identity. It is the repository's read, modelled
+       * with the same predicate and the same order, and the module's bound is respected.
+       */
+      async readDueContinuations(input: { readonly at: Date; readonly limit?: number }) {
         world.log.push('proof:readDueContinuations');
+        const at = input.at.getTime();
+        const limit = input.limit ?? 16;
         return world.continuations
           .filter((row) => row.state === 'queued')
-          .map((row) => continuationCandidate(world, row));
+          .filter((row) => (row.dueAt ?? row.queuedAt).getTime() <= at)
+          .map((row) => continuationCandidate(world, row))
+          .sort(
+            (left, right) =>
+              left.dueAt.getTime() - right.dueAt.getTime() ||
+              left.conversationId.localeCompare(right.conversationId) ||
+              left.clientMessageId.localeCompare(right.clientMessageId) ||
+              left.challengeAlias.localeCompare(right.challengeAlias),
+          )
+          .slice(0, limit);
       },
       async readCompletion() {
         const completion = world.completions[0];
@@ -823,6 +864,9 @@ function transactionScope(world: World): ConciergeTransactionScope {
         const existing = world.continuations[0];
         if (existing !== undefined) return { kind: 'existing' as const, continuation: continuationOf(existing) };
         const row: ContinuationRow = {
+          dueAt: input.at,
+          attemptCount: 0,
+          scheduleVersion: 0,
           conversationId: CONVERSATION_ID,
           clientMessageId: CLIENT_MESSAGE_ID,
           challengeAlias: CHALLENGE_ALIAS,
@@ -841,6 +885,7 @@ function transactionScope(world: World): ConciergeTransactionScope {
         if (row === undefined || row.state !== 'queued') return null;
         row.state = 'retired';
         row.retiredAt = input.at;
+        row.dueAt = null;
         return continuationOf(row);
       },
       async completeContinuation(input: { readonly at: Date }) {
@@ -849,7 +894,52 @@ function transactionScope(world: World): ConciergeTransactionScope {
         if (row === undefined || row.state !== 'queued') return null;
         row.state = 'completed';
         row.completedAt = input.at;
+        row.dueAt = null;
         return continuationOf(row);
+      },
+      /**
+       * The scheduling compare-and-set of one queue row: it lands only on the row this pass read, still
+       * queued at the generation it read, and it advances that generation by exactly one. Everything else
+       * — the row another pass re-scheduled, the row an explicit authorized rebind reset, the row that
+       * reached a terminal state — writes nothing and answers null.
+       */
+      async pauseContinuation(input: {
+        readonly conversationId: string;
+        readonly clientMessageId: string;
+        readonly challengeAlias: string;
+        readonly expectedScheduleVersion: number;
+        readonly dueAt: Date;
+        readonly attemptCount: number;
+      }) {
+        world.log.push('proof:pauseContinuation');
+        world.schedules.push({ ...input });
+        const row = world.continuations.find(
+          (entry) =>
+            entry.conversationId === input.conversationId &&
+            entry.clientMessageId === input.clientMessageId &&
+            entry.challengeAlias === input.challengeAlias,
+        );
+        if (row === undefined || row.state !== 'queued') return null;
+        if (row.scheduleVersion !== input.expectedScheduleVersion) return null;
+        row.dueAt = input.dueAt;
+        row.attemptCount = input.attemptCount;
+        row.scheduleVersion += 1;
+        return continuationOf(row);
+      },
+      /** The queue's half of an explicit authorized rebind, in the retry's own transaction. */
+      async reauthorizeContinuation(input: { readonly conversationId: string; readonly clientMessageId: string }) {
+        world.log.push('proof:reauthorizeContinuation');
+        let moved = 0;
+        for (const row of world.continuations) {
+          if (row.state !== 'queued') continue;
+          if (row.conversationId !== input.conversationId) continue;
+          if (row.clientMessageId !== input.clientMessageId) continue;
+          row.dueAt = world.at();
+          row.attemptCount = 0;
+          row.scheduleVersion += 1;
+          moved += 1;
+        }
+        return moved;
       },
       async hasOutstandingWork() {
         world.log.push('proof:hasOutstandingWork');
@@ -1012,6 +1102,9 @@ function continuationOf(row: ContinuationRow): ApiProofContinuation {
     queuedAt: row.queuedAt,
     retiredAt: row.retiredAt,
     completedAt: row.completedAt,
+    dueAt: row.dueAt,
+    attemptCount: row.attemptCount,
+    scheduleVersion: row.scheduleVersion,
   };
 }
 
@@ -1029,6 +1122,9 @@ function continuationCandidate(world: World, row: ContinuationRow): Continuation
     admittingKidId: KID_A,
     eligibleKidId: KID_A,
     queuedAt: row.queuedAt,
+    dueAt: row.dueAt ?? row.queuedAt,
+    attemptCount: row.attemptCount,
+    scheduleVersion: row.scheduleVersion,
   };
 }
 
@@ -1582,6 +1678,37 @@ test('a verified retry of a grant whose window has closed answers the closed cha
 });
 
 /**
+ * More than two pages of valid held continuations, plus the one turn a pass is supposed to run.
+ *
+ * The paused rows are ordinary queued continuations of other conversations — each with a completed grant,
+ * a queued continuation and an instant it was paused at — and they are all due at this world's start, so
+ * they are strictly older than the held turn behind them. A pass reads one bounded page, and every row it
+ * could not run leaves the page with a later due instant of its own. That is what makes the turn behind
+ * two full pages reachable at all, and it is why the rows are seeded *ahead* of it rather than beside it.
+ */
+const PAUSED_CONVERSATION_COUNT = 40;
+
+function seedPausedContinuations(world: World): void {
+  for (let index = 0; index < PAUSED_CONVERSATION_COUNT; index += 1) {
+    const suffix = String(index + 1).padStart(4, '0');
+    const queuedAt = new Date(START.getTime() + index);
+    world.continuations.push({
+      conversationId: `eeeeeeee-0000-4000-8000-00000000${suffix}`,
+      clientMessageId: `ffffffff-0000-4000-8000-00000000${suffix}`,
+      challengeAlias: `aaaaaaaa-0000-4000-8000-00000000${suffix}`,
+      caseId: `bbbbbbbb-0000-4000-8000-00000000${suffix}`,
+      queuedAt,
+      state: 'queued',
+      retiredAt: null,
+      completedAt: null,
+      dueAt: queuedAt,
+      attemptCount: 2,
+      scheduleVersion: 2,
+    });
+  }
+}
+
+/**
  * The world one held continuation resumes on.
  *
  * It is built through the service itself: one correct submission at one instant reserves its slot, grants
@@ -1705,4 +1832,117 @@ test('a revision or a proof deadline that moves while the fields are reviewed st
       assert.ok(world.log.indexOf('proof:readScope', reviewed) > reviewed);
     }
   }
+});
+
+test('more than two pages of paused rows are bounded per pass and the turn behind them runs once', async () => {
+  const world = await heldWorld();
+  seedPausedContinuations(world);
+  const { service } = harness({ world, seams: { heldReply: buildHeldReply(world) } });
+
+  // The page is bounded and the rows in it are the oldest due work: the held turn is behind two full pages,
+  // so the first pass cannot reach it, and every row it could not run is re-scheduled out of its way.
+  const first = await service.tick();
+  assert.deepEqual(first, { scanned: 16, paused: 16, absent: 0, replied: 0, withheld: 0 });
+  assert.equal(world.replies.length, 0);
+  assert.equal(world.continuations[0]?.state, 'queued');
+  // Each paused row carries the next generation and a later due instant, derived from the count it already
+  // carried: this is a persisted schedule, not a pass that will read the same page again.
+  const paused = world.continuations.slice(1, 17);
+  for (const row of paused) {
+    assert.equal(row.state, 'queued');
+    assert.equal(row.attemptCount, 3);
+    assert.equal(row.scheduleVersion, 3);
+    assert.ok((row.dueAt?.getTime() ?? 0) > now(60).getTime(), 'the paused row is not due at this instant');
+  }
+  // Sixteen moves, in one total order, each naming the generation the page read and the count it commits.
+  assert.deepEqual(
+    world.schedules.map((entry) => [entry.expectedScheduleVersion, entry.attemptCount]),
+    Array.from({ length: 16 }, () => [2, 3]),
+  );
+
+  // The second and third passes: 16 more, then the last eight rows together with the held turn, whose
+  // proof completed and whose queue row is due. Progress is bounded by the page, not by the queue's length.
+  assert.deepEqual(await service.tick(), { scanned: 16, paused: 16, absent: 0, replied: 0, withheld: 0 });
+  assert.deepEqual(await service.tick(), { scanned: 9, paused: 8, absent: 0, replied: 1, withheld: 0 });
+  assert.equal(world.replies.length, 1, 'the eligible turn published exactly one reply');
+  assert.equal(world.continuations[0]?.state, 'completed');
+  assert.equal(world.continuations[0]?.dueAt, null, 'a finished continuation carries no schedule');
+
+  // A restart of the process: the same queue, read by a service that never saw the passes above. Nothing is
+  // due at this instant, so nothing runs and nothing is published a second time.
+  const restarted = harness({ world, seams: { heldReply: buildHeldReply(world) } });
+  assert.deepEqual(await restarted.service.tick(), { scanned: 0, paused: 0, absent: 0, replied: 0, withheld: 0 });
+  assert.equal(world.replies.length, 1);
+
+  // Their own schedules bring the paused rows back, one bounded page at a time, and the finished turn stays
+  // finished: the queue advances without ever re-running what it already published.
+  world.setClock(now(130));
+  assert.deepEqual(await restarted.service.tick(), { scanned: 16, paused: 16, absent: 0, replied: 0, withheld: 0 });
+  assert.equal(world.replies.length, 1);
+  assert.equal(world.continuations[0]?.state, 'completed');
+});
+
+test('an authorized rebind makes the paused queued turn immediately eligible and it publishes once', async () => {
+  const world = await heldWorld('revision');
+  seedPausedContinuations(world);
+  const { service } = harness({ world, seams: { heldReply: buildHeldReply(world) } });
+
+  // The pass reaches only the oldest paused page; the held turn's own schedule is untouched by that.
+  assert.deepEqual(await service.tick(), { scanned: 16, paused: 16, absent: 0, replied: 0, withheld: 0 });
+  const heldBefore = world.continuations[0];
+  assert.equal(heldBefore?.state, 'queued');
+  assert.equal(heldBefore?.scheduleVersion, 0);
+  assert.equal(heldBefore?.dueAt?.getTime(), now(60).getTime());
+
+  // One pass that reaches the held turn, with the revision moving under its projection: the pause is
+  // written against the generation this pass read, so the row is postponed by its own bounded schedule.
+  const movedPast = await service.tick();
+  assert.deepEqual(movedPast, { scanned: 16, paused: 16, absent: 0, replied: 0, withheld: 0 });
+  const pausedAt = await service.tick();
+  assert.deepEqual(pausedAt, { scanned: 9, paused: 9, absent: 0, replied: 0, withheld: 0 });
+  const heldPaused = world.continuations[0];
+  assert.equal(heldPaused?.state, 'queued', 'a paused turn is still queued work');
+  assert.equal(heldPaused?.scheduleVersion, 1);
+  assert.equal(heldPaused?.attemptCount, 1);
+  assert.ok((heldPaused?.dueAt?.getTime() ?? 0) > now(60).getTime(), 'the pause is a later instant');
+  assert.equal(world.replies.length, 0);
+  // A pass at the same instant reads nothing: the row's own schedule is what decides when it is read.
+  assert.deepEqual(await service.tick(), { scanned: 0, paused: 0, absent: 0, replied: 0, withheld: 0 });
+
+  // The explicit authorized rebind, in the retry's own transaction: the queued continuation of exactly this
+  // `(C, M)` becomes due at the retry's instant again and its counted pauses reset — and the generation
+  // advances, so a pause derived from the paused state can no longer be written over it.
+  const scope = transactionScope(world);
+  const moved = await scope.proof.reauthorizeContinuation({
+    companyId: COMPANY_A,
+    conversationId: CONVERSATION_ID,
+    clientMessageId: CLIENT_MESSAGE_ID,
+    at: now(60),
+  });
+  assert.equal(moved, 1, 'exactly the held turn of this admission was reauthorized');
+  const rebound = world.continuations[0];
+  assert.equal(rebound?.scheduleVersion, 2);
+  assert.equal(rebound?.attemptCount, 0);
+  assert.equal(rebound?.dueAt?.getTime(), now(60).getTime(), 'immediately eligible, not after a backoff');
+  // The stale pause the earlier pass derived is refused by the generation it named.
+  const stalePause = await scope.proof.pauseContinuation({
+    companyId: COMPANY_A,
+    conversationId: CONVERSATION_ID,
+    clientMessageId: CLIENT_MESSAGE_ID,
+    challengeAlias: CHALLENGE_ALIAS,
+    expectedScheduleVersion: 1,
+    attemptCount: 2,
+    dueAt: now(200),
+  });
+  assert.equal(stalePause, null);
+  assert.equal(world.continuations[0]?.dueAt?.getTime(), now(60).getTime());
+
+  // The very next pass runs it, and the reply is this turn's once.
+  assert.deepEqual(await service.tick(), { scanned: 1, paused: 0, absent: 0, replied: 1, withheld: 0 });
+  assert.equal(world.replies.length, 1);
+  assert.equal(world.continuations[0]?.state, 'completed');
+  // A restart publishes nothing more, and the pause the rebind replaced is nowhere in the queue.
+  const restarted = harness({ world, seams: { heldReply: buildHeldReply(world) } });
+  assert.deepEqual(await restarted.service.tick(), { scanned: 0, paused: 0, absent: 0, replied: 0, withheld: 0 });
+  assert.equal(world.replies.length, 1);
 });

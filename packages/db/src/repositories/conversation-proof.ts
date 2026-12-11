@@ -169,6 +169,11 @@ export interface ProofSubmissionLookupInput extends ProofCompletionLookupInput {
  * locks before it decides anything. `address` is the conversation's own stored private address — the
  * key of its session advisory lock — and `eligibleKidId` is the kid an explicit retry bound, which is
  * a hint the locked re-read confirms rather than trusts.
+ *
+ * `dueAt`, `attemptCount` and `scheduleVersion` are the row's persisted schedule: the instant it became
+ * this page's work, the number of pauses that instant stands for, and the generation every write about
+ * it has to name. The pass schedules a paused row only against that generation, so the row it read can
+ * never be postponed by a worker that lost the race to another one.
  */
 export interface ContinuationCandidate {
   readonly companyId: string;
@@ -182,10 +187,15 @@ export interface ContinuationCandidate {
   readonly admittingKidId: string | null;
   readonly eligibleKidId: string | null;
   readonly queuedAt: Date;
+  readonly dueAt: Date;
+  readonly attemptCount: number;
+  readonly scheduleVersion: number;
 }
 
 export interface ReadDueContinuationsInput {
   readonly companyId: string;
+  /** The instant the pass judges the schedule at; the injected clock, never the database's own. */
+  readonly at: Date;
   /** At most this many candidates, clamped to the module's own bound. */
   readonly limit?: number;
 }
@@ -302,6 +312,17 @@ export interface ApiProofContinuation {
   readonly retiredAt: Date | null;
   /** When the continuation finished by publishing the held turn's reply, or null. */
   readonly completedAt: Date | null;
+  /**
+   * The instant this queued continuation may next be attempted, or null once it is terminal.
+   *
+   * A queued row always carries one: the instant it was queued while it has never paused, and a later
+   * bounded instant after a pause. A terminal row carries none, because nothing attempts it again.
+   */
+  readonly dueAt: Date | null;
+  /** How many paused attempts produced that instant. */
+  readonly attemptCount: number;
+  /** The scheduling generation a scheduling write has to name; it advances by exactly one per write. */
+  readonly scheduleVersion: number;
 }
 
 /** The exact `(C, M, H)` of one completion, its continuation or its outstanding proof work. */
@@ -319,6 +340,36 @@ export interface ProofCompletionMoveInput extends ProofCompletionLookupInput {
 
 export interface EnqueueContinuationInput extends ProofCompletionLookupInput {
   readonly caseId: string;
+  readonly at: Date;
+}
+
+/**
+ * One schedule move of a queued continuation, compare-and-set against the generation it was read at.
+ *
+ * `dueAt` is the instant the row becomes attemptable again and `attemptCount` the number of pauses that
+ * instant stands for; both are derived by the caller from the candidate it read, and neither can be
+ * applied unless `expectedScheduleVersion` is still the stored generation. The generation is what makes
+ * the move a fence: an explicit authorized rebind, a completion or another pass that already scheduled
+ * this row advances it, so a delayed pass that read an older one writes nothing at all.
+ */
+export interface ScheduleContinuationInput extends ProofCompletionLookupInput {
+  readonly expectedScheduleVersion: number;
+  readonly dueAt: Date;
+  readonly attemptCount: number;
+}
+
+/**
+ * One explicit authorized rebind, applied to the queued continuations of the exact `(C, M)` it binds.
+ *
+ * A retry that re-binds a live read+send credential to an already admitted message makes that message's
+ * queued continuations immediately attemptable again, in the retry's own transaction, resetting the
+ * bounded schedule they were paused under. The generation still advances, so a pause a delayed pass is
+ * about to write cannot land on top of the rebind.
+ */
+export interface ReauthorizeContinuationInput {
+  readonly companyId: string;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
   readonly at: Date;
 }
 
@@ -557,12 +608,16 @@ export interface ConversationProofRepository {
    */
   readSubmission(input: ProofSubmissionLookupInput): Promise<ProofSubmissionState>;
   /**
-   * A bounded, non-locking page of this company's queued continuations.
+   * A bounded, non-locking page of this company's queued continuations that are due now.
    *
    * It reads only work a later dispatch could progress: a queued continuation of a completed grant, in
    * a live conversation inside its retention window, whose receipt is still an accepted admission and
-   * whose case is still the conversation's own. The page is ordered by the instant it was queued, so a
-   * persistent row cannot starve the work behind it. Nothing is locked and nothing is decided here.
+   * whose case is still the conversation's own — and whose own schedule has come round, `dueAt` at or
+   * before the caller's instant. The page is ordered by that due instant and, inside one instant, by the
+   * row's identity, so the order is total and two passes that read the same queue read the same order.
+   * A row this pass pauses leaves the page until its own schedule brings it back, which is what keeps a
+   * persistent row from starving the work behind it without a scan that walks the whole queue. Nothing
+   * is locked and nothing is decided here.
    */
   readDueContinuations(input: ReadDueContinuationsInput): Promise<ContinuationCandidate[]>;
   /** The completion of this exact `(C, M, H)`, read without locking it. */
@@ -609,6 +664,25 @@ export interface ConversationProofRepository {
    * another pass finished or retired it — so the caller must not claim its own reply as this turn's.
    */
   completeContinuation(input: ProofCompletionMoveInput): Promise<ApiProofContinuation | null>;
+  /**
+   * Move one queued continuation's schedule, compare-and-set against the generation it was read at.
+   *
+   * `null` means the row was no longer queued at that generation — another pass scheduled it, an explicit
+   * authorized rebind reset it, or it reached a terminal state — so nothing was written and the caller's
+   * pause simply does not stand. A returned row is the schedule this call committed, and its generation is
+   * the one any later write about the row has to name.
+   */
+  pauseContinuation(input: ScheduleContinuationInput): Promise<ApiProofContinuation | null>;
+  /**
+   * Make the queued continuations of one exact `(C, M)` immediately attemptable, once.
+   *
+   * It is the queue's half of an explicit authorized rebind and runs in that retry's own transaction: the
+   * `dueAt` of every queued continuation of this admission becomes the retry's instant, its counted pauses
+   * go back to zero, and its generation advances by one so a delayed pause cannot be written over it.
+   * `0` means this `(C, M)` has no queued continuation, which is every admission whose proof never
+   * completed or whose turn already ran or was retired.
+   */
+  reauthorizeContinuation(input: ReauthorizeContinuationInput): Promise<number>;
   /**
    * Whether this challenge still has proof work or a completion outstanding.
    *
@@ -738,6 +812,9 @@ interface ContinuationRow {
   readonly queuedAt: Date;
   readonly retiredAt: Date | null;
   readonly completedAt: Date | null;
+  readonly dueAt: Date | null;
+  readonly attemptCount: number;
+  readonly scheduleVersion: number;
 }
 
 /** One challenge's binding as the active intent and its own verification committed it. */
@@ -772,6 +849,9 @@ interface ContinuationCandidateRow {
   readonly admittingKidId: string | null;
   readonly eligibleKidId: string | null;
   readonly queuedAt: Date;
+  readonly dueAt: Date;
+  readonly attemptCount: number;
+  readonly scheduleVersion: number;
 }
 
 /** One outstanding completion as the bounded internal scan reads it, joined to its conversation. */
@@ -836,7 +916,7 @@ const COMPLETION_COLUMNS = Prisma.sql`
 
 const CONTINUATION_COLUMNS = Prisma.sql`
   "companyId", "conversationId", "clientMessageId", "challengeAlias", "caseId", "state", "queuedAt",
-  "retiredAt", "completedAt"`;
+  "retiredAt", "completedAt", "dueAt", "attemptCount", "scheduleVersion"`;
 
 function toScope(row: ScopeRow): ApiProofScope {
   return {
@@ -916,6 +996,9 @@ function toContinuation(row: ContinuationRow): ApiProofContinuation {
     queuedAt: row.queuedAt,
     retiredAt: row.retiredAt,
     completedAt: row.completedAt,
+    dueAt: row.dueAt,
+    attemptCount: row.attemptCount,
+    scheduleVersion: row.scheduleVersion,
   };
 }
 
@@ -1375,13 +1458,19 @@ export function createConversationProofRepository(
 
     async readDueContinuations(input) {
       assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a due scan needs the instant it is judged at');
       const limit = Number.isInteger(input.limit)
         ? Math.min(Math.max(input.limit as number, 1), MAX_CONTINUATION_SCAN)
         : DEFAULT_CONTINUATION_SCAN;
+      // One page of the rows whose own schedule has come round, ordered by that schedule and then by the
+      // row's identity so the order is total: two passes at one instant read the same page in the same
+      // order. The pass's instant is the caller's injected clock and never the database's, and it is also
+      // the retention bound below, so a pass judges one instant throughout.
       const rows = await tx.$queryRaw<ContinuationCandidateRow[]>(Prisma.sql`
         SELECT c."conversationId", c."clientMessageId", c."challengeAlias", c."caseId",
                v."principalId", v."ownerId", v."address",
-               r."admittingKidId", r."eligibleKidId", c."queuedAt"
+               r."admittingKidId", r."eligibleKidId", c."queuedAt",
+               c."dueAt", c."attemptCount", c."scheduleVersion"
         FROM "ConversationContinuation" c
         JOIN "ConversationProofCompletion" p
           ON p."companyId" = c."companyId"
@@ -1398,10 +1487,11 @@ export function createConversationProofRepository(
          AND r."clientMessageId" = c."clientMessageId"
         WHERE c."companyId" = ${companyId}::uuid
           AND c."state" = 'queued'::"ConversationContinuationState"
+          AND c."dueAt" <= ${at}::timestamptz
           AND v."retiredAt" IS NULL
-          AND v."retireAt" > CURRENT_TIMESTAMP
+          AND v."retireAt" > ${at}::timestamptz
           AND r."state" = 'accepted'::"ConversationReceiptState"
-        ORDER BY c."queuedAt" ASC, c."conversationId" ASC
+        ORDER BY c."dueAt" ASC, c."conversationId" ASC, c."clientMessageId" ASC, c."challengeAlias" ASC
         LIMIT ${limit}`);
       return rows.map((row) => ({
         companyId,
@@ -1415,7 +1505,59 @@ export function createConversationProofRepository(
         admittingKidId: row.admittingKidId,
         eligibleKidId: row.eligibleKidId,
         queuedAt: row.queuedAt,
+        dueAt: row.dueAt,
+        attemptCount: row.attemptCount,
+        scheduleVersion: row.scheduleVersion,
       }));
+    },
+
+    async pauseContinuation(input) {
+      assertCompany(context, input.companyId);
+      const dueAt = assertInstant(input.dueAt, 'a scheduling move needs the instant it is due at');
+      if (!Number.isInteger(input.expectedScheduleVersion) || input.expectedScheduleVersion < 0) {
+        throw contractViolation('a scheduling move names the generation it read', {});
+      }
+      if (!Number.isInteger(input.attemptCount) || input.attemptCount < 1) {
+        throw contractViolation('a scheduling move counts the pause it commits', {});
+      }
+      // `(state, scheduleVersion)` is the compare-and-set: only a row this pass read, still queued at the
+      // generation it read, takes the later instant. A row another pass scheduled, a row an explicit
+      // authorized rebind reset and a row that reached a terminal state all write nothing, so a delayed
+      // pass can never postpone work it no longer owns.
+      const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
+        UPDATE "ConversationContinuation"
+        SET "dueAt" = ${dueAt}::timestamptz,
+            "attemptCount" = ${input.attemptCount},
+            "scheduleVersion" = "scheduleVersion" + 1
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "challengeAlias" = ${input.challengeAlias}::uuid
+          AND "state" = 'queued'
+          AND "scheduleVersion" = ${input.expectedScheduleVersion}
+        RETURNING ${CONTINUATION_COLUMNS}`);
+      const row = rows[0];
+      return row === undefined ? null : toContinuation(row);
+    },
+
+    async reauthorizeContinuation(input) {
+      assertCompany(context, input.companyId);
+      const at = assertInstant(input.at, 'a rebind needs the instant it happened at');
+      // Every queued continuation of this exact `(C, M)`: the receipt the retry re-bound is the
+      // admission of that pair, so its continuations are the ones the rebind makes runnable. Each one
+      // becomes due at this instant with its counted pauses reset, and its generation advances exactly
+      // once — which is what refuses a pause a delayed pass derived from the state before the rebind.
+      const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
+        UPDATE "ConversationContinuation"
+        SET "dueAt" = ${at}::timestamptz,
+            "attemptCount" = 0,
+            "scheduleVersion" = "scheduleVersion" + 1
+        WHERE "companyId" = ${companyId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "state" = 'queued'
+        RETURNING ${CONTINUATION_COLUMNS}`);
+      return rows.length;
     },
 
     async readCompletion(input) {
@@ -1477,13 +1619,16 @@ export function createConversationProofRepository(
       const at = assertInstant(input.at, 'a continuation enqueue needs the instant it happened at');
       // The conflict target is the held continuation's own identity, so a replayed acknowledgement of
       // the same proof queues nothing a second time and the first row stands.
+      // A new continuation is due at the instant it is queued: it has not paused, so its counted attempts
+      // and its scheduling generation both start at zero.
       const inserted = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
         INSERT INTO "ConversationContinuation" (
           "companyId", "conversationId", "clientMessageId", "challengeAlias", "caseId", "state",
-          "queuedAt")
+          "queuedAt", "dueAt", "attemptCount", "scheduleVersion")
         VALUES (
           ${companyId}::uuid, ${input.conversationId}::uuid, ${input.clientMessageId}::uuid,
-          ${input.challengeAlias}::uuid, ${input.caseId}::uuid, 'queued', ${at}::timestamptz)
+          ${input.challengeAlias}::uuid, ${input.caseId}::uuid, 'queued', ${at}::timestamptz,
+          ${at}::timestamptz, 0, 0)
         ON CONFLICT ("companyId", "conversationId", "clientMessageId", "challengeAlias") DO NOTHING
         RETURNING ${CONTINUATION_COLUMNS}`);
       const created = inserted[0];
@@ -1501,9 +1646,11 @@ export function createConversationProofRepository(
     async retireContinuation(input) {
       assertCompany(context, input.companyId);
       const at = assertInstant(input.at, 'a continuation move needs the instant it happened at');
+      // A retired continuation carries no schedule: the migration's check demands the due instant is
+      // cleared in the same statement that stamps the terminal one, so nothing can attempt it again.
       const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
         UPDATE "ConversationContinuation"
-        SET "state" = 'retired', "retiredAt" = ${at}::timestamptz
+        SET "state" = 'retired', "retiredAt" = ${at}::timestamptz, "dueAt" = NULL
         WHERE "companyId" = ${companyId}::uuid
           AND "conversationId" = ${input.conversationId}::uuid
           AND "clientMessageId" = ${input.clientMessageId}::uuid
@@ -1519,9 +1666,11 @@ export function createConversationProofRepository(
       const at = assertInstant(input.at, 'a continuation move needs the instant it happened at');
       // `queued` is the compare-and-set: a continuation another pass already finished or retired is left
       // exactly as it stands, and the caller reads that as "not this turn's reply".
+      // A finished continuation carries no schedule either: the same statement stamps the finish and
+      // clears the due instant, so a finished turn is never this queue's work again.
       const rows = await tx.$queryRaw<ContinuationRow[]>(Prisma.sql`
         UPDATE "ConversationContinuation"
-        SET "state" = 'completed', "completedAt" = ${at}::timestamptz
+        SET "state" = 'completed', "completedAt" = ${at}::timestamptz, "dueAt" = NULL
         WHERE "companyId" = ${companyId}::uuid
           AND "conversationId" = ${input.conversationId}::uuid
           AND "clientMessageId" = ${input.clientMessageId}::uuid

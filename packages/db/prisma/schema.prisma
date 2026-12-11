@@ -3361,6 +3361,15 @@ model ConversationProofCompletion {
 /// a replayed acknowledgement of the same proof never queues a second turn. A completion marked
 /// `completed` queues it; the historical repair of a non-live grant retires it without running it, and
 /// the held-turn reply moves it `completed` once, in the transaction that published that reply.
+///
+/// The three scheduling columns are what makes the due pass bounded and fair. `dueAt` is the instant
+/// this row may next be attempted: the queue instant while it has never paused, later while a bounded
+/// backoff holds it, and `null` once it is terminal. `attemptCount` counts the pauses that produced
+/// that instant, so the schedule is a capped function of the row rather than of the pass. `scheduleVersion`
+/// is the compare-and-set token of the schedule itself: every scheduling write advances it by exactly
+/// one (the database refuses anything else), so a delayed worker that read an older version writes
+/// nothing, and an explicit authorized rebind resets the row by advancing it — the paused work it
+/// replaced can no longer be postponed by the pass that lost the race.
 model ConversationContinuation {
   conversationId  String                        @db.Uuid
   clientMessageId String                        @db.Uuid
@@ -3374,9 +3383,15 @@ model ConversationContinuation {
   retiredAt       DateTime?                     @db.Timestamptz(3)
   /// When the continuation finished by publishing the held turn's final reply. Set once.
   completedAt     DateTime?                     @db.Timestamptz(3)
+  /// The instant this queued continuation may next be attempted, or null once it is terminal.
+  dueAt           DateTime?                     @db.Timestamptz(3)
+  /// How many paused attempts produced the due instant. Bounded, and never rewritten by a terminal move.
+  attemptCount    Int                           @default(0)
+  /// The scheduling generation a scheduling write has to name. Advanced by exactly one per write.
+  scheduleVersion Int                           @default(0)
 
   @@id([companyId, conversationId, clientMessageId, challengeAlias], map: "ConversationContinuation_pkey")
-  @@index([companyId, state, queuedAt], map: "ConversationContinuation_due_idx")
+  @@index([companyId, state, dueAt, conversationId, clientMessageId, challengeAlias], map: "ConversationContinuation_due_idx")
 }
 
 /// The typed public verdict of one settled slot. There is no fifth value.

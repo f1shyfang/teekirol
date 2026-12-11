@@ -176,9 +176,53 @@ test('the continuation check admits completed and keeps both earlier cases', asy
     `;
     assert.deepEqual(
       columns.map((row) => row.column_name),
-      ['companyId', 'conversationId', 'clientMessageId', 'challengeAlias', 'caseId', 'state', 'queuedAt', 'retiredAt', 'completedAt'],
+      [
+        'companyId',
+        'conversationId',
+        'clientMessageId',
+        'challengeAlias',
+        'caseId',
+        'state',
+        'queuedAt',
+        'retiredAt',
+        'completedAt',
+        'dueAt',
+        'attemptCount',
+        'scheduleVersion',
+      ],
     );
-    assert.equal(columns.at(-1)?.is_nullable, 'YES', 'a live row carries no finish instant');
+    assert.equal(columns.at(-3)?.is_nullable, 'YES', 'a terminal row carries no due instant');
+    assert.equal(columns.at(-2)?.is_nullable, 'NO', 'a paused count is always a number');
+    assert.equal(columns.at(-1)?.is_nullable, 'NO', 'a scheduling generation is always a number');
+
+    // The schedule the due pass reads is the one this release added: a queued row is due at an instant and
+    // carries no terminal one, a terminal row carries neither a schedule nor a due instant, nothing is due
+    // before it was queued, and neither the count nor the generation is negative.
+    for (const name of [
+      'ConversationContinuation_due_shape',
+      'ConversationContinuation_due_after_queue',
+      'ConversationContinuation_attempt_count_nonnegative',
+      'ConversationContinuation_schedule_version_nonnegative',
+    ]) {
+      assert.ok(
+        constraints.some((row) => row.conname === name),
+        `${name} is part of the applied schema`,
+      );
+    }
+    const dueShape = constraints.find((row) => row.conname === 'ConversationContinuation_due_shape');
+    assert.match(dueShape?.definition ?? '', /'queued'::text/u);
+    assert.match(dueShape?.definition ?? '', /"dueAt" IS NOT NULL/u);
+
+    // The due path is the schedule and its tie breakers, so one page has a total order.
+    const indexes = await prisma.$queryRaw<{ indexdef: string }[]>`
+      SELECT indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public' AND indexname = 'ConversationContinuation_due_idx'
+    `;
+    assert.equal(indexes.length, 1, 'the due index still exists');
+    // PostgreSQL prints the known-safe lower-case `state` unquoted, so accept it with or without the
+    // surrounding quotes that the mixed-case identifiers above and below always need.
+    assert.match(indexes[0]?.indexdef ?? '', /"companyId", "?state"?, "dueAt", "conversationId", "clientMessageId", "challengeAlias"/u);
   } finally {
     await prisma.$disconnect();
   }
@@ -202,6 +246,12 @@ test('the continuation guard admits both terminal moves and keeps each one termi
     // The tuple and the retention rules of the earlier body survive the replacement.
     assert.match(definition, /never deleted/u);
     assert.match(definition, /keeps the tuple it was queued under/u);
+    // And the one admission this release adds: a queued row may be re-scheduled, by exactly one
+    // generation, and a terminal move has to clear the due instant it can no longer be attempted at.
+    assert.match(definition, /a scheduling update advances the scheduling generation by exactly one/u);
+    assert.match(definition, /NEW\."scheduleVersion" <> OLD\."scheduleVersion" \+ 1/u);
+    assert.match(definition, /a queued continuation always has a due instant/u);
+    assert.match(definition, /AND NEW\."dueAt" IS NULL/u);
 
     const triggers = await prisma.$queryRaw<{ tgname: string; proname: string }[]>`
       SELECT t.tgname, p.proname

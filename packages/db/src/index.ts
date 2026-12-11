@@ -62,7 +62,9 @@ export type {
   ProofVerdictResult,
   ReadExpiredReservationsInput,
   ReadOutstandingCompletionsInput,
+  ReauthorizeContinuationInput,
   RegisterProofScopeInput,
+  ScheduleContinuationInput,
 } from './repositories/conversation-proof.js';
 export type {
   ConversationVisibilityRepository,

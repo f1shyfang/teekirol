@@ -662,7 +662,22 @@ export class ConversationSendService {
     if (existing.eligibleKidId === access.kidId) return accepted(existing);
 
     const appended = await tx.intake.reauthorize({ ...delivery, kidId: access.kidId });
-    if (appended.kind === 'bound') return accepted(existing);
+    if (appended.kind === 'bound') {
+      // The queue's half of this rebind, in this same transaction and before the answer: the held
+      // continuation of exactly this `(C, M)` is due at this instant again, with the bounded schedule it
+      // was paused under reset and its generation advanced. It is the read+send grant proved above that
+      // makes that continuation runnable, so it is made runnable here rather than left behind a pause a
+      // later pass would have to wait out — and the generation it advances is what refuses a pause a
+      // delayed pass derived from the state before this rebind. Nothing else about the retry changes: the
+      // receipt, the authority history and the turn are the ones `reauthorize` just bound.
+      await tx.proof.reauthorizeContinuation({
+        companyId: delivery.companyId,
+        conversationId: delivery.conversationId,
+        clientMessageId: delivery.clientMessageId,
+        at,
+      });
+      return accepted(existing);
+    }
     if (appended.kind === 'not_found') {
       return conversationFailure('not_found', 'conversation_not_found');
     }
