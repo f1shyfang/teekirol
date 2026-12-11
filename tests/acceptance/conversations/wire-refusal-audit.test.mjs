@@ -330,8 +330,12 @@ test('one policy answers the outage and then records exactly the restored reques
   const refused = await answer(wire);
   assert.equal(refused.status, 503);
   const refusedFacts = transportFacts(refused);
-  assert.deepEqual(Object.keys(refusedFacts.envelope.error), ['code', 'requestId']);
-  assert.equal(refusedFacts.envelope.error.code, 'temporarily_unavailable');
+  // The whole inner object, not just its code: the envelope names this request and no other, and the
+  // id it names is the one the header already carried.
+  assert.deepEqual(refusedFacts.envelope.error, {
+    code: 'temporarily_unavailable',
+    requestId: refusedFacts.headers['x-request-id'],
+  });
   assert.equal(refusedFacts.headers['retry-after'], '1');
   // The failed attempt recorded no decision and dispatched no admission: an answer that was never
   // given claims nothing, and nothing was admitted beside it.
@@ -344,7 +348,12 @@ test('one policy answers the outage and then records exactly the restored reques
 
   assert.equal(result.status, 400);
   const { headers, envelope } = transportFacts(result, RESTORED_REQUEST_ID);
-  assert.equal(envelope.error.code, 'invalid_request');
+  // The same whole inner object as the outage pair, with this request's own code: the restored answer
+  // names the restored request and no other, and names it by the header's own id.
+  assert.deepEqual(envelope.error, {
+    code: 'invalid_request',
+    requestId: headers['x-request-id'],
+  });
   // The restored refusal is the ordinary shape answer: no wait beside it, unlike the 503 pair.
   assert.equal(headers['retry-after'], undefined);
   // Exactly one decision, and it is the restored request's own: the tenant, the conversation's

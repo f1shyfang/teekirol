@@ -133,7 +133,10 @@
  *      count read immediately before it — the case-less start under the refusals recorded before any
  *      case existed, the other eight under this conversation's exact attached case, the discriminator
  *      under the encoding rule the media stage declares and the rest under the shape rule, each
- *      leaving the other rule's count unmoved. No admission or visibility counter and no tenant
+ *      leaving the other rule's count unmoved, and each is also read by identity: the tenant's named
+ *      intake blocks before and after that one request, so exactly one new row, none of the earlier
+ *      ones gone, naming that request's own identity derived from its response request id, its case
+ *      (none for the start) and the rule it won. No admission or visibility counter and no tenant
  *      conversation moves, and no dispatch is traced — a call that never happened leaves nothing
  *      this driver can read. The conversation's receipt, turn, transcript, proof and case audit
  *      facts are compared whole before and after, its handoff rows, turns and transcript by the
@@ -3473,6 +3476,66 @@ async function readRefusalAudit(caseId = undefined) {
 }
 
 /**
+ * The identity of every intake block the tenant holds, read and never written.
+ *
+ * The same rows `readRefusalAudit` counts, but named rather than counted: each decision's own id, the
+ * logical request it was recorded for, the case it names and the rule that won. A caller reads this
+ * immediately before and after one request and compares the two sets, so the row a request added is
+ * identified by difference rather than by a count that two requests could each explain. The ids are
+ * used only inside that comparison and are never printed or written.
+ */
+async function readRefusalDecisionRows() {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    const rows = await client.guardDecisionRecord.findMany({
+      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block' },
+      select: { decisionId: true, logicalRequestId: true, caseId: true, winningRule: true },
+    });
+    return rows.map((row) => ({
+      decisionId: row.decisionId,
+      logicalRequestId: row.logicalRequestId,
+      caseId: row.caseId ?? null,
+      winningRule: row.winningRule ?? null,
+    }));
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The audited scope one refusal of this conversation is recorded under.
+ *
+ * A refusal names the tenant, the audited session and the case the conversation row carries, so those
+ * are read here — scoped to this fixture's own tenant and principal, so a row of another owner can
+ * never stand in — and only the session and the case leave this function. A conversation whose row is
+ * absent, owned by another principal or unreadable is `null`, and a caller that needs the session must
+ * then stop rather than guess what the audit would have named.
+ */
+async function readParserAuditScope(conversationId) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `SELECT "sessionId"::text AS session_id, "caseId"::text AS case_id
+         FROM "Conversation"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid AND "principalId" = $3::uuid`,
+      COMPANY_ID,
+      conversationId,
+      PRINCIPAL_ID,
+    );
+    if (rows.length !== 1) return null;
+    const sessionId = rows[0]?.session_id;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return null;
+    return { sessionId, caseId: rows[0]?.case_id ?? null };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
  * The real Guardrails default revision, as the ordinary operator route publishes it.
  *
  * It is the same body in every database of this run: the first revision is published once per
@@ -4323,6 +4386,23 @@ function checkParserRefusal(label, answer, operation, code) {
 }
 
 /**
+ * The opaque request identity one parser refusal is recorded under, as the content gate derives it.
+ *
+ * `refusalRequest` names a refusal with a UUID-shaped identifier derived from the tenant, the audited
+ * session, the reason and the refusal's own scope, which for this surface is the request id the
+ * answer carries. The
+ * product's helper is private and is not exported or changed for this test, so the derivation is
+ * restated here and the expected value is computed from the response this driver has just read — never
+ * from the row it is compared with.
+ */
+function refusalLogicalRequestId(sessionId, reason, submissionRef) {
+  const hex = createHash('sha256')
+    .update(['web-chat-refused', COMPANY_ID, sessionId, reason, submissionRef].join('\u001f'))
+    .digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/**
  * The durable facts a parser refusal cannot move.
  *
  * These are the values `readMountedState` returns: the receipt's own identity, acceptance instant and
@@ -4334,8 +4414,8 @@ function checkParserRefusal(label, answer, operation, code) {
  * traced, which no read here can see.
  *
  * The tenant's guard decisions are the one group such a request does write, and they are counted per
- * request by the scoped audit instead, so that group is dropped here and every other group of the
- * snapshot is compared whole.
+ * request by the scoped audit instead — and read by identity around each request — so that group is
+ * dropped here and every other group of the snapshot is compared whole.
  */
 function parserStableState(state) {
   if (state === null) return null;
@@ -4354,7 +4434,10 @@ function parserStableState(state) {
  * block it owes — never a replay, an admission, a proof verdict or a handoff. No dispatch is traced
  * here: a service call that never happened leaves no log this driver can read, so what the block
  * claims is the durable state such a call would have moved, compared before and after, and the
- * admission counters read unchanged around every request.
+ * admission counters read unchanged around every request. The one row each request does write is read
+ * twice by identity as well: the tenant's named intake blocks before and after, so what the block
+ * asserts is exactly one new row, none of the earlier ones gone, naming that request's own derived
+ * identity, its case and its rule.
  */
 async function runParserContractBlock(journey) {
   const conversationId = journey.conversationId;
@@ -4386,6 +4469,30 @@ async function runParserContractBlock(journey) {
     'case_unattached',
   );
   if (!caseAttached) return;
+
+  // The audited session a refusal of this conversation names is what the block's expected request
+  // identity is derived from, so an unreadable session or a row of another owner stops it here: the
+  // nine cases would otherwise be answers this block could not attribute.
+  const auditScope = await readParserAuditScope(conversationId);
+  check(
+    'the conversation this block names carries its own audited session under this fixture principal',
+    auditScope !== null,
+    'audit_scope_unreadable',
+  );
+  if (auditScope === null) return;
+  // Every non-start case is recorded under the case this conversation row carries, so the attached case
+  // and the persisted scope are paired here, before any request: a row naming another case would
+  // otherwise be a refusal this block counted without being able to explain where it came from.
+  check(
+    'the attached case is the one this conversation row persists',
+    auditScope.caseId === caseId,
+    `persisted_case_matches=${auditScope.caseId === caseId}`,
+  );
+  if (auditScope.caseId !== caseId) return;
+  // A start has no conversation to name, so its audit scope is the principal-derived one the wire grant
+  // itself provides; every other case is recorded under the conversation's own session and case.
+  const auditSession = (operation) =>
+    (operation === 'start' ? `conversations-principal:${PRINCIPAL_ID}` : auditScope.sessionId);
 
   const cases = [
     {
@@ -4493,9 +4600,15 @@ async function runParserContractBlock(journey) {
   // counts: neither is written anywhere.
   const requestIds = new Set();
   const outcomes = {};
+  // One entry per case, appended for the block's bounded sample: the operation, the audited request
+  // identity this response's own request id derives and the case it names, both as digests, and the
+  // rule it must have won — never a raw identifier. The identity is kept as `logicalRequest`, which is
+  // the name of the row field it was compared against.
+  const rows = [];
   for (const { label, operation, code, scope, request } of cases) {
     const auditBefore = await readRefusalAudit(scope);
     const admissionBefore = await readAdmissionState(conversationId);
+    const decisionsBefore = await readRefusalDecisionRows();
     const answer = await request();
     checkParserRefusal(label, answer, operation, code);
     // One row of the rule this refusal is recorded under, counted over the snapshot read immediately
@@ -4527,6 +4640,51 @@ async function runParserContractBlock(journey) {
       admissionBefore !== null && admissionAfter !== null && sameAdmissionState(admissionBefore, admissionAfter),
       'state_moved',
     );
+    // The same claim as facts rather than as counts: the tenant's named intake blocks before and after
+    // this one request, so the row it added is identified by difference and by nothing else.
+    const decisionsAfter = await readRefusalDecisionRows();
+    const seenBefore = new Set((decisionsBefore ?? []).map((row) => row.decisionId));
+    const seenAfter = new Set((decisionsAfter ?? []).map((row) => row.decisionId));
+    const added = (decisionsAfter ?? []).filter((row) => !seenBefore.has(row.decisionId));
+    check(
+      `${label} added exactly one tenant intake block row and removed none`,
+      decisionsBefore !== null
+        && decisionsAfter !== null
+        && decisionsAfter.length === decisionsBefore.length + 1
+        && decisionsBefore.every((row) => seenAfter.has(row.decisionId))
+        && added.length === 1,
+      `before=${decisionsBefore?.length ?? 'unreadable'} after=${decisionsAfter?.length ?? 'unreadable'} `
+        + `added=${added.length}`,
+    );
+    // That one row must be this request's own: the case it names — none at all for the case-less start
+    // — the rule it won, and the request identity the content gate derives from the tenant, the
+    // audited session, that rule and the request id this very response carried.
+    const addedRow = added.length === 1 ? added[0] : null;
+    const expectedRule =
+      code === 'unsupported_media_type' ? 'unsupported_encoding' : 'invalid_request_shape';
+    const expectedCase = operation === 'start' ? null : caseId;
+    const expectedLogical =
+      typeof requestId === 'string' && UUID.test(requestId)
+        ? refusalLogicalRequestId(auditSession(operation), expectedRule, requestId)
+        : null;
+    check(
+      `${label} recorded that row as its own block, under its expected rule and case`,
+      addedRow !== null
+        && expectedLogical !== null
+        && addedRow.logicalRequestId === expectedLogical
+        && addedRow.winningRule === expectedRule
+        && addedRow.caseId === expectedCase,
+      addedRow === null
+        ? 'no_new_row'
+        : `case_matches=${addedRow.caseId === expectedCase} rule=${addedRow.winningRule} `
+          + `logical_request_matches=${addedRow.logicalRequestId === expectedLogical}`,
+    );
+    rows.push({
+      operation,
+      logicalRequest: expectedLogical === null ? null : digest(expectedLogical),
+      rule: expectedRule,
+      case: expectedCase === null ? null : digest(expectedCase),
+    });
   }
   const after = parserStableState(await readMountedState(conversationId));
   check(
@@ -4552,12 +4710,16 @@ async function runParserContractBlock(journey) {
   }
 
   // The block's own bounded sample, kept only where the run's retained root was named: the number of
-  // cases, their counts by numeric answer, and digests — never a raw identifier.
+  // cases, their counts by numeric answer, and per case the operation with the digests of the audited
+  // request identity and of the case it names — never a raw identifier. The digests are this file's
+  // twelve-hex sha256 prefix over the row's own text, so an independent read-only reader can match
+  // each entry to the audit row it was checked against.
   const sample = {
     conversation: digest(conversationId),
     case: digest(caseId),
     cases: cases.length,
     outcomes,
+    rows,
   };
   const path = writeMountedObservationFile('http-fixture-parser-block-observation.json', sample);
   console.log(

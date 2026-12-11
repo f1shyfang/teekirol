@@ -419,8 +419,13 @@ challenge. Each is also counted as exactly one intake block over the count read 
 it, on the scope it owns — the case-less start under the blocks recorded before any case existed, the
 other eight under this conversation's exact owned case — with the `415` on the encoding rule and the
 eight `400`s on the shape rule, each leaving the other rule's count unmoved, so no case can be
-credited with another's decision. Its admission and visibility counters and the tenant's conversation
-count are read again unchanged. The conversation's receipt, turn, transcript, proof and case audit
+credited with another's decision. The same request is also read by identity: the tenant's named intake
+blocks before and after it, so what the block asserts is exactly one new row against the previous set
+of ids, none of the earlier rows gone and no count jumping, naming that request's own audited identity
+— derived independently from the request id the response carried, the tenant, the conversation's
+session (or, for the start, the principal-derived scope of the wire grant) and the rule — its case,
+none at all for the start, and that rule. Its admission and visibility counters and the tenant's
+conversation count are read again unchanged. The conversation's receipt, turn, transcript, proof and case audit
 facts are compared whole before and after the block, and its handoff rows, turns and transcript by
 the run's own observation, so a refusal is shown to leave the settled state the journey's own
 identical-key and exact bodyless replays produced exactly as it was. No dispatch is traced: a service
