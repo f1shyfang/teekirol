@@ -4470,11 +4470,19 @@ async function readMountedState(conversationId) {
  * This is the same independent observation every lane here uses — plain SELECTs on this driver's own
  * connections, one read-only snapshot for the application's rows and one count per correlation on the
  * provider's separate ledger — narrowed to what a proof bound has to state: the challenge's immutable
- * issue key and verification identity, every numbered slot with its own opaque reservation identity
- * and submission reference, the one verdict beside it, the occupied turn and the challenge's own
- * prompt and reply counts. The provider's correlation of a check *is* the reservation it was counted
- * for, so a slot that was never checked is a zero rather than an inference, and each realized outcome
- * is tied to the reservation and issue key it belongs to.
+ * issue key and verification identity, every numbered slot with its own opaque reservation identity,
+ * the public submission identity `S` it was counted for and the server-derived reference that binds
+ * it to its verdict, the one verdict beside it, the occupied turn and the challenge's own prompt and
+ * reply counts. The two submission columns are read and reported separately on purpose: the slot's
+ * `apiSubmissionId` is the caller's own public `S` — routing metadata the caller already holds, so it
+ * is compared against the `S` this run presented — while the slot's `submissionRef` is the opaque
+ * tenant- and challenge-scoped binding the server derived, which the verdict repeats and which is
+ * therefore compared with the verdict's reference and never with the presented `S`. The provider's
+ * correlation of a check *is* the reservation it was counted for, so a slot that was never checked is
+ * a zero rather than an inference, and each realized outcome is tied to the reservation and issue key
+ * it belongs to. Every one of those per-slot counts is narrowed to this tenant and to this exact
+ * verification as well as to its correlation, so a row another challenge wrote on the same shared
+ * ledger can never be read as this slot's.
  *
  * Identities are reduced to digests this driver computes, so a status, a count, an enum member and a
  * digest are all that can be printed.
@@ -4501,7 +4509,8 @@ async function readMountedProofBounds(conversationId) {
         ),
         db.$queryRawUnsafe(
           `SELECT "reservationId"::text AS reservation_id, "attemptNumber"::int AS attempt_number,
-                  "submissionRef"::text AS submission_ref, outcome::text AS outcome
+                  "apiSubmissionId"::text AS api_submission_id, "submissionRef"::text AS submission_ref,
+                  outcome::text AS outcome
              FROM "VerificationAttemptReservation"
             WHERE "companyId" = $1::uuid AND "verificationId" = $2::uuid
             ORDER BY "attemptNumber" ASC`,
@@ -4593,16 +4602,18 @@ async function readMountedProofBounds(conversationId) {
         const entries = await ledger.$queryRawUnsafe(
           `SELECT issue_key::text AS issue_key, count(*)::int AS count
              FROM conversations_fixture.proof_check_invocation
-            WHERE company_id = $1::uuid AND correlation = $2::uuid
+            WHERE company_id = $1::uuid AND verification_id = $2::uuid AND correlation = $3::uuid
             GROUP BY 1`,
           COMPANY_ID,
+          verificationId,
           slot.reservation_id,
         );
         const results = await ledger.$queryRawUnsafe(
           `SELECT issue_key::text AS issue_key, outcome
              FROM conversations_fixture.proof_check_result
-            WHERE company_id = $1::uuid AND correlation = $2::uuid`,
+            WHERE company_id = $1::uuid AND verification_id = $2::uuid AND correlation = $3::uuid`,
           COMPANY_ID,
+          verificationId,
           slot.reservation_id,
         );
         attribution.push({
@@ -4625,13 +4636,16 @@ async function readMountedProofBounds(conversationId) {
         slots: slots.map((slot) => ({
           attemptNumber: Number(slot.attempt_number),
           correlationDigest: digest(slot.reservation_id),
-          submissionDigest: digest(slot.submission_ref ?? ''),
+          /** The public `S` this slot was counted for, as the caller presented it. */
+          apiSubmissionDigest: digest(slot.api_submission_id ?? ''),
+          /** The server-derived binding the verdict repeats; never the presented `S`. */
+          submissionRefDigest: digest(slot.submission_ref ?? ''),
           outcome: slot.outcome,
         })),
         verdicts: verdicts.map((verdict) => ({
           attemptNumber: Number(verdict.attempt_number),
           correlationDigest: digest(verdict.reservation_id),
-          submissionDigest: digest(verdict.submission_ref ?? ''),
+          submissionRefDigest: digest(verdict.submission_ref ?? ''),
           result: verdict.result,
         })),
         turns: Number(turns[0]?.count ?? 0),
@@ -5976,10 +5990,11 @@ async function runMountedProofBoundsLane({ sdk }) {
       beforeRestart !== null
         && JSON.stringify(beforeRestart.slots.map((slot) => slot.outcome)) === JSON.stringify(['mismatched'])
         && beforeRestart.slots[0].attemptNumber === 1
-        && beforeRestart.slots[0].submissionDigest === digest(BOUNDS_SUBMISSIONS[0])
+        && beforeRestart.slots[0].apiSubmissionDigest === digest(BOUNDS_SUBMISSIONS[0])
         && beforeRestart.verdicts.length === 1
         && beforeRestart.verdicts[0].result === 'mismatched'
         && beforeRestart.verdicts[0].correlationDigest === beforeRestart.slots[0].correlationDigest
+        && beforeRestart.verdicts[0].submissionRefDigest === beforeRestart.slots[0].submissionRefDigest
         && beforeRestart.turns === 1
         && beforeRestart.provider.invocations === 1
         && beforeRestart.provider.results === 1
@@ -6041,27 +6056,30 @@ async function runMountedProofBoundsLane({ sdk }) {
 
     const locked = await client.getConversation({ conversationId });
     check(
-      `${prefix}: the locked case exposes no challenge and grants nothing`,
+      `${prefix}: the locked case exposes no challenge, holds exactly the locked access and verification the last allowed attempt settles, and grants nothing`,
       locked.challenge === null
-        && locked.access !== 'verified'
-        && ['locked', 'expired', 'unavailable'].includes(locked.verificationState),
+        && locked.access === 'locked'
+        && locked.verificationState === 'locked',
       `access=${locked.access} state=${locked.verificationState}`,
     );
 
     const final = await readMountedProofBounds(conversationId);
     check(
-      `${prefix}: the challenge holds three sequential counted slots and three realized checks, one keyed per reservation and submission, the turn released, and no grant, second issue or publication beyond its one prompt`,
+      `${prefix}: the challenge holds three sequential counted slots, each recording the mismatch it realized and the public submission it was counted for, the three verdicts beside them, the last of which locks, the turn released, the intent terminated as the product terminates a lock reached before its deadline, and no grant, second issue or publication beyond its one prompt`,
       final !== null
         && JSON.stringify(final.slots.map((slot) => slot.outcome))
-          === JSON.stringify(['mismatched', 'mismatched', 'locked'])
+          === JSON.stringify(['mismatched', 'mismatched', 'mismatched'])
         && JSON.stringify(final.verdicts.map((verdict) => verdict.result))
           === JSON.stringify(['mismatched', 'mismatched', 'locked'])
         && final.slots.every(
           (slot, index) =>
-            slot.attemptNumber === index + 1 && slot.submissionDigest === digest(BOUNDS_SUBMISSIONS[index]),
+            slot.attemptNumber === index + 1
+            && slot.apiSubmissionDigest === digest(BOUNDS_SUBMISSIONS[index]),
         )
         && final.verdicts.every(
-          (verdict, index) => verdict.correlationDigest === final.slots[index].correlationDigest,
+          (verdict, index) =>
+            verdict.correlationDigest === final.slots[index].correlationDigest
+            && verdict.submissionRefDigest === final.slots[index].submissionRefDigest,
         )
         && new Set(final.slots.map((slot) => slot.correlationDigest)).size === 3
         && final.proofScopes === 1
@@ -6088,7 +6106,7 @@ async function runMountedProofBoundsLane({ sdk }) {
         && final.issueKeyDigest === initial.issueKeyDigest
         && final.provider.issuanceAcceptances === 1
         && final.provider.issuanceKeys === 1
-        && ['unavailable', 'expired'].includes(final.intentState),
+        && final.intentState === 'unavailable',
       JSON.stringify(final),
     );
     if (final === null) return null;

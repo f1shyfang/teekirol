@@ -645,6 +645,20 @@ function runProofRole(operation, databaseUrl, ledgerDsn, clock, extra = {}) {
 const isoOrNull = (value) => (value === null || value === undefined ? null : new Date(value).toISOString());
 
 /**
+ * The only shape an opaque identity may take in a fact set or a failure line.
+ *
+ * A reservation identity, a submission reference, a verification identity and a provider issue key are
+ * all deterministic derivations, and they are still not printed: each one is reduced here to a digest
+ * this driver computes under this tenant's own scope. The same value compares equal to itself inside
+ * one run, two different values never collide into one digest, and a digest means nothing outside the
+ * scope it was computed in, so correlation is kept as a fact without any of those values leaving.
+ */
+const scopedDigest = (value) =>
+  value === null || value === undefined
+    ? null
+    : createHash('sha256').update(`${COMPANY_ID}/${value}`).digest('hex').slice(0, 12);
+
+/**
  * This challenge's proof rows, read on this driver's own connection and reduced to bounded facts.
  *
  * The parent never composes the application and never reads a proof, a handle, a token, a subject or
@@ -652,10 +666,14 @@ const isoOrNull = (value) => (value === null || value === undefined ? null : new
  * typed verdict each one settled with, the completion's and the continuation's states, whether the
  * challenge's link and its held link stand, the challenge's own terminal instant, and the counts of the
  * two audit events. Every one of those is a count, an enum member, an attempt number or a deterministic
- * instant, so the whole readback is safe to print. The numbered slots and verdicts also carry their own
- * opaque reservation identity and submission reference, and the intent carries its immutable issue key,
- * so one slot's provider attribution can be stated against the exact reservation and issue it belongs
- * to; and the occupied turn of the challenge's own message is counted, so a release is one number.
+ * instant, so the whole readback is safe to print. The numbered slots and verdicts also carry a scoped
+ * digest of their own opaque reservation identity and of the submission reference they were counted
+ * for, and the intent carries scoped digests of its immutable issue key and verification identity, so
+ * one slot's provider attribution can be stated against the exact reservation and issue it belongs to
+ * without any of those values being printable. The intent that actually carries this challenge is
+ * looked up by that exact verification identity beside the intent this readback found, and the turn
+ * occupied by that intent's own admitted message is counted by its owner — the whole conversation's
+ * turn count stands beside it — so a release is one keyed zero rather than an unkeyed guess.
  */
 async function readProofState(databaseUrl, challenge) {
   const { PrismaClient } = apiRequire('@teekirol/db');
@@ -663,6 +681,29 @@ async function readProofState(databaseUrl, challenge) {
   try {
     const intents = await prisma.conversationIssuanceIntent.findMany({ where: { companyId: COMPANY_ID } });
     const intent = intents[0] ?? null;
+    const issued =
+      challenge === null || !CANONICAL_UUID.test(challenge.verificationId ?? '')
+        ? null
+        : await prisma.conversationIssuanceIntent.findUnique({
+            where: {
+              companyId_verificationId: {
+                companyId: COMPANY_ID,
+                verificationId: challenge.verificationId,
+              },
+            },
+          });
+    // The exact turn the challenge's own intent occupied: the intent names the message it admitted, so
+    // the slot a release clears is the turn of that message and not just this conversation's only one.
+    const heldTurns =
+      issued === null
+        ? 0
+        : await prisma.conversationTurn.count({
+            where: {
+              companyId: COMPANY_ID,
+              conversationId: issued.conversationId,
+              clientMessageId: issued.clientMessageId,
+            },
+          });
     const scoped =
       challenge === null || !CANONICAL_UUID.test(challenge.verificationId ?? '')
         ? { verification: null, slots: [], verdicts: [], completions: [], continuations: [] }
@@ -697,12 +738,29 @@ async function readProofState(databaseUrl, challenge) {
           : {
               state: intent.state,
               generation: intent.generation,
-              issueKey: intent.issueKey,
-              verificationId: intent.verificationId,
+              issueKeyDigest: scopedDigest(intent.issueKey),
+              verificationDigest: scopedDigest(intent.verificationId),
               expiresAt: isoOrNull(intent.expiresAt),
               activatedAt: isoOrNull(intent.activatedAt),
               promptedAt: isoOrNull(intent.promptedAt),
               terminalAt: isoOrNull(intent.terminalAt),
+            },
+      /**
+       * The intent the challenge itself was persisted on, found by this challenge's own immutable
+       * verification identity rather than by position, and reduced to its stage facts alone: no
+       * identity of any kind leaves this projection. Comparing it with `intent` is what makes every
+       * later statement about "this challenge's intent" a statement about the row it was issued on.
+       */
+      issuedIntent:
+        issued === null
+          ? null
+          : {
+              state: issued.state,
+              generation: issued.generation,
+              expiresAt: isoOrNull(issued.expiresAt),
+              activatedAt: isoOrNull(issued.activatedAt),
+              promptedAt: isoOrNull(issued.promptedAt),
+              terminalAt: isoOrNull(issued.terminalAt),
             },
       verification:
         scoped.verification === null
@@ -717,24 +775,29 @@ async function readProofState(databaseUrl, challenge) {
       slots: scoped.slots.map((slot) => slot.outcome),
       verdicts: scoped.verdicts.map((verdict) => verdict.result),
       /**
-       * The same numbered slots and verdicts, each with the opaque reservation identity and the
-       * submission reference it was counted for: every value is a deterministic server derivation,
-       * never a proof, an answer or a row.
+       * The same numbered slots and verdicts, each with a scoped digest of the opaque reservation
+       * identity and of the submission reference it was counted for: every value is a deterministic
+       * server derivation reduced to a digest, never a proof, an answer, a reference or a row.
        */
       slotsFacts: scoped.slots.map((slot) => ({
         attemptNumber: slot.attemptNumber,
-        reservationId: slot.reservationId,
-        submissionRef: slot.submissionRef ?? null,
+        correlationDigest: scopedDigest(slot.reservationId),
+        submissionDigest: scopedDigest(slot.submissionRef ?? null),
         outcome: slot.outcome,
       })),
       verdictFacts: scoped.verdicts.map((verdict) => ({
         attemptNumber: verdict.attemptNumber,
-        reservationId: verdict.reservationId,
-        submissionRef: verdict.submissionRef,
+        correlationDigest: scopedDigest(verdict.reservationId),
+        submissionDigest: scopedDigest(verdict.submissionRef),
         result: verdict.result,
         settledAt: isoOrNull(verdict.settledAt),
       })),
-      /** The exact occupied turn of the challenge's admitted message, or none once it is released. */
+      /**
+       * The exact occupied turn of the message this challenge's own intent admitted, counted by that
+       * owner, or zero once it is released.
+       */
+      heldTurns,
+      /** The whole conversation's turn count beside it: one occupied slot, or none once released. */
       occupiedTurns:
         scoped.verification === null
           ? 0
@@ -792,21 +855,41 @@ async function readProofState(databaseUrl, challenge) {
   }
 }
 
+/** The stage facts the keyed readback and the unkeyed one both carry. */
+const OWNED_INTENT_FACTS = ['state', 'generation', 'expiresAt', 'activatedAt', 'promptedAt', 'terminalAt'];
+
+/**
+ * Whether this readback's intent is the one the challenge was actually persisted on.
+ *
+ * `issuedIntent` is the row found by the challenge's own immutable verification identity, so equality
+ * of its stage facts with the plain readback is what lets a lane say "this challenge's intent, its
+ * issue key and its occupied turn" instead of whichever intent the tenant happened to hold first. A
+ * readback with no keyed row, or with no intent at all, owns nothing.
+ */
+function ownedByIssuedIntent(state) {
+  if (state === null || state === undefined || state.issuedIntent === null || state.intent === null) return false;
+  return OWNED_INTENT_FACTS.every((fact) => state.issuedIntent[fact] === state.intent[fact]);
+}
+
 /**
  * The provider's own ledger, counted strictly per this challenge, on this driver's own connection.
  *
  * One invocation is one actual check entry and one result is one realized verdict, so a run that
  * answered from a persisted verdict and never called the provider again is visible as two unchanged
- * numbers. Several application fixtures may share one isolated provider ledger, so only this exact
- * tenant's and challenge's rows are counted.
+ * numbers. Several application fixtures may share one isolated provider ledger, so every count here is
+ * narrowed to this tenant *and* this exact verification: a row another challenge wrote is never
+ * counted, whatever its correlation says.
  *
- * When the caller names the numbered slots' own reservation identities, each one is also counted on
- * its own as `attribution`, in the order given: the provider's correlation of a check *is* the
- * reservation it was counted for, so this is the fact that one slot was checked once and another was
- * never checked at all, under the same immutable issue key. Nothing but counts, the typed outcome and
- * that key leaves here.
+ * When the caller passes the numbered slots' own correlation digests, in attempt order, each slot is
+ * also stated on its own as `attribution`: the provider's correlation of a check *is* the reservation
+ * it was counted for, so this is the fact that one slot was checked once and another was never checked
+ * at all — the earlier settled mismatch and the later slot still awaiting its terminal settlement can
+ * never be read as one another. Every entry carries the scoped digests of the issue keys its own rows
+ * were written under, so the expected issue key is attributed to them by comparison; a slot with no
+ * row has none, which is the zero this lane states. Nothing but counts, typed outcomes and digests this
+ * driver computed leaves here.
  */
-async function readProofLedger(ledgerDsn, challenge, reservations = []) {
+async function readProofLedger(ledgerDsn, challenge, correlations = []) {
   const { PrismaClient } = apiRequire('@teekirol/db');
   const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
   try {
@@ -819,26 +902,49 @@ async function readProofLedger(ledgerDsn, challenge, reservations = []) {
     const results = await prisma.$queryRaw`
       SELECT outcome FROM conversations_fixture.proof_check_result
       WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid`;
-    const attribution = [];
-    for (const [index, reservation] of reservations.entries()) {
-      if (!CANONICAL_UUID.test(reservation ?? '')) continue;
-      const entries = await prisma.$queryRaw`
-        SELECT issue_key::text AS issue_key, count(*)::int AS count
-        FROM conversations_fixture.proof_check_invocation
-        WHERE company_id = ${COMPANY_ID}::uuid AND correlation = ${reservation}::uuid
-        GROUP BY 1`;
-      const realized = await prisma.$queryRaw`
-        SELECT issue_key::text AS issue_key, outcome
-        FROM conversations_fixture.proof_check_result
-        WHERE company_id = ${COMPANY_ID}::uuid AND correlation = ${reservation}::uuid`;
-      attribution.push({
-        attemptNumber: index + 1,
-        invocations: entries.reduce((total, row) => total + Number(row.count ?? 0), 0),
-        results: realized.length,
-        outcomes: realized.map((row) => row.outcome).sort(),
-        issueKeys: [...new Set([...entries, ...realized].map((row) => row.issue_key))].sort(),
-      });
+    const entries = await prisma.$queryRaw`
+      SELECT correlation::text AS correlation, issue_key::text AS issue_key, count(*)::int AS count
+      FROM conversations_fixture.proof_check_invocation
+      WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid
+      GROUP BY 1, 2`;
+    const realized = await prisma.$queryRaw`
+      SELECT correlation::text AS correlation, issue_key::text AS issue_key, outcome
+      FROM conversations_fixture.proof_check_result
+      WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid`;
+    const buckets = new Map();
+    const bucketOf = (correlation) => {
+      const digest = scopedDigest(correlation);
+      const found = buckets.get(digest) ?? { invocations: 0, results: 0, outcomes: [], issueKeyDigests: new Set() };
+      buckets.set(digest, found);
+      return found;
+    };
+    for (const row of entries) {
+      const found = bucketOf(row.correlation);
+      found.invocations += Number(row.count ?? 0);
+      found.issueKeyDigests.add(scopedDigest(row.issue_key));
     }
+    for (const row of realized) {
+      const found = bucketOf(row.correlation);
+      found.results += 1;
+      found.outcomes.push(row.outcome);
+      found.issueKeyDigests.add(scopedDigest(row.issue_key));
+    }
+    const attribution = correlations.map((correlationDigest, index) => {
+      const found = buckets.get(correlationDigest) ?? {
+        invocations: 0,
+        results: 0,
+        outcomes: [],
+        issueKeyDigests: new Set(),
+      };
+      return {
+        attemptNumber: index + 1,
+        correlationDigest,
+        invocations: found.invocations,
+        results: found.results,
+        outcomes: found.outcomes.sort(),
+        issueKeyDigests: [...found.issueKeyDigests].sort(),
+      };
+    });
     return {
       invocations: invocations[0]?.count ?? 0,
       results: results.length,
@@ -1379,6 +1485,11 @@ async function runHistoricalHalf(databaseUrl, ledgerDsn, challenge) {
  * the deadline the same cadence settles that counted slot as `unknown`, writes its one `expired` verdict
  * and one withholding, releases the exact occupied turn and leaves the earlier mismatch and its one
  * provider check intact. A repeated pass and a bodyless retry afterwards change nothing further.
+ *
+ * Every statement about "this challenge's slot", "its issue key" and "its occupied turn" is gated on
+ * the intent the challenge was actually persisted on and on the turn that intent's own admitted message
+ * occupies, each stated as a scoped digest or a keyed count: no raw reservation, submission reference,
+ * verification identity or issue key is compared against the wrong row or printed in a failure line.
  */
 async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   if (challenge === null) return;
@@ -1389,7 +1500,9 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   const { challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
   const mismatchRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MISMATCH);
   const countedRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MATCH);
-  const reservations = (state) => (state === null ? [] : state.slotsFacts.map((slot) => slot.reservationId));
+  const mismatchDigest = scopedDigest(mismatchRef);
+  const countedDigest = scopedDigest(countedRef);
+  const correlations = (state) => (state === null ? [] : state.slotsFacts.map((slot) => slot.correlationDigest));
 
   const mismatched = runProofRole('--submit', databaseUrl, ledgerDsn, MISMATCH_CLOCK, {
     mismatch: true,
@@ -1405,30 +1518,33 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   if (mismatched.report?.outcome !== 'mismatched') return;
 
   const afterMismatch = await readProofState(databaseUrl, challenge);
-  const afterMismatchLedger = await readProofLedger(ledgerDsn, challenge, reservations(afterMismatch));
-  const issueKey = afterMismatch.intent?.issueKey ?? null;
+  const afterMismatchLedger = await readProofLedger(ledgerDsn, challenge, correlations(afterMismatch));
+  const issueKeyDigest = afterMismatch.intent?.issueKeyDigest ?? null;
+  const verificationDigest = afterMismatch.intent?.verificationDigest ?? null;
   const mismatchSlot = afterMismatch.slotsFacts[0] ?? null;
   check(
-    'deadline order: that mismatch is one numbered slot and its own mismatched verdict, checked exactly once by the provider under this issue key',
-    afterMismatch.slotsFacts.length === 1 &&
+    'deadline order: on the intent this challenge was persisted on, that mismatch is one numbered slot for the exact submission and its own mismatched verdict, checked exactly once by the provider under this issue key',
+    ownedByIssuedIntent(afterMismatch) &&
+      afterMismatch.slotsFacts.length === 1 &&
       mismatchSlot?.attemptNumber === 1 &&
       mismatchSlot?.outcome === 'mismatched' &&
-      mismatchSlot?.submissionRef === mismatchRef &&
+      mismatchSlot?.submissionDigest === mismatchDigest &&
       afterMismatch.verdictFacts.length === 1 &&
       afterMismatch.verdictFacts[0].result === 'mismatched' &&
-      afterMismatch.verdictFacts[0].reservationId === mismatchSlot.reservationId &&
+      afterMismatch.verdictFacts[0].correlationDigest === mismatchSlot.correlationDigest &&
       afterMismatchLedger.invocations === 1 &&
       afterMismatchLedger.results === 1 &&
       JSON.stringify(afterMismatchLedger.outcomes) === JSON.stringify(['mismatched']) &&
       afterMismatchLedger.attribution.length === 1 &&
       afterMismatchLedger.attribution[0].attemptNumber === 1 &&
+      afterMismatchLedger.attribution[0].correlationDigest === mismatchSlot.correlationDigest &&
       afterMismatchLedger.attribution[0].invocations === 1 &&
       afterMismatchLedger.attribution[0].results === 1 &&
       JSON.stringify(afterMismatchLedger.attribution[0].outcomes) === JSON.stringify(['mismatched']) &&
-      JSON.stringify(afterMismatchLedger.attribution[0].issueKeys) === JSON.stringify([issueKey]),
+      JSON.stringify(afterMismatchLedger.attribution[0].issueKeyDigests) === JSON.stringify([issueKeyDigest]),
     JSON.stringify({ state: afterMismatch, ledger: afterMismatchLedger }),
   );
-  if (mismatchSlot === null || issueKey === null) return;
+  if (mismatchSlot === null || issueKeyDigest === null || verificationDigest === null) return;
 
   // The later, sequential valid submission: the same counted slot the pending half counts, taken by a
   // process that stops before the provider and therefore leaves the one slot unresolved and unchecked.
@@ -1444,25 +1560,28 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   if (!counted.stopped) return;
 
   const stopped = await readProofState(databaseUrl, challenge);
-  const stoppedLedger = await readProofLedger(ledgerDsn, challenge, reservations(stopped));
+  const stoppedLedger = await readProofLedger(ledgerDsn, challenge, correlations(stopped));
   const pendingSlot = stopped.slotsFacts[1] ?? null;
   check(
-    'deadline order: one second numbered slot is unresolved for the exact later submission, the provider holds no check for it, and the mismatch slot and its one check are unchanged',
-    stopped.slotsFacts.length === 2 &&
+    'deadline order: one second numbered slot is unresolved for the exact later submission, the provider holds no check and no issue key for it, and the mismatch slot and its one check are unchanged',
+    ownedByIssuedIntent(stopped) &&
+      stopped.slotsFacts.length === 2 &&
       pendingSlot?.attemptNumber === 2 &&
       pendingSlot?.outcome === 'pending' &&
-      pendingSlot?.submissionRef === countedRef &&
-      pendingSlot?.reservationId !== mismatchSlot.reservationId &&
+      pendingSlot?.submissionDigest === countedDigest &&
+      pendingSlot?.correlationDigest !== mismatchSlot.correlationDigest &&
       JSON.stringify(stopped.slotsFacts[0]) === JSON.stringify(mismatchSlot) &&
-      stopped.intent?.issueKey === issueKey &&
-      stopped.intent?.verificationId === afterMismatch.intent?.verificationId &&
+      stopped.intent?.issueKeyDigest === issueKeyDigest &&
+      stopped.intent?.verificationDigest === verificationDigest &&
       stoppedLedger.invocations === 1 &&
       stoppedLedger.results === 1 &&
       stoppedLedger.attribution.length === 2 &&
       stoppedLedger.attribution[1].attemptNumber === 2 &&
+      stoppedLedger.attribution[1].correlationDigest === pendingSlot.correlationDigest &&
       stoppedLedger.attribution[1].invocations === 0 &&
       stoppedLedger.attribution[1].results === 0 &&
       stoppedLedger.attribution[1].outcomes.length === 0 &&
+      stoppedLedger.attribution[1].issueKeyDigests.length === 0 &&
       JSON.stringify(stoppedLedger.attribution[0]) === JSON.stringify(afterMismatchLedger.attribution[0]),
     JSON.stringify({ state: stopped, ledger: stoppedLedger }),
   );
@@ -1495,14 +1614,16 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   );
 
   const waiting = await readProofState(databaseUrl, challenge);
-  const waitingLedger = await readProofLedger(ledgerDsn, challenge, reservations(waiting));
+  const waitingLedger = await readProofLedger(ledgerDsn, challenge, correlations(waiting));
   check(
-    'deadline order: nothing moved before the deadline — the same two slots and their reservations, one verdict, one pending slot, one occupied turn, no added check and no grant',
-    JSON.stringify(waiting.slotsFacts) === JSON.stringify(stopped.slotsFacts) &&
+    'deadline order: nothing moved before the deadline — the same two slots and their correlations, one verdict, one pending slot, the occupied turn of the exact message this challenge admitted still held, the conversation still holding its one occupied slot, no added check and no grant',
+    ownedByIssuedIntent(waiting) &&
+      JSON.stringify(waiting.slotsFacts) === JSON.stringify(stopped.slotsFacts) &&
       JSON.stringify(waiting.verdictFacts) === JSON.stringify(stopped.verdictFacts) &&
       waiting.intent?.state === 'active' &&
-      waiting.intent?.issueKey === issueKey &&
-      waiting.intent?.verificationId === stopped.intent?.verificationId &&
+      waiting.intent?.issueKeyDigest === issueKeyDigest &&
+      waiting.intent?.verificationDigest === verificationDigest &&
+      waiting.heldTurns === 1 &&
       waiting.occupiedTurns === 1 &&
       waiting.withheldEvents === 0 &&
       waiting.identityVerifiedEvents === 0 &&
@@ -1526,16 +1647,21 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   );
 
   const expired = await readProofState(databaseUrl, challenge);
-  const expiredLedger = await readProofLedger(ledgerDsn, challenge, reservations(expired));
+  const expiredLedger = await readProofLedger(ledgerDsn, challenge, correlations(expired));
   check(
-    'deadline order: that settlement wrote one unknown slot and one expired verdict for the same reservation, one withholding, the exact occupied turn released, and no check or grant',
-    JSON.stringify(expired.slotsFacts.map((slot) => slot.outcome)) === JSON.stringify(['mismatched', 'unknown']) &&
-      expired.slotsFacts[1].reservationId === pendingSlot.reservationId &&
-      expired.slotsFacts[1].submissionRef === countedRef &&
+    'deadline order: on that same persisted intent the settlement wrote one unknown slot and one expired verdict for the awaited correlation and its exact submission, one withholding, the exact occupied turn released and the conversation holding no occupied slot, and no check or grant',
+    ownedByIssuedIntent(expired) &&
+      JSON.stringify(expired.slotsFacts.map((slot) => slot.outcome)) === JSON.stringify(['mismatched', 'unknown']) &&
+      expired.slotsFacts[1].attemptNumber === 2 &&
+      expired.slotsFacts[1].correlationDigest === pendingSlot.correlationDigest &&
+      expired.slotsFacts[1].submissionDigest === countedDigest &&
       JSON.stringify(expired.verdictFacts.map((verdict) => verdict.result)) ===
         JSON.stringify(['mismatched', 'expired']) &&
-      expired.verdictFacts[1].reservationId === pendingSlot.reservationId &&
+      expired.verdictFacts[1].attemptNumber === 2 &&
+      expired.verdictFacts[1].correlationDigest === pendingSlot.correlationDigest &&
+      expired.verdictFacts[1].submissionDigest === countedDigest &&
       expired.withheldEvents === 1 &&
+      expired.heldTurns === 0 &&
       expired.occupiedTurns === 0 &&
       expired.heldLinks === 0 &&
       expired.identityVerifiedEvents === 0 &&
@@ -1543,12 +1669,14 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
       expired.continuations.length === 0 &&
       expired.linkedChannels === 0 &&
       expired.intent?.state === 'expired' &&
-      expired.intent?.issueKey === issueKey &&
+      expired.intent?.issueKeyDigest === issueKeyDigest &&
       expiredLedger.invocations === 1 &&
       expiredLedger.results === 1 &&
+      expiredLedger.attribution.length === 2 &&
       JSON.stringify(expiredLedger.attribution[0]) === JSON.stringify(afterMismatchLedger.attribution[0]) &&
       expiredLedger.attribution[1].invocations === 0 &&
-      expiredLedger.attribution[1].results === 0,
+      expiredLedger.attribution[1].results === 0 &&
+      expiredLedger.attribution[1].issueKeyDigests.length === 0,
     JSON.stringify({ state: expired, ledger: expiredLedger }),
   );
 
@@ -1577,7 +1705,7 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
   );
 
   const settled = await readProofState(databaseUrl, challenge);
-  const settledLedger = await readProofLedger(ledgerDsn, challenge, reservations(settled));
+  const settledLedger = await readProofLedger(ledgerDsn, challenge, correlations(settled));
   check(
     'deadline order: the prior mismatch and its one provider check stay exactly as they were and the repeated cadence and retry added nothing',
     JSON.stringify(settled) === JSON.stringify(expired) &&
@@ -1587,7 +1715,8 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
       settled.verdictFacts[0].result === 'mismatched' &&
       settledLedger.attribution[0].invocations === 1 &&
       settledLedger.attribution[0].results === 1 &&
-      JSON.stringify(settledLedger.attribution[0].outcomes) === JSON.stringify(['mismatched']),
+      JSON.stringify(settledLedger.attribution[0].outcomes) === JSON.stringify(['mismatched']) &&
+      JSON.stringify(settledLedger.attribution[0].issueKeyDigests) === JSON.stringify([issueKeyDigest]),
     JSON.stringify({ state: settled, ledger: settledLedger }),
   );
 }
