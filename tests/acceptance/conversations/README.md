@@ -37,8 +37,8 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
 | `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair and both drafting through the separately running trusted assistant (`CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`, required by that group only) | no shared-case race, no transactional fault, no empty/locked/foreign case |
 | `retention` | partial | `retention-acceptance.mjs` (the pre-case admission at 24 hours and 30 days) and, on its own migrated app+ledger pair, `retention-prepared-issuance-acceptance.mjs` (one never-contacted prepared issuance across its 24-hour deadline, the terminal compiled read and one refused fresh `M`) | no cleanup raced with a retry or send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement |
-| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read) — including the declared wire bound under the established start key: the exact `{}` DTO padded to 65,536 bytes and streamed as ordinary HTTP chunks is the normal identical replay, and the same well-formed body at 65,537 is the declared `413 payload_too_large` refusal with no admission state — `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; `node --test contract-response-matcher.test.mjs` for the one shared body matcher — its benign in-memory type, constraint, composition and error-envelope units, and the same matcher against that installation's own schemas for `Page.nextCursor` and `State.challenge`/`retrySubmissionId`/`handoff`; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
-| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte — and `node --test offline-cli-journey.test.mjs` on the quickstart from that installation: a normally accepted send whose usual answer is lost, one typed 429 with `Retry-After` on the bodyless retry, a fresh resume that repeats only that retry and finishes the ordinary read, and a lost trusted proof answer resumed with the bodyless proof retry and no code presented again. Separately, `http-mounted-cli-acceptance.mjs --mounted-cli`: the same installation mounted, the compiled listener and its own fresh pair, a fixed trusted response observer between them, the listener's own committed start, send and proof answers genuinely discarded, the identical start key and both bodyless retries as the only recovery, one backend-generated 429 with `Retry-After` on an ordinary retry at a real budget ceiling, a bounded wait for the next window and a fresh resume that finishes — with the application's own rows and the provider's separate pre-dedup and realised counts as independent evidence | the first two commands read that unit's own trusted deterministic loopback peer rather than a committing service, the mounted mode covers two ordinary journeys over one disposable pair, a live journey against an operator-provisioned service and the operator-provisioned `--cli` stage stay opt-in or owed, and the broader group stays owed |
+| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read) — including the declared wire bound under the established start key: the exact `{}` DTO padded to 65,536 bytes and streamed as ordinary HTTP chunks is the normal identical replay, and the same well-formed body at 65,537 is the declared `413 payload_too_large` refusal with no admission state — `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; `node --test contract-response-matcher.test.mjs` for the one shared body matcher — its benign in-memory type, constraint, composition and error-envelope units, and the same matcher against that installation's own schemas for `Page.nextCursor` and `State.challenge`/`retrySubmissionId`/`handoff`; the same driver's ordered refusals on the conversation it already owns — no credential and a live credential without the route's scope, each carrying the same malformed entity, against the artifact's own 401 and 403 answers, with the tenant's refusal audit counted before and after and the two owned shape refusals (a malformed entity on the write route, `{}` on the bodyless read with no media type) each adding exactly one intake block and no admission; `node --test wire-refusal-audit.test.mjs` for the scoped refusal audit's own outage on the **compiled policy's injected ports**, not mounted — the ordinary `400` with one recorded decision, the bounded `503 temporarily_unavailable` with `Retry-After`, `no-store`, one request id and a closed envelope when the writer cannot record and again when its transaction throws, and the same request recording again once the writer is back; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no duplicate-credential lane and one terminal predecessor rather than positive and negative fixtures for all eight routes; the audit outage is staged on injected ports only, so what the fixture's real store does under a denied append stays unproven, and the flag-off process and the two startup refusals belong to the `bootstrap` subset |
+| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte — and `node --test offline-cli-journey.test.mjs` on the quickstart from that installation: a normally accepted send whose usual answer is lost, one typed 429 with `Retry-After` on the bodyless retry, a fresh resume that repeats only that retry and finishes the ordinary read, and a lost trusted proof answer resumed with the bodyless proof retry and no code presented again. Separately, `http-mounted-cli-acceptance.mjs --mounted-cli`: the same installation mounted, the compiled listener and its own fresh pair, a fixed trusted response observer between them, the listener's own committed start, send and proof answers genuinely discarded, the identical start key and both bodyless retries as the only recovery, one backend-generated 429 with `Retry-After` on an ordinary retry at a real budget ceiling, a bounded wait for the next window and a fresh resume that finishes, and — in a third journey — one normal send held at the relay without being forwarded at all until the quickstart's own 60-second budget aborts it, then the saved `M`'s ordinary bodyless resume answered the definitive `409 intake_not_committed`, its committed negative tombstone with the same `K`/`C`, the contract's own fresh-input requirement and one further fresh message under a new client message id — with the application's own rows and the provider's separate pre-dedup and realised counts as independent evidence | the first two commands read that unit's own trusted deterministic loopback peer rather than a committing service, the mounted mode covers three ordinary journeys over one disposable pair, a live journey against an operator-provisioned service and the operator-provisioned `--cli` stage stay opt-in or owed, and the broader group stays owed |
 
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
 session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
@@ -232,6 +232,25 @@ scalar or array, an empty cursor, a malformed object, an invalid enum and a miss
 property. It is a second target-specific command of `parser-and-contract`; without those two inputs
 its installed half is skipped with the reason and its in-memory half still runs.
 
+The refusal audit of that same driver is compared in the mounted lane and staged apart from it. On the
+conversation the journey already owns, two requests carry the same malformed entity and differ in
+exactly one rule — no credential, and a live credential that lacks the route's scope — and each
+answers the artifact's own `401` or `403`, with no `Retry-After` and, for the `401`, the bare `Bearer`
+challenge. The tenant's own `GuardDecisionRecord` intake blocks are counted, read only, before those
+two requests and after them: none of that traffic reached the writer, which is the contract's rule
+that only authenticated, owned refusals are audited. The two owned shape refusals that follow — a malformed entity on the
+write route, and `{}` on the bodyless read sent with no media type, which is the documented refusal
+of a non-empty body there and is sent with the ordinary node client because Fetch will not carry a
+`GET` body — each answer their declared `400` while adding exactly one intake block of the shape rule
+and leaving the conversation's admission and visibility counters and the tenant's conversation count
+untouched. What is **not** mounted is the writer's own outage: `wire-refusal-audit.test.mjs` stages it
+on the compiled policy's injected ports, one refused send at a time, and asserts the bounded
+`503 temporarily_unavailable` with `Retry-After`, `no-store`, the one request id and a closed
+envelope when the writer cannot record the refusal and again when the audit transaction throws, then
+the same request recording its one decision once the writer records again. That unit needs `pnpm build`
+and nothing else — no database, service, socket or network — and it proves the policy's answer, not
+what the fixture's real store does under a denied append.
+
 Before a unit runs: `pnpm build`, `pnpm db:migrate:deploy` against that unit's application
 database, and `psql … -f tests/acceptance/conversations/fixture-issuance-ledger.sql` against each
 provider ledger. Each unit needs its own fresh pair, and the slots are separate variables: two
@@ -298,7 +317,7 @@ eight declared route shapes — to the normally started compiled listener, and r
 locally. It carries a body and an entity as opaque bytes and records only a method, a path, an entity
 size, the listener's own status and whether that answer was delivered.
 
-Two ordinary journeys are walked, both with the installed binary's own protected input: the mounted SDK
+Three ordinary journeys are walked, all with the installed binary's own protected input: the mounted SDK
 fixture's approved synthetic appointment text, so the admitted turn binds a case of this composition,
 its challenge issues, one proof settles against it and the verified read completes. The first loses
 three *normal committed success answers* — the start's `201`, the send's `202` and the trusted proof's
@@ -314,6 +333,25 @@ backend's own typed `429` with `Retry-After`. The run reads the actual budget va
 refusal wrote no new admission and no new proof, waits boundedly for the next normal window and
 finishes the same journal with one fresh resume.
 
+The third journey loses the transfer rather than the answer, and it is the only place this run holds a
+request instead of an answer: the observer reads this fixture's own one normal send to its last byte,
+confirms the credential, the subject and the route it already checks, and then neither forwards it nor
+writes anything back, so nothing of it reaches the service and no status is invented in its place. The
+wait is the quickstart's own 60-second invocation budget aborting that in-flight request, which is
+exactly the ambiguous write it pauses on (`commit-unknown`, exit 75) with the conversation and message
+id it had already saved, and the application's rows show no receipt of any kind for that id. The saved
+`M` is then resumed bodylessly — the only recovery the contract documents for it — and the backend
+spends it as its content-free negative tombstone and answers the definitive `409 intake_not_committed`.
+The quickstart's own handling of that answer is observed, not assumed: it reads the state first,
+retires `M`, saves the journal as fresh-input work under the same `K` and `C`, and exits 2 with its own
+`fresh message text and a new client message ID` sentence; a resume given no value at all asks for that
+input and writes nothing, and one further resume with the fresh text commits a genuinely new message
+under a new client message id. The tombstone still stands afterwards, the retired id carries no
+admission, scope, verdict or slot, the old body is never presented a second time and nothing is claimed
+about a proof that was never taken. That lane's provider counts are scoped the same way: one entry and
+one realised effect for the one admitted case issue and none at all for the refused, retired or held
+message, so an unproven proof never enters the ledger.
+
 Every identifier is compared on both sides: the journal's K, C, M, H and S against the request paths
 the observer recorded and against the application's own rows (one accepted receipt, one admitted
 inbound, one challenge scope naming H, one `verified` verdict and one counted slot naming S whose own
@@ -322,7 +360,8 @@ its pre-dedup entry counts kept separate from its realised effect counts — one
 ordinary issue and per ordinary proof. Counts are scoped the same way: a request count is one exact
 exchange the observer saw answered, and a durable count is one exact row the application wrote. A
 stage that does not hold ends the run there, so a failed first lane never reaches the second lane's
-budget row, and a refused startup is reported as its one fixed stage rather than as raw child output.
+budget row, the held-transfer lane runs last on nothing but its own journey, and a refused startup is
+reported as its one fixed stage rather than as raw child output.
 No proof value, message text, token or subject is read, compared or printed.
 
 ### Egress

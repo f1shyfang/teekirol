@@ -830,6 +830,60 @@ function streamedRequest({ path, headers, body, chunkBytes = 4_096 }) {
   });
 }
 
+/**
+ * One request native Fetch will not state: a `GET` that carries an entity.
+ *
+ * The contract's shape stage refuses a non-empty body on the bodyless operations before it reads any
+ * media type — `{}` on a `GET` is a `400` even without `Content-Type` — and Fetch refuses to send
+ * such a request at all, because a `GET` body is a client-side error there. So this is the ordinary
+ * node client: one declared length, the caller's own headers, and an answer read exactly like every
+ * other answer of this driver, so the same declared-answer comparison applies to it.
+ */
+function requestWithBody({ method, path, headers, body }) {
+  const entity = Buffer.from(body, 'utf8');
+  return new Promise((settle) => {
+    let finished = false;
+    const finish = (answer) => {
+      if (finished) return;
+      finished = true;
+      settle(answer);
+    };
+    const unanswered = { status: 0, headers: new Headers(), text: '', body: undefined };
+    const request = httpRequest(
+      {
+        host: HOST,
+        port: APP_PORT,
+        method,
+        path,
+        headers: { ...headers, 'content-length': String(entity.length) },
+      },
+      (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('error', () => finish(unanswered));
+        response.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed;
+          try {
+            parsed = text === '' ? undefined : JSON.parse(text);
+          } catch {
+            parsed = undefined;
+          }
+          const answered = new Headers();
+          for (const [name, value] of Object.entries(response.headers)) {
+            if (typeof value === 'string') answered.set(name, value);
+            else if (Array.isArray(value)) for (const one of value) answered.append(name, one);
+          }
+          finish({ status: response.statusCode ?? 0, headers: answered, text, body: parsed });
+        });
+      },
+    );
+    request.setTimeout(HTTP_TIMEOUT_MS, () => request.destroy(new Error('bound')));
+    request.on('error', () => finish(unanswered));
+    request.end(entity);
+  });
+}
+
 /** Poll one bounded predicate until it settles or the documented timeout passes. */
 async function waitFor(description, predicate, { timeoutMs = POLL_TIMEOUT_MS, intervalMs = POLL_INTERVAL_MS } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -1280,6 +1334,12 @@ const WIRE_FAILURES = Object.freeze([
   { operation: 'start', code: 'unsupported_media_type' },
   { operation: 'send', code: 'intake_not_committed' },
   { operation: 'send', code: 'verification_unavailable' },
+  // The ordered refusals of an owned write: the credential and its route scope each answer on the
+  // same route before the body is read, so the comparison of the two is a comparison of the
+  // contract's own declared answers.
+  { operation: 'send', code: 'invalid_credential' },
+  { operation: 'send', code: 'insufficient_scope' },
+  { operation: 'send', code: 'invalid_request' },
   { operation: 'send_retry', code: 'invalid_request' },
   { operation: 'send_retry', code: 'intake_not_committed' },
   { operation: 'read', code: 'invalid_request' },
@@ -2813,6 +2873,36 @@ async function readAdmissionState(conversationId) {
 // ----------------------------------------------------------------------------------- the phases
 
 /**
+ * The tenant's own scoped refusal audit, read and never written.
+ *
+ * The relation is the one the compiled wire layer writes: `ConversationWirePolicy.auditedRefusal`
+ * records its decision through the content gate's `refuseInboundWithin`, whose append is a
+ * `GuardDecisionRecord` of stage `intake` and outcome `block` under a reason code of the existing
+ * registry. Nothing else in this surface writes one for a refusal, so a count of them before and
+ * after a request says exactly what that request recorded.
+ *
+ * `total` is every intake block of this tenant, and `shape` the ones the body-shape stage refused —
+ * the reason the mounted lane's own malformed and non-empty bodies are recorded under. Counts only:
+ * no row value, identifier or instant leaves this function.
+ */
+async function readRefusalAudit() {
+  const client = new PrismaClient({ datasourceUrl: APPLICATION.url });
+  try {
+    const total = await client.guardDecisionRecord.count({
+      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block' },
+    });
+    const shape = await client.guardDecisionRecord.count({
+      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block', winningRule: 'invalid_request_shape' },
+    });
+    return { total, shape };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
  * The real Guardrails default revision, as the ordinary operator route publishes it.
  *
  * It is the same body in every database of this run: the first revision is published once per
@@ -3509,6 +3599,99 @@ async function runWireChecks(client) {
   const absent = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${randomUUID()}`, { headers: authorized });
   checkWire('a conversation this caller never started', absent, { operation: 'read', code: 'not_found' });
   check('an absent conversation answers no state fields', absent.body?.error !== undefined && absent.body?.conversationId === undefined);
+
+  // ---- the ordered refusals, on the conversation this run already owns.
+  //
+  // Both requests below carry the same malformed entity and differ in exactly one rule, so the two
+  // answers show the contract's order rather than two unrelated statuses: on this owned conversation
+  // the credential (401) is decided before the route's scope (403), and neither reads the entity at
+  // all. The read-only kid is a real second credential of this fixture, so a scope refusal here is
+  // the surface's own answer for a live grant that lacks one scope — never a claim about one.
+  const readOnly = { authorization: `Bearer ${READ_ONLY_BEARER}`, 'x-teekirol-subject': SUBJECT };
+  const malformed = '{"text":';
+  const sendPath = `${BASE_PATH}/${conversationId}/messages`;
+
+  // Nothing refused before ownership may write a refusal decision: the audit count is taken here,
+  // after the start-route shape refusals above (which are owned by the start's principal scope) and
+  // before the two traffic classes that must not be audited at all.
+  const auditBeforeRefusals = await readRefusalAudit();
+  if (auditBeforeRefusals === null) {
+    check('the refusal audit this lane compares is readable', false, 'observation_unavailable');
+    return;
+  }
+
+  const noCredential = await httpJson(`${APP_ORIGIN}${sendPath}`, {
+    method: 'POST',
+    headers: { 'x-teekirol-subject': SUBJECT, 'content-type': 'application/json' },
+    body: malformed,
+  });
+  checkWire('an owned send with no credential and a malformed body', noCredential, {
+    operation: 'send',
+    code: 'invalid_credential',
+  });
+  check('the refused credential still carries the bare challenge', noCredential.headers.get('www-authenticate') === 'Bearer');
+  check('a credential refusal carries no wait', noCredential.headers.get('retry-after') === null);
+
+  const unscoped = await httpJson(`${APP_ORIGIN}${sendPath}`, {
+    method: 'POST',
+    headers: { ...readOnly, 'content-type': 'application/json' },
+    body: malformed,
+  });
+  checkWire('an owned send under a credential without its scope', unscoped, {
+    operation: 'send',
+    code: 'insufficient_scope',
+  });
+  check(
+    'a scope refusal carries neither a wait nor a challenge',
+    unscoped.headers.get('retry-after') === null && unscoped.headers.get('www-authenticate') === null,
+  );
+
+  const auditAfterRefusals = await readRefusalAudit();
+  check(
+    'no credential or scope refusal reached the refusal audit',
+    auditAfterRefusals !== null
+      && auditAfterRefusals.total === auditBeforeRefusals.total
+      && auditAfterRefusals.shape === auditBeforeRefusals.shape,
+    `total=${auditAfterRefusals?.total ?? 'unreadable'} shape=${auditAfterRefusals?.shape ?? 'unreadable'}`,
+  );
+
+  // ---- the two owned shape refusals, which the contract audits before it answers.
+  //
+  // One is a malformed entity on the write route; the other is `{}` on the bodyless read, sent with
+  // no media type at all, which is the documented refusal of a non-empty body on that operation.
+  const admissionBefore = await readAdmissionState(conversationId);
+  const ownedSyntax = await httpJson(`${APP_ORIGIN}${sendPath}`, {
+    method: 'POST',
+    headers: { ...authorized, 'content-type': 'application/json' },
+    body: malformed,
+  });
+  checkWire('an owned send with a malformed JSON body', ownedSyntax, { operation: 'send', code: 'invalid_request' });
+
+  const readBody = await requestWithBody({
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}`,
+    headers: authorized,
+    body: '{}',
+  });
+  checkWire('a body on the bodyless read, sent without a media type', readBody, {
+    operation: 'read',
+    code: 'invalid_request',
+  });
+
+  const auditAfterOwned = await readRefusalAudit();
+  check(
+    'each owned shape refusal recorded exactly one refusal audit of its own',
+    auditAfterOwned !== null
+      && auditAfterOwned.total === auditBeforeRefusals.total + 2
+      && auditAfterOwned.shape === auditBeforeRefusals.shape + 2,
+    `total=${auditAfterOwned?.total ?? 'unreadable'} shape=${auditAfterOwned?.shape ?? 'unreadable'}`,
+  );
+  const admissionAfter = await readAdmissionState(conversationId);
+  check(
+    'neither owned shape refusal moved this conversation or its tenant',
+    admissionBefore !== null && admissionAfter !== null && sameAdmissionState(admissionBefore, admissionAfter),
+    'state_moved',
+  );
 }
 
 /** Whether two bounded admission observations are the same facts. */

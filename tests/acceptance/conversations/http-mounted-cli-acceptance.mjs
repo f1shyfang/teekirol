@@ -55,6 +55,23 @@
  *      — counted separately — the provider's pre-dedup invocation count beside its realised effect
  *      count, each exactly one per ordinary issue and per ordinary proof. No proof value, text, token
  *      or subject is read, compared or printed.
+ *   8. **One ordinary send that never reaches the backend, and the definitive negative it leaves.** In
+ *      a third dedicated journey the observer holds this fixture's own single normal send — its whole
+ *      entity read, this run's own credential, subject and route confirmed — and neither forwards it
+ *      nor writes anything back, so the transfer is lost in front of the service and no status is
+ *      substituted for it. The quickstart's own 60-second invocation budget aborts that request, which
+ *      is the ambiguous write it pauses on with the conversation and message id it had already saved.
+ *      That saved id is then resumed bodylessly, which is the only recovery the contract documents for
+ *      it: the backend spends it as a content-free negative tombstone and answers the definitive `409
+ *      intake_not_committed`, the quickstart reads the state, retires the id and saves fresh-input
+ *      work, and a resume with no value supplied asks for that input and writes nothing. One further
+ *      resume with the fresh text commits a genuinely new message under a new client message id, so
+ *      the tombstone still stands, the retired id carries no admission, scope, verdict or slot, and the
+ *      old body is never presented a second time. Nothing is submitted for the fresh challenge, so it
+ *      owns no scope, verdict or slot yet either; the proof row a submission would eventually write is
+ *      created lazily, so what is read instead is the challenge's own issuance intent — one activated
+ *      and prompted intent for the fresh message id, naming exactly the journal's `H`, and none for
+ *      the retired id.
  *
  * Observations are deliberately scoped: a request count is what this observer saw the listener
  * answer (one exact app exchange each), a durable count is one exact row the application wrote, and
@@ -64,9 +81,11 @@
  * `matched`.
  *
  * A stage that does not hold ends the run at that stage, so no later step is assumed to have happened
- * and a failed first lane never reaches the second lane's budget row. Only one bounded startup stage is
- * ever named in a report: the enabled path's own fixed refusal sentences are matched in the captured
- * tail of a child's streams and nothing of that output is printed.
+ * and a failed first lane never reaches the second lane's budget row. The held-transfer lane is last
+ * for the same reason: its one hold is bounded by the quickstart's own budget and it stands on nothing
+ * the earlier lanes left. Only one bounded startup stage is ever named in a report: the enabled path's
+ * own fixed refusal sentences are matched in the captured tail of a child's streams and nothing of that
+ * output is printed.
  *
  * What this run does **not** cover is stated, never implied: the group's broader matrix, the
  * operator-provisioned `--cli` stage of the offline helper and every acceptance group's standing
@@ -221,7 +240,7 @@ const ENDPOINT = 'local.fixture.mounted-cli';
 const SUBJECT = 'synthetic-mounted-cli-subject-0001';
 const SCOPES = ['conversations:start', 'conversations:send', 'conversations:read', 'conversations:verify'];
 /**
- * The predetermined synthetic text of both lanes.
+ * The predetermined synthetic text of every lane.
  *
  * It is the mounted SDK fixture's own approved appointment text, unchanged: an ordinary first turn
  * about the booking this composition serves, so the admitted message genuinely opens a case of it, the
@@ -796,13 +815,15 @@ function collectEntity(request) {
  * proved, in the scheme that check read — beside this fixture's subject. An ordinary request is
  * forwarded unchanged and the listener's own answer is relayed unchanged; an answer selected for loss
  * is read to its last byte and then the socket is closed with nothing written, which is a genuinely
- * lost response and not a substituted status. Each exchange is recorded as a method, a path, an entity
- * size, the listener's own status and whether that answer was delivered — never a header value, a body
- * or a proof value.
+ * lost response and not a substituted status; a request selected for a hold is read to its last byte
+ * and then neither forwarded nor answered, which is a genuinely lost transfer. Each exchange is
+ * recorded as a method, a path, an entity size, the listener's own status and whether that answer was
+ * delivered — never a header value, a body or a proof value.
  */
 function createObserver() {
   const records = [];
   const dropNext = new Map();
+  const holdNext = new Map();
 
   const forward = (incoming, outgoing, operation, record, entity) => {
     // Every ordinary header the caller sent is carried through, apart from the connection-level ones
@@ -884,6 +905,9 @@ function createObserver() {
       backendStatus: null,
       retryAfter: null,
       refused: false,
+      held: false,
+      heldMs: null,
+      heldReleased: false,
     };
     records.push(record);
     collectEntity(incoming)
@@ -901,6 +925,27 @@ function createObserver() {
           outgoing.end('');
           return;
         }
+        // A selected request of this fixture's own is held where it is: this hop never forwards it,
+        // invents no answer and writes nothing back, so the caller's own invocation budget is what
+        // ends the wait. The connection is only watched, so the relay can report when that happened.
+        if ((holdNext.get(operation) ?? 0) > 0) {
+          holdNext.set(operation, (holdNext.get(operation) ?? 1) - 1);
+          record.held = true;
+          record.heldAt = Date.now();
+          const released = () => {
+            if (record.heldReleased) return;
+            record.heldReleased = true;
+            record.heldMs = Date.now() - record.heldAt;
+          };
+          // The request object's own close is the end of the message, not of the connection, so the
+          // hold is watched on the answer and on the socket: whichever ends first is the caller
+          // going away from a request this hop never answered.
+          outgoing.once('close', released);
+          incoming.socket?.once('close', released);
+          incoming.on('error', () => undefined);
+          outgoing.on('error', () => undefined);
+          return;
+        }
         forward(incoming, outgoing, operation, record, entity);
       })
       .catch(() => outgoing.destroy());
@@ -915,6 +960,16 @@ function createObserver() {
         /** Select this operation's next normal success answer to be lost, once. */
         drop(operation) {
           dropNext.set(operation, (dropNext.get(operation) ?? 0) + 1);
+        },
+        /**
+         * Select this operation's next request of this fixture's own to be held, once.
+         *
+         * It is a transfer that never reaches the listener at all — the entity is read here and then
+         * nothing is forwarded and nothing is written — so what the caller sees is its own budget
+         * ending an unanswered request, never a substituted answer.
+         */
+        hold(operation) {
+          holdNext.set(operation, (holdNext.get(operation) ?? 0) + 1);
         },
         close: () =>
           new Promise((closed) => {
@@ -933,7 +988,8 @@ function createObserver() {
  *
  * The quickstart consumes one line per prompt in the order it prompts, and a resumed process starts
  * its reader at the first line again, so each invocation is given exactly the lines it will ask for:
- * the text alone, the code alone, or the text and then the code. Every file is `0600` inside this
+ * the text alone, the code alone, the text and then the code, or one blank line, which the contract
+ * reads as no value supplied. Every file is `0600` inside this
  * run's own private tree, and the code is only ever in a file whose whole purpose is that one
  * prompt — never beside the text it does not belong with.
  */
@@ -953,6 +1009,7 @@ function journey(prefix) {
     textOnly: protectedInput('text.txt', [LANE_TEXT]),
     codeOnly: protectedInput('code.txt', [VERIFICATION_CODE]),
     textThenCode: protectedInput('input.txt', [LANE_TEXT, VERIFICATION_CODE]),
+    blankOnly: protectedInput('blank.txt', ['']),
   };
 }
 
@@ -1101,6 +1158,139 @@ async function readApplicationFacts(conversationId, clientMessageId) {
       submissions: slots.map((row) => row.submission),
       slotOutcomes: slots.map((row) => row.outcome),
       conversations: Number(conversations[0]?.count ?? 0),
+    };
+  });
+}
+
+/**
+ * What the application durably holds for the whole conversation of the held-transfer lane.
+ *
+ * `saved` is the message id the quickstart had on disk when its send was held, so the tombstone the
+ * bodyless retry spends is looked up by exactly that key, and `fresh` is the conversation's other
+ * message id once a later send committed under it. Only counts, enum members and booleans leave this
+ * function: no identifier, text, digest or instant is selected or printed.
+ */
+async function readHeldTransferFacts(conversationId, savedMessageId) {
+  return await withClient(APPLICATION.url, async (client) => {
+    const receipts = await client.$queryRawUnsafe(
+      `SELECT "clientMessageId"::text AS "clientMessageId", "state"::text AS state,
+              "messageId"::text AS "messageId",
+              ("messageId" IS NOT NULL) AS "hasMessageId",
+              ("admissionOrdinal" IS NOT NULL) AS "hasOrdinal"
+         FROM "ConversationReceipt"
+        WHERE "conversationId" = $1::uuid`,
+      conversationId,
+    );
+    const visibility = await client.$queryRawUnsafe(
+      `SELECT count(*)::int AS count
+         FROM "ConversationMessageVisibility"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+          AND provenance = 'receipt_linked_inbound'`,
+      COMPANY_ID,
+      conversationId,
+    );
+    const scopes = await client.$queryRawUnsafe(
+      `SELECT "clientMessageId"::text AS "clientMessageId"
+         FROM "ConversationProofScope"
+        WHERE "conversationId" = $1::uuid`,
+      conversationId,
+    );
+    const verdicts = await client.$queryRawUnsafe(
+      'SELECT count(*)::int AS count FROM "ConversationProofVerdict" WHERE "conversationId" = $1::uuid',
+      conversationId,
+    );
+    const slots = await client.$queryRawUnsafe(
+      `SELECT count(*)::int AS count
+         FROM "VerificationAttemptReservation" slot
+         JOIN "ConversationProofScope" proofScope
+           ON proofScope."companyId" = slot."companyId"
+          AND proofScope."verificationId" = slot."verificationId"
+        WHERE proofScope."conversationId" = $1::uuid`,
+      conversationId,
+    );
+    const conversations = await client.$queryRawUnsafe(
+      'SELECT count(*)::int AS count FROM "Conversation" WHERE "companyId" = $1::uuid',
+      COMPANY_ID,
+    );
+    const one = (row) => ({
+      state: row.state,
+      messageId: row.messageId,
+      hasMessageId: row.hasMessageId === true,
+      hasOrdinal: row.hasOrdinal === true,
+    });
+    const saved = receipts.find((row) => row.clientMessageId === savedMessageId) ?? null;
+    const others = receipts.filter((row) => row.clientMessageId !== savedMessageId);
+    return {
+      receipts: receipts.length,
+      saved: saved === null ? null : one(saved),
+      savedScopes: scopes.filter((row) => row.clientMessageId === savedMessageId).length,
+      others: others.length,
+      fresh: others.length === 1 ? one(others[0]) : null,
+      admittedInbound: Number(visibility[0]?.count ?? 0),
+      scopes: scopes.length,
+      verdicts: Number(verdicts[0]?.count ?? 0),
+      slots: Number(slots[0]?.count ?? 0),
+      conversations: Number(conversations[0]?.count ?? 0),
+    };
+  });
+}
+
+/**
+ * The challenge the held-transfer lane's fresh turn is holding, proved from its own issuance intent.
+ *
+ * The proof scope, its verdict and its slot are written only once something is submitted, so before a
+ * proof exists the durable record of the fresh turn's challenge is the issuance intent the backend
+ * prepared, activated and prompted for one admitted message id — this is the row the listener's own
+ * challenge read is anchored on when it publishes `H`. This read is that binding and nothing wider:
+ * the intent is joined to this conversation's own case and to the receipt of its own message id, so
+ * neither the case nor the admitted turn can be borrowed from another conversation, and the journal's
+ * own public alias and message id are compared inside the statement rather than by a later step. The
+ * retired message id is asked for separately, so its absence is a fact about that id and not an
+ * inference from the fresh one. Only counts, enum members and booleans leave this function.
+ */
+async function readHeldTransferIssuance(conversationId, retiredMessageId, freshMessageId, challengeAlias) {
+  return await withClient(APPLICATION.url, async (client) => {
+    const intents = await client.$queryRawUnsafe(
+      `SELECT (intent."clientMessageId" = $2::uuid) AS "freshMessage",
+              (intent."challengeAlias" = $3::uuid) AS "journalChallenge",
+              intent."state"::text AS state,
+              (intent."activatedAt" IS NOT NULL) AS activated,
+              (intent."promptedAt" IS NOT NULL) AS prompted,
+              receipt."state"::text AS "receiptState",
+              (conversation."caseId" = intent."caseId") AS "caseBound"
+         FROM "ConversationIssuanceIntent" intent
+         JOIN "ConversationReceipt" receipt
+           ON receipt."conversationId" = intent."conversationId"
+          AND receipt."clientMessageId" = intent."clientMessageId"
+         JOIN "Conversation" conversation
+           ON conversation."companyId" = intent."companyId"
+          AND conversation."conversationId" = intent."conversationId"
+        WHERE intent."conversationId" = $1::uuid`,
+      conversationId,
+      freshMessageId,
+      challengeAlias,
+    );
+    const retired = await client.$queryRawUnsafe(
+      `SELECT count(*)::int AS count
+         FROM "ConversationIssuanceIntent"
+        WHERE "conversationId" = $1::uuid AND "clientMessageId" = $2::uuid`,
+      conversationId,
+      retiredMessageId,
+    );
+    const fresh = intents.find((row) => row.freshMessage === true) ?? null;
+    return {
+      intents: intents.length,
+      fresh: fresh === null
+        ? null
+        : {
+          journalChallenge: fresh.journalChallenge === true,
+          state: fresh.state,
+          activated: fresh.activated === true,
+          prompted: fresh.prompted === true,
+          receiptState: fresh.receiptState,
+          caseBound: fresh.caseBound === true,
+        },
+      retired: Number(retired[0]?.count ?? 0),
     };
   });
 }
@@ -1597,6 +1787,260 @@ async function runRateLimitLane(observer, providerBefore) {
   return { journal: settled, facts, provider, requests: records.length, ceiling };
 }
 
+/**
+ * Lane C: one ordinary send that never reaches the backend, and the definitive negative it leaves.
+ *
+ * The transfer itself is lost in front of the service rather than after it: the observer holds this
+ * lane's one normal send — this fixture's own credential, subject and route, with its whole entity
+ * read — and never forwards it, so the listener cannot have admitted anything and no answer is
+ * invented in its place. The wait is the quickstart's own: its 60-second invocation budget aborts the
+ * in-flight request, which is the ambiguous write it already pauses on, and the journal keeps exactly
+ * the conversation and message id it had saved.
+ *
+ * Everything after that is the ordinary backend answering ordinary requests. The saved message id is
+ * resumed bodylessly, which is the only recovery the contract documents for it, and the backend spends
+ * that id as a content-free negative tombstone and answers the definitive `409 intake_not_committed`.
+ * The quickstart's own handling of that answer is observed rather than assumed: it reads the state
+ * first, retires the message id, saves the journal as fresh-input work and exits by itself. A resume
+ * with no value supplied asks for that input and writes nothing at all, and one further resume with a
+ * fresh text commits a genuinely new message under a new client message id — so the tombstone stands,
+ * nothing of the old body is presented a second time and no prior proof exists to be reused.
+ */
+async function runHeldTransferLane(observer, providerBefore) {
+  const from = observer.records.length;
+  const lane = journey('held');
+  const records = () => observer.records.slice(from);
+  const of = (operation) => records().filter((record) => record.operation === operation);
+
+  // ---- the loss: this lane's one normal send is held, never forwarded and never answered.
+  observer.hold('send');
+  const openedAt = Date.now();
+  const first = await runQuickstart(lane, 'state', lane.textOnly);
+  const waited = Date.now() - openedAt;
+  phase(
+    "the held send ended on the quickstart's own invocation budget as an ambiguous write",
+    first.code === 75
+      && lines(first.stdout).at(-1) === 'status commit-unknown'
+      && first.stderr.includes('paused: sendMessage commit unknown')
+      && waited >= 55_000,
+    `code=${first.code} waited=${waited} lines=${lines(first.stdout).join('|')}`,
+  );
+  const paused = readJournal(lane);
+  phase(
+    'the paused journal names the send phase of one conversation and one message id',
+    paused.phase === 'send'
+      && UUID_V4.test(String(paused.k))
+      && UUID_V4.test(String(paused.c))
+      && UUID_V4.test(String(paused.m))
+      && paused.h === undefined
+      && paused.s === undefined,
+    `phase=${paused.phase}`,
+  );
+
+  const held = of('send');
+  phase(
+    "the one request held was this fixture's own valid send, and it was never forwarded",
+    held.length === 1
+      && held[0].refused === false
+      && held[0].held === true
+      && held[0].forwarded === false
+      && held[0].backendStatus === null
+      && held[0].delivered === false
+      && held[0].bodyBytes > 0
+      && held[0].path === `${BASE_PATH}/${paused.c}/messages`,
+    `send=${held.length} held=${held[0]?.held === true} forwarded=${held[0]?.forwarded === true}`,
+  );
+  phase(
+    'it was held until that budget ended the request, and nothing was written back to it',
+    held[0].heldReleased === true
+      && typeof held[0].heldMs === 'number'
+      && held[0].heldMs >= 50_000
+      && held[0].heldMs <= 70_000
+      && held[0].backendStatus === null,
+    `released=${held[0]?.heldReleased === true} held=${held[0]?.heldMs ?? 'none'}`,
+  );
+
+  const unseen = await readHeldTransferFacts(paused.c, paused.m);
+  phase(
+    'nothing of that transfer reached the backend: no receipt, admission or proof of any kind',
+    unseen.receipts === 0
+      && unseen.saved === null
+      && unseen.admittedInbound === 0
+      && unseen.scopes === 0
+      && unseen.verdicts === 0
+      && unseen.slots === 0,
+    `receipts=${unseen.receipts} inbound=${unseen.admittedInbound} scopes=${unseen.scopes}`,
+  );
+
+  // ---- the definitive negative: the saved message id's own bodyless retry.
+  const resumed = await runQuickstart(lane, 'resume', null);
+  phase(
+    'the bodyless resume of the saved message was answered the definitive 409 intake_not_committed',
+    resumed.code === 2
+      && lines(resumed.stdout).join('|') === `conversation ${paused.c}|status intake-not-committed`
+      && resumed.stderr.includes('fresh message text and a new client message ID are required on --resume'),
+    `code=${resumed.code} lines=${lines(resumed.stdout).join('|')}`,
+  );
+  const retired = readJournal(lane);
+  phase(
+    'that answer retired only M: the same K and C stay in a journal of fresh-input work',
+    retired.k === paused.k
+      && retired.c === paused.c
+      && retired.m === undefined
+      && retired.phase === 'read'
+      && retired.h === undefined
+      && retired.s === undefined,
+    `phase=${retired.phase}`,
+  );
+
+  const tombstone = await readHeldTransferFacts(retired.c, paused.m);
+  phase(
+    'the backend committed its negative tombstone for exactly that message id and admitted nothing',
+    tombstone.receipts === 1
+      && tombstone.saved?.state === 'negative'
+      && tombstone.saved?.hasMessageId === false
+      && tombstone.saved?.hasOrdinal === false
+      && tombstone.admittedInbound === 0
+      && tombstone.savedScopes === 0
+      && tombstone.scopes === 0
+      && tombstone.verdicts === 0
+      && tombstone.slots === 0,
+    `receipts=${tombstone.receipts} state=${tombstone.saved?.state ?? 'none'}`
+      + ` inbound=${tombstone.admittedInbound} scopes=${tombstone.scopes}`,
+  );
+
+  const retried = of('send_retry');
+  const stateReads = of('state');
+  check(
+    'the saved message was resumed bodylessly once and its old body was presented no second time',
+    retried.length === 1
+      && retried[0].bodyBytes === 0
+      && retried[0].idempotencyKey === ''
+      && retried[0].forwarded === true
+      && retried[0].backendStatus === 409
+      && of('send').length === 1,
+    `retry=${retried.map((record) => `${record.backendStatus}/${record.bodyBytes}`).join(',')}`
+      + ` send=${of('send').length}`,
+  );
+  check(
+    'the refusal was followed by the one state read the contract requires before M is retired',
+    stateReads.length === 1 && stateReads[0].forwarded === true && stateReads[0].backendStatus === 200,
+    `state=${stateReads.map((record) => record.backendStatus).join(',')}`,
+  );
+
+  // ---- the contract's own fresh-input requirement: nothing is guessed and nothing is written.
+  const beforeInput = observer.records.length;
+  const asked = await runQuickstart(lane, 'resume', lane.blankOnly);
+  phase(
+    'a resume without a supplied value asks for fresh input and exits as documented',
+    asked.code === 2
+      && lines(asked.stdout).join('|') === `conversation ${retired.c}|status input-required`
+      && asked.stderr.includes('fresh input is required: supply it on standard input and continue with --resume')
+      && observer.records.length === beforeInput,
+    `code=${asked.code} lines=${lines(asked.stdout).join('|')}`,
+  );
+  const unmoved = readJournal(lane);
+  check(
+    'that resume left the journal exactly as the definitive refusal left it',
+    JSON.stringify(unmoved) === JSON.stringify(retired),
+    'state_moved',
+  );
+
+  // ---- the fresh message: a new client message id carrying the fresh text, and nothing else.
+  const fresh = await runQuickstart(lane, 'resume', lane.textOnly);
+  const freshFacts = await readHeldTransferFacts(unmoved.c, paused.m);
+  const freshLines = lines(fresh.stdout);
+  phase(
+    'a new client message id carried the fresh text, committed, and the next prompt ended the process',
+    fresh.code === 2
+      && freshLines[0] === `conversation ${unmoved.c}`
+      && freshLines[1] === `receipt ${freshFacts.fresh?.messageId} accepted`
+      && UUID_V4.test(String(freshFacts.fresh?.messageId))
+      && freshLines.at(-1) === 'status input-required'
+      && fresh.stderr.includes('fresh input is required')
+      && freshFacts.receipts === 2
+      && freshFacts.saved?.state === 'negative'
+      && freshFacts.others === 1
+      && freshFacts.fresh?.state === 'accepted'
+      && freshFacts.fresh?.hasMessageId === true
+      && freshFacts.fresh?.hasOrdinal === true
+      && freshFacts.admittedInbound === 1
+      && freshFacts.verdicts === 0
+      && freshFacts.slots === 0,
+    `code=${fresh.code} lines=${freshLines.join('|')} receipts=${freshFacts.receipts}`,
+  );
+  const afterFresh = readJournal(lane);
+  check(
+    'that send saved its own message id under the same K and C, and the fresh challenge is its own',
+    afterFresh.k === retired.k
+      && afterFresh.c === retired.c
+      && afterFresh.m !== undefined
+      && afterFresh.m !== paused.m
+      && afterFresh.phase === 'proof'
+      && UUID_V4.test(String(afterFresh.h))
+      && UUID_V4.test(String(afterFresh.s)),
+    `phase=${afterFresh.phase}`,
+  );
+  check(
+    'no proof scope, verdict or slot of either message id exists to be reused',
+    freshFacts.savedScopes === 0
+      && freshFacts.scopes === 0
+      && freshFacts.verdicts === 0
+      && freshFacts.slots === 0,
+    `saved=${freshFacts.savedScopes} scopes=${freshFacts.scopes}`
+      + ` verdicts=${freshFacts.verdicts} slots=${freshFacts.slots}`,
+  );
+  // ---- the fresh challenge itself, read from the row it is durably anchored on rather than inferred.
+  const issuance = await readHeldTransferIssuance(afterFresh.c, paused.m, afterFresh.m, afterFresh.h);
+  check(
+    "the journal's H is exactly the fresh message's own activated and prompted issuance intent",
+    issuance.intents === 1
+      && issuance.fresh !== null
+      && issuance.fresh.journalChallenge === true
+      && issuance.fresh.state === 'active'
+      && issuance.fresh.activated === true
+      && issuance.fresh.prompted === true
+      && issuance.fresh.receiptState === 'accepted'
+      && issuance.fresh.caseBound === true,
+    `intents=${issuance.intents} state=${issuance.fresh?.state ?? 'none'}`
+      + ` activated=${issuance.fresh?.activated === true}`
+      + ` prompted=${issuance.fresh?.prompted === true}`
+      + ` receipt=${issuance.fresh?.receiptState ?? 'none'}`
+      + ` case=${issuance.fresh?.caseBound === true}`,
+  );
+  check(
+    'the retired message id carries no issuance intent at all',
+    issuance.retired === 0,
+    `retired=${issuance.retired}`,
+  );
+  check(
+    'the only body this lane ever forwarded once more was the fresh one',
+    of('send').length === 2
+      && of('send')[0].held === true
+      && of('send')[0].forwarded === false
+      && of('send')[0].bodyBytes > 0
+      && of('send')[1].forwarded === true
+      && of('send')[1].backendStatus === 202
+      && of('send')[1].bodyBytes > 0
+      && of('send_retry').length === 1
+      && of('send_retry')[0].bodyBytes === 0,
+    `send=${of('send').map((record) => `${record.backendStatus}/${record.bodyBytes}`).join(',')}`,
+  );
+
+  // ---- the counters of this lane: one admitted inbound, its one case issue, no proof at all.
+  const provider = providerDelta(providerBefore, await readProviderCounts());
+  check(
+    'the refused and retired message ids entered the provider zero times and the admitted one once',
+    provider.issuanceInvocations === 1
+      && provider.issuanceAcceptances === 1
+      && provider.proofInvocations === 0
+      && provider.proofResults === 0,
+    `entered=${provider.issuanceInvocations},${provider.proofInvocations}`
+      + ` effect=${provider.issuanceAcceptances},${provider.proofResults}`,
+  );
+  return { journal: afterFresh, facts: freshFacts, provider, requests: records().length };
+}
+
 // ------------------------------------------------------------------------------------------ main
 
 async function main() {
@@ -1658,17 +2102,22 @@ async function main() {
   const observer = await createObserver();
   try {
     // Each lane stands on its own evidence: when anything of the first did not hold, the run stops
-    // there, so a failed journey is never followed by the second lane's budget row.
+    // there, so a failed journey is never followed by the next lane's budget row.
     const lossBaseline = failed;
     const loss = await runResponseLossLane(observer, await readProviderCounts());
     laneBoundary('response loss', lossBaseline);
     const limitBaseline = failed;
     const limit = await runRateLimitLane(observer, await readProviderCounts());
     laneBoundary('rate limit', limitBaseline);
+    // The held-transfer lane goes last: its one hold is bounded by the quickstart's own budget, and it
+    // reads and writes nothing of the earlier lanes' evidence.
+    const heldBaseline = failed;
+    const held = await runHeldTransferLane(observer, await readProviderCounts());
+    laneBoundary('held transfer', heldBaseline);
     const facts = await readApplicationFacts(loss.journal.c, loss.journal.m);
     check(
-      'this run wrote exactly the two conversations its two lanes started',
-      facts.conversations === 2,
+      'this run wrote exactly the three conversations its three lanes started',
+      facts.conversations === 3,
       `conversations=${facts.conversations}`,
     );
     check(
@@ -1678,12 +2127,14 @@ async function main() {
       ),
     );
     console.log(
-      `observation  requests=${loss.requests + limit.requests}`
+      `observation  requests=${loss.requests + limit.requests + held.requests}`
         + ` conversations=${facts.conversations}`
         + ` provider.loss=${loss.provider.issuanceInvocations}/${loss.provider.issuanceAcceptances}`
         + `,${loss.provider.proofInvocations}/${loss.provider.proofResults}`
         + ` provider.limit=${limit.provider.issuanceInvocations}/${limit.provider.issuanceAcceptances}`
         + `,${limit.provider.proofInvocations}/${limit.provider.proofResults}`
+        + ` provider.held=${held.provider.issuanceInvocations}/${held.provider.issuanceAcceptances}`
+        + `,${held.provider.proofInvocations}/${held.provider.proofResults}`
         + ` ceiling=${limit.ceiling}`,
     );
   } finally {
