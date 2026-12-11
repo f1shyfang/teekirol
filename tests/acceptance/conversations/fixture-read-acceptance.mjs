@@ -1730,13 +1730,24 @@ function runAdmission(databaseUrl, textChoice = null) {
     args,
     childEnv({ DATABASE_URL: databaseUrl, CONVERSATIONS_OFFLINE_CONSUMER_DIR: consumerDir }),
   );
-  const admitted = /synthetic C=([0-9a-f-]{36})/.exec(`${run.output}`);
+  // The smoke prints `synthetic C=<uuid>; text=...` on a line of its own, and the token before that
+  // `; ` suffix is the whole id: the line is read from stdout at the marker's prefix, while a token
+  // carrying a suffix of its own names no conversation once the whole token is validated.
+  const marker = 'synthetic C=';
+  const markerLine = run.line(marker);
+  const [admittedId] = (markerLine?.slice(marker.length) ?? '').split(';');
+  const conversationId = CANONICAL_UUID.test(admittedId) ? admittedId : null;
   const summary = `${run.output}`.split('\n').find((line) => line.startsWith('application-boundary smoke:'));
+  const output = boundedOutput(run.output, run.status);
+  // A zero exit is not an admission on its own: the smoke also has to have named the canonical
+  // conversation it admitted, so a child that left cleanly without doing so failed the run and its
+  // own output is not repeated as the reason.
+  const ok = run.status === 0 && conversationId !== null;
   return {
-    ok: run.status === 0,
-    conversationId: admitted === null ? null : admitted[1],
+    ok,
+    conversationId,
     summary: summary ?? `status=${run.status}`,
-    output: boundedOutput(run.output, run.status),
+    output: ok || run.status !== 0 ? output : 'status=0 with no canonical synthetic C marker',
   };
 }
 
@@ -3805,9 +3816,10 @@ async function operatorProgressionJourney(application, ledger) {
     operatorCaseId: caseId,
   });
   check(
-    'the operator claims that case at version two — the version its own discovery reported — and accepts the queued transfer',
+    'the operator claims the queued transfer using ownership version one and receives version two',
     claim.ok &&
       claim.operator?.containsCase === true &&
+      claim.operator.claimVersion === 1 &&
       claim.operator.claim?.ok === true &&
       claim.operator.claim.ownerKind === 'operator' &&
       claim.operator.claim.claimVersion === 2 &&
