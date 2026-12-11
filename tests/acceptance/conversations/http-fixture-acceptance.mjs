@@ -488,9 +488,16 @@ const AI_MISMATCH_PORT = sparePort(AI_PORT);
  *                          and no new check; then the two later ordered legitimate mismatches, the third
  *                          of which locks the challenge — three sequential counted slots and three
  *                          realized checks, one per reservation, the locked state, the released turn and
- *                          no grant, second issue, held slot or publication beyond the one prompt; and a
+ *                          no grant, second issue, held slot or publication beyond the one prompt; a
  *                          further fresh submission afterwards, refused by the route's declared `409`
- *                          with nothing added.
+ *                          with nothing added; and then one ordinary valid fresh message of the same
+ *                          principal, which the locked challenge can issue no proof for, refused by
+ *                          that same declared `409` through a lane of its own — one attributed send
+ *                          answer, no receipt for it, no admission, receipt identity, fingerprint,
+ *                          turn or transcript moved, one further `challenge_not_pending` guard
+ *                          decision, and the proof bounds exactly as the lock settled them. What that
+ *                          last refusal states is that this lock renewed nothing; renewal after an
+ *                          expiry is the compiled prepared-recovery lane's own observation.
  *
  * Each mode writes into a fresh pair of its own, named together, and no one of them is a database of
  * the journeys or of the negative lane.
@@ -4163,16 +4170,19 @@ const FIRST_WRITER_RACE_A = 'cccc0004-0004-4004-8004-000000000004';
 const FIRST_WRITER_RACE_B = 'cccc0005-0005-4005-8005-000000000005';
 
 /**
- * The mounted proof-bounds lane's own fixed inputs: one start key, one first message and four
- * submissions.
+ * The mounted proof-bounds lane's own fixed inputs: one start key, one first message, one fresh
+ * message and four submissions.
  *
- * The four are the attempt ceiling of one challenge and one past it: the first is the mismatch settled
- * before the restart, the second and third are the later ordered legitimate wrong answers the ceiling
- * allows, and the fourth is presented only after the challenge is locked. Every value is a literal of
- * this lane, so nothing is retried or proved from another lane's rows.
+ * The four submissions are the attempt ceiling of one challenge and one past it: the first is the
+ * mismatch settled before the restart, the second and third are the later ordered legitimate wrong
+ * answers the ceiling allows, and the fourth is presented only after the challenge is locked. The
+ * fresh message is a distinct valid `M` of this principal that the locked challenge can issue no proof
+ * for, so it is refused before it is admitted. Every value is a literal of this lane, so nothing is
+ * retried or proved from another lane's rows.
  */
 const BOUNDS_START_KEY = 'dddd0001-0001-4001-8001-000000000001';
 const BOUNDS_MESSAGE = 'dddd0002-0002-4002-8002-000000000002';
+const BOUNDS_FRESH_MESSAGE = 'dddd0007-0007-4007-8007-000000000007';
 const BOUNDS_SUBMISSIONS = Object.freeze([
   'dddd0003-0003-4003-8003-000000000003',
   'dddd0004-0004-4004-8004-000000000004',
@@ -5902,8 +5912,13 @@ async function runMountedSingleTurnLane({ sdk }) {
  * verdict; then the two later ordered legitimate wrong answers, the third of which locks the ceiling —
  * three sequential counted slots and three realized checks, one keyed per reservation and submission,
  * the locked State, the released turn, one withholding and no grant, second issue or publication beyond
- * the one prompt; and one further fresh submission afterwards, refused by the route's own declared
- * `409` with nothing added.
+ * the one prompt; one further fresh submission afterwards, refused by the route's own declared `409`
+ * with nothing added; and one ordinary valid fresh message of the same principal, refused by that same
+ * declared `409` on a lane of its own because the locked challenge can issue no proof it could need:
+ * no receipt for it, no admission, receipt identity, fingerprint, turn or transcript moved, one further
+ * `challenge_not_pending` guard decision, and the proof bounds exactly as the lock settled them. The
+ * last refusal is what this lane can say about renewal — that this lock renewed nothing; renewal after
+ * an expiry is the compiled prepared-recovery lane's own separate observation.
  *
  * Every request is an ordinary authorized one of the installed SDK and every answer is held against
  * the response its own operation declares in the installed artifact. Nothing here drops a response,
@@ -5947,11 +5962,20 @@ async function runMountedProofBoundsLane({ sdk }) {
       admitted.status === 'accepted' && admitted.clientMessageId === BOUNDS_MESSAGE,
     );
 
-    const challenge = await waitFor(`${prefix}: the held challenge`, async () => {
+    // The one State read that finds the challenge is kept whole, so the pre-slot projection the same
+    // answer carries costs no further request: `retrySubmissionId` is the State's own top-level
+    // nullable field, and a challenge with no reservation yet must advertise none.
+    const held = await waitFor(`${prefix}: the held challenge`, async () => {
       const state = await client.getConversation({ conversationId });
-      return state.challenge ?? null;
+      return state.challenge === null || state.challenge === undefined ? null : state;
     });
+    const challenge = held.challenge;
     check(`${prefix}: the case exposes its own challenge`, UUID.test(challenge.challengeId));
+    check(
+      `${prefix}: the answerable challenge of this owned case advertises no retry submission id before any slot`,
+      held.retrySubmissionId === null,
+      `retry_submission=${held.retrySubmissionId === null ? 'null' : 'advertised'}`,
+    );
     check(
       `${prefix}: the unproved case grants no access`,
       (await client.getConversation({ conversationId })).access !== 'verified',
@@ -6164,15 +6188,90 @@ async function runMountedProofBoundsLane({ sdk }) {
       afterRefusal === null ? 'observation_unavailable' : 'state_moved',
     );
 
-    // Every ordinary answer of this lane — the start, the send, the reads, the three submissions and
-    // the bodyless recovery — is held against the response its own operation declares.
+    // ---- one ordinary valid fresh message on the locked case: the challenge can issue no proof, so
+    // the send is refused before it is admitted. That is this mode's evidence of no implicit renewal
+    // at the lock, and only at the lock: the compiled prepared-recovery lane observes the separate
+    // question of renewal after an expiry.
+    const stateBeforeSend = await readMountedState(conversationId);
+    const heldRefusalsBefore = await readIntakeRefusalCount('challenge_not_pending');
+    const sendLane = createObservingFetch({
+      expectedResponses: { ...DEFAULT_EXPECTED, send: { status: 409, code: 'verification_unavailable' } },
+    });
+    const sendClient = laneClient({ sdk, origin: APP_ORIGIN, lane: sendLane });
+    let sendRefusal = null;
+    try {
+      await sendClient.sendMessage({
+        conversationId,
+        clientMessageId: BOUNDS_FRESH_MESSAGE,
+        text: BOUNDS_TEXT,
+      });
+    } catch (error) {
+      sendRefusal = error;
+    }
+    check(
+      `${prefix}: a fresh valid message on the locked case is refused as verification_unavailable`,
+      sendRefusal !== null && sendRefusal.status === 409 && sendRefusal.code === 'verification_unavailable',
+      `${sendRefusal?.status ?? 0}:${sendRefusal?.code ?? 'no_failure'}`,
+    );
+    check(
+      `${prefix}: that refusal is one attributed send answer carrying a canonical request id the envelope and the header both state`,
+      sendLane.records.length === 1
+        && sendLane.records[0].operation === 'send'
+        && typeof sendRefusal?.requestId === 'string'
+        && UUID.test(sendRefusal.requestId)
+        && sendLane.records[0].body?.error?.requestId === sendRefusal.requestId
+        && sendLane.records[0].requestId === sendRefusal.requestId,
+      sendLane.records.map((record) => `${record.method}:${record.operation}:${record.status}`).join(','),
+    );
+    checkSdkLaneContract(`${prefix} send refusal`, sendLane.records);
+
+    const stateAfterSend = await readMountedState(conversationId);
+    check(
+      `${prefix}: the refused fresh message left no receipt of its own and changed no admission, receipt identity, replay fingerprint, turn or transcript`,
+      stateBeforeSend !== null
+        && stateAfterSend !== null
+        && receiptFor(stateAfterSend, BOUNDS_FRESH_MESSAGE) === null
+        && stateAfterSend.admissions === stateBeforeSend.admissions
+        && stateAfterSend.fingerprints === stateBeforeSend.fingerprints
+        && JSON.stringify(receiptIdentities(stateAfterSend)) === JSON.stringify(receiptIdentities(stateBeforeSend))
+        && JSON.stringify(stateAfterSend.turns) === JSON.stringify(stateBeforeSend.turns)
+        && JSON.stringify(stateAfterSend.transcript) === JSON.stringify(stateBeforeSend.transcript)
+        && JSON.stringify(stateAfterSend.members) === JSON.stringify(stateBeforeSend.members),
+      stateBeforeSend === null || stateAfterSend === null ? 'observation_unavailable' : 'state_moved',
+    );
+    const heldRefusalsAfter = await readIntakeRefusalCount('challenge_not_pending');
+    check(
+      `${prefix}: the refused message is exactly one further challenge_not_pending guard decision of this company, counted over the one the proof refusal already left`,
+      heldRefusalsBefore !== null && heldRefusalsAfter === heldRefusalsBefore + 1,
+      `before=${heldRefusalsBefore ?? 'unavailable'} after=${heldRefusalsAfter ?? 'unavailable'}`,
+    );
+
+    const afterSendRefusal = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
+    check(
+      `${prefix}: the refused message left the proof bounds the lock settled unchanged — same scope, key, slots, verdicts, counts and realized effects`,
+      afterSendRefusal !== null && JSON.stringify(afterSendRefusal) === JSON.stringify(final),
+      afterSendRefusal === null ? 'observation_unavailable' : 'state_moved',
+    );
+
+    // Every ordinary answer of this lane — the start, the send, the reads, the three submissions, the
+    // bodyless recovery and the refused fresh message — is held against the response its own operation
+    // declares.
     checkSdkLaneContract(`${prefix} SDK walk`, lane.records);
     const booking = checkNoBookingWrite(prefix, 'the proof lane realized no booking write');
 
     const summary = {
       label: 'conversations-mounted-proof-bounds',
       conversation: digest(conversationId),
-      statuses: { start: 201, send: 202, first: 200, retry: 200, second: 200, third: 200, refused: 409 },
+      statuses: {
+        start: 201,
+        send: 202,
+        first: 200,
+        retry: 200,
+        second: 200,
+        third: 200,
+        refused: 409,
+        freshSend: 409,
+      },
       counts: {
         slots: final.slots.length,
         checks: final.provider.invocations,

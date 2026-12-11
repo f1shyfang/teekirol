@@ -39,10 +39,29 @@
  * settled once — terminal `expired`, one bounded audit, the exact turn released — and nothing is
  * issued through recovery. A process after that deadline finds no candidate at all.
  *
- * Not covered here, and deliberately so: the ordinary `unavailable` control — a published revision with
- * a shorter challenge lifetime, on a separate trusted prepared fixture, observed at an instant between
- * that effective limit and the original immutable deadline. It needs its own scratch fixture and its own
- * revision publish, so it is kept out of these two runs rather than folded into them.
+ * The documented `--tightening` run is the tighter-window half, on a third fresh scratch database
+ * (`DATABASE_URL`) and the same-named provider ledger: the same preparation and the same interrupted
+ * acceptance, then a published revision whose challenge lifetime is six hundred seconds instead of the
+ * default nine hundred. One ordinary pass at five hundred and ninety-nine seconds recovers the one
+ * accepted key, writes exactly one pending `VerificationRecord` under that shorter deadline — the
+ * intent's own nine-hundred-second deadline stays exactly as it was prepared — and publishes the one
+ * prompt and the one held link, with no proof and no grant. A third revision at that same instant
+ * restores the default window, and the readback proves it reissued nothing and rewrote nothing: the
+ * provider still holds one call and one acceptance, and a looser revision cannot lengthen a window that
+ * was written shorter. At exactly six hundred seconds the ordinary pass settles the challenge
+ * `unavailable` rather than `expired` — one bounded `verification_withheld` audit, the exact turn
+ * released, the held link cleared, the terminal record abandoned, the original prompt and receipt kept,
+ * and the immutable intent and the provider's one call and one effect exactly as they were. A pass after
+ * that cutoff finds no candidate, writes no second audit, and the restored wider window revives nothing.
+ *
+ * The documented `--provider-refusal` run is a provider-only control, and it is reported as one. It
+ * drives the compiled local fixture adapter alone, on its own fresh, initialized provider ledger, with
+ * the application store kept empty and no intent prepared for it: one well-formed issue called at exactly
+ * its own deadline is the adapter's own typed `out_of_date`, with one scoped invocation counted and no
+ * acceptance realized, and the adapter's own read-only lookup of that same key then answers absent with
+ * the counts unchanged. That is not the application's audited withholding of a definitive issue response:
+ * this composition has no approved seam that yields a reliable rejection before the deadline, so no row of
+ * this driver reaches the application half of that case, and it is reported here rather than improvised.
  *
  * Every count is a fixed number, an opaque identifier or a digest; no handle, key, token, address,
  * text, DSN or exception message is printed, and a failing child is reported in a bounded, redacted
@@ -80,6 +99,19 @@
  * The deadline half, on the second database in that same predecessor state:
  *
  *   node tests/acceptance/conversations/fixture-issuance-acceptance.mjs --no-admit --expiry
+ *
+ * The tighter-window half, in that same predecessor state, on the loose `DATABASE_URL` this run owns:
+ *
+ *   node tests/acceptance/conversations/fixture-issuance-acceptance.mjs --no-admit --tightening
+ *
+ * That one publishes revisions 2 and 3 through the compiled settings service, from a predecessor whose
+ * active revision is the admission's own revision 1, so it needs a store that holds no successor yet: a
+ * database that already published one is reported as `conflict` and the run stops there.
+ *
+ * The provider-only refusal control, on a fresh `DATABASE_URL` it leaves empty and its own fresh,
+ * initialized provider ledger:
+ *
+ *   node tests/acceptance/conversations/fixture-issuance-acceptance.mjs --provider-refusal
  *
  * Owner snapshots, after the real acceptance process exits and again after the ordinary fresh
  * recovery — either as a documented psql invocation, with `<issue key>` read from the third query:
@@ -162,7 +194,8 @@ const AI_ORIGIN = 'http://127.0.0.1:18000';
 
 /** The admission's instant, and every later one derived from it: no wall clock decides anything. */
 const ADMISSION_CLOCK = '2030-01-01T00:00:00.000Z';
-const CHALLENGE_LIFETIME_MS = 900 * 1000;
+const CHALLENGE_LIFETIME_SECONDS = 900;
+const CHALLENGE_LIFETIME_MS = CHALLENGE_LIFETIME_SECONDS * 1000;
 const REPLAY_MS = 24 * 60 * 60 * 1000;
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const at = (offsetSeconds) => new Date(Date.parse(ADMISSION_CLOCK) + offsetSeconds * 1000).toISOString();
@@ -176,6 +209,33 @@ const REPEAT_CLOCK = at(120);
 /** The deadline half: the intent's own immutable deadline, and one pass after it. */
 const DEADLINE_CLOCK = at(900);
 const AFTER_DEADLINE_CLOCK = at(960);
+
+/**
+ * The tighter-window half: the revision publish, the one pass inside the tightened window, the restored
+ * revision at that same instant, the cutoff it is bounded by, and one pass after it.
+ *
+ * The tightened lifetime is a whole number of seconds, so the cutoff it implies is the intent's own
+ * start plus exactly that lifetime: it falls well before the immutable nine-hundred-second deadline the
+ * intent was prepared with, and no instant here reaches that immutable one.
+ */
+const TIGHTEN_PUBLISH_CLOCK = at(60);
+const TIGHTEN_RECOVER_CLOCK = at(599);
+const TIGHTEN_CUTOFF_CLOCK = at(600);
+const TIGHTEN_AFTER_CLOCK = at(601);
+const TIGHTENED_LIFETIME_SECONDS = 600;
+const TIGHTENED_LIFETIME_MS = TIGHTENED_LIFETIME_SECONDS * 1000;
+
+/**
+ * The provider-only control's scoped identities, and the one fixed instant it is called at.
+ *
+ * Nothing here is read from the application: these are literal canonical server UUIDs of their own, so
+ * the control describes a key no application fixture ever prepared, and its deadline is the very instant
+ * the adapter is called at.
+ */
+const PROVIDER_COMPANY_ID = 'aa11bb22-cc33-4d44-8e55-ff6677889900';
+const PROVIDER_VERIFICATION_ID = 'bb22cc33-dd44-4e55-8f66-001122334455';
+const PROVIDER_ISSUE_KEY = 'cc33dd44-ee55-4f66-8012-234455667788';
+const PROVIDER_CLOCK = at(0);
 
 /** The fixture handle key material: a literal-derived synthetic secret, never printed. */
 const HANDLE_KEY = {
@@ -225,7 +285,10 @@ function fixtureEnv(databaseUrl, fixtureDir) {
 
 /** The child roles this file also serves, and the flag that selects each. */
 const argv = process.argv.slice(2);
-const ROLE = ['--prepare', '--issue', '--interrupt', '--snapshot'].find((flag) => argv.includes(flag)) ?? null;
+const ROLE =
+  ['--prepare', '--issue', '--interrupt', '--tighten-window', '--restore-window', '--snapshot'].find((flag) =>
+    argv.includes(flag),
+  ) ?? null;
 const isChild = ROLE !== null;
 
 if (!isChild) {
@@ -238,6 +301,7 @@ if (!isChild) {
     'conversations/database-url.js',
     'conversations/foundation.js',
     'conversations/fixture-issuance.js',
+    'conversations/fixture-issuance-ledger.js',
     'conversations/fixture-issuance-lifecycle.js',
   ].map((artifact) => join(API_DIR, 'dist', artifact));
   for (const artifact of ARTIFACTS) {
@@ -309,7 +373,8 @@ const FIXTURE_ROOT = isChild ? null : scratchFixtureRoot();
  * `--prepare` composes the preparation-only foundation: it is the predecessor stage, and it must not
  * be able to contact a provider. `--issue` composes the full fixture lifecycle over the provider ledger
  * it was handed. `--interrupt` is the same composition plus the trusted acceptance seam, which stops
- * this dedicated process between the provider's durable acceptance and any activation.
+ * this dedicated process between the provider's durable acceptance and any activation. That is every
+ * role that drains the maintenance cadence; the two window roles are the other half, below.
  */
 async function runComposingRole() {
   apiRequire('reflect-metadata');
@@ -450,6 +515,82 @@ async function runSnapshotRole() {
   );
 }
 
+/**
+ * The two window publications, and nothing else: one tightened revision, then the default one restored.
+ *
+ * Revision 1 is the tenant's first, published by the admission smoke before the first admission. A
+ * tightening is only publishable from that exact predecessor, and each publication is a compare-and-swap
+ * on the revision it expects, so a store that already holds the successor answers `conflict` and this
+ * role reports it rather than forcing one. Revision 2 carries the default profile with the challenge
+ * lifetime tightened to six hundred seconds; revision 3 is the default profile again.
+ */
+const WINDOW_PUBLICATIONS = {
+  '--tighten-window': { expectedRevision: 1, lifetimeSeconds: TIGHTENED_LIFETIME_SECONDS },
+  '--restore-window': { expectedRevision: 2, lifetimeSeconds: null },
+};
+
+/**
+ * Publish one revision through the compiled settings service, then report the revision now in force.
+ *
+ * The service, its store and its clock are the production ones this composition builds; the actor is the
+ * same fixture policy administrator every other trusted publish in this suite uses. The limits are the
+ * full default profile, flattened exactly as the boundary smoke publishes them, with at most one bound
+ * tightened. The report carries the revision number and the effective lifetime in seconds — a number and
+ * a number — and nothing of the document, the actor or the DSN.
+ */
+async function runWindowRole() {
+  apiRequire('reflect-metadata');
+  const { createConciergeComposition } = apiRequire('./dist/concierge/composition.js');
+  const { DEFAULT_GUARD_SETTINGS, resolveGuardSettings } = apiRequire('@teekirol/guardrails');
+  const localConfig = apiRequire('./dist/concierge/config.js');
+
+  const publication = WINDOW_PUBLICATIONS[ROLE];
+  const clock = process.env.WORKER_CLOCK ?? ADMISSION_CLOCK;
+  const fixture = childFixtureDir();
+  const env = fixtureEnv(application().url, fixture.dir);
+  const report = {
+    role: ROLE,
+    clock,
+    expectedRevision: publication.expectedRevision,
+    published: null,
+    revision: null,
+    lifetimeSeconds: null,
+    fixture: fixture.retain ? 'retained' : 'private',
+  };
+  let composition = null;
+  try {
+    composition = await createConciergeComposition({
+      config: { ...localConfig.loadConciergeConfig(env), recoveryIntervalMs: 0 },
+      clock: { now: () => clock },
+      log: () => {},
+    });
+    const limits =
+      publication.lifetimeSeconds === null
+        ? DEFAULT_GUARD_SETTINGS.limits
+        : { ...DEFAULT_GUARD_SETTINGS.limits, challengeLifetimeSeconds: publication.lifetimeSeconds };
+    const pii = Object.entries(DEFAULT_GUARD_SETTINGS.pii).flatMap(([direction, rules]) =>
+      Object.entries(rules).map(([piiClass, handling]) => ({ direction, piiClass, handling })),
+    );
+    const published = await composition.guardrails.settings.publish({
+      companyId: COMPANY_ID,
+      expectedRevision: publication.expectedRevision,
+      actorId: OPERATOR_ACTOR_ID,
+      limits,
+      pii,
+    });
+    report.published = published.kind;
+    // The revision now in force, and the lifetime it actually implies — resolved, so an absent limit in
+    // the stored document is answered by the code ceiling rather than by nothing.
+    const active = await composition.guardrails.settings.active(COMPANY_ID);
+    report.revision = active?.revision ?? null;
+    report.lifetimeSeconds = active === null ? null : resolveGuardSettings(active).limits.challengeLifetimeSeconds;
+  } finally {
+    if (composition !== null) await composition.stop().catch(() => undefined);
+    if (!fixture.retain) rmSync(fixture.dir, { recursive: true, force: true });
+  }
+  console.log(`WINDOW_REPORT ${JSON.stringify(report)}`);
+}
+
 // ------------------------------------------------------------------ parent: child processes
 
 /** A bounded, redacted excerpt of a child's output, for a failure line only. */
@@ -466,6 +607,19 @@ function boundedOutput(output, status) {
   const limit = 600;
   return text.length <= limit ? text : `…${text.slice(-limit)}`;
 }
+
+/**
+ * The one report line each composing role answers on, so a single parser serves every child that reports.
+ *
+ * A draining role reports its pass; a window role reports the revision it published and the revision now
+ * in force. Neither shares a prefix with the interruption marker, which is not a report at all.
+ */
+const ROLE_REPORT = {
+  '--prepare': 'ISSUANCE_REPORT ',
+  '--issue': 'ISSUANCE_REPORT ',
+  '--tighten-window': 'WINDOW_REPORT ',
+  '--restore-window': 'WINDOW_REPORT ',
+};
 
 /**
  * Run one child role in its own process, on the database and ledger this step is meant to use.
@@ -492,9 +646,10 @@ function runChild({ role, databaseUrl, ledgerDsn, clock }) {
     const line = output.split('\n').find((entry) => entry.startsWith('ACCEPTANCE_COMMITTED '));
     return { ok: line !== undefined, report: null, interrupted: true, output: boundedOutput(output, result.status) };
   }
-  const line = output.split('\n').find((entry) => entry.startsWith('ISSUANCE_REPORT '));
+  const prefix = ROLE_REPORT[role];
+  const line = output.split('\n').find((entry) => entry.startsWith(prefix));
   if (line === undefined) return { ok: false, report: null, interrupted: false, output: boundedOutput(output, result.status) };
-  return { ok: true, report: JSON.parse(line.slice('ISSUANCE_REPORT '.length)), interrupted: false, output: '' };
+  return { ok: true, report: JSON.parse(line.slice(prefix.length)), interrupted: false, output: '' };
 }
 
 /** Run the previous executable smoke as its own process, to admit the message first. */
@@ -692,6 +847,64 @@ function stableFacts(state) {
 function noBookingEffect(booking) {
   if (booking?.snapshot === 'absent') return true;
   return booking?.snapshot === 'present' && booking.operations === 0 && booking.bookings === 0;
+}
+
+/**
+ * The withholding this tenant's one case records, read on this driver's own connection.
+ *
+ * The audit is scoped to the case the application itself holds, and each row is reported only by the
+ * terminal state its `details` name and the instant the decision was taken at — the cutoff the challenge
+ * was settled against. Nothing else of the event is read, and no detail document is printed.
+ */
+async function readWithholdings(databaseUrl, caseId) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const rows = await prisma.auditEventRecord.findMany({
+      where: { companyId: COMPANY_ID, caseId, kind: 'verification_withheld' },
+      orderBy: [{ occurredAt: 'asc' }],
+      select: { caseId: true, details: true, occurredAt: true },
+    });
+    return rows.map((row) => ({
+      caseId: row.caseId,
+      terminal: row.details?.terminal ?? null,
+      occurredAt: isoOrNull(row.occurredAt),
+    }));
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The provider-only control's ledger, counted strictly per scoped key on this driver's own connection.
+ *
+ * This reads the fixture provider's own tables directly: one row per counted entry, with the scoped
+ * identities each one was written under and the instant it was entered, and the acceptance count of that
+ * same key. No application model is used and nothing here writes.
+ */
+async function readProviderLedger(databaseUrl) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const invocations = await prisma.$queryRaw`
+      SELECT company_id, verification_id, issue_key, entered_at
+      FROM conversations_fixture.issuance_invocation
+      WHERE company_id = ${PROVIDER_COMPANY_ID}::uuid AND issue_key = ${PROVIDER_ISSUE_KEY}::uuid`;
+    const acceptances = await prisma.$queryRaw`
+      SELECT count(*)::int AS count FROM conversations_fixture.issuance_acceptance
+      WHERE company_id = ${PROVIDER_COMPANY_ID}::uuid AND issue_key = ${PROVIDER_ISSUE_KEY}::uuid`;
+    return {
+      invocations: invocations.map((row) => ({
+        companyMatches: row.company_id === PROVIDER_COMPANY_ID,
+        verificationMatches: row.verification_id === PROVIDER_VERIFICATION_ID,
+        issueKeyMatches: row.issue_key === PROVIDER_ISSUE_KEY,
+        enteredAt: isoOrNull(row.entered_at),
+      })),
+      acceptances: acceptances[0]?.count ?? 0,
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
 }
 
 // ---------------------------------------------------------------------------------- parent
@@ -1347,16 +1560,588 @@ async function driveExpiry({ admit }) {
   return { done: true };
 }
 
+/**
+ * The tighter-window half on `DATABASE_URL`.
+ *
+ * The same preparation and the same interrupted acceptance as the accepted path, then a published
+ * revision whose challenge lifetime is six hundred seconds instead of the default nine hundred. One
+ * ordinary pass at five hundred and ninety-nine seconds recovers the one accepted key and writes the
+ * pending record under that shorter deadline; a third revision at the same instant restores the default
+ * window and is proven to rewrite nothing; at exactly six hundred seconds the ordinary pass settles the
+ * challenge `unavailable` rather than `expired`, with one bounded audit, the exact release and the
+ * terminal record abandoned; and one pass after that cutoff finds no candidate at all.
+ *
+ * With `--no-admit` this database already holds the prepared predecessor an earlier run left behind, so
+ * its admission and its preparation stay skipped exactly as they do on the expiry path. The two
+ * publications are compare-and-swaps on revisions 1 and 2, so a database that already holds a successor
+ * reports that instead of being forced.
+ */
+async function driveTightening({ admit }) {
+  const realLedger = scratchDatabase('CONVERSATIONS_FIXTURE_LEDGER_DSN');
+  if (realLedger.database === application().database) {
+    fatal('CONVERSATIONS_FIXTURE_LEDGER_DSN must name a database other than the application’s: the fixture provider owns its own ledger.');
+  }
+
+  if (admit) {
+    const empty = await readState(application().url);
+    check(
+      'the fresh tightening database is empty for this company before its own admission: no conversation, receipt, case or operation',
+      empty.conversationCount === 0 && empty.receiptCount === 0 && empty.caseCount === 0 && empty.operations === 0,
+      JSON.stringify(stableFacts(empty)),
+    );
+    if (empty.conversationCount !== 0) return null;
+
+    const admission = runAdmission(application().url);
+    check('the admission smoke passed in its own process on the tightening database', admission.ok, admission.output);
+    if (!admission.ok) return null;
+    console.log(`      ${boundedOutput(admission.summary, 0)}`);
+
+    const admitted = await readState(application().url);
+    check(
+      'the tightening database holds one admitted message with its occupied turn, no case and no intent',
+      predecessorHeld(admitted),
+      JSON.stringify(stableFacts(admitted)),
+    );
+    if (!predecessorHeld(admitted)) return null;
+
+    const preparation = runChild({
+      role: '--prepare',
+      databaseUrl: application().url,
+      ledgerDsn: null,
+      clock: PREPARE_CLOCK,
+    });
+    check('the tightening preparation process completed and reported its pass', preparation.ok, preparation.output);
+    if (!preparation.ok) return null;
+    check(
+      'the tightening preparation composed no lifecycle and prepared exactly one intent from the one turn, with no error',
+      preparation.report.errors === 0 &&
+        preparation.report.lifecycleComposed === false &&
+        preparation.report.work?.scanned === 1 &&
+        preparation.report.work?.prepared === 1 &&
+        preparation.report.issuance === null,
+      JSON.stringify({ work: preparation.report.work, issuance: preparation.report.issuance }),
+    );
+    check(
+      'the tightening preparation made no local booking fixture effect',
+      noBookingEffect(preparation.report.booking),
+      JSON.stringify(preparation.report.booking),
+    );
+  }
+
+  // The predecessor this pass resumes, on `--no-admit` written by an earlier run and otherwise by the two
+  // steps above. Either way it is the accepted admission plus one prepared generation-zero intent.
+  const prepared = await readState(application().url);
+  check(
+    'the tightening predecessor is one prepared intent at generation zero on the one accepted receipt and its occupied turn, with nothing contacted, activated, prompted or held',
+    admissionOccupied(prepared) && preparedHeld(prepared, PREPARE_CLOCK),
+    JSON.stringify({
+      intent: prepared.intent === null ? null : intentSnapshot(prepared.intent),
+      facts: stableFacts(prepared),
+    }),
+  );
+  if (!admissionOccupied(prepared) || !preparedHeld(prepared, PREPARE_CLOCK)) return null;
+  const tuple = preparedTuple(prepared.intent);
+  const predecessor = predecessorSummary(prepared);
+  const receiptMessageId = prepared.receipt.messageId;
+  const noCallYet = await readLedger(realLedger.url, prepared.intent);
+  check(
+    'the provider ledger holds no invocation, no acceptance and so no effect under this key before anything claims it',
+    noCallYet.invocations === 0 && noCallYet.acceptances === 0,
+    JSON.stringify(noCallYet),
+  );
+
+  // The one accepted instant, by the same dedicated interrupted process the accepted path uses.
+  const interrupted = runChild({
+    role: '--interrupt',
+    databaseUrl: application().url,
+    ledgerDsn: realLedger.url,
+    clock: CONTACT_CLOCK,
+  });
+  check(
+    'the tightening interruption stopped at the committed acceptance and reported nothing else',
+    interrupted.ok && interrupted.interrupted,
+    interrupted.output,
+  );
+  if (!interrupted.ok) return null;
+
+  const contacting = await readState(application().url);
+  check(
+    'after the interruption the tightening challenge is contacting at generation one only: the claim is durable, nothing activated, prompted or held, and the opened placeholder is still summarized',
+    contacting.intentCount === 1 &&
+      contacting.intent?.state === 'contacting' &&
+      contacting.intent?.generation === 1 &&
+      contacting.intent?.contactingAt?.toISOString() === CONTACT_CLOCK &&
+      contacting.intent?.activatedAt === null &&
+      contacting.intent?.promptedAt === null &&
+      contacting.intent?.terminalAt === null &&
+      contacting.handle === null &&
+      contacting.verifications.length === 0 &&
+      contacting.outboundCount === 0 &&
+      contacting.serviceCase?.verificationId === predecessor.verificationId &&
+      contacting.serviceCase?.verificationStatus === 'pending' &&
+      contacting.deliveryHolds === 0 &&
+      contacting.turnCount === 1 &&
+      JSON.stringify(preparedTuple(contacting.intent)) === JSON.stringify(tuple),
+    JSON.stringify({
+      intent: contacting.intent === null ? null : intentSnapshot(contacting.intent),
+      facts: stableFacts(contacting),
+    }),
+  );
+  const contactingLedger = await readLedger(realLedger.url, contacting.intent);
+  check(
+    'the interrupted call made exactly one scoped provider invocation and realized exactly one acceptance under this exact key, and activated nothing',
+    contactingLedger.invocations === 1 &&
+      contactingLedger.acceptances === 1 &&
+      contactingLedger.acceptance?.verificationIdMatches === true &&
+      contactingLedger.acceptance?.expiresAt === tuple.expiresAt &&
+      contactingLedger.acceptance?.acceptedAt === CONTACT_CLOCK,
+    JSON.stringify(contactingLedger),
+  );
+
+  // Revision 2: the default profile with a six-hundred-second challenge lifetime.
+  const tightened = runChild({
+    role: '--tighten-window',
+    databaseUrl: application().url,
+    ledgerDsn: null,
+    clock: TIGHTEN_PUBLISH_CLOCK,
+  });
+  check('the tighten-window process completed and reported its publication', tightened.ok, tightened.output);
+  if (!tightened.ok) return null;
+  check(
+    'revision 2 was published from revision 1 through the compiled settings service, and the revision in force now implies a six-hundred-second challenge lifetime',
+    tightened.report.published === 'published' &&
+      tightened.report.expectedRevision === 1 &&
+      tightened.report.revision === 2 &&
+      tightened.report.lifetimeSeconds === TIGHTENED_LIFETIME_SECONDS,
+    JSON.stringify(tightened.report),
+  );
+
+  // One ordinary pass inside the tightened window: the recovery, under the shorter deadline.
+  const recovered = runChild({
+    role: '--issue',
+    databaseUrl: application().url,
+    ledgerDsn: realLedger.url,
+    clock: TIGHTEN_RECOVER_CLOCK,
+  });
+  check('the ordinary pass inside the tightened window completed and reported its pass', recovered.ok, recovered.output);
+  if (!recovered.ok) return null;
+  check(
+    'the tightened pass recovered the one accepted key and published exactly one prompt, with no terminal outcome, no pause and no error',
+    recovered.report.errors === 0 &&
+      recovered.report.issuance?.scanned === 1 &&
+      recovered.report.issuance?.activated === 1 &&
+      recovered.report.issuance?.prompted === 1 &&
+      recovered.report.issuance?.awaitingAcceptance === 0 &&
+      recovered.report.issuance?.withheld === 0 &&
+      recovered.report.issuance?.paused === 0,
+    JSON.stringify({ issuance: recovered.report.issuance, work: recovered.report.work }),
+  );
+  check(
+    'the tightened pass made no local booking fixture effect',
+    noBookingEffect(recovered.report.booking),
+    JSON.stringify(recovered.report.booking),
+  );
+
+  const windowed = await readState(application().url);
+  const live = windowed.intent ?? {};
+  const { VERIFICATION_PROMPT_TEXT, verificationPromptMessageId } = apiRequire(
+    './dist/conversations/fixture-issuance-lifecycle.js',
+  );
+  check(
+    'the recovered challenge is active at the next generation, activated and prompted at the tightened instant, and the prepared tuple — its settings revision, its attempt limit and its nine-hundred-second deadline included — is untouched',
+    live.state === 'active' &&
+      live.generation === 2 &&
+      live.activatedAt?.toISOString() === TIGHTEN_RECOVER_CLOCK &&
+      live.promptedAt?.toISOString() === TIGHTEN_RECOVER_CLOCK &&
+      live.terminalAt === null &&
+      live.expiresAt.toISOString() === tuple.expiresAt &&
+      live.expiresAt.toISOString() === at(CHALLENGE_LIFETIME_SECONDS) &&
+      JSON.stringify(preparedTuple(live)) === JSON.stringify(tuple),
+    JSON.stringify({ intent: intentSnapshot(live) }),
+  );
+  check(
+    'exactly one pending verification record was written for this exact scoped identity and case, started at the accepted instant and bounded by the shorter six-hundred-second deadline',
+    windowed.verifications.length === 1 &&
+      windowed.verifications[0].verificationId === tuple.verificationId &&
+      windowed.verifications[0].caseId === tuple.caseId &&
+      windowed.verifications[0].status === 'pending' &&
+      windowed.verifications[0].attemptsUsed === 0 &&
+      windowed.verifications[0].attemptsLimit === tuple.attemptLimit &&
+      windowed.verifications[0].startedAt.toISOString() === CONTACT_CLOCK &&
+      windowed.verifications[0].expiresAt.getTime() === Date.parse(PREPARE_CLOCK) + TIGHTENED_LIFETIME_MS,
+    JSON.stringify({ statuses: windowed.verificationStatuses }),
+  );
+  check(
+    'the case summary names this exact challenge, pending, at the shortened deadline, and the one prompt is the fixed copy in reply to this admitted inbound, at the tightened instant',
+    windowed.serviceCase?.verificationId === tuple.verificationId &&
+      windowed.serviceCase?.verificationStatus === 'pending' &&
+      windowed.serviceCase?.verificationExpiresAt?.getTime() === windowed.verifications[0]?.expiresAt.getTime() &&
+      windowed.outboundCount === 1 &&
+      windowed.outbound[0]?.messageId === verificationPromptMessageId(tuple.intentId) &&
+      windowed.outbound[0]?.inReplyToMessageId === receiptMessageId &&
+      windowed.outbound[0]?.text === VERIFICATION_PROMPT_TEXT &&
+      windowed.outbound[0]?.createdAt.toISOString() === TIGHTEN_RECOVER_CLOCK,
+    JSON.stringify({ outbound: windowed.outboundCount, status: windowed.serviceCase?.verificationStatus }),
+  );
+  check(
+    'the admitted inbound is held for exactly this challenge and the occupied turn is still this conversation’s, with no proof, slot, reservation, grant, operation, proposal, approval, handoff or withheld audit',
+    windowed.deliveryHolds === 1 &&
+      windowed.deliveries.some(
+        (delivery) =>
+          delivery.heldVerificationId === tuple.verificationId &&
+          delivery.deliveryId === CLIENT_MESSAGE_ID &&
+          delivery.messageId === receiptMessageId &&
+          delivery.channel === 'web_chat',
+      ) &&
+      windowed.turnCount === 1 &&
+      windowed.attemptReservations === 0 &&
+      windowed.identityGrants === 0 &&
+      windowed.operations === 0 &&
+      windowed.proposals === 0 &&
+      windowed.approvals === 0 &&
+      windowed.handoffs === 0 &&
+      windowed.withheldAudits === 0,
+    JSON.stringify(stableFacts(windowed)),
+  );
+  const windowedLedger = await readLedger(realLedger.url, windowed.intent);
+  check(
+    'the recovery re-read the acceptance and issued nothing: the provider still holds exactly one invocation and one acceptance for this key',
+    windowedLedger.invocations === 1 &&
+      windowedLedger.acceptances === 1 &&
+      windowedLedger.acceptance?.acceptedAt === CONTACT_CLOCK &&
+      windowedLedger.acceptance?.expiresAt === tuple.expiresAt,
+    JSON.stringify(windowedLedger),
+  );
+
+  // Revision 3 at the same instant: the default window restored, after the activation.
+  const restored = runChild({
+    role: '--restore-window',
+    databaseUrl: application().url,
+    ledgerDsn: null,
+    clock: TIGHTEN_RECOVER_CLOCK,
+  });
+  check('the restore-window process completed and reported its publication', restored.ok, restored.output);
+  if (!restored.ok) return null;
+  check(
+    'revision 3 was published from revision 2 through the compiled settings service, and the revision in force now implies the default nine-hundred-second lifetime',
+    restored.report.published === 'published' &&
+      restored.report.expectedRevision === 2 &&
+      restored.report.revision === 3 &&
+      restored.report.lifetimeSeconds === CHALLENGE_LIFETIME_SECONDS,
+    JSON.stringify(restored.report),
+  );
+
+  const afterRestore = await readState(application().url);
+  check(
+    'restoring the wider window reissued nothing and rewrote nothing: the intent, its persisted shorter deadline, its prompt and its held turn are the ones the activation committed',
+    afterRestore.intent?.state === 'active' &&
+      afterRestore.intent?.generation === 2 &&
+      afterRestore.intent?.expiresAt.toISOString() === tuple.expiresAt &&
+      JSON.stringify(preparedTuple(afterRestore.intent)) === JSON.stringify(tuple) &&
+      afterRestore.verifications.length === 1 &&
+      afterRestore.verifications[0].status === 'pending' &&
+      afterRestore.verifications[0].expiresAt.getTime() === windowed.verifications[0].expiresAt.getTime() &&
+      afterRestore.serviceCase?.verificationExpiresAt?.getTime() === windowed.verifications[0].expiresAt.getTime() &&
+      afterRestore.outboundCount === 1 &&
+      afterRestore.handle?.protectedHandle === windowed.handle?.protectedHandle,
+    JSON.stringify({
+      intent: afterRestore.intent === null ? null : intentSnapshot(afterRestore.intent),
+      facts: stableFacts(afterRestore),
+    }),
+  );
+  const restoredLedger = await readLedger(realLedger.url, afterRestore.intent);
+  check(
+    'the wider window called the provider for nothing either: exactly one invocation and one acceptance stand for this key',
+    restoredLedger.invocations === 1 && restoredLedger.acceptances === 1,
+    JSON.stringify(restoredLedger),
+  );
+
+  // Exactly the shortened deadline: the ordinary path settles the challenge terminally and issues nothing.
+  const atCutoff = runChild({
+    role: '--issue',
+    databaseUrl: application().url,
+    ledgerDsn: realLedger.url,
+    clock: TIGHTEN_CUTOFF_CLOCK,
+  });
+  check('the ordinary process at the shortened deadline completed and reported its pass', atCutoff.ok, atCutoff.output);
+  if (!atCutoff.ok) return null;
+  check(
+    'at exactly the shortened deadline the pass settles one terminal outcome, publishes nothing and issues nothing',
+    atCutoff.report.errors === 0 &&
+      atCutoff.report.issuance?.scanned === 1 &&
+      atCutoff.report.issuance?.withheld === 1 &&
+      atCutoff.report.issuance?.activated === 0 &&
+      atCutoff.report.issuance?.prompted === 0 &&
+      atCutoff.report.issuance?.paused === 0,
+    JSON.stringify({ issuance: atCutoff.report.issuance, work: atCutoff.report.work }),
+  );
+  check(
+    'the cutoff process made no local booking fixture effect',
+    noBookingEffect(atCutoff.report.booking),
+    JSON.stringify(atCutoff.report.booking),
+  );
+
+  const withheld = await readState(application().url);
+  check(
+    'the challenge ends unavailable rather than expired, at the cutoff instant, and its own immutable nine-hundred-second deadline and prepared tuple are exactly as they were written',
+    withheld.intent?.state === 'unavailable' &&
+      withheld.intent?.terminalAt?.toISOString() === TIGHTEN_CUTOFF_CLOCK &&
+      withheld.intent?.activatedAt?.toISOString() === TIGHTEN_RECOVER_CLOCK &&
+      withheld.intent?.promptedAt?.toISOString() === TIGHTEN_RECOVER_CLOCK &&
+      withheld.intent?.expiresAt.toISOString() === tuple.expiresAt &&
+      JSON.stringify(preparedTuple(withheld.intent)) === JSON.stringify(tuple),
+    JSON.stringify({ intent: withheld.intent === null ? null : intentSnapshot(withheld.intent) }),
+  );
+  const audits = await readWithholdings(application().url, tuple.caseId);
+  check(
+    'exactly one verification_withheld audit is recorded on this case, naming the terminal unavailable outcome at the cutoff instant',
+    audits.length === 1 &&
+      audits[0].caseId === tuple.caseId &&
+      audits[0].terminal === 'unavailable' &&
+      audits[0].occurredAt === TIGHTEN_CUTOFF_CLOCK,
+    JSON.stringify({ audits: audits.length, terminal: audits[0]?.terminal ?? null }),
+  );
+  check(
+    'the terminal record is abandoned at the cutoff and keeps the shorter deadline it was written with, its summary follows it, the held link is cleared while the protected payload is left exactly as the activation wrote it, the turn is released and the one original prompt and receipt remain',
+    withheld.verifications.length === 1 &&
+      withheld.verifications[0].verificationId === tuple.verificationId &&
+      withheld.verifications[0].status === 'abandoned' &&
+      withheld.verifications[0].attemptsUsed === 0 &&
+      withheld.verifications[0].expiresAt.toISOString() === at(TIGHTENED_LIFETIME_SECONDS) &&
+      withheld.verifications[0].completedAt?.toISOString() === TIGHTEN_CUTOFF_CLOCK &&
+      withheld.serviceCase?.verificationId === tuple.verificationId &&
+      withheld.serviceCase?.verificationStatus === 'abandoned' &&
+      withheld.serviceCase?.verificationExpiresAt?.toISOString() === at(TIGHTENED_LIFETIME_SECONDS) &&
+      withheld.deliveryHolds === 0 &&
+      withheld.handle?.protectedHandle === windowed.handle?.protectedHandle &&
+      withheld.turnCount === 0 &&
+      withheld.outboundCount === 1 &&
+      withheld.outbound[0]?.messageId === verificationPromptMessageId(tuple.intentId) &&
+      withheld.outbound[0]?.text === VERIFICATION_PROMPT_TEXT &&
+      withheld.inbound.length === 1 &&
+      withheld.receiptCount === 1,
+    JSON.stringify({
+      verifications: withheld.verificationStatuses,
+      summary: withheld.serviceCase?.verificationStatus,
+      turn: withheld.turnCount,
+      holds: withheld.deliveryHolds,
+      facts: stableFacts(withheld),
+    }),
+  );
+  check(
+    'the withdrawal created no slot, proof, reservation, grant, operation, proposal, approval or handoff',
+    withheld.attemptReservations === 0 &&
+      withheld.identityGrants === 0 &&
+      withheld.operations === 0 &&
+      withheld.proposals === 0 &&
+      withheld.approvals === 0 &&
+      withheld.handoffs === 0,
+    JSON.stringify(stableFacts(withheld)),
+  );
+  const cutoffLedger = await readLedger(realLedger.url, withheld.intent);
+  check(
+    'the withdrawal issued nothing and rewrote nothing: the provider still holds exactly one invocation and one acceptance, at the instant and deadline it committed',
+    cutoffLedger.invocations === 1 &&
+      cutoffLedger.acceptances === 1 &&
+      cutoffLedger.acceptance?.acceptedAt === CONTACT_CLOCK &&
+      cutoffLedger.acceptance?.expiresAt === tuple.expiresAt,
+    JSON.stringify(cutoffLedger),
+  );
+
+  // One pass after the cutoff: no candidate, no second audit, and no revival under the restored policy.
+  const afterCutoff = runChild({
+    role: '--issue',
+    databaseUrl: application().url,
+    ledgerDsn: realLedger.url,
+    clock: TIGHTEN_AFTER_CLOCK,
+  });
+  check('the process after the cutoff completed and reported its pass', afterCutoff.ok, afterCutoff.output);
+  if (!afterCutoff.ok) return null;
+  check(
+    'a process after the cutoff finds no candidate: no terminal outcome, no issue, no verification and no prompt',
+    afterCutoff.report.errors === 0 &&
+      afterCutoff.report.issuance?.scanned === 0 &&
+      afterCutoff.report.issuance?.withheld === 0 &&
+      afterCutoff.report.issuance?.activated === 0 &&
+      afterCutoff.report.issuance?.prompted === 0,
+    JSON.stringify({ work: afterCutoff.report.work, issuance: afterCutoff.report.issuance }),
+  );
+  const rested = await readState(application().url);
+  const restedAudits = await readWithholdings(application().url, tuple.caseId);
+  check(
+    'the restored wider window revived nothing: the terminal state, its one audit, every durable count and the immutable intent are exactly what the cutoff pass committed',
+    JSON.stringify(stableFacts(rested)) === JSON.stringify(stableFacts(withheld)) &&
+      JSON.stringify(intentSnapshot(rested.intent)) === JSON.stringify(intentSnapshot(withheld.intent)) &&
+      JSON.stringify(preparedTuple(rested.intent)) === JSON.stringify(tuple) &&
+      restedAudits.length === 1 &&
+      restedAudits[0].occurredAt === TIGHTEN_CUTOFF_CLOCK,
+    JSON.stringify(stableFacts(rested)),
+  );
+  const restedLedger = await readLedger(realLedger.url, rested.intent);
+  check(
+    'the provider ledger is unchanged after the cutoff repeat: exactly one invocation and one acceptance for this key',
+    restedLedger.invocations === 1 && restedLedger.acceptances === 1,
+    JSON.stringify(restedLedger),
+  );
+
+  console.log(
+    `\ntightening intent ${tuple.intentId}\n` +
+      `stage contacting=${CONTACT_CLOCK} recovered=${TIGHTEN_RECOVER_CLOCK} cutoff=${TIGHTEN_CUTOFF_CLOCK} ` +
+      `immutable deadline=${tuple.expiresAt} tightened deadline=${at(TIGHTENED_LIFETIME_SECONDS)}\n` +
+      `revisions tightened=${tightened.report.revision}@${tightened.report.lifetimeSeconds}s ` +
+      `restored=${restored.report.revision}@${restored.report.lifetimeSeconds}s\n` +
+      `ledger invocations=${restedLedger.invocations} acceptances=${restedLedger.acceptances}\n` +
+      `counts ${JSON.stringify(stableFacts(rested))}`,
+  );
+  return { done: true };
+}
+
+/**
+ * The provider-only refusal control.
+ *
+ * This is the compiled local fixture adapter on its own fresh, initialized provider ledger, and nothing
+ * else: no application intent is prepared, no maintenance cadence runs, no route is mounted and the
+ * application store this run is pointed at stays empty. The scoped identities are literal values of this
+ * control's own, so nothing about them is read from application data, and the one issue call is made at
+ * exactly the deadline it is handed — the already-approved `out_of_date` control of the adapter's unit
+ * test, on the real ledger rather than a fake one. The adapter's own read-only lookup of that same key
+ * then answers absent, and the counts are read independently, on this driver's own connection, before and
+ * after each call.
+ *
+ * What this is not: an application audited withholding of a definitive issue response. This composition
+ * has no approved seam that produces a reliable rejection before the deadline, so the application half of
+ * that case cannot be reached by an existing port, and it is reported as unreachable rather than
+ * improvised here.
+ */
+async function driveProviderRefusal() {
+  const realLedger = scratchDatabase('CONVERSATIONS_FIXTURE_LEDGER_DSN');
+  if (realLedger.database === application().database) {
+    fatal('CONVERSATIONS_FIXTURE_LEDGER_DSN must name a database other than the application’s: the fixture provider owns its own ledger.');
+  }
+
+  // The application store is not this control's subject: it is kept empty, and proving that is the whole
+  // of its application-side claim.
+  const empty = await readState(application().url);
+  check(
+    'provider-only: the application store is empty and stays empty — no admission, no preparation and no intent exists for this control',
+    empty.conversationCount === 0 &&
+      empty.receiptCount === 0 &&
+      empty.turnCount === 0 &&
+      empty.caseCount === 0 &&
+      empty.intentCount === 0 &&
+      empty.inbound.length === 0 &&
+      empty.outboundCount === 0 &&
+      empty.operations === 0,
+    JSON.stringify(stableFacts(empty)),
+  );
+  if (empty.conversationCount !== 0 || empty.intentCount !== 0 || empty.caseCount !== 0) return null;
+
+  const { createFixtureIssuanceConnector } = apiRequire('./dist/conversations/fixture-issuance.js');
+  const { createPostgresFixtureIssuanceLedger } = apiRequire('./dist/conversations/fixture-issuance-ledger.js');
+  const scope = {
+    companyId: PROVIDER_COMPANY_ID,
+    verificationId: PROVIDER_VERIFICATION_ID,
+    issueKey: PROVIDER_ISSUE_KEY,
+  };
+  const ledger = createPostgresFixtureIssuanceLedger({
+    dsn: realLedger.url,
+    applicationDatabase: application().database,
+  });
+  let afterIssue = null;
+  let afterLookup = null;
+  try {
+    const connector = createFixtureIssuanceConnector({
+      ledger,
+      handleKey: HANDLE_KEY,
+      now: () => new Date(PROVIDER_CLOCK),
+    });
+    const before = await readProviderLedger(realLedger.url);
+    check(
+      'provider-only: the initialized provider ledger holds no invocation and no acceptance for this fresh key before the call',
+      before.invocations.length === 0 && before.acceptances === 0,
+      JSON.stringify({ invocations: before.invocations.length, acceptances: before.acceptances }),
+    );
+
+    const issued = await connector.issue({ ...scope, expiresAt: new Date(PROVIDER_CLOCK) });
+    check(
+      'provider-only: the compiled local adapter refused this well-formed issue as definitively out of date at exactly its own deadline, and reported the instant it judged',
+      issued.kind === 'refused' &&
+        issued.reason === 'out_of_date' &&
+        isoOrNull(issued.observedAt) === PROVIDER_CLOCK,
+      JSON.stringify({ kind: issued.kind, reason: issued.kind === 'refused' ? issued.reason : null }),
+    );
+
+    afterIssue = await readProviderLedger(realLedger.url);
+    check(
+      'provider-only: the one call counted exactly one scoped invocation — this company, this issue key and this verification, entered at the fixed instant — and realized no acceptance',
+      afterIssue.invocations.length === 1 &&
+        afterIssue.invocations[0].companyMatches === true &&
+        afterIssue.invocations[0].verificationMatches === true &&
+        afterIssue.invocations[0].issueKeyMatches === true &&
+        afterIssue.invocations[0].enteredAt === PROVIDER_CLOCK &&
+        afterIssue.acceptances === 0,
+      JSON.stringify(afterIssue),
+    );
+
+    const lookup = await connector.lookup(scope);
+    check(
+      'provider-only: the adapter’s own read-only lookup of that same key answers absent, and no acceptance was ever created under it',
+      lookup.kind === 'unknown' && lookup.reason === 'absent',
+      JSON.stringify({ kind: lookup.kind, reason: lookup.kind === 'unknown' ? lookup.reason : null }),
+    );
+
+    afterLookup = await readProviderLedger(realLedger.url);
+    check(
+      'provider-only: the read added no invocation and realized no acceptance: both counts are exactly the ones the refusing call left',
+      afterLookup.invocations.length === 1 &&
+        afterLookup.invocations[0].enteredAt === PROVIDER_CLOCK &&
+        afterLookup.acceptances === 0 &&
+        afterLookup.invocations.length === afterIssue.invocations.length &&
+        afterLookup.acceptances === afterIssue.acceptances,
+      JSON.stringify(afterLookup),
+    );
+  } finally {
+    await ledger.close().catch(() => undefined);
+  }
+
+  const stillEmpty = await readState(application().url);
+  check(
+    'provider-only: the application store is still empty — this refusal is the provider’s own, and no application row was read, prepared or written for it',
+    JSON.stringify(stableFacts(stillEmpty)) === JSON.stringify(stableFacts(empty)),
+    JSON.stringify(stableFacts(stillEmpty)),
+  );
+
+  console.log(
+    `\nprovider-only refusal: ledger invocations=${afterLookup?.invocations.length ?? 0} ` +
+      `acceptances=${afterLookup?.acceptances ?? 0} at ${PROVIDER_CLOCK}\n` +
+      'this is the adapter’s own out_of_date, not an application audited withholding of a definitive issue response: ' +
+      'no approved seam produces a reliable pre-expiry rejection, so that control is unreachable by the existing ports',
+  );
+  return { done: true };
+}
+
 async function main() {
   if (isChild) {
     if (ROLE === '--snapshot') {
       await runSnapshotRole();
       return;
     }
+    if (ROLE in WINDOW_PUBLICATIONS) {
+      await runWindowRole();
+      return;
+    }
     await runComposingRole();
     return;
   }
   const admit = !argv.includes('--no-admit');
+  if (argv.includes('--provider-refusal')) {
+    await driveProviderRefusal();
+    return;
+  }
+  if (argv.includes('--tightening')) {
+    await driveTightening({ admit });
+    return;
+  }
   if (argv.includes('--expiry')) {
     await driveExpiry({ admit });
     return;
