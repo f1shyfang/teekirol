@@ -207,6 +207,16 @@ function digest(value) {
 }
 
 /**
+ * The whole sha256 of one value, computed the same way on both sides of a comparison.
+ *
+ * A truncated diagnostic digest is not an identity — two distinct rows could share it — so a binding
+ * held across two stores is compared through this instead, with the value itself never reported.
+ */
+function fullDigest(value) {
+  return createHash('sha256').update(`${value}`, 'utf8').digest('hex');
+}
+
+/**
  * Where a failure that stopped the journey was thrown: its exception class and the first stack frame
  * inside this repository, and nothing else.
  *
@@ -2193,10 +2203,30 @@ async function readMembership(databaseUrl, conversationId) {
  * compared as a digest with that derivation, with the slot's own reference digest of the same label and
  * reservation, and with the verdict's; the slot's exact public `S` is compared as a digest against the
  * same intended value, and never reported.
+ *
+ * The intent and slot facts also carry the whole digest of the exact verification, issue key and
+ * reservation each row holds, so the provider's own records can be bound to this application's rows
+ * exactly, while a truncated diagnostic digest stays what it is: a label-to-label comparison.
  */
 const byLabel = (a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
-const byVerificationDigest = (a, b) =>
-  a.verificationDigest < b.verificationDigest ? -1 : a.verificationDigest > b.verificationDigest ? 1 : 0;
+
+/** Ascending order of one binding tuple: the one sequence two stores' rows are compared in. */
+const byTuple = (left, right) => {
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) {
+    if (left[index] === right[index]) continue;
+    return left[index] < right[index] ? -1 : 1;
+  }
+  return left.length - right.length;
+};
+
+/** The same order over whole rows, read through the named fields. */
+const byFields =
+  (...names) =>
+  (left, right) =>
+    byTuple(
+      names.map((name) => `${left[name]}`),
+      names.map((name) => `${right[name]}`),
+    );
 
 async function readQueueFacts(databaseUrl) {
   const { PrismaClient } = apiRequire('@teekirol/db');
@@ -2314,6 +2344,8 @@ async function readQueueFacts(databaseUrl) {
       .map((row) => ({
         label: label(row.conversationId),
         verificationDigest: digest(row.verificationId),
+        verificationFull: fullDigest(row.verificationId),
+        issueKeyFull: fullDigest(row.issueKey),
         aliasDigest: digest(row.challengeAlias),
         issueKeyDigest: digest(row.issueKey),
         state: row.state,
@@ -2338,13 +2370,14 @@ async function readQueueFacts(databaseUrl) {
       .map((row) => ({
         label: labelByVerification.get(row.verificationId) ?? 'unknown',
         verificationDigest: digest(row.verificationId),
+        verificationFull: fullDigest(row.verificationId),
         outcome: row.outcome,
         attemptNumber: row.attemptNumber,
         bound: row.apiSubmissionId !== null,
         submissionDigest: digest(row.submissionRef),
         apiSubmissionDigest: row.apiSubmissionId === null ? null : digest(row.apiSubmissionId),
         publicSubmissionDigest: intendedSubmission.get(row.verificationId)?.publicDigest ?? null,
-        reservationDigest: digest(row.reservationId),
+        reservationFull: fullDigest(row.reservationId),
         reservedAt: isoOrNull(row.reservedAt),
       }))
       .sort((a, b) => byLabel(a, b) || a.attemptNumber - b.attemptNumber);
@@ -2486,80 +2519,116 @@ async function readQueueFacts(databaseUrl) {
 /**
  * The provider's own ledger across every verification of this tenant, on this driver's own connection.
  *
- * One row per actual issue entry, one realized acceptance per scoped `(tenant, issue key)`, one entry per
- * actual check and one realized result per correlation. The report keeps the totals and, per verification,
- * the issue key, the acceptance instant, the entry counts and — for the proof half — the realized verdict
- * and the correlation it was realized under. That correlation is the counted reservation's own server
- * identity, so the parent compares it with the reservation row it read independently: one match, for the
- * one slot, under the one submission. Nothing here prints a key, an instant's owner or a proof.
+ * Four independent, row-preserving reads — the issue entries, the realized acceptances, the check entries
+ * and the realized results — each scoped to this tenant and each returned whole: no join, no group and no
+ * count taken over another table, so no record can be hidden by, or invented from, its neighbour.
+ *
+ * Every row keeps the exact verification, issue key and — for the proof half — the correlation it was
+ * realized under, with the instants and the typed verdict the acceptance reads: the issue entry clock, the
+ * acceptance clock and the deadline it wrote, the check entry clock, and the result's outcome and
+ * observed instant. The identity values are whole digests, so the parent binds them to this application's
+ * own rows exactly while nothing here prints a key, an instant's owner or a proof.
  */
 async function readQueueLedger(ledgerDsn) {
   const { PrismaClient } = apiRequire('@teekirol/db');
   const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
   try {
-    const totals = await prisma.$queryRaw`
-      SELECT
-        (SELECT count(*)::int FROM conversations_fixture.issuance_invocation
-          WHERE company_id = ${COMPANY_ID}::uuid) AS issue_entries,
-        (SELECT count(*)::int FROM conversations_fixture.issuance_acceptance
-          WHERE company_id = ${COMPANY_ID}::uuid) AS issue_acceptances,
-        (SELECT count(DISTINCT issue_key)::int FROM conversations_fixture.issuance_acceptance
-          WHERE company_id = ${COMPANY_ID}::uuid) AS issue_keys,
-        (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation
-          WHERE company_id = ${COMPANY_ID}::uuid) AS check_entries,
-        (SELECT count(*)::int FROM conversations_fixture.proof_check_result
-          WHERE company_id = ${COMPANY_ID}::uuid) AS check_results`;
-    const issues = await prisma.$queryRaw`
+    const issueEntries = await prisma.$queryRaw`
+      SELECT verification_id, issue_key, entered_at
+        FROM conversations_fixture.issuance_invocation
+       WHERE company_id = ${COMPANY_ID}::uuid`;
+    const issueAcceptances = await prisma.$queryRaw`
       SELECT verification_id, issue_key, accepted_at, expires_at
         FROM conversations_fixture.issuance_acceptance
-       WHERE company_id = ${COMPANY_ID}::uuid
-       ORDER BY accepted_at ASC, verification_id ASC`;
-    const issueEntries = await prisma.$queryRaw`
-      SELECT verification_id, count(*)::int AS entries
-        FROM conversations_fixture.issuance_invocation
-       WHERE company_id = ${COMPANY_ID}::uuid
-       GROUP BY verification_id`;
-    const checks = await prisma.$queryRaw`
-      SELECT r.verification_id, r.correlation, r.outcome, r.observed_at,
-             (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation i
-               WHERE i.company_id = r.company_id AND i.verification_id = r.verification_id) AS entries
-        FROM conversations_fixture.proof_check_result r
-       WHERE r.company_id = ${COMPANY_ID}::uuid
-       ORDER BY r.observed_at ASC, r.verification_id ASC`;
-    const entriesByVerification = new Map(
-      issueEntries.map((row) => [`${row.verification_id}`, Number(row.entries)]),
-    );
+       WHERE company_id = ${COMPANY_ID}::uuid`;
+    const checkEntries = await prisma.$queryRaw`
+      SELECT verification_id, issue_key, correlation, entered_at
+        FROM conversations_fixture.proof_check_invocation
+       WHERE company_id = ${COMPANY_ID}::uuid`;
+    const checkResults = await prisma.$queryRaw`
+      SELECT verification_id, issue_key, correlation, outcome, observed_at
+        FROM conversations_fixture.proof_check_result
+       WHERE company_id = ${COMPANY_ID}::uuid`;
     return {
-      totals: {
-        issueEntries: Number(totals[0]?.issue_entries ?? 0),
-        issueAcceptances: Number(totals[0]?.issue_acceptances ?? 0),
-        issueKeys: Number(totals[0]?.issue_keys ?? 0),
-        checkEntries: Number(totals[0]?.check_entries ?? 0),
-        checkResults: Number(totals[0]?.check_results ?? 0),
-      },
-      issues: issues
+      issueEntries: issueEntries
         .map((row) => ({
-          verificationDigest: digest(row.verification_id),
-          issueKeyDigest: digest(row.issue_key),
+          verificationDigest: fullDigest(row.verification_id),
+          issueKeyDigest: fullDigest(row.issue_key),
+          enteredAt: isoOrNull(row.entered_at),
+        }))
+        .sort(byFields('verificationDigest', 'issueKeyDigest', 'enteredAt')),
+      issueAcceptances: issueAcceptances
+        .map((row) => ({
+          verificationDigest: fullDigest(row.verification_id),
+          issueKeyDigest: fullDigest(row.issue_key),
           acceptedAt: isoOrNull(row.accepted_at),
           expiresAt: isoOrNull(row.expires_at),
-          entries: entriesByVerification.get(`${row.verification_id}`) ?? 0,
         }))
-        .sort(byVerificationDigest),
-      checks: checks
+        .sort(byFields('verificationDigest', 'issueKeyDigest', 'acceptedAt')),
+      checkEntries: checkEntries
         .map((row) => ({
-          verificationDigest: digest(row.verification_id),
-          correlationDigest: digest(row.correlation),
+          verificationDigest: fullDigest(row.verification_id),
+          issueKeyDigest: fullDigest(row.issue_key),
+          correlationDigest: fullDigest(row.correlation),
+          enteredAt: isoOrNull(row.entered_at),
+        }))
+        .sort(byFields('verificationDigest', 'issueKeyDigest', 'correlationDigest', 'enteredAt')),
+      checkResults: checkResults
+        .map((row) => ({
+          verificationDigest: fullDigest(row.verification_id),
+          issueKeyDigest: fullDigest(row.issue_key),
+          correlationDigest: fullDigest(row.correlation),
           outcome: row.outcome,
           observedAt: isoOrNull(row.observed_at),
-          entries: Number(row.entries),
         }))
-        .sort(byVerificationDigest),
+        .sort(byFields('verificationDigest', 'issueKeyDigest', 'correlationDigest')),
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
   }
 }
+
+/** The binding tuple each of the four provider record sets carries, as one sorted sequence per set. */
+const ledgerEvidence = (ledger) => {
+  const fields = {
+    issueEntries: ['verificationDigest', 'issueKeyDigest'],
+    issueAcceptances: ['verificationDigest', 'issueKeyDigest'],
+    checkEntries: ['verificationDigest', 'issueKeyDigest', 'correlationDigest'],
+    checkResults: ['verificationDigest', 'issueKeyDigest', 'correlationDigest'],
+  };
+  return Object.fromEntries(
+    Object.entries(fields).map(([set, names]) => [
+      set,
+      ledger[set].map((row) => names.map((name) => row[name])).sort(byTuple),
+    ]),
+  );
+};
+
+/**
+ * Whether the provider's four whole record sets are exactly this application's own binding: one issue
+ * entry and one acceptance per scoped issued intent, one check entry and one realized result per counted
+ * reservation, each under that intent's own verification and issue key.
+ *
+ * The expectation comes from the application's rows alone — never from a provider row — and both sides
+ * are compared as sorted multisets of whole tuples, so a duplicated provider record is never collapsed by
+ * a deduplication and a truncated diagnostic digest is never mistaken for an identity.
+ */
+const sameEvidence = (ledger, facts) => {
+  const issueKeyByVerification = new Map(
+    facts.intents.map((row) => [row.verificationFull, row.issueKeyFull]),
+  );
+  const issues = facts.intents.map((row) => [row.verificationFull, row.issueKeyFull]).sort(byTuple);
+  const proofs = facts.slots
+    .map((row) => [
+      row.verificationFull,
+      issueKeyByVerification.get(row.verificationFull) ?? 'unbound',
+      row.reservationFull,
+    ])
+    .sort(byTuple);
+  const expected = { issueEntries: issues, issueAcceptances: issues, checkEntries: proofs, checkResults: proofs };
+  const actual = ledgerEvidence(ledger);
+  return Object.keys(expected).every((set) => JSON.stringify(actual[set]) === JSON.stringify(expected[set]));
+};
 
 // ------------------------------------------------------------------------- trusted handoff journeys
 
@@ -4519,31 +4588,31 @@ async function continuationQueueJourney(application, ledger) {
   );
   if (target === null || targetMember === null) return;
 
-  // 8. The provider's own ledger, on its own connection: one issue and one match per verification, each
-  // correlated with the exact reservation it was counted for.
+  // 8. The provider's own ledger, on its own connection: its four whole record sets, each bound to this
+  // application's own issued intents and counted reservations, and nothing derived from them instead.
   const ledgerBefore = await readQueueLedger(ledger.url);
-  const correlatedExactly = ledgerBefore.checks.every((entry) => {
-    const slot = queued.slots.find((row) => row.verificationDigest === entry.verificationDigest);
-    return slot !== undefined && slot.reservationDigest === entry.correlationDigest;
-  });
   check(
-    'the provider realized exactly one issue and one match per verification, under the reservation each was counted for',
-    ledgerBefore.totals.issueAcceptances === 33 &&
-      ledgerBefore.totals.issueKeys === 33 &&
-      ledgerBefore.totals.issueEntries >= 33 &&
-      ledgerBefore.totals.checkResults === 33 &&
-      ledgerBefore.totals.checkEntries === 33 &&
-      ledgerBefore.issues.length === 33 &&
-      ledgerBefore.issues.every((entry) => entry.acceptedAt === ISSUE_CLOCK && entry.entries >= 1) &&
-      ledgerBefore.checks.length === 33 &&
-      ledgerBefore.checks.every((entry) => entry.outcome === 'matched' && entry.entries === 1) &&
-      ledgerBefore.checks.filter((entry) => entry.observedAt === MATCH_CLOCK).length === 32 &&
-      ledgerBefore.checks.filter((entry) => entry.observedAt === QUEUE_LAST_CLOCK).length === 1 &&
-      new Set(ledgerBefore.issues.map((entry) => entry.issueKeyDigest)).size === 33 &&
-      JSON.stringify(ledgerBefore.issues.map((entry) => entry.verificationDigest).sort()) ===
-        JSON.stringify(ledgerBefore.checks.map((entry) => entry.verificationDigest).sort()) &&
-      correlatedExactly,
-    JSON.stringify(ledgerBefore.totals),
+    'the provider realized exactly 33 issue entries, 33 acceptances, 33 check entries and 33 matched results, each under the verification, issue key and reservation this application bound',
+    queued.intents.length === 33 &&
+      queued.slots.length === 33 &&
+      new Set(queued.intents.map((row) => row.verificationFull)).size === 33 &&
+      new Set(queued.intents.map((row) => row.issueKeyFull)).size === 33 &&
+      new Set(queued.slots.map((row) => row.verificationFull)).size === 33 &&
+      ledgerBefore.issueEntries.length === 33 &&
+      ledgerBefore.issueAcceptances.length === 33 &&
+      ledgerBefore.checkEntries.length === 33 &&
+      ledgerBefore.checkResults.length === 33 &&
+      sameEvidence(ledgerBefore, queued) &&
+      ledgerBefore.issueAcceptances.every((entry) => entry.acceptedAt === ISSUE_CLOCK) &&
+      ledgerBefore.checkResults.every((entry) => entry.outcome === 'matched') &&
+      ledgerBefore.checkResults.filter((entry) => entry.observedAt === MATCH_CLOCK).length === 32 &&
+      ledgerBefore.checkResults.filter((entry) => entry.observedAt === QUEUE_LAST_CLOCK).length === 1,
+    JSON.stringify({
+      issueEntries: ledgerBefore.issueEntries.length,
+      issueAcceptances: ledgerBefore.issueAcceptances.length,
+      checkEntries: ledgerBefore.checkEntries.length,
+      checkResults: ledgerBefore.checkResults.length,
+    }),
   );
 
   // 9. The expected due pages, computed from the persisted rows themselves: the two model-free passes take
@@ -4791,6 +4860,17 @@ async function continuationQueueJourney(application, ledger) {
       replyTotal(afterRepeat) === 1,
     afterRepeat.detail,
   );
+  const ledgerRepeat = await readQueueLedger(ledger.url);
+  check(
+    'the provider ledger still holds the four whole record sets at the same bindings after that pass, each still exactly this application\'s own verification, issue key and reservation',
+    JSON.stringify(ledgerRepeat) === JSON.stringify(ledgerBefore) && sameEvidence(ledgerRepeat, afterRepeat),
+    JSON.stringify({
+      issueEntries: ledgerRepeat.issueEntries.length,
+      issueAcceptances: ledgerRepeat.issueAcceptances.length,
+      checkEntries: ledgerRepeat.checkEntries.length,
+      checkResults: ledgerRepeat.checkResults.length,
+    }),
+  );
 
   // 13. One more model-free pass at the next instant the rows themselves name.
   const resumePass = runQueueChild('--tick', application.url, ledger.url, QUEUE_RESUME_CLOCK, {
@@ -4839,9 +4919,14 @@ async function continuationQueueJourney(application, ledger) {
   // 14. The provider's own ledger, once more: no queue pass issued, checked, or realized anything.
   const ledgerAfter = await readQueueLedger(ledger.url);
   check(
-    'the provider ledger is exactly where the proofs left it: one issue and one match per verification, untouched by every queue pass',
-    JSON.stringify(ledgerAfter) === JSON.stringify(ledgerBefore),
-    JSON.stringify(ledgerAfter.totals),
+    'the provider ledger is exactly where the proofs left it after the later pass: the same four whole record sets, in the same multiplicities, still bound to this application\'s own verifications, issue keys and reservations',
+    JSON.stringify(ledgerAfter) === JSON.stringify(ledgerBefore) && sameEvidence(ledgerAfter, afterResume),
+    JSON.stringify({
+      issueEntries: ledgerAfter.issueEntries.length,
+      issueAcceptances: ledgerAfter.issueAcceptances.length,
+      checkEntries: ledgerAfter.checkEntries.length,
+      checkResults: ledgerAfter.checkResults.length,
+    }),
   );
 
   note(
