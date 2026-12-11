@@ -5,15 +5,19 @@ import { test } from 'node:test';
 import {
   DEFAULT_TAIL_CHARS,
   attachChildCapture,
+  captureIsComplete,
   createChildCapture,
+  stopCapturedChild,
 } from './lib/child-stream-capture.mjs';
 
 /**
  * The bounded per-stream capture the mounted lanes scan their children with.
  *
  * **In memory only.** Nothing here starts a process, opens a socket or reads a file: every chunk is a
- * harmless synthetic marker this file invented, so a failing unit can print its own value without
- * disclosing anything. These are the assertions the mounted claim rests on:
+ * harmless synthetic marker this file invented, resolve waits are injected already-settled promises and
+ * the only child any control touches is an object with a `kill` that records its argument, so a failing
+ * unit can print its own value without disclosing anything and no helper here reaches a live system.
+ * These are the assertions the mounted claim rests on:
  *
  *  * a marker split across a chunk boundary is found, because the scanner keeps one bounded overlap;
  *  * a marker that has fallen out of the retained tail is still found, because every chunk is scanned
@@ -24,7 +28,15 @@ import {
  *    an artefact of replacement characters;
  *  * a fixed output line split across a chunk boundary is found without retaining the history;
  *  * the retained tail stays bounded and is exactly the decoded end of the stream;
- *  * a drain is a fact — both streams ended — and a stream the child does not have drains at once.
+ *  * a drain is a fact — both streams ended — and a stream the child does not have drains at once;
+ *  * only a clean readable end makes a capture complete: an error and a close before that end are
+ *    recorded incomplete without the error being kept, an error that follows a clean end while the child
+ *    is still open invalidates that end, an absent pipe stays neutral, and the child's own close is a
+ *    separate fact rather than one this module invents;
+ *  * the bounded shutdown reports what it confirmed — a clean close, a close whose streams were not
+ *    clean, a close whose drain was never confirmed, and no close at all inside either bound — with
+ *    injected immediate waits and no live call, and a bound that expired is never turned into a
+ *    completion by a field that changed afterwards.
  */
 
 const MARKER = 'SYNTHETIC-MARKER-VALUE-0001';
@@ -148,4 +160,193 @@ test('the capture refuses a malformed sentinel and a stream it does not have', (
   assert.throws(() => capture.push('stdio', Buffer.from('x')), RangeError);
   assert.equal(capture.tail('stdout'), '');
   assert.equal(DEFAULT_TAIL_CHARS, 8 * 1024);
+});
+
+/** The one synthetic text an in-memory stream error carries, and the capture must never hold. */
+const ERROR_TEXT = 'SYNTHETIC-STREAM-ERROR-0001';
+
+test('a stream that errors is incomplete, and the error itself is not part of the capture', async () => {
+  const child = { stdout: new PassThrough(), stderr: new PassThrough() };
+  const { capture, drained } = attachChildCapture(child, { sentinels: [['marker', MARKER]] });
+  child.stdout.write(Buffer.from('ordinary output\n', 'utf8'));
+  child.stderr.write(Buffer.from('ordinary warning\n', 'utf8'));
+  // The error ends the stream without ending its readable side: that is not a clean EOF.
+  child.stderr.destroy(new Error(ERROR_TEXT));
+  child.stdout.end();
+  await drained;
+  assert.equal(capture.ended('stderr'), true);
+  assert.equal(capture.complete('stderr'), false);
+  assert.equal(capture.complete('stdout'), true);
+  assert.equal(captureIsComplete({ code: 1, capture }), false);
+  // Only the text the stream delivered is kept: the error's own message never reaches the capture.
+  assert.equal(capture.tail('stderr'), 'ordinary warning\n');
+  assert.equal(capture.tail('stderr').includes(ERROR_TEXT), false);
+  assert.equal(capture.matched('stderr'), false);
+});
+
+test('a pipe error before the child closes invalidates a clean end that already arrived', async () => {
+  // `autoDestroy` off keeps each pipe alive after its readable side ended, which is the state a late pipe
+  // error lands in: the end arrived first, the error second, and the child has still not closed.
+  const stdout = new PassThrough({ autoDestroy: false });
+  const stderr = new PassThrough({ autoDestroy: false });
+  const { capture, drained } = attachChildCapture({ stdout, stderr }, { sentinels: [['marker', MARKER]] });
+  stdout.write(Buffer.from('a clean line\n', 'utf8'));
+  stderr.write(Buffer.from('a clean warning\n', 'utf8'));
+  stdout.end();
+  stderr.end();
+  await drained;
+  // Both clean ends are provisional: they become a complete capture only against the child's own close.
+  assert.equal(capture.complete('stdout'), true);
+  assert.equal(captureIsComplete({ code: undefined, capture }), false);
+  // The error comes after that clean end and before the child's close, so it contradicts the end. A
+  // stream delivers its error on its own next tick, which its `close` follows here in memory alone.
+  const pipeClosed = new Promise((settle) => stdout.once('close', settle));
+  stdout.destroy(new Error(ERROR_TEXT));
+  await pipeClosed;
+  assert.equal(capture.ended('stdout'), true);
+  assert.equal(capture.complete('stdout'), false);
+  assert.equal(capture.complete('stderr'), true);
+  assert.equal(captureIsComplete({ code: 0, capture }), false);
+  // What the pipe did deliver is still the whole of what is kept: the error is not.
+  assert.equal(capture.tail('stdout'), 'a clean line\n');
+  assert.equal(capture.tail('stdout').includes(ERROR_TEXT), false);
+  assert.equal(capture.matched('stdout'), false);
+});
+
+test('a pipe closed before its readable end is incomplete rather than drained', async () => {
+  const child = { stdout: new PassThrough(), stderr: new PassThrough() };
+  const { capture, drained } = attachChildCapture(child, { sentinels: [['marker', MARKER]] });
+  child.stdout.write(Buffer.from('a partial line\n', 'utf8'));
+  child.stderr.end();
+  // Destroying a stream closes it without ever ending its readable side.
+  child.stdout.destroy();
+  await drained;
+  assert.equal(capture.ended('stdout'), true);
+  assert.equal(capture.complete('stdout'), false);
+  assert.equal(capture.complete('stderr'), true);
+  assert.equal(capture.tail('stdout'), 'a partial line\n');
+  assert.equal(captureIsComplete({ code: 0, capture }), false);
+});
+
+test('an absent pipe is neutral, and completeness also needs the child to have closed', async () => {
+  const stdout = new PassThrough();
+  const absent = attachChildCapture({ stdout, stderr: null });
+  // The stream the child does not have is neither invented nor counted as an incomplete one.
+  assert.equal(absent.capture.ended('stderr'), true);
+  assert.equal(absent.capture.complete('stderr'), true);
+  assert.equal(absent.capture.complete('stdout'), false);
+  assert.equal(captureIsComplete({ code: 0, capture: absent.capture }), false);
+  stdout.end(Buffer.from('only stdout here\n', 'utf8'));
+  await absent.drained;
+  assert.equal(absent.capture.complete('stdout'), true);
+  assert.equal(absent.capture.tail('stderr'), '');
+  // A whole capture says nothing about the process: its own close is a separate fact, not invented here.
+  assert.equal(captureIsComplete({ code: 0, capture: absent.capture }), true);
+  assert.equal(captureIsComplete({ code: undefined, capture: absent.capture }), false);
+  assert.equal(captureIsComplete(null), false);
+});
+
+/** One child state as the driver's own capture leaves it, with a kill record instead of a process. */
+function shutdownState({ code, exited, capture }) {
+  const kills = [];
+  return { kills, state: { code, exited, capture, child: { kill: (signal) => kills.push(signal) } } };
+}
+
+/** One capture whose two streams both reached a clean readable end. */
+function cleanCapture() {
+  const capture = createChildCapture();
+  capture.push('stdout', Buffer.from('clean output\n', 'utf8'));
+  capture.push('stderr', Buffer.from('clean warning\n', 'utf8'));
+  capture.end('stdout');
+  capture.end('stderr');
+  return capture;
+}
+
+/** One capture whose stderr closed before its readable end, everything else being clean. */
+function incompleteCapture() {
+  const capture = createChildCapture();
+  capture.push('stdout', Buffer.from('clean output\n', 'utf8'));
+  capture.push('stderr', Buffer.from('interrupted\n', 'utf8'));
+  capture.end('stdout');
+  capture.endedIncomplete('stderr');
+  return capture;
+}
+
+test('the bounded shutdown reports what it confirmed, never what it hoped', async () => {
+  // Both bounds are injected and already settled, so nothing here waits, spawns or signals anything.
+  const immediate = () => ({ promise: Promise.resolve(null), clear: () => {} });
+
+  const clean = shutdownState({
+    code: 0,
+    exited: Promise.resolve({ code: 0, signal: null }),
+    capture: cleanCapture(),
+  });
+  assert.deepEqual(
+    await stopCapturedChild(clean.state, { delay: immediate }),
+    { closed: true, complete: true },
+  );
+  // A child that closed by itself is never signalled on the way out.
+  assert.deepEqual(clean.kills, []);
+
+  const early = shutdownState({
+    code: 0,
+    exited: Promise.resolve({ code: 0, signal: null }),
+    capture: incompleteCapture(),
+  });
+  assert.deepEqual(
+    await stopCapturedChild(early.state, { delay: immediate }),
+    { closed: true, complete: false },
+  );
+  assert.deepEqual(early.kills, []);
+
+  // The child's own close is recorded, but no settled drain ever arrives: the close is reported, the
+  // capture is not complete, and nothing is signalled to a child that had already closed.
+  const undrained = shutdownState({
+    code: 0,
+    exited: new Promise(() => {}),
+    capture: cleanCapture(),
+  });
+  assert.deepEqual(
+    await stopCapturedChild(undrained.state, { delay: immediate }),
+    { closed: true, complete: false },
+  );
+  assert.deepEqual(undrained.kills, []);
+
+  // Neither bound is answered: TERM, then KILL, and a result that confirms nothing.
+  const hanging = shutdownState({
+    code: undefined,
+    exited: new Promise(() => {}),
+    capture: createChildCapture(),
+  });
+  assert.deepEqual(
+    await stopCapturedChild(hanging.state, { delay: immediate }),
+    { closed: false, complete: false },
+  );
+  assert.deepEqual(hanging.kills, ['SIGTERM', 'SIGKILL']);
+
+  // Both bounds expire and a field changes afterwards: the close that field records is reported, and a
+  // clean capture behind it is still not a completion — a timeout is never turned into one by the state.
+  const late = shutdownState({
+    code: undefined,
+    exited: new Promise(() => {}),
+    capture: cleanCapture(),
+  });
+  const lateBound = () => ({
+    promise: Promise.resolve(null).then(() => {
+      late.state.code = 0;
+      return null;
+    }),
+    clear: () => {},
+  });
+  assert.deepEqual(
+    await stopCapturedChild(late.state, { delay: lateBound }),
+    { closed: true, complete: false },
+  );
+  assert.deepEqual(late.kills, ['SIGTERM', 'SIGKILL']);
+
+  // Nothing to stop is nothing confirmed, rather than a success by omission.
+  assert.deepEqual(
+    await stopCapturedChild(null, { delay: immediate }),
+    { closed: false, complete: false },
+  );
 });

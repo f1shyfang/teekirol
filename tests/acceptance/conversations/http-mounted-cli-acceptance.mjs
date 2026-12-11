@@ -96,6 +96,15 @@
  * diagnostic is a static stage, an exit status and a bounded count, and nothing of it is printed even
  * when the assertion that failed was the one forbidding a secret.
  *
+ * A claim about that output is made for a **complete** capture only: the child's own `close` arrived
+ * inside the bound that waited for it, and every pipe it was given reached a clean readable end. A
+ * shutdown whose final close went unconfirmed, a stream that errored (even after its own clean end, as
+ * long as the child had not closed), a close before a stream's end, and an invocation that timed out and
+ * was stopped without a confirmed drain are all the one fixed `incomplete_capture` stage — reported as
+ * that literal, never as the text or the error that caused it — and the completion claim that rests on
+ * them is then not made. A timed-out invocation still records its own bound assertion as that assertion,
+ * so the two reasons a lane stopped are never merged into one sentence.
+ *
  * What this run does **not** cover is stated, never implied: the group's broader matrix, the
  * operator-provisioned `--cli` stage of the offline helper and every acceptance group's standing
  * stay exactly as they are.
@@ -143,7 +152,13 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveInstalledPackage } from './lib/installed-artifact.mjs';
-import { DEFAULT_TAIL_CHARS, attachChildCapture } from './lib/child-stream-capture.mjs';
+import {
+  DEFAULT_TAIL_CHARS,
+  attachChildCapture,
+  boundedDelay,
+  captureIsComplete,
+  stopCapturedChild,
+} from './lib/child-stream-capture.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
@@ -231,6 +246,16 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const INVOCATION_BOUND_MS = 120_000;
 /** The bounded tail of one stream this run keeps for its own fixed output assertions. */
 const CAPTURE_LIMIT = DEFAULT_TAIL_CHARS;
+/**
+ * The one fixed diagnostic a completion claim carries when its capture was not complete.
+ *
+ * A check that reads a child's output says nothing at all unless that child's close arrived and every
+ * pipe it was given reached a clean readable end: this literal names that fact, so a report never has to
+ * carry the captured text, the error or the state that was missing.
+ */
+const INCOMPLETE_CAPTURE = 'incomplete_capture';
+/** The one fixed diagnostic a publication check carries: the revision it refused is never interpolated. */
+const UNEXPECTED_REVISION = 'unexpected_revision';
 /** One entity this observer ever buffers: a request or an answer of this surface is far smaller. */
 const ENTITY_LIMIT = 64 * 1024;
 /** The journal is a few hundred bytes of identifiers; the quickstart writes nothing else. */
@@ -511,33 +536,9 @@ function captureProcess({ label, command, args, env, cwd, input = null, sentinel
   return state;
 }
 
-/** One bounded delay a caller clears: a live timer would otherwise hold the event loop open. */
-function boundedDelay(milliseconds) {
-  let timer;
-  const promise = new Promise((settle) => {
-    timer = setTimeout(() => settle(null), milliseconds);
-  });
-  return { promise, clear: () => clearTimeout(timer) };
-}
-
+/** One ordinary bounded wait a loop keeps: the clearable variant lives beside the capture library. */
 function sleep(milliseconds) {
   return new Promise((settle) => setTimeout(settle, milliseconds));
-}
-
-async function stopProcess(state) {
-  if (state === null || state === undefined || state.code !== undefined) return;
-  state.child.kill('SIGTERM');
-  const grace = boundedDelay(10_000);
-  const settled = await Promise.race([state.exited, grace.promise]);
-  grace.clear();
-  if (settled === null && state.code === undefined) {
-    state.child.kill('SIGKILL');
-    // The exit fact is the child's own `close`, so this last wait is bounded too: cleanup never
-    // becomes the thing that holds the run open.
-    const final = boundedDelay(10_000);
-    await Promise.race([state.exited, final.promise]);
-    final.clear();
-  }
 }
 
 // --------------------------------------------------------------------------------- the composition
@@ -738,6 +739,13 @@ async function runOfflineProvisioning() {
   });
   const { code } = await state.exited;
   phase('offline provisioning succeeds', code === 0, `code=${code ?? 'signal'}`);
+  // Its own lines are evidence only if the capture that holds them is whole: the provisioner closed and
+  // both of its pipes reached a clean readable end.
+  phase(
+    'the offline provisioning capture is complete',
+    captureIsComplete(state),
+    `stage=${INCOMPLETE_CAPTURE}`,
+  );
   // The line it must carry is a needle of the stream, so it is found wherever it was printed; a
   // failure names the stage and the bounded sizes of the two streams, never the text of either.
   phase(
@@ -781,7 +789,10 @@ async function publishDefaultRevision() {
     body = undefined;
   }
   phase('the Guardrails default revision publishes', response.status === 200, `status=${response.status}`);
-  phase('the published revision is the first one', body?.revision?.revision === 1, `revision=${body?.revision?.revision ?? 'none'}`);
+  // The check constrains the value; the detail must not restate it. A body of any shape is the child's
+  // own answer, so a failed comparison reports the fixed label rather than the revision it refused.
+  const revision = body?.revision?.revision;
+  phase('the published revision is the first one', revision === 1, `stage=${UNEXPECTED_REVISION}`);
 }
 
 function startAssistant() {
@@ -1096,11 +1107,26 @@ async function runQuickstart(lane, mode, input) {
   const settled = await Promise.race([state.exited, bound.promise]);
   bound.clear();
   if (settled === null) {
-    await stopProcess(state);
-    // A started run that never settles is a failure, not a missing precondition: nothing is claimed.
+    const shutdown = await stopCapturedChild(state);
+    // A started run that never settles is a failure, not a missing precondition: nothing is claimed. Its
+    // own timeout is the distinct assertion this path exists for, so it is recorded as itself, and the
+    // shutdown that followed is reported for what it confirmed — a capture that never drained names the
+    // one fixed stage instead of passing for a clean stop.
     check(`the ${mode} invocation finished inside its bound`, false);
+    check(
+      `the timed-out ${mode} invocation was stopped with a complete capture`,
+      shutdown.complete,
+      `stage=${INCOMPLETE_CAPTURE}`,
+    );
     throw new Error('invocation bound');
   }
+  // Everything read below is evidence of a complete capture only: the invocation exited by itself and
+  // each of its pipes reached a clean readable end, rather than one of them erroring or closing early.
+  phase(
+    `the ${mode} invocation's capture is complete`,
+    captureIsComplete(state),
+    `stage=${INCOMPLETE_CAPTURE}`,
+  );
   // `exited` settles only after the child's stdio closed and both streams drained, so what follows is
   // read from a complete capture: the bounded tail for this lane's fixed lines, and the per-stream
   // booleans for what the process must never have printed anywhere.
@@ -2146,7 +2172,14 @@ async function main() {
   const flagOff = await startApplication({ label: 'compiled-flag-off', flag: 'false' });
   phase('the flag-off process answers health', (await health(APP_ORIGIN)).status === 200);
   await publishDefaultRevision();
-  await stopProcess(flagOff);
+  // Its own shutdown is confirmed here, before anything of the enabled surface is booted: the success
+  // path never stands on a process it asked to stop without knowing that it did.
+  const flagOffShutdown = await stopCapturedChild(flagOff);
+  phase(
+    'the flag-off process closed with a complete capture',
+    flagOffShutdown.complete,
+    `stage=${INCOMPLETE_CAPTURE}`,
+  );
   started.applications.splice(started.applications.indexOf(flagOff), 1);
 
   // ---- the trusted offline provisioning of this fixture's principal and kid.
@@ -2200,14 +2233,25 @@ async function main() {
     // both streams of each drained, so what either writes while shutting down is scanned by the same
     // per-stream capture. Only then is the absence of every fixture value asserted, and only on the
     // journey whose three lanes held. A failure reports the two stream counts, nothing that was in them.
-    await stopProcess(flagOn);
-    await stopProcess(assistant);
+    const flagOnShutdown = await stopCapturedChild(flagOn);
+    const assistantShutdown = await stopCapturedChild(assistant);
+    // The claim below is about the streams of the processes this stage stopped, so their own shutdowns
+    // are confirmed before it is made: a listener or assistant whose final close went unconfirmed could
+    // still be writing, and a capture still arriving is no evidence of what was never printed.
+    phase(
+      'the listener and the assistant closed with a complete capture',
+      flagOnShutdown.complete && assistantShutdown.complete,
+      `stage=${INCOMPLETE_CAPTURE}`,
+    );
     check(
       'no captured application log carried the text, the code, the token or the subject',
       started.logs.every(
-        (state) => !state.capture.matched('stdout') && !state.capture.matched('stderr'),
+        (state) => captureIsComplete(state)
+          && !state.capture.matched('stdout')
+          && !state.capture.matched('stderr'),
       ),
-      `stdout=${started.logs.filter((state) => state.capture.matched('stdout')).length}`
+      `stage=${started.logs.every((state) => captureIsComplete(state)) ? 'none' : INCOMPLETE_CAPTURE}`
+        + ` stdout=${started.logs.filter((state) => state.capture.matched('stdout')).length}`
         + ` stderr=${started.logs.filter((state) => state.capture.matched('stderr')).length}`,
     );
   } finally {
@@ -2233,8 +2277,11 @@ try {
     console.log('FAIL  the journey stopped on an unexpected state (stage=unexpected)');
   }
 } finally {
-  for (const application of started.applications) await stopProcess(application);
-  for (const assistant of started.assistants) await stopProcess(assistant);
+  // Outer cleanup is defensive and claims nothing: each remaining child is stopped inside its own two
+  // bounds, and an outcome that does not confirm is simply left where it is — no stage of the run stands
+  // on a process stopped here.
+  for (const application of started.applications) await stopCapturedChild(application);
+  for (const assistant of started.assistants) await stopCapturedChild(assistant);
   // A private manifest is a credential-bearing file: it does not outlive the run that made it.
   rmSync(MANIFEST_PATH, { force: true });
   rmSync(RUN_ROOT, { recursive: true, force: true });
