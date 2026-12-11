@@ -83,9 +83,18 @@
  * A stage that does not hold ends the run at that stage, so no later step is assumed to have happened
  * and a failed first lane never reaches the second lane's budget row. The held-transfer lane is last
  * for the same reason: its one hold is bounded by the quickstart's own budget and it stands on nothing
- * the earlier lanes left. Only one bounded startup stage is ever named in a report: the enabled path's
- * own fixed refusal sentences are matched in the captured tail of a child's streams and nothing of that
- * output is printed.
+ * the earlier lanes left.
+ *
+ * Output is read as it streams, never as a suffix. Every child of this run — each quickstart process
+ * from its first chunk until both of its streams have closed, the compiled provisioner, the compiled
+ * listener and the assistant — is captured by `lib/child-stream-capture.mjs`: each stream is decoded
+ * streaming, scanned chunk by chunk on its own, and holds one boolean per sentinel and one per fixed
+ * output line, so a value that appeared long before the end still counts and one stream can never
+ * satisfy the check for the other. Only a bounded tail of each stream is retained, and only for the
+ * fixed lines a legitimate assertion reads (`status commit-unknown`, the receipt line, `kid=…`, the
+ * readiness line). No concatenated stream is ever searched, and no captured text reaches a report: a
+ * diagnostic is a static stage, an exit status and a bounded count, and nothing of it is printed even
+ * when the assertion that failed was the one forbidding a secret.
  *
  * What this run does **not** cover is stated, never implied: the group's broader matrix, the
  * operator-provisioned `--cli` stage of the offline helper and every acceptance group's standing
@@ -108,11 +117,12 @@
  * rather than sharing a listener, and the observer port is never the application's.
  *
  * Exit `0` means every assertion passed, `1` means one failed, and `2` means a precondition is
- * missing. No text, code, credential, DSN, key or proof value is printed: reports carry counts,
- * statuses, enum members, instants and short digests only.
+ * missing. No text, code, credential, DSN, key or proof value is printed: reports carry static stages,
+ * statuses, enum members, instants and bounded counts only, and neither the captured output of a child
+ * nor a value the run's journal holds is ever one of them.
  */
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -133,6 +143,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveInstalledPackage } from './lib/installed-artifact.mjs';
+import { DEFAULT_TAIL_CHARS, attachChildCapture } from './lib/child-stream-capture.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
@@ -145,15 +156,19 @@ const results = [];
 let failed = 0;
 let preconditionMissing = false;
 
-/** The only characters a failure detail may carry: a status, a bounded code, a count, a digest. */
-function safeDetail(detail) {
-  return String(detail).replace(/[^A-Za-z0-9 .:_=/@-]/gu, '').slice(0, 160);
-}
-
+/**
+ * One assertion, its name and its detail both written by this file.
+ *
+ * A detail is a static label plus an explicit safe value: an exit code, an HTTP status, an enum member
+ * this file compares against, or a bounded count. Nothing here filters, trims or redacts — a shape test
+ * over the text would accept any short token a child happened to print, so a call site that hands over
+ * captured output, a journal phase value or a raw header would be the defect rather than a disclosure
+ * this function could prevent. Every call site is therefore held to labels and numbers only.
+ */
 function check(name, ok, detail = '') {
   results.push(ok === true);
   if (ok !== true) failed += 1;
-  console.log(`${ok === true ? 'PASS' : 'FAIL'}  ${name}${ok === true || detail === '' ? '' : ` (${safeDetail(detail)})`}`);
+  console.log(`${ok === true ? 'PASS' : 'FAIL'}  ${name}${ok === true || detail === '' ? '' : ` (${detail})`}`);
 }
 
 /**
@@ -175,7 +190,9 @@ class PhaseFailure extends Error {}
  */
 function phase(name, ok, detail = '') {
   check(name, ok, detail);
-  if (ok !== true) throw new PhaseFailure(safeDetail(name));
+  // The name is a literal of this file, so it is carried verbatim: nothing read from a child
+  // can reach it, and the stop report then names the one stage that did not hold.
+  if (ok !== true) throw new PhaseFailure(name);
 }
 
 /**
@@ -193,12 +210,8 @@ function laneBoundary(label, failedBefore) {
 class Precondition extends Error {}
 
 function fatal(message) {
-  throw new Precondition(safeDetail(message));
-}
-
-/** A bounded, non-reversible label for one value: the only form of it this file ever prints. */
-function digest(value) {
-  return createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
+  // A precondition sentence is a literal of this file, naming a variable and never its value.
+  throw new Precondition(message);
 }
 
 // ---------------------------------------------------------------------------------- run material
@@ -216,7 +229,8 @@ const HEALTH_TIMEOUT_MS = 2_000;
 const READY_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const INVOCATION_BOUND_MS = 120_000;
-const CAPTURE_LIMIT = 8 * 1024;
+/** The bounded tail of one stream this run keeps for its own fixed output assertions. */
+const CAPTURE_LIMIT = DEFAULT_TAIL_CHARS;
 /** One entity this observer ever buffers: a request or an answer of this surface is far smaller. */
 const ENTITY_LIMIT = 64 * 1024;
 /** The journal is a few hundred bytes of identifiers; the quickstart writes nothing else. */
@@ -265,6 +279,12 @@ const SECRETS = [
   ['operator token', OPERATOR_TOKEN],
   ['service token', AI_SERVICE_TOKEN],
 ];
+/**
+ * The one table the compiled provisioner is scanned with: the values above, plus this run's own DSN
+ * prefixes, because that process is the one whose output the "no database URL" claim is about. It is
+ * passed to that command alone and adds no claim to any other.
+ */
+const PROVISIONING_SENTINELS = [...SECRETS, ['database url', 'postgresql://']];
 
 function literalPort(variable, fallback) {
   const raw = process.env[variable]?.trim() ?? '';
@@ -443,12 +463,20 @@ async function requireProviderLedgerTables() {
 // --------------------------------------------------------------------------------- child processes
 
 /**
- * One bounded capture of a child's output: the tail is kept and nothing is ever printed raw.
+ * One child, its bounded per-stream capture, and its own exit facts.
  *
  * `input` is how a child that reads protected input receives it: the bytes are the child's own
  * standard input descriptor and never an argument of the command that runs it.
+ *
+ * Both streams are captured from the moment they start until they have closed
+ * (`lib/child-stream-capture.mjs`): each chunk is decoded streaming and scanned on its own, one boolean
+ * per sentinel and one per fixed output line, and only a bounded tail is retained for the legitimate
+ * fixed-line assertions. `exited` settles on the child's own `close` — after its stdio has closed and
+ * the capture has drained — so no caller can read a tail or a match while bytes are still arriving. A
+ * spawn that never started is an ordinary exit fact here (`code -2`, stdio drained) rather than an
+ * unhandled `error` event.
  */
-function captureProcess({ label, command, args, env, cwd, input = null }) {
+function captureProcess({ label, command, args, env, cwd, input = null, sentinels = SECRETS, needles = [] }) {
   const descriptor = input === null ? 'ignore' : openSync(input, 'r');
   let child;
   try {
@@ -456,19 +484,28 @@ function captureProcess({ label, command, args, env, cwd, input = null }) {
   } finally {
     if (input !== null) closeSync(descriptor);
   }
-  const state = { label, child, stdout: '', stderr: '', code: undefined, signal: undefined };
-  const append = (text, into) => (into + text).slice(-CAPTURE_LIMIT);
-  child.stdout?.on('data', (chunk) => {
-    state.stdout = append(chunk.toString('utf8'), state.stdout);
-  });
-  child.stderr?.on('data', (chunk) => {
-    state.stderr = append(chunk.toString('utf8'), state.stderr);
+  const attached = attachChildCapture(child, { sentinels, needles, tailChars: CAPTURE_LIMIT });
+  const state = {
+    label,
+    child,
+    capture: attached.capture,
+    drained: attached.drained,
+    code: undefined,
+    signal: undefined,
+    spawnFailed: false,
+  };
+  child.once('error', () => {
+    // A process that could not be started still closes its stdio and reports its own exit fact; the
+    // listener keeps this run from crashing on the event, and nothing of the error is ever printed.
+    state.spawnFailed = true;
   });
   state.exited = new Promise((settle) => {
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       state.code = code;
       state.signal = signal;
-      settle({ code, signal });
+      // `close` already follows the closed stdio; awaiting the capture makes the ordering explicit and
+      // is what "confirmed only after the streams have drained" means for every tail read below.
+      state.drained.then(() => settle({ code, signal }));
     });
   });
   return state;
@@ -495,7 +532,11 @@ async function stopProcess(state) {
   grace.clear();
   if (settled === null && state.code === undefined) {
     state.child.kill('SIGKILL');
-    await state.exited;
+    // The exit fact is the child's own `close`, so this last wait is bounded too: cleanup never
+    // becomes the thing that holds the run open.
+    const final = boundedDelay(10_000);
+    await Promise.race([state.exited, final.promise]);
+    final.clear();
   }
 }
 
@@ -582,9 +623,9 @@ function appEnv({ flag }) {
  * The fixed sentences the enabled boot may print, and the stage each one names.
  *
  * The enabled path is held to a closed vocabulary, so a refused boot is recognised by one of these
- * literals and reported as the stage it refused at. The captured tail of the child's own streams is
- * searched for them and nothing else: a stage is never inferred from, and no output is ever printed
- * from, whatever else a child wrote.
+ * literals and reported as the stage it refused at. Each sentence is a needle of the child's own
+ * per-stream capture, which records that it appeared without retaining the text it appeared in: a stage
+ * is never inferred from, and no output is ever printed from, whatever else a child wrote.
  */
 const READINESS_LINE = 'conversations api: listening';
 const STARTUP_STAGES = [
@@ -594,13 +635,21 @@ const STARTUP_STAGES = [
   ['readiness', 'conversations api: the mount readiness checks did not pass'],
   ['mount', 'conversations api: the mounted surface could not be started'],
 ];
+/** Every fixed sentence a compiled listener of this run may be recognised by, as capture needles. */
+const STARTUP_MARKERS = [READINESS_LINE, ...STARTUP_STAGES.map(([, sentence]) => sentence)];
 
-/** The one fixed startup stage this process refused at, or `null` while it has refused nothing. */
+/**
+ * The one fixed startup stage this process refused at, or `null` while it has refused nothing.
+ *
+ * Each stream is asked on its own: the sentences are whole lines a child writes to one stream or the
+ * other, and the two streams are never concatenated into a text that was never printed.
+ */
 function startupStage(state) {
   if (state === null || state === undefined) return null;
-  const captured = `${state.stdout}${state.stderr}`;
   for (const [stage, sentence] of STARTUP_STAGES) {
-    if (captured.includes(sentence)) return stage;
+    if (state.capture.needleFound('stdout', sentence) || state.capture.needleFound('stderr', sentence)) {
+      return stage;
+    }
   }
   return null;
 }
@@ -609,7 +658,7 @@ function startupStage(state) {
 async function waitForStartupLine(state, marker) {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
-    if (state.stdout.includes(marker)) return { ready: true, stage: null };
+    if (state.capture.needleFound('stdout', marker)) return { ready: true, stage: null };
     const stage = startupStage(state);
     if (stage !== null) return { ready: false, stage };
     if (state.code !== undefined) return { ready: false, stage: null };
@@ -623,9 +672,10 @@ async function waitForHealth(state, origin, label) {
   for (;;) {
     if (state.code !== undefined) {
       const stage = startupStage(state);
+      // A process that never started has its own stage; a bounded exit status is all a report carries.
       fatal(
         `${label} exited before it was ready (code=${state.code ?? 'signal'}`
-          + `${stage === null ? '' : `, stage=${stage}`}).`,
+          + `${state.spawnFailed ? ', stage=spawn' : stage === null ? '' : `, stage=${stage}`}).`,
       );
     }
     try {
@@ -646,6 +696,7 @@ async function startApplication({ label, flag }) {
     args: [join(API_DIR, 'dist/main.js')],
     env: appEnv({ flag }),
     cwd: ROOT,
+    needles: STARTUP_MARKERS,
   });
   started.applications.push(state);
   started.logs.push(state);
@@ -682,18 +733,23 @@ async function runOfflineProvisioning() {
       ...conversationFixtureEnv(),
     },
     cwd: ROOT,
+    sentinels: PROVISIONING_SENTINELS,
+    needles: [`kid=${KID_ID}`],
   });
   const { code } = await state.exited;
-  phase('offline provisioning succeeds', code === 0, `code=${code}`);
+  phase('offline provisioning succeeds', code === 0, `code=${code ?? 'signal'}`);
+  // The line it must carry is a needle of the stream, so it is found wherever it was printed; a
+  // failure names the stage and the bounded sizes of the two streams, never the text of either.
   phase(
     'offline provisioning reports this manifest kid',
-    state.stdout.includes(`kid=${KID_ID}`),
-    `stdout_digest=${digest(state.stdout)}`,
+    state.capture.needleFound('stdout', `kid=${KID_ID}`),
+    `stdout_bytes=${state.capture.bytes('stdout')} stderr_bytes=${state.capture.bytes('stderr')}`,
   );
   check(
     'offline provisioning printed no secret, code or DSN',
-    [KID_SECRET, VERIFICATION_CODE, OPERATOR_TOKEN, AI_SERVICE_TOKEN, 'postgresql://']
-      .every((value) => !state.stdout.includes(value) && !state.stderr.includes(value)),
+    !state.capture.matched('stdout') && !state.capture.matched('stderr'),
+    `stdout=${state.capture.matchedLabels('stdout').length}`
+      + ` stderr=${state.capture.matchedLabels('stderr').length}`,
   );
 }
 
@@ -725,7 +781,7 @@ async function publishDefaultRevision() {
     body = undefined;
   }
   phase('the Guardrails default revision publishes', response.status === 200, `status=${response.status}`);
-  phase('the published revision is the first one', body?.revision?.revision === 1, body?.outcome ?? 'no_outcome');
+  phase('the published revision is the first one', body?.revision?.revision === 1, `revision=${body?.revision?.revision ?? 'none'}`);
 }
 
 function startAssistant() {
@@ -1045,11 +1101,25 @@ async function runQuickstart(lane, mode, input) {
     check(`the ${mode} invocation finished inside its bound`, false);
     throw new Error('invocation bound');
   }
-  const invocation = { mode, code: settled.code, signal: settled.signal, stdout: state.stdout, stderr: state.stderr };
+  // `exited` settles only after the child's stdio closed and both streams drained, so what follows is
+  // read from a complete capture: the bounded tail for this lane's fixed lines, and the per-stream
+  // booleans for what the process must never have printed anywhere.
+  const invocation = {
+    mode,
+    code: settled.code,
+    signal: settled.signal,
+    /** The bounded end of each stream, for the fixed output lines a lane legitimately asserts. */
+    stdout: state.capture.tail('stdout'),
+    stderr: state.capture.tail('stderr'),
+  };
   check(
     `the ${mode} invocation exited by itself and carried no secret`,
-    invocation.signal === null && SECRETS.every(([, value]) => !`${state.stdout}${state.stderr}`.includes(value)),
-    `code=${invocation.code ?? 'signal'}`,
+    invocation.signal === null
+      && !state.capture.matched('stdout')
+      && !state.capture.matched('stderr'),
+    `code=${invocation.code ?? 'signal'}`
+      + ` stdout=${state.capture.matchedLabels('stdout').length}`
+      + ` stderr=${state.capture.matchedLabels('stderr').length}`,
   );
   return invocation;
 }
@@ -1074,7 +1144,7 @@ function readJournal(lane) {
       && SECRETS.every(([, value]) => !text.includes(value)),
     `mode=${(stats.mode & 0o777).toString(8)}`,
   );
-  check('nothing was left beside the journal', closed.length === 1 && closed[0] === 'attempt.json', closed.join(','));
+  check('nothing was left beside the journal', closed.length === 1 && closed[0] === 'attempt.json', `files=${closed.length}`);
   return journal;
 }
 
@@ -1454,12 +1524,12 @@ function checkLaneDurability(label, settled, proof, facts) {
   check(
     `${label}: the verdict is the one verified settlement and no second slot was taken`,
     facts.verdicts.length === 1 && facts.verdicts[0] === 'verified' && facts.submissions.length === 1,
-    `verdicts=${facts.verdicts.join(',')} slots=${facts.submissions.length}`,
+    `verdicts=${facts.verdicts.length} slots=${facts.submissions.length}`,
   );
   check(
     `${label}: the counted slot names the journal's own S and holds the matched outcome`,
     facts.submissions[0] === proof.s && UUID_V4.test(String(proof.s)) && facts.slotOutcomes[0] === 'matched',
-    `match=${facts.submissions[0] === proof.s} outcome=${facts.slotOutcomes[0] ?? 'none'}`,
+    `match=${facts.submissions[0] === proof.s}`,
   );
   check(
     `${label}: the settled journal named the same conversation and client message`,
@@ -1493,13 +1563,12 @@ async function runResponseLossLane(observer, providerBefore) {
     first.code === 75
       && lines(first.stdout).join('|') === 'status commit-unknown'
       && first.stderr.includes('paused: the start was not acknowledged'),
-    `code=${first.code} lines=${lines(first.stdout).join('|')}`,
+    `code=${first.code ?? 'none'} lines=${lines(first.stdout).length}`,
   );
   const afterStart = readJournal(lane);
   phase(
     'the paused journal names the start phase and only the start key',
     afterStart.phase === 'start' && UUID_V4.test(String(afterStart.k)) && afterStart.c === undefined,
-    `phase=${afterStart.phase}`,
   );
 
   // ---- the identical start key replays the same conversation; the accepted send answer is then lost.
@@ -1510,7 +1579,7 @@ async function runResponseLossLane(observer, providerBefore) {
     second.code === 75
       && lines(second.stdout).at(-1) === 'status commit-unknown'
       && second.stderr.includes('paused: sendMessage commit unknown'),
-    `code=${second.code} lines=${lines(second.stdout).join('|')}`,
+    `code=${second.code ?? 'none'} lines=${lines(second.stdout).length}`,
   );
   const afterSend = readJournal(lane);
   phase(
@@ -1520,7 +1589,7 @@ async function runResponseLossLane(observer, providerBefore) {
       && UUID_V4.test(String(afterSend.m))
       && afterSend.h === undefined
       && afterSend.s === undefined,
-    `code=${second.code} phase=${afterSend.phase}`,
+    `code=${second.code ?? 'none'}`,
   );
   phase(
     'the same start key was kept across the lost start answer',
@@ -1536,7 +1605,7 @@ async function runResponseLossLane(observer, providerBefore) {
     third.code === 75
       && lines(third.stdout).at(-1) === 'status commit-unknown'
       && third.stderr.includes('paused: submitVerification commit unknown'),
-    `code=${third.code} lines=${lines(third.stdout).join('|')}`,
+    `code=${third.code ?? 'none'} lines=${lines(third.stdout).length}`,
   );
   const afterProof = readJournal(lane);
   // The quickstart's `receipt` line carries the server's message identity of the one admitted
@@ -1554,7 +1623,7 @@ async function runResponseLossLane(observer, providerBefore) {
       && UUID_V4.test(String(afterProof.m))
       && UUID_V4.test(String(afterProof.h))
       && UUID_V4.test(String(afterProof.s)),
-    `code=${third.code} phase=${afterProof.phase} lines=${lines(third.stdout).join('|')}`,
+    `code=${third.code ?? 'none'} lines=${lines(third.stdout).length}`,
   );
 
   // ---- the bodyless proof retry settles the verdict and the verified page ends the journey.
@@ -1568,13 +1637,12 @@ async function runResponseLossLane(observer, providerBefore) {
       && settledLines[1] === 'verification verified'
       && /^messages \d+$/u.test(settledLines[2] ?? '')
       && settledLines.length === 3,
-    `code=${fourth.code} lines=${settledLines.join('|')}`,
+    `code=${fourth.code ?? 'none'} lines=${settledLines.length}`,
   );
   phase(
     'the settled journal keeps the same K, C and M and retires H and S',
     settled.k === afterStart.k && settled.c === afterProof.c && settled.m === afterProof.m
       && settled.phase === 'read' && settled.h === undefined && settled.s === undefined,
-    `phase=${settled.phase}`,
   );
 
   const records = observer.records.slice(from);
@@ -1607,7 +1675,7 @@ async function runResponseLossLane(observer, providerBefore) {
   check(
     'the verified page was read once, with one bounded limit and no cursor',
     of('page').length === 1 && /^\?limit=\d+$/u.test(of('page')[0].query),
-    `page=${of('page').length} query=${of('page')[0]?.query ?? 'none'}`,
+    `page=${of('page').length} query_chars=${of('page')[0]?.query.length ?? 0}`,
   );
 
   const facts = await readApplicationFacts(settled.c, settled.m);
@@ -1639,7 +1707,7 @@ async function runRateLimitLane(observer, providerBefore) {
     first.code === 75
       && lines(first.stdout).at(-1) === 'status commit-unknown'
       && first.stderr.includes('paused: submitVerification commit unknown'),
-    `code=${first.code} lines=${lines(first.stdout).join('|')}`,
+    `code=${first.code ?? 'none'} lines=${lines(first.stdout).length}`,
   );
   const paused = readJournal(lane);
   // As in the first lane, the `receipt` line names the server's message identity of the one admitted
@@ -1655,7 +1723,7 @@ async function runRateLimitLane(observer, providerBefore) {
       && UUID_V4.test(String(paused.m))
       && lines(first.stdout).join('|')
         === `conversation ${paused.c}|receipt ${beforeRefusal.receipt?.messageId} accepted|status commit-unknown`,
-    `code=${first.code} phase=${paused.phase} lines=${lines(first.stdout).join('|')}`,
+    `code=${first.code ?? 'none'} lines=${lines(first.stdout).length}`,
   );
 
   // A whole window is left in front of the refusal, so the retry and the reset both fall inside it.
@@ -1682,7 +1750,7 @@ async function runRateLimitLane(observer, providerBefore) {
     refused.code === 75
       && lines(refused.stdout).at(-1) === 'status paused'
       && refused.stderr.includes('paused: the service is rate limiting this client'),
-    `code=${refused.code} lines=${lines(refused.stdout).join('|')}`,
+    `code=${refused.code ?? 'none'} lines=${lines(refused.stdout).length}`,
   );
   const stillPaused = readJournal(lane);
   const attempt = observer.records
@@ -1693,7 +1761,7 @@ async function runRateLimitLane(observer, providerBefore) {
     'the refused resume left the journal exactly as the window opened it',
     lines(refused.stdout).join('|') === `conversation ${stillPaused.c}|status paused`
       && JSON.stringify(stillPaused) === JSON.stringify(paused),
-    `code=${refused.code} lines=${lines(refused.stdout).join('|')}`,
+    `code=${refused.code ?? 'none'} lines=${lines(refused.stdout).length}`,
   );
   check(
     "that answer was the listener's own rate-limited status, relayed with its Retry-After",
@@ -1701,7 +1769,7 @@ async function runRateLimitLane(observer, providerBefore) {
       && attempt?.delivered === true
       && Number(attempt?.retryAfter) >= 1
       && Number(attempt?.retryAfter) <= windowMs / 1_000,
-    `status=${attempt?.backendStatus} retryAfter=${attempt?.retryAfter}`,
+    `status=${attempt?.backendStatus ?? 'none'}`,
   );
 
   const afterRefusal = await readBudget('proof');
@@ -1757,13 +1825,12 @@ async function runRateLimitLane(observer, providerBefore) {
       && settledLines[1] === 'verification verified'
       && /^messages \d+$/u.test(settledLines[2] ?? '')
       && settledLines.length === 3,
-    `code=${finished.code} lines=${settledLines.join('|')}`,
+    `code=${finished.code ?? 'none'} lines=${settledLines.length}`,
   );
   check(
     'the finished journal keeps the same K, C and M and retires H and S',
     settled.k === paused.k && settled.c === paused.c && settled.m === paused.m
       && settled.phase === 'read' && settled.h === undefined && settled.s === undefined,
-    `phase=${settled.phase}`,
   );
 
   const records = observer.records.slice(from);
@@ -1823,7 +1890,7 @@ async function runHeldTransferLane(observer, providerBefore) {
       && lines(first.stdout).at(-1) === 'status commit-unknown'
       && first.stderr.includes('paused: sendMessage commit unknown')
       && waited >= 55_000,
-    `code=${first.code} waited=${waited} lines=${lines(first.stdout).join('|')}`,
+    `code=${first.code ?? 'none'} waited=${waited} lines=${lines(first.stdout).length}`,
   );
   const paused = readJournal(lane);
   phase(
@@ -1834,7 +1901,6 @@ async function runHeldTransferLane(observer, providerBefore) {
       && UUID_V4.test(String(paused.m))
       && paused.h === undefined
       && paused.s === undefined,
-    `phase=${paused.phase}`,
   );
 
   const held = of('send');
@@ -1879,7 +1945,7 @@ async function runHeldTransferLane(observer, providerBefore) {
     resumed.code === 2
       && lines(resumed.stdout).join('|') === `conversation ${paused.c}|status intake-not-committed`
       && resumed.stderr.includes('fresh message text and a new client message ID are required on --resume'),
-    `code=${resumed.code} lines=${lines(resumed.stdout).join('|')}`,
+    `code=${resumed.code ?? 'none'} lines=${lines(resumed.stdout).length}`,
   );
   const retired = readJournal(lane);
   phase(
@@ -1890,7 +1956,6 @@ async function runHeldTransferLane(observer, providerBefore) {
       && retired.phase === 'read'
       && retired.h === undefined
       && retired.s === undefined,
-    `phase=${retired.phase}`,
   );
 
   const tombstone = await readHeldTransferFacts(retired.c, paused.m);
@@ -1937,7 +2002,7 @@ async function runHeldTransferLane(observer, providerBefore) {
       && lines(asked.stdout).join('|') === `conversation ${retired.c}|status input-required`
       && asked.stderr.includes('fresh input is required: supply it on standard input and continue with --resume')
       && observer.records.length === beforeInput,
-    `code=${asked.code} lines=${lines(asked.stdout).join('|')}`,
+    `code=${asked.code ?? 'none'} lines=${lines(asked.stdout).length}`,
   );
   const unmoved = readJournal(lane);
   check(
@@ -1967,7 +2032,7 @@ async function runHeldTransferLane(observer, providerBefore) {
       && freshFacts.admittedInbound === 1
       && freshFacts.verdicts === 0
       && freshFacts.slots === 0,
-    `code=${fresh.code} lines=${freshLines.join('|')} receipts=${freshFacts.receipts}`,
+    `code=${fresh.code ?? 'none'} lines=${freshLines.length} receipts=${freshFacts.receipts}`,
   );
   const afterFresh = readJournal(lane);
   check(
@@ -1979,7 +2044,6 @@ async function runHeldTransferLane(observer, providerBefore) {
       && afterFresh.phase === 'proof'
       && UUID_V4.test(String(afterFresh.h))
       && UUID_V4.test(String(afterFresh.s)),
-    `phase=${afterFresh.phase}`,
   );
   check(
     'no proof scope, verdict or slot of either message id exists to be reused',
@@ -2056,7 +2120,6 @@ async function main() {
     'the packaged quickstart of the external installation is executable',
     existsSync(INSTALLATION.entry)
       && (INSTALLATION.command === INSTALLATION.entry || (statSync(INSTALLATION.command).mode & 0o100) !== 0),
-    `digest=${digest(INSTALLATION.entry)}`,
   );
 
   const probe = captureProcess({
@@ -2075,7 +2138,8 @@ async function main() {
   await requireProviderLedgerTables();
 
   // ---- the deterministic assistant with its held-reply fixture, on its own literal loopback port.
-  await waitForHealth(startAssistant(), AI_ORIGIN, 'the deterministic assistant');
+  const assistant = startAssistant();
+  await waitForHealth(assistant, AI_ORIGIN, 'the deterministic assistant');
   check('the deterministic assistant answers health', true);
 
   // ---- the flag-off process: health, then the ordinary Guardrails publication it alone can make.
@@ -2094,9 +2158,9 @@ async function main() {
   phase(
     'the enabled surface reported its readiness line',
     startup.ready === true,
-    startup.stage === null
-      ? `stdout_digest=${digest(flagOn.stdout)}`
-      : `stage=${startup.stage}`,
+    `stage=${startup.stage ?? 'none'}`
+      + ` stdout_bytes=${flagOn.capture.bytes('stdout')}`
+      + ` stderr_bytes=${flagOn.capture.bytes('stderr')}`,
   );
 
   const observer = await createObserver();
@@ -2120,12 +2184,6 @@ async function main() {
       facts.conversations === 3,
       `conversations=${facts.conversations}`,
     );
-    check(
-      'no captured application log carried the text, the code, the token or the subject',
-      started.logs.every(
-        (state) => SECRETS.every(([, value]) => !`${state.stdout}${state.stderr}`.includes(value)),
-      ),
-    );
     console.log(
       `observation  requests=${loss.requests + limit.requests + held.requests}`
         + ` conversations=${facts.conversations}`
@@ -2136,6 +2194,21 @@ async function main() {
         + ` provider.held=${held.provider.issuanceInvocations}/${held.provider.issuanceAcceptances}`
         + `,${held.provider.proofInvocations}/${held.provider.proofResults}`
         + ` ceiling=${limit.ceiling}`,
+    );
+
+    // The log claim is made about a finished run: the listener and the assistant are stopped first and
+    // both streams of each drained, so what either writes while shutting down is scanned by the same
+    // per-stream capture. Only then is the absence of every fixture value asserted, and only on the
+    // journey whose three lanes held. A failure reports the two stream counts, nothing that was in them.
+    await stopProcess(flagOn);
+    await stopProcess(assistant);
+    check(
+      'no captured application log carried the text, the code, the token or the subject',
+      started.logs.every(
+        (state) => !state.capture.matched('stdout') && !state.capture.matched('stderr'),
+      ),
+      `stdout=${started.logs.filter((state) => state.capture.matched('stdout')).length}`
+        + ` stderr=${started.logs.filter((state) => state.capture.matched('stderr')).length}`,
     );
   } finally {
     await observer.close();
@@ -2150,11 +2223,14 @@ try {
     console.error(`mounted cli acceptance: ${error.message}`);
   } else if (error instanceof PhaseFailure) {
     // The failure itself was already reported as the assertion that did not hold. Nothing after it is
-    // run and nothing is claimed about it, so the run says exactly where it stopped and why.
-    console.log(`mounted cli acceptance: stopped at ${safeDetail(error.message)}`);
+    // run and nothing is claimed about it, so the run says exactly where it stopped and why: the name
+    // is a literal of this file, never a value read from a child.
+    console.log(`mounted cli acceptance: stopped at ${error.message}`);
   } else {
     failed += 1;
-    console.log(`FAIL  the journey stopped on an unexpected state (${safeDetail(error?.code ?? error?.name ?? 'error')})`);
+    // Whatever went wrong, its own text is not this file's evidence and is never printed: the run
+    // reports one static stage and leaves the rest where it was raised.
+    console.log('FAIL  the journey stopped on an unexpected state (stage=unexpected)');
   }
 } finally {
   for (const application of started.applications) await stopProcess(application);

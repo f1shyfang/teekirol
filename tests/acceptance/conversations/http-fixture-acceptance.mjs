@@ -3659,6 +3659,14 @@ async function runWireChecks(client) {
   //
   // One is a malformed entity on the write route; the other is `{}` on the bodyless read, sent with
   // no media type at all, which is the documented refusal of a non-empty body on that operation.
+  //
+  // One row per request is a fact about each route's own record, so the scoped audit is read between
+  // the two requests as well as after the second: the write route's decision is counted before the
+  // read route can contribute anything, and each request must account for exactly one increase over
+  // the snapshot taken immediately before it — never for a combined increase of two that one route
+  // could have recorded alone. The same read is repeated for the admission, visibility and
+  // tenant-wide conversation counters, so no request is credited with another's state either: the read
+  // route's own snapshot is compared with the one taken straight after the write route's refusal.
   const admissionBefore = await readAdmissionState(conversationId);
   const ownedSyntax = await httpJson(`${APP_ORIGIN}${sendPath}`, {
     method: 'POST',
@@ -3666,6 +3674,22 @@ async function runWireChecks(client) {
     body: malformed,
   });
   checkWire('an owned send with a malformed JSON body', ownedSyntax, { operation: 'send', code: 'invalid_request' });
+
+  const auditAfterOwnedSend = await readRefusalAudit();
+  check(
+    'the owned shape refusal on the write route recorded exactly one refusal audit of its own',
+    auditAfterOwnedSend !== null
+      && auditAfterRefusals !== null
+      && auditAfterOwnedSend.total === auditAfterRefusals.total + 1
+      && auditAfterOwnedSend.shape === auditAfterRefusals.shape + 1,
+    `total=${auditAfterOwnedSend?.total ?? 'unreadable'} shape=${auditAfterOwnedSend?.shape ?? 'unreadable'}`,
+  );
+  const admissionAfterSend = await readAdmissionState(conversationId);
+  check(
+    'the owned shape refusal on the write route moved neither this conversation nor its tenant',
+    admissionBefore !== null && admissionAfterSend !== null && sameAdmissionState(admissionBefore, admissionAfterSend),
+    'state_moved',
+  );
 
   const readBody = await requestWithBody({
     method: 'GET',
@@ -3678,18 +3702,20 @@ async function runWireChecks(client) {
     code: 'invalid_request',
   });
 
-  const auditAfterOwned = await readRefusalAudit();
+  const auditAfterOwnedRead = await readRefusalAudit();
   check(
-    'each owned shape refusal recorded exactly one refusal audit of its own',
-    auditAfterOwned !== null
-      && auditAfterOwned.total === auditBeforeRefusals.total + 2
-      && auditAfterOwned.shape === auditBeforeRefusals.shape + 2,
-    `total=${auditAfterOwned?.total ?? 'unreadable'} shape=${auditAfterOwned?.shape ?? 'unreadable'}`,
+    'the owned shape refusal on the read route recorded exactly one refusal audit of its own',
+    auditAfterOwnedRead !== null
+      && auditAfterOwnedSend !== null
+      && auditAfterOwnedRead.total === auditAfterOwnedSend.total + 1
+      && auditAfterOwnedRead.shape === auditAfterOwnedSend.shape + 1,
+    `total=${auditAfterOwnedRead?.total ?? 'unreadable'} shape=${auditAfterOwnedRead?.shape ?? 'unreadable'}`,
   );
-  const admissionAfter = await readAdmissionState(conversationId);
+  const admissionAfterRead = await readAdmissionState(conversationId);
   check(
-    'neither owned shape refusal moved this conversation or its tenant',
-    admissionBefore !== null && admissionAfter !== null && sameAdmissionState(admissionBefore, admissionAfter),
+    'the owned shape refusal on the read route moved neither this conversation nor its tenant',
+    admissionAfterSend !== null && admissionAfterRead !== null
+      && sameAdmissionState(admissionAfterSend, admissionAfterRead),
     'state_moved',
   );
 }
