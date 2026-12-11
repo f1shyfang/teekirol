@@ -1,0 +1,76 @@
+{
+  "operations": [
+    {
+      "operationId": "getConversation",
+      "method": "GET",
+      "path": "/v1/conversations/{conversationId}",
+      "parameters": [
+        {
+          "name": "conversationId",
+          "in": "path",
+          "required": true
+        },
+        {
+          "name": "X-Teekirol-Subject",
+          "in": "header",
+          "required": true
+        }
+      ],
+      "bodyRule": "zero-bytes",
+      "scopes": [
+        "conversations:read"
+      ],
+      "responses": {
+        "200": "#/components/schemas/ConversationState",
+        "400": "#/components/responses/BadRequest",
+        "401": "#/components/responses/InvalidCredential",
+        "403": "#/components/responses/InsufficientScope",
+        "404": "#/components/responses/NotFound",
+        "413": "#/components/responses/PayloadTooLarge",
+        "429": "#/components/responses/RateLimited",
+        "503": "#/components/responses/TemporarilyUnavailable"
+      }
+    },
+    {
+      "operationId": "listMessages",
+      "method": "GET",
+      "path": "/v1/conversations/{conversationId}/messages",
+      "parameters": [
+        {
+          "name": "conversationId",
+          "in": "path",
+          "required": true
+        },
+        {
+          "name": "X-Teekirol-Subject",
+          "in": "header",
+          "required": true
+        },
+        {
+          "name": "limit",
+          "in": "query",
+          "required": false
+        },
+        {
+          "name": "cursor",
+          "in": "query",
+          "required": false
+        }
+      ],
+      "bodyRule": "zero-bytes",
+      "scopes": [
+        "conversations:read"
+      ],
+      "responses": {
+        "200": "#/components/schemas/MessagePage",
+        "400": "#/components/responses/BadRequestOrInvalidCursor",
+        "401": "#/components/responses/InvalidCredential",
+        "403": "#/components/responses/InsufficientScopeOrVerification",
+        "404": "#/components/responses/NotFound",
+        "413": "#/components/responses/PayloadTooLarge",
+        "429": "#/components/responses/RateLimited",
+        "503": "#/components/responses/TemporarilyUnavailable"
+      }
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "topics": [
+    "sdk",
+    "reads"
+  ],
+  "documents": [
+    {
+      "id": "sdk-read-quickstart",
+      "title": "Conversations SDK read quickstart",
+      "summary": "Inspect two preview GET contracts and an empty conversation fixture."
+    }
+  ],
+  "excerpt": "The preview SDK exposes getConversation for conversation state and listMessages for a message page. Both GET requests carry zero body bytes. The empty-conversation fixture shows the seven fields of a synthetic getConversation success before a case is attached."
+}

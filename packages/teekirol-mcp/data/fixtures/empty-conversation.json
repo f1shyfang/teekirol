@@ -1,0 +1,15 @@
+{
+  "fixtureId": "empty-conversation",
+  "mode": "synthetic",
+  "operationId": "getConversation",
+  "status": 200,
+  "body": {
+    "conversationId": "00000000-0000-4000-8000-000000000001",
+    "createdAt": "2025-01-01T00:00:00.000Z",
+    "access": "empty",
+    "verificationState": "none",
+    "challenge": null,
+    "retrySubmissionId": null,
+    "handoff": null
+  }
+}
