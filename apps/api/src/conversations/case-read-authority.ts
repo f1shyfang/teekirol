@@ -136,6 +136,95 @@ export interface CaseReadFacts {
   readonly at: Date;
 }
 
+/**
+ * The proof state of the conversation's own challenge, as every stage judges it.
+ *
+ * It is the challenge's *persisted* stage — the issuance intent's own state, the status of the
+ * verification record that intent activated, the one slot that may still be waiting and the canonical
+ * deadline read beside them — and nothing else. A case that was never proved, a resource the directory
+ * no longer names or an address that belongs to somebody else says nothing about it, so this is never
+ * inferred from an authority refusal.
+ *
+ * The five states are exactly the contract's own vocabulary of a challenge that has not been answered
+ * yet: `issuing` (nothing committed or nothing published yet), `answerable` (a live, published
+ * challenge), `checking` (work the provider may still settle, or a success still owed its audit),
+ * and the two terminal states no fresh proof can be requested on — `expired` (its window closed) and
+ * `locked` (it ended without success, or its intent was withheld).
+ */
+export type ChallengeProofState = 'issuing' | 'answerable' | 'checking' | 'expired' | 'locked';
+
+/** The two terminal proof states: the challenge is over and cannot be issued again. */
+export type TerminalChallengeProofState = Extract<ChallengeProofState, 'expired' | 'locked'>;
+
+/** Whether a proof state is terminal: the challenge can take no fresh proof. */
+export function isTerminalChallengeProof(
+  state: ChallengeProofState,
+): state is TerminalChallengeProofState {
+  return state === 'expired' || state === 'locked';
+}
+
+/**
+ * Classify one conversation's challenge from its own committed rows.
+ *
+ * The order is fixed by what may still move: work in flight is `checking` before any terminal read of
+ * the intent, so a success owed its audit or a slot the provider may still answer is never called over;
+ * the terminal stage the intent or its record reached comes next; and only a challenge that is still
+ * live, activated and published can be `answerable`, judged against the canonical deadline sampled
+ * after the caller took its locks.
+ */
+export function challengeProofState(facts: {
+  readonly challenge: ConversationChallengeState | null;
+  readonly completionState: ApiProofCompletion['state'] | null;
+  readonly at: Date;
+}): ChallengeProofState {
+  const { challenge, completionState, at } = facts;
+  if (challenge === null) {
+    // A case is attached and nothing is committed yet: the issuance stage owns the next step.
+    return 'issuing';
+  }
+  if (completionState === 'outstanding') return 'checking';
+  if (challenge.pendingReservationId !== null) return 'checking';
+  if (challenge.verificationStatus === 'succeeded') return 'checking';
+  if (challenge.issuanceState === 'expired' || challenge.verificationStatus === 'expired') {
+    return 'expired';
+  }
+  if (challenge.issuanceState === 'unavailable') return 'locked';
+  if (challenge.verificationStatus === 'locked') return 'locked';
+  if (challenge.verificationStatus === 'failed' || challenge.verificationStatus === 'abandoned') {
+    return 'locked';
+  }
+  // Only an activated, published challenge can be answered, and one past its canonical deadline is
+  // never answerable.
+  if (
+    challenge.issuanceState !== 'active' ||
+    challenge.activatedAt === null ||
+    challenge.promptedAt === null
+  ) {
+    return 'issuing';
+  }
+  if (at.getTime() >= challenge.expiresAt.getTime()) return 'expired';
+  return 'answerable';
+}
+
+/**
+ * Whether a refusal is about the challenge's own proof rather than about authority that was lost.
+ *
+ * The distinction is the one the State projection already draws: a link that a completed verification
+ * has not written yet, a record that has not completed, lapsed or can no longer be applied are the
+ * ordinary course of a challenge. Every other refusal — a case that is gone, unproven or no longer
+ * readable, a resource the directory no longer names, an owner or an address that is somebody else's —
+ * is authority this read has lost, and says nothing about the challenge.
+ */
+export function isChallengeProofRefusal(reason: CaseReadRefusal): boolean {
+  return (
+    reason === 'link_absent' ||
+    reason === 'link_mismatch' ||
+    reason === 'verification_pending' ||
+    reason === 'verification_lapsed' ||
+    reason === 'verification_unusable'
+  );
+}
+
 /** The authority of one attached read: the identities it proved, and nothing a caller may act on. */
 export type CaseReadDecision =
   | {
@@ -148,7 +237,18 @@ export type CaseReadDecision =
       readonly completionState: ApiProofCompletion['state'];
       readonly addressBinding: CaseAddressBinding;
     }
-  | { readonly ok: false; readonly reason: CaseReadRefusal };
+  | {
+      readonly ok: false;
+      readonly reason: CaseReadRefusal;
+      /**
+       * The challenge's own proof state beside the refusal, classified by the shared rule above.
+       *
+       * It is what lets a caller tell a challenge that is over from authority that was lost: the
+       * reason names which check refused, and this names the stage the conversation's own challenge
+       * had reached when it did.
+       */
+      readonly proofState: ChallengeProofState;
+    };
 
 /** One instant, as the identity rules read it. */
 function instant(at: Date): string {
@@ -227,12 +327,23 @@ function refusalOfDenial(reason: ResumeDenialReason): CaseReadRefusal {
  */
 export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   const { caseId } = facts;
-  if (caseId === null) return { ok: false, reason: 'case_absent' };
+  // Every refusal reports the challenge's own proof state beside its reason, classified once by the
+  // shared rule the send, the State projection and the page all read.
+  const refuse = (reason: CaseReadRefusal): CaseReadDecision => ({
+    ok: false,
+    reason,
+    proofState: challengeProofState({
+      challenge: facts.challenge,
+      completionState: facts.completion === null ? null : facts.completion.state,
+      at: facts.at,
+    }),
+  });
+  if (caseId === null) return refuse('case_absent');
 
   const serviceCase = facts.serviceCase;
-  if (serviceCase === null) return { ok: false, reason: 'case_absent' };
+  if (serviceCase === null) return refuse('case_absent');
   if (serviceCase.companyId !== facts.companyId || serviceCase.caseId !== caseId) {
-    return { ok: false, reason: 'case_absent' };
+    return refuse('case_absent');
   }
 
   const origin = facts.origin;
@@ -242,17 +353,17 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     origin.classification !== 'proven' ||
     origin.capability !== 'read_and_handoff'
   ) {
-    return { ok: false, reason: 'case_unproven' };
+    return refuse('case_unproven');
   }
   if (!READABLE_CASE_STATUSES.has(serviceCase.status)) {
-    return { ok: false, reason: 'case_not_readable' };
+    return refuse('case_not_readable');
   }
 
   // No challenge activated yet is the issuance stage's own next step, which is a pending proof and not
   // a lost authority; a challenge of another case is a record this read cannot describe at all.
   const challenge = facts.challenge;
-  if (challenge === null) return { ok: false, reason: 'verification_pending' };
-  if (challenge.caseId !== caseId) return { ok: false, reason: 'verification_absent' };
+  if (challenge === null) return refuse('verification_pending');
+  if (challenge.caseId !== caseId) return refuse('verification_absent');
 
   const verification = facts.verification;
   if (
@@ -261,7 +372,7 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     verification.caseId !== caseId ||
     verification.verificationId !== challenge.verificationId
   ) {
-    return { ok: false, reason: 'verification_absent' };
+    return refuse('verification_absent');
   }
 
   // The fixed scope: the record has to be for the kind of resource and the action this case's own
@@ -273,26 +384,26 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     verification.scope.resourceType !== resourceType ||
     !verification.scope.actions.includes(action)
   ) {
-    return { ok: false, reason: 'verification_mismatch' };
+    return refuse('verification_mismatch');
   }
 
   // The trusted directory's *current* answer about exactly that resource: it has to exist in this
   // company, be the resource the record names, and be owned by exactly the one subject the record
   // established. An empty or absent answer grants nothing; a shared one is a factor, not an owner.
   const resource = facts.directoryResource;
-  if (resource === null) return { ok: false, reason: 'directory_unavailable' };
-  if (resource.kind === 'not_found') return { ok: false, reason: 'resource_absent' };
+  if (resource === null) return refuse('directory_unavailable');
+  if (resource.kind === 'not_found') return refuse('resource_absent');
   const ownership = resource.ownership;
   if (
     ownership.companyId !== facts.companyId ||
     ownership.resourceType !== resourceType ||
     ownership.resourceId !== verification.scope.resourceId
   ) {
-    return { ok: false, reason: 'resource_mismatch' };
+    return refuse('resource_mismatch');
   }
   const owners = [...new Set(ownership.ownerActorIds)];
   if (owners.length !== 1 || owners[0] !== verification.subjectActorId) {
-    return { ok: false, reason: 'owner_mismatch' };
+    return refuse('owner_mismatch');
   }
 
   // The presentation address, judged by the legacy rule: more than one holder is shared and refused,
@@ -300,11 +411,11 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   // address — carried below by the durable link of this exact case, channel and address and by the
   // record's own completed binding.
   const subjects = facts.directorySubjects;
-  if (subjects === null) return { ok: false, reason: 'directory_unavailable' };
+  if (subjects === null) return refuse('directory_unavailable');
   const distinct = [...new Set(subjects)];
-  if (distinct.length > 1) return { ok: false, reason: 'subject_shared' };
+  if (distinct.length > 1) return refuse('subject_shared');
   if (distinct.length === 1 && distinct[0] !== verification.subjectActorId) {
-    return { ok: false, reason: 'subject_mismatch' };
+    return refuse('subject_mismatch');
   }
   const addressBinding: CaseAddressBinding =
     distinct.length === 1 ? 'registered_holder' : 'unregistered_private';
@@ -317,9 +428,9 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   const link = serviceCase.linkedChannels.find(
     (entry) => entry.channelAddress.channel === CHANNEL && entry.channelAddress.address === facts.address,
   );
-  if (link === undefined) return { ok: false, reason: 'link_absent' };
+  if (link === undefined) return refuse('link_absent');
   if (link.verificationId !== challenge.verificationId) {
-    return { ok: false, reason: 'link_mismatch' };
+    return refuse('link_mismatch');
   }
 
   // The record's own binding, by the identity service's rule: this company, case, workflow, exact
@@ -336,11 +447,11 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   } as const;
   const binding = evaluateScopedResumeBinding(verification, requirement, at);
   if (binding !== null) {
-    if (binding.kind === 'verification_required') return { ok: false, reason: 'verification_pending' };
-    if (binding.kind === 'denied') return { ok: false, reason: refusalOfDenial(binding.reason) };
+    if (binding.kind === 'verification_required') return refuse('verification_pending');
+    if (binding.kind === 'denied') return refuse(refusalOfDenial(binding.reason));
     // `resumed` is the rule's allowed answer, so it cannot appear here; failing closed if it ever does
     // is the only safe reading of a shape this decision does not understand.
-    return { ok: false, reason: 'verification_unusable' };
+    return refuse('verification_unusable');
   }
 
   // The read grant itself, on an actor that holds `read` on exactly this resource and no write the
@@ -353,13 +464,13 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     permission: READ_PERMISSION,
     at,
   });
-  if (!access.allowed) return { ok: false, reason: refusalOfDenial(access.reason) };
+  if (!access.allowed) return refuse(refusalOfDenial(access.reason));
 
   // The completed identity audit: the proof path's own completion is what makes identity *audited*
   // rather than merely stated, so an outstanding one is not verified access yet.
   const completion = facts.completion;
   if (completion === null || completion.state !== 'completed') {
-    return { ok: false, reason: 'audit_incomplete' };
+    return refuse('audit_incomplete');
   }
   return {
     ok: true,
@@ -392,7 +503,9 @@ export async function readCaseReadAuthority(
   host: CaseReadHost,
   at: Date,
 ): Promise<CaseReadDecision> {
-  if (host.caseId === null) return { ok: false, reason: 'case_absent' };
+  // A conversation that names no case has issued nothing, so no challenge exists to classify: the
+  // refusal is the absent case itself and the proof state is the empty one.
+  if (host.caseId === null) return { ok: false, reason: 'case_absent', proofState: 'issuing' };
 
   const serviceCase = await tx.cases.findById(host.companyId, host.caseId);
   const origin = serviceCase === null ? null : await tx.origin.read(host.companyId, host.caseId);

@@ -24,7 +24,12 @@ import { CODE_CEILINGS, type GuardReasonCode } from '@teekirol/shared-types';
 import type { WebContentGate } from '../guardrails/content-gate.js';
 import type { ResourceDirectoryPort } from '../cases/ports.js';
 import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
-import { readConversationCaseAuthority } from './case-read-authority.js';
+import {
+  isChallengeProofRefusal,
+  isTerminalChallengeProof,
+  readConversationCaseAuthority,
+  type TerminalChallengeProofState,
+} from './case-read-authority.js';
 import type { ConversationBearerCredential } from './credential.js';
 import { isCanonicalUuidV4 } from './identifiers.js';
 import type { SubjectBinding } from './keyring.js';
@@ -70,9 +75,11 @@ import { intersectScopes } from './scopes.js';
  * proves the same case: its immutable Conversations origin, automation's ownership, the exact
  * resource and the one subject whose completed verification may read this conversation's private
  * address. A case whose proof no longer stands is answered with the contract's one `403
- * verification_required` and one owned refusal, and nothing is created for it — no receipt, no spent
- * message id, no occupied turn and no intent. Only the case is judged; the credential is never asked
- * for a read scope it does not have, because sending is its own grant.
+ * verification_required` and one owned refusal, and a challenge that is already over — expired,
+ * locked or withheld — with `409 verification_unavailable`, because no fresh proof can be requested
+ * on it. Either way nothing is created for the refusal — no receipt, no spent message id, no occupied
+ * turn and no intent. Only the case is judged; the credential is never asked for a read scope it does
+ * not have, because sending is its own grant.
  *
  * The bodyless retry answers the same receipt without a body. It decides the same credential,
  * route scope, subject and path identifiers — C and M, both refused before any ownership lookup, so
@@ -116,6 +123,23 @@ const CONTINUATION_SCOPES: readonly ConversationScope[] = [
   'conversations_read',
   'conversations_send',
 ];
+/**
+ * The one refusal an owned challenge that is already over answers: its guard decision and its wire
+ * reason, both taken from the terminal stage the challenge itself reached.
+ *
+ * A challenge whose window closed is audited as the expired challenge it is, and one that ended
+ * otherwise — locked, abandoned, or withheld by its issuance stage — as the challenge that is no
+ * longer pending. The caller sees the contract's single `409 verification_unavailable` either way,
+ * because which terminal state it was is not the customer's business.
+ */
+const TERMINAL_CHALLENGE_REFUSALS: Record<
+  TerminalChallengeProofState,
+  { readonly guard: GuardReasonCode; readonly reason: ConversationFailureReason }
+> = {
+  expired: { guard: 'challenge_expired', reason: 'challenge_expired' },
+  locked: { guard: 'challenge_not_pending', reason: 'challenge_settled' },
+};
+
 /** The guard refusals that name an unusable request rather than refused content. */
 const SHAPE_REFUSALS: readonly string[] = [
   'empty_text',
@@ -981,6 +1005,16 @@ export class ConversationSendService {
    * named by a server-generated opaque reference, not by the caller's message id, because that id is
    * deliberately still unspent: the same delivery can be admitted once the case is proved again.
    *
+   * One refusal is *not* "prove this case again": the conversation's own challenge is already over.
+   * The authority reports the challenge's persisted proof state beside the reason it refused, so a
+   * proof refusal on a challenge that expired, was locked or was withheld by its issuance stage is
+   * answered as `409 verification_unavailable` — no fresh proof can be requested on it, and the
+   * operation's contract says exactly that. The state is never inferred from an unproven case: a case
+   * whose origin, resource, owner or address no longer stands, and a directory that did not answer,
+   * keep the answers they always had. Either way the answer is written as one owned refusal under this
+   * transaction's own guard writer, so nothing is admitted, no message id is spent and no turn slot is
+   * taken.
+   *
    * Only a conversation that names a case is judged: a first message, an exact replay and a message
    * whose turn is still occupied never reach this check. A composition without the follow-up seam
    * has no directory, and then nothing is asked and nothing is refused. A directory that did not
@@ -1002,6 +1036,18 @@ export class ConversationSendService {
     if (authority.ok) return null;
     if (authority.reason === 'directory_unavailable') {
       throw new IntakeUnavailableError('persistence_unavailable');
+    }
+    const proofState = authority.proofState;
+    if (isChallengeProofRefusal(authority.reason) && isTerminalChallengeProof(proofState)) {
+      const refusal = TERMINAL_CHALLENGE_REFUSALS[proofState];
+      await this.auditRefusal(
+        tx,
+        conversation,
+        { submissionRef: randomUUID() },
+        refusal.guard,
+        checkedAt,
+      );
+      return conversationFailure('verification_unavailable', refusal.reason);
     }
     await this.auditRefusal(
       tx,

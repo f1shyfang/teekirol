@@ -3,6 +3,8 @@ import { test } from 'node:test';
 
 import type {
   ConciergeStore,
+  ConversationChallengeIssuanceState,
+  ConversationChallengeVerificationStatus,
   ConversationScope,
   IntakeConversation,
 } from '@teekirol/db';
@@ -21,8 +23,9 @@ import { bearerToken, allScopes, storedKid, testKeyrings } from './support.js';
  * next held turn, and the worker answers that turn only on the case's *current* proof. These cases
  * prove the intake decides the same thing before it writes anything: an attached case is proved
  * through the shared read authority first, a case whose proof no longer stands is answered with the
- * contract's `403` and one owned refusal and creates nothing, and a first message — no case yet —
- * admits exactly as it always did and asks no directory at all.
+ * contract's `403` and one owned refusal and creates nothing, a challenge that is already over —
+ * expired, locked or withheld — with `409 verification_unavailable` and the same one owned refusal,
+ * and a first message — no case yet — admits exactly as it always did and asks no directory at all.
  *
  * Everything here is synthetic: the store, the gate, the directory and the credential reader are the
  * service's own dependencies supplied as fakes, the clock is fixed, and no row, socket or database is
@@ -44,6 +47,7 @@ const VERIFICATION = 'aaaaaaaa-0001-4001-8001-aaaaaaaaaaaa';
 const SUBJECT = 'bbbbbbbb-0001-4001-8001-bbbbbbbbbbbb';
 const CHALLENGE_ALIAS = 'dddddddd-0001-4001-8001-dddddddddddd';
 const PROOF_MESSAGE = '55555555-5555-4555-8555-5555555555aa';
+const RESERVATION = 'aaaaaaaa-0002-4002-8002-aaaaaaaaaaaa';
 const ADDRESS = 'web-chat-fixture-address-0001';
 const SESSION = 'session-fixture-0001';
 const ENDPOINT = 'web_chat_fixture';
@@ -68,6 +72,29 @@ function conversation(caseId: string | null): IntakeConversation {
   };
 }
 
+/**
+ * The conversation's own challenge, as its issuance intent and its record have committed it.
+ *
+ * `activeChallenge` is the ordinary case: a live, published challenge whose check succeeded and whose
+ * success is owed its link. The other worlds are the stages a challenge reaches when it is over.
+ */
+interface ChallengeFacts {
+  readonly issuanceState: ConversationChallengeIssuanceState;
+  readonly verificationStatus: ConversationChallengeVerificationStatus;
+  readonly expiresAt: Date;
+  readonly pendingReservationId: string | null;
+}
+
+function activeChallenge(overrides: Partial<ChallengeFacts> = {}): ChallengeFacts {
+  return {
+    issuanceState: 'active',
+    verificationStatus: 'succeeded',
+    expiresAt: new Date(NOW.getTime() + 5 * MINUTE),
+    pendingReservationId: null,
+    ...overrides,
+  };
+}
+
 interface World {
   /** The case the conversation names; `null` is a conversation whose first message arrives now. */
   readonly caseId?: string | null;
@@ -75,6 +102,10 @@ interface World {
   readonly origin?: { origin: string; classification: string; capability: string } | null;
   /** The stored verification's expiry, so one case can be proved and another can have lapsed. */
   readonly verificationExpiresAt?: Date;
+  /** The stored verification's own status, as the record the challenge activated carries it. */
+  readonly verificationStatus?: 'pending' | 'succeeded' | 'expired' | 'failed';
+  /** The conversation's own challenge, or the ordinary active one. */
+  readonly challenge?: Partial<ChallengeFacts>;
   /** Whether the trusted directory answers at all. */
   readonly directoryAvailable?: boolean;
   /** The one credential's live scopes: a send-only grant has no read half at all. */
@@ -97,6 +128,8 @@ function harness(world: World = {}): {
     ? { origin: 'conversations_v1', classification: 'proven', capability: 'read_and_handoff' }
     : world.origin;
   const verificationExpiresAt = world.verificationExpiresAt ?? new Date(NOW.getTime() + 10 * MINUTE);
+  const verificationStatus = world.verificationStatus ?? 'succeeded';
+  const challenge = activeChallenge(world.challenge);
   const kidScopes = world.kidScopes ?? allScopes();
   const calls: Calls = { admitted: 0, reserved: 0, refusals: [], directory: 0 };
 
@@ -189,12 +222,12 @@ function harness(world: World = {}): {
               caseId,
               clientMessageId: PROOF_MESSAGE,
               verificationId: VERIFICATION,
-              expiresAt: new Date(NOW.getTime() + 5 * MINUTE),
-              issuanceState: 'active' as const,
+              expiresAt: challenge.expiresAt,
+              issuanceState: challenge.issuanceState,
               activatedAt: new Date(NOW.getTime() - 2 * MINUTE),
               promptedAt: new Date(NOW.getTime() - MINUTE),
-              verificationStatus: 'succeeded' as const,
-              pendingReservationId: null,
+              verificationStatus: challenge.verificationStatus,
+              pendingReservationId: challenge.pendingReservationId,
               pendingAttemptNumber: null,
               pendingSubmissionId: null,
               pendingSubmissionExpiresAt: null,
@@ -212,7 +245,7 @@ function harness(world: World = {}): {
         workflow: 'update_booking',
         scope: { resourceType: 'booking', resourceId: BOOKING, actions: ['booking.update'] },
         level: 'challenge',
-        status: 'succeeded',
+        status: verificationStatus,
         attempts: { used: 1, limit: 5 },
         startedAt: new Date(NOW.getTime() - 5 * MINUTE).toISOString(),
         expiresAt: verificationExpiresAt.toISOString(),
@@ -389,4 +422,98 @@ test('a first message has no case to prove and requests the directory at all', a
   assert.equal(calls.directory, 0);
   assert.equal(calls.admitted, 1);
   assert.equal(calls.reserved, 1);
+});
+
+test('a fresh message on a challenge that is over is refused verification_unavailable', async () => {
+  // The three ways a challenge is over, each with its own persisted rows: one whose window closed,
+  // one whose last check failed, and one its issuance stage withheld. Each is a proof refusal on a
+  // terminal challenge, so the operation's contract answers `409 verification_unavailable` — and it
+  // does so after one owned refusal, with no receipt, no spent message id and no occupied slot.
+  const variants = [
+    {
+      label: 'expired challenge',
+      world: {
+        verificationStatus: 'expired' as const,
+        verificationExpiresAt: new Date(NOW.getTime() - MINUTE),
+        challenge: { expiresAt: new Date(NOW.getTime() - MINUTE), verificationStatus: 'expired' as const },
+      },
+      guard: 'challenge_expired',
+      reason: 'challenge_expired',
+    },
+    {
+      label: 'locked challenge',
+      world: {
+        verificationStatus: 'failed' as const,
+        challenge: { verificationStatus: 'failed' as const },
+      },
+      guard: 'challenge_not_pending',
+      reason: 'challenge_settled',
+    },
+    {
+      label: 'withheld issuance',
+      world: {
+        verificationStatus: 'pending' as const,
+        challenge: { issuanceState: 'unavailable' as const, verificationStatus: 'pending' as const },
+      },
+      guard: 'challenge_not_pending',
+      reason: 'challenge_settled',
+    },
+  ];
+
+  for (const variant of variants) {
+    const { send, calls } = harness(variant.world);
+
+    const outcome = await send.send(request());
+
+    assert.equal(outcome.ok, false, variant.label);
+    if (outcome.ok) continue;
+    assert.equal(outcome.code, 'verification_unavailable', variant.label);
+    assert.equal(outcome.status, 409, variant.label);
+    assert.equal(outcome.reason, variant.reason, variant.label);
+    // The one owned refusal names the terminal stage the challenge reached, and nothing was admitted,
+    // reserved or spent beside it.
+    assert.deepEqual(calls.refusals, [variant.guard], variant.label);
+    assert.equal(calls.admitted, 0, variant.label);
+    assert.equal(calls.reserved, 0, variant.label);
+  }
+});
+
+test('a challenge still being decided keeps the ordinary 403 and creates nothing', async () => {
+  // A counted slot the provider may still answer is work in flight, not a challenge that is over: the
+  // customer is told to prove the case again, exactly as before.
+  const { send, calls } = harness({
+    verificationStatus: 'pending',
+    challenge: { pendingReservationId: RESERVATION, verificationStatus: 'pending' },
+  });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'verification_required');
+  assert.equal(outcome.status, 403);
+  assert.deepEqual(calls.refusals, ['verification_required']);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
+});
+
+test('terminal challenge rows never turn lost case authority into a 409', async () => {
+  // The terminal state is the challenge's own, never inferred from a case that is unproven: a case
+  // whose Conversations origin no longer stands answers the 403 it always did, however expired the
+  // challenge rows beside it are.
+  const { send, calls } = harness({
+    origin: null,
+    verificationStatus: 'expired',
+    verificationExpiresAt: new Date(NOW.getTime() - MINUTE),
+    challenge: { expiresAt: new Date(NOW.getTime() - MINUTE), verificationStatus: 'expired' },
+  });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'verification_required');
+  assert.deepEqual(calls.refusals, ['verification_required']);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
 });

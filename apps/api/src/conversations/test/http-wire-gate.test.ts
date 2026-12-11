@@ -279,6 +279,24 @@ test('a send refusal the intake service decided and recorded is not recorded twi
   assert.equal(calls.audit, 0);
 });
 
+test('a terminal-challenge send refusal is not recorded twice either', async () => {
+  // The intake answers a fresh message on a challenge that is already over with `409
+  // verification_unavailable` and its own scoped decision, written under the terminal stage it judged.
+  // This layer therefore answers unchanged and records nothing for the same request.
+  const { policy, calls } = harness({
+    send: async () => conversationFailure('verification_unavailable', 'challenge_expired'),
+  });
+  const answer = await policy.handle({
+    method: 'POST',
+    url: `/v1/conversations/${C}/messages`,
+    headers: extractConversationWireHeaders(['Content-Type', 'application/json']),
+    request: captured({ bytes: JSON.stringify({ clientMessageId: M, text: 'Hello.' }) }),
+  });
+
+  requestIdAnswer(answer, 409, 'verification_unavailable');
+  assert.equal(calls.audit, 0);
+});
+
 test('a refusal after a service transaction is audited under ownership re-acquired here', async () => {
   const { policy, calls } = harness();
   const answer = await policy.handle({

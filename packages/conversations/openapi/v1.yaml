@@ -1339,9 +1339,11 @@ components:
         trimmed/redacted collision), `turn_pending` (another unresolved turn
         occupies the conversation's sole slot; no receipt, checkpoint, spent key
         or queued message is created), `replay_unavailable` (key spent after the
-        24-hour preview window, or an unusable replay witness) and
-        `verification_unavailable` (the new turn requires fresh proof because the
-        challenge is expired, retired or locked).
+        24-hour preview window, or an unusable replay witness),
+        `intake_not_committed` (a late send for an M already recorded as a
+        content-free negative tombstone, so no content exists or can be
+        recovered) and `verification_unavailable` (the new turn requires fresh
+        proof because the challenge is expired, retired or locked).
       headers:
         Cache-Control: {$ref: '#/components/headers/CacheControl'}
         X-Request-Id: {$ref: '#/components/headers/XRequestId'}
@@ -1360,6 +1362,7 @@ components:
                           - message_conflict
                           - turn_pending
                           - replay_unavailable
+                          - intake_not_committed
                           - verification_unavailable
           example:
             error:

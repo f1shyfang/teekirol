@@ -275,14 +275,20 @@ const DOMAIN_REFUSAL_REASONS: Partial<Record<string, GuardReasonCode>> = {
  * Almost every code of the table above answers without a ledger write of its own, so this boundary
  * writes the one decision. The exception is the intake service's case-authority refusal of a new
  * message on an already-attached case: that service writes its own decision in the transaction that
- * refuses — under exactly the reason this layer would use — so a second write here would be the same
- * refusal recorded twice for one request.
+ * refuses — under exactly the reason of the terminal or pending proof it judged — so a second write
+ * here would be the same refusal recorded twice for one request. Both of that refusal's codes are
+ * therefore its own, and the boundary records neither.
  */
 function domainRefusalReason(
   route: ConversationOperationRoute,
   failure: ConversationFailure,
 ): GuardReasonCode | undefined {
-  if (route.operation === 'send' && failure.code === 'verification_required') return undefined;
+  if (
+    route.operation === 'send' &&
+    (failure.code === 'verification_required' || failure.code === 'verification_unavailable')
+  ) {
+    return undefined;
+  }
   return DOMAIN_REFUSAL_REASONS[failure.code];
 }
 

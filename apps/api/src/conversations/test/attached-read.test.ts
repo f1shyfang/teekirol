@@ -487,6 +487,52 @@ test('a pre-case conversation reads exactly as it did before, with the option co
   }
 });
 
+test('a continuation supplied on a pre-case conversation is refused as invalid_cursor', async () => {
+  // A well-shaped continuation of an ordinary attached walk: signed by this composition's own cursor
+  // key, for this exact C, and still live.
+  const walked = world({
+    committed: 3n,
+    members: [
+      { sequence: 1n, messageId: INBOUND_MESSAGE, role: 'customer' },
+      { sequence: 2n, messageId: PROMPT_MESSAGE, role: 'assistant' },
+      { sequence: 3n, messageId: INBOUND_MESSAGE, role: 'customer' },
+    ],
+  });
+  const walk = serviceFor(walked, true);
+  const first = await walk.readMessages({ ...REQUEST, limit: 2 });
+  assert.equal(first.ok, true);
+  if (!first.ok || first.kind !== 'page') return assert.fail('a page was expected');
+  const cursor = (first.page as { nextCursor: string | null }).nextCursor;
+  assert.equal(typeof cursor, 'string');
+  if (cursor === null) return assert.fail('a cursor was expected');
+  // The attached walk continues with it, as it always did.
+  const continued = await walk.readMessages({ ...REQUEST, cursor });
+  assert.equal(continued.ok, true);
+  if (!continued.ok || continued.kind !== 'page') return assert.fail('a page was expected');
+  assert.equal((continued.page as { messages: readonly unknown[] }).messages.length, 1);
+
+  // The same C before its first case is bound: the first page is the empty page and hands out no
+  // cursor, with the attached option composed or not. No walk of such a C can therefore produce a
+  // continuation, so one presented here is refused as the contract's `400 invalid_cursor` instead of
+  // being answered as a first page.
+  for (const attached of [false, true]) {
+    const read = serviceFor(world({ caseAttached: false }), attached);
+    for (const limit of [undefined, 2]) {
+      const empty = await read.readMessages(limit === undefined ? REQUEST : { ...REQUEST, limit });
+      assert.equal(empty.ok, true, `first page, attached=${attached}`);
+      if (!empty.ok || empty.kind !== 'page') return assert.fail('a page was expected');
+      assert.deepEqual(empty.page, { messages: [], nextCursor: null }, `first page, attached=${attached}`);
+    }
+
+    const refused = await read.readMessages({ ...REQUEST, cursor });
+    assert.equal(refused.ok, false, `continuation, attached=${attached}`);
+    if (refused.ok) continue;
+    assert.equal(refused.code, 'invalid_cursor', `continuation, attached=${attached}`);
+    assert.equal(refused.reason, 'cursor_mismatch', `continuation, attached=${attached}`);
+    assert.equal(refused.status, 400, `continuation, attached=${attached}`);
+  }
+});
+
 test('an attached case is refused when no attached-read option was composed', async () => {
   const read = serviceFor(world(), false);
   const state = await read.readState(REQUEST);

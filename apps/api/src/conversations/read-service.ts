@@ -12,6 +12,7 @@ import {
 import type { ResourceDirectoryPort } from '../cases/ports.js';
 import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
 import {
+  isChallengeProofRefusal,
   readCaseReadAuthority,
   type CaseReadDecision,
   type CaseReadRefusal,
@@ -396,12 +397,28 @@ export class ConversationReadService {
   async readMessages(request: ConversationReadRequest): Promise<ConversationMessagePageOutcome> {
     const decided = await this.decide(request);
     if (decided.ok === false || decided.kind === 'requires_case_authorization') return decided;
-    if (decided.kind === 'pre_case') {
-      // A pre-case conversation has no message projection and no visibility watermark to page over,
-      // so the whole page is empty and there is no cursor to hand out.
-      return { ok: true, kind: 'page', status: 200, page: { messages: [], nextCursor: null } };
-    }
+    if (decided.kind === 'pre_case') return this.preCasePage(request);
     return this.attachedPage(request, decided.input, decided.conversation);
+  }
+
+  /**
+   * One page of a conversation that has no case, decided after the ownership and the walk's syntax.
+   *
+   * A pre-case conversation has no message projection and no visibility watermark to page over, so
+   * its first page is empty and hands out no cursor at all. That is also what makes a supplied
+   * continuation impossible here: no walk of this C ever produced one, so it cannot name a position
+   * in this conversation, and it is refused as the contract's `400 invalid_cursor` rather than
+   * answered as a first page. The page size is judged the same way it is for an attached walk, so an
+   * unusable bound never reaches the empty page.
+   */
+  private preCasePage(request: ConversationReadRequest): ConversationMessagePageOutcome {
+    if (request.cursor !== undefined && request.cursor !== null) {
+      return this.cursorFailure('mismatch');
+    }
+    if (!isCursorPageSize(request.limit ?? DEFAULT_TRANSCRIPT_PAGE)) {
+      return conversationFailure('invalid_request', 'malformed_cursor');
+    }
+    return { ok: true, kind: 'page', status: 200, page: { messages: [], nextCursor: null } };
   }
 
   /**
@@ -582,11 +599,7 @@ export class ConversationReadService {
         });
 
         const access = authority.ok ? 'verified' : 'locked';
-        const verificationState = this.verificationStateOf(authority, {
-          challenge,
-          completionState: completion === null ? null : completion.state,
-          at,
-        });
+        const verificationState = this.verificationStateOf(authority);
         // H is exposed only while the challenge is answerable or being checked, and only from rows that
         // just proved the caller still owns exactly this target: a lost authority answers `unavailable`
         // below and takes the hint with it. The body is the seven documented State fields and nothing
@@ -899,70 +912,29 @@ export class ConversationReadService {
    * origin, the address, the record or the resource the directory no longer describes — is reported as
    * `unavailable` with no hint, exactly as the contract requires.
    *
-   * The challenge half is read from the issuance intent's own committed stage rather than from a proof
-   * scope: the scope is written lazily by the first reservation, so an active challenge nobody has
-   * attempted yet is still answerable here.
+   * The challenge half is the challenge's own committed stage — the shared classification the send
+   * reads too, reported beside the authority's refusal — and never a proof scope: the scope is written
+   * lazily by the first reservation, so an active challenge nobody has attempted yet is still
+   * answerable here.
    */
-  private verificationStateOf(
-    authority: CaseReadDecision,
-    facts: {
-      readonly challenge: ConversationChallengeState | null;
-      readonly completionState: ApiProofCompletion['state'] | null;
-      readonly at: Date;
-    },
-  ): ConversationVerificationState {
+  private verificationStateOf(authority: CaseReadDecision): ConversationVerificationState {
     if (authority.ok) return 'verified';
 
-    // The refusals a *not yet completed* challenge produces are the ordinary course of the challenge:
-    // the link is only written by a completed verification, so an answerable or checking challenge is
-    // described by its own committed state below, not as a lost authority.
-    const pendingProof =
-      authority.reason === 'link_absent' ||
-      authority.reason === 'link_mismatch' ||
-      authority.reason === 'verification_pending';
-    if (!pendingProof) {
-      if (authority.reason === 'audit_incomplete') return 'checking';
-      // A record whose own window has closed, or one that can no longer be applied, is a proof that is
-      // over; every other refusal — a case that is gone, unproven or no longer readable, a resource the
-      // directory no longer names, an owner or an address that is somebody else's, a directory that did
-      // not answer — is lost resource authority, and its state is suppressed rather than described.
-      if (authority.reason === 'verification_lapsed') return 'expired';
-      if (authority.reason === 'verification_unusable') return 'locked';
-      return 'unavailable';
-    }
-
-    const { challenge, completionState, at } = facts;
-    if (challenge === null) {
-      // A case is attached and nothing is committed yet: the issuance stage owns the next step, and a
-      // read reports exactly that rather than inventing a challenge.
-      return 'issuing';
-    }
-    // The success is owed its audit or its link, and a counted slot the provider may still answer is
-    // being decided: both are work in flight. `checking` is the only state that may carry the routing
-    // hint `S` — the exact submission whose retry reopens that work — and the challenge alias H, and
-    // neither is carried by any other state below.
-    if (completionState === 'outstanding') return 'checking';
-    if (challenge.pendingReservationId !== null) return 'checking';
-    if (challenge.verificationStatus === 'succeeded') return 'checking';
-    if (challenge.issuanceState === 'expired') return 'expired';
-    if (challenge.verificationStatus === 'expired') return 'expired';
-    if (challenge.issuanceState === 'unavailable') return 'locked';
-    if (challenge.verificationStatus === 'locked') return 'locked';
-    if (challenge.verificationStatus === 'failed' || challenge.verificationStatus === 'abandoned') {
-      return 'locked';
-    }
-    // The one path that exposes H: an activated, published, live challenge with nothing counted yet.
-    // A challenge the issuance stage has not published is `issuing`, and one past its canonical
-    // deadline is `expired` — a deadline that has already passed is never answerable.
-    if (
-      challenge.issuanceState !== 'active' ||
-      challenge.activatedAt === null ||
-      challenge.promptedAt === null
-    ) {
-      return 'issuing';
-    }
-    if (at.getTime() >= challenge.expiresAt.getTime()) return 'expired';
-    return 'answerable';
+    // A record whose own window has closed, or one that can no longer be applied, is a proof that is
+    // over: its own state is the one the customer is told, whatever the challenge stage says.
+    if (authority.reason === 'verification_lapsed') return 'expired';
+    if (authority.reason === 'verification_unusable') return 'locked';
+    // A success still owed its audit is work in flight rather than a lost authority.
+    if (authority.reason === 'audit_incomplete') return 'checking';
+    // The challenge's own committed state, classified once by the shared rule the send reads too: the
+    // link is only written by a completed verification, so an answerable, issuing or checking challenge
+    // is described by its own stage and never as authority this read lost. `checking` is the only state
+    // that may carry the routing hint `S` and the challenge alias H.
+    if (isChallengeProofRefusal(authority.reason)) return authority.proofState;
+    // Every other refusal — a case that is gone, unproven or no longer readable, a resource the
+    // directory no longer names, an owner or an address that is somebody else's, a directory that did
+    // not answer — is lost resource authority, and its state is suppressed rather than described.
+    return 'unavailable';
   }
 
   private handoffHint(handoff: TranscriptHandoff | null): ConversationHandoffHint | null {
