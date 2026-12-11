@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "distribution": {
+    "name": "teekirol-conversations",
+    "importName": "teekirol_conversations",
+    "version": "0.1.0",
+    "requiresPython": ">=3.12",
+    "runtimeRequirement": "httpx>=0.28.1,<0.29",
+    "consoleScript": {
+      "name": "teekirol-conversations-quickstart",
+      "entry": "teekirol_conversations.cli:main",
+      "status": "declared metadata; the module lands with the CLI batch"
+    },
+    "buildBackend": "hatchling.build",
+    "buildRequirement": "hatchling==1.27.0",
+    "licensePosture": "internal preview; no license field or classifier until an owner grant"
+  },
+  "contract": {
+    "path": "packages/conversations/openapi/v1.yaml",
+    "gitBlob": "43c5aa1c45f108a6864777f9358818098933b15c",
+    "sha256": "cb62e77d0b74fc9b9684b59386ef633bc9ba2e03308d537e002376ae9703040b",
+    "bytes": 71291,
+    "stagePath": "src/teekirol_conversations/openapi/v1.yaml",
+    "packagedPath": "teekirol_conversations/openapi/v1.yaml",
+    "trackedInPackage": false
+  },
+  "index": {
+    "url": "https://pypi.org/simple",
+    "arguments": ["--only-binary", ":all:", "--require-hashes", "--generate-hashes"]
+  },
+  "tools": {
+    "uv": {
+      "path": "/home/mf/.local/bin/uv",
+      "version": "0.13.10",
+      "sha256": "bfe31619b549d39d9031cb2cadc5a95d1258efcad746628a3a6212da4ae5dfbf",
+      "planHashStatus": "matches the approved plan hash",
+      "invokedAs": "uv pip compile --no-config ... and uv pip install --no-config ... (both accepted by 0.13.10)"
+    },
+    "bootstrapInstaller": {
+      "lock": "locks/bootstrap.lock",
+      "wheel": "pip-26.3-py3-none-any.whl",
+      "sha256": "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13",
+      "version": "26.3",
+      "source": "ensurepip/_bundled of the CPython 3.12.16 runtime-pinned interpreter",
+      "planHashStatus": "matches the approved plan hash",
+      "bootstrapWheelhouse": "private scratch only; one wheel, checked by an approved manifest before every gate venv"
+    }
+  },
+  "interpreters": [
+    {
+      "lane": "py312",
+      "request": "realpath of python3.12 (tools/simulations/runtime-pins.json names 3.12.16)",
+      "executable": "/home/mf/.local/state/teekirol-task_591e3e69feb7/python-tools/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12",
+      "version": "3.12.16",
+      "sha256": "584e018b4a228c47708e5cd25a415b6192746faa5e31ae7f108cb0cfe7a4716c",
+      "platform": "linux-x86_64",
+      "abi": "cpython-312-x86_64-linux-gnu",
+      "cacheTag": "cpython-312",
+      "machine": "x86_64",
+      "libc": "glibc 2.43",
+      "role": "gated floor lane",
+      "bootstrapVenvsVerified": ["runtime", "dev", "assistant-fixture"]
+    },
+    {
+      "lane": "py314",
+      "request": "/usr/bin/python3.14 (no pip, no ensurepip; bootstrapped from the reviewed pip wheel)",
+      "executable": "/usr/bin/python3.14",
+      "version": "3.14.4",
+      "sha256": "52e0a13e60a981d8c4b6478be2ba5176f69da07948a056bf49cf6f077e30cb41",
+      "platform": "linux-x86_64",
+      "abi": "cpython-314-x86_64-linux-gnu",
+      "cacheTag": "cpython-314",
+      "machine": "x86_64",
+      "libc": "glibc 2.43",
+      "role": "supported newer interpreter compatibility lane",
+      "bootstrapVenvsVerified": ["runtime", "dev", "assistant-fixture"]
+    }
+  ],
+  "closures": {
+    "runtime": {
+      "input": "locks/runtime.in",
+      "lock": "locks/runtime.lock",
+      "lockSha256": "26b9858126392ce5cdca73ca4964fdd46a90e6c7f064b353f524dc54b47e9ae7",
+      "packages": 7,
+      "lanes": ["py312", "py314"],
+      "inventories": {
+        "py312": {"path": "locks/wheels-py312-runtime.sha256", "wheels": 7, "sha256": "a4580c3e5df8be060dded9bb77c5d65f84a55804dd09386b13bda86b0aa8d055"},
+        "py314": {"path": "locks/wheels-py314-runtime.sha256", "wheels": 7, "sha256": "a4580c3e5df8be060dded9bb77c5d65f84a55804dd09386b13bda86b0aa8d055"}
+      }
+    },
+    "dev": {
+      "input": "locks/dev.in",
+      "lock": "locks/dev.lock",
+      "lockSha256": "0a74fa2f149f6632522f192e3a2e7931e0d3292a5f40884ea08165c7ca9a9214",
+      "packages": 19,
+      "lanes": ["py312", "py314"],
+      "inventories": {
+        "py312": {"path": "locks/wheels-py312-dev.sha256", "wheels": 19, "sha256": "894785f274556a63add449a4827cd57bb4e5f93bd0c09c18a2278405aae64af3"},
+        "py314": {"path": "locks/wheels-py314-dev.sha256", "wheels": 19, "sha256": "d009b5e00c245b0fd9688d07b4933e0168a02aa1ba7f846140353ba60a68ee68"}
+      },
+      "abiSpecificWheels": ["mypy", "PyYAML"]
+    },
+    "assistant-fixture": {
+      "input": "locks/assistant-fixture.in",
+      "lock": "locks/assistant-fixture.lock",
+      "lockSha256": "0bf7fa2078d66c166b39ad31ee64e41ee5d8b8a5d4c9f2adfce5fb8696c32329",
+      "packages": 18,
+      "lanes": ["py312", "py314"],
+      "inventories": {
+        "py312": {"path": "locks/wheels-py312-assistant-fixture.sha256", "wheels": 18, "sha256": "1d681c2c56cad6d8c67b3bc7b3913285b8c9ba6bcbe58e3ede7e0b286e925016"},
+        "py314": {"path": "locks/wheels-py314-assistant-fixture.sha256", "wheels": 18, "sha256": "5329386c7868becdc5349fdafc6e616029291d1175d11f90d2ce798c3aa34b9b"}
+      },
+      "abiSpecificWheels": ["pydantic-core", "uvloop", "httptools", "websockets", "PyYAML", "watchfiles (cp310-abi3)"]
+    }
+  },
+  "recordedDifferences": [
+    "Both exercised lanes resolved every closure to the same versions and the same full hash sets, so each closure has one reviewed lock; the lane-specific artifact a lane installs is recorded in that lane's inventory.",
+    "ABI wheels differ per lane by filename and digest for mypy, PyYAML, pydantic-core, uvloop, httptools and websockets; watchfiles ships one cp310-abi3 wheel used by both lanes.",
+    "The assistant fixture closure takes PyYAML 6.0.4 transitively through uvicorn[standard] while the dev closure pins PyYAML 6.0.3; the closures never share an environment.",
+    "The runtime and dev closures are identical for all pure-Python members; the dev inventory is the runtime inventory plus the build, type-check and test tooling."
+  ],
+  "notVerifiedHere": [
+    "CPython 3.11 below-floor refusal is provisioned and executed by the independent reviewer.",
+    "Tool provenance corroboration and wheel inventory review are performed by the independent reviewer.",
+    "The exact-commit installed gate runs against the committed head; this batch was authored without a commit."
+  ]
+}

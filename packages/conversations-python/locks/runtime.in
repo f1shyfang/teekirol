@@ -1,0 +1,7 @@
+# Direct runtime dependency of the published distribution.
+#
+# Distribution `teekirol-conversations` 0.1.0 declares the compatible range
+# `httpx>=0.28.1,<0.29` in pyproject.toml. This closure pins the exactly tested seed,
+# httpx==0.28.1, matching apps/ai-service/requirements-dev.txt at the pinned base.
+# Everything else in the resolved closure is a transitive of that single dependency.
+httpx==0.28.1
