@@ -92,18 +92,28 @@
  *      the one prompt its challenge issued and the one reply the continuation published: two assistant
  *      members, of which exactly one is a model reply. A `CaseMessage` join, independent of that
  *      ordering, shows that reply answering that receipt's own admitted message in that same case. The
- *      page the invocation itself read is corroborated rather than assumed: it is the settled transcript
- *      or exactly one member fewer, because the reply is the listener's own asynchronous work and may
- *      have committed between that read and the bounded wait for it. The same read-phase journal is then
+ *      page the invocation itself read is corroborated rather than assumed, and member by member rather
+ *      than by its count: the observer keeps the ids and roles that answer actually returned, as one
+ *      allowlisted pair list, and those are compared with the ordered scoped visibility rows read on a
+ *      separate connection. The journey's page must be exactly two or three rows of that order — its own
+ *      durable prefix, at the length the binary printed — and each resume's page must be all of it. What
+ *      that claims is the returned prefix and those members, never an instant at which the reply was
+ *      published, which is why a shorter page is a prefix rather than a missing member.
+ *      The same read-phase journal is then
  *      resumed twice by fresh processes with stdin closed: each reads only State and the page for that
  *      exact `C`, both zero-byte and answered `200`, exits `0` on the same conversation and the same
- *      page count, and leaves the journal's own bytes, the application's rows and the provider's
- *      totals exactly as they were. The other lanes' rows are never touched by it, and it seeds no
- *      budget, no journal and no fixture state of its own. Its one bounded observation file is kept
+ *      page count, is answered the whole durable membership in that same order, and leaves the
+ *      journal's own bytes, the application's rows and the provider's totals exactly as they were. The
+ *      other lanes' rows are never touched by it, and it seeds no budget, no journal and no fixture
+ *      state of its own. Its one bounded observation file is kept
  *      when a private `CONVERSATIONS_HTTP_FIXTURE_ROOT` is named, and holds digests, counts and
  *      booleans only; it is written, and its count console printed, only once every check of the run
  *      has held — the listener's and the assistant's own complete close and the scan of both streams of
- *      each included.
+ *      each included. That file is created exclusively (`wx`, mode `0600`) inside that root, so nothing
+ *      an earlier run left can be replaced, and the path it would take is refused before anything is
+ *      started when it is already occupied by anything at all — a file, a directory, or a symlink whose
+ *      target does not exist. That refusal is the fixed `fixture root prior artifact` label, and it
+ *      writes nothing to the entry it names.
  *
  * Observations are deliberately scoped: a request count is what this observer saw the listener
  * answer (one exact app exchange each), a durable count is one exact row the application wrote, and
@@ -162,7 +172,12 @@
  * rather than sharing a listener, and the observer port is never the application's.
  * `CONVERSATIONS_HTTP_FIXTURE_ROOT` is the terminal repeat's optional private `0700` directory: it is
  * read and never created or emptied, and the one observation file below is written into it only after
- * every check of that run held, the listener's and the assistant's own close among them.
+ * every check of that run held, the listener's and the assistant's own close among them. The fixed path
+ * that file takes is refused as that precondition when the root already holds anything there — a file, a
+ * directory, or a symlink whose target does not exist, all checked without following the entry — and the
+ * file itself is created exclusively with mode `0600`, so it is private from the instant it exists and no
+ * later `chmod` is needed or made. A run that finds the path free and loses it before writing stops on
+ * that same fixed label, overwrites nothing, prints no count line and retains no sample.
  *
  * Exit `0` means every assertion passed, `1` means one failed, and `2` means a precondition is
  * missing. No text, code, credential, DSN, key or proof value is printed: reports carry static stages,
@@ -199,6 +214,8 @@ import {
   captureIsComplete,
   stopCapturedChild,
 } from './lib/child-stream-capture.mjs';
+import { PRIOR_ARTIFACT_LABEL, createExclusiveFile, priorArtifactAt } from './lib/exclusive-artifact.mjs';
+import { extractPageMembers, isOrderedPrefix, sameOrderedMembers } from './lib/terminal-page-members.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
@@ -324,6 +341,13 @@ const INCOMPLETE_CAPTURE = 'incomplete_capture';
 const UNEXPECTED_REVISION = 'unexpected_revision';
 /** One entity this observer ever buffers: a request or an answer of this surface is far smaller. */
 const ENTITY_LIMIT = 64 * 1024;
+/**
+ * The one file the terminal repeat writes, inside a private root the operator named.
+ *
+ * It is a literal of this file, so a refusal can name the path it did not write without restating
+ * anything the environment configured.
+ */
+const TERMINAL_OBSERVATION_FILE = 'mounted-cli-terminal-observation.json';
 /** The journal is a few hundred bytes of identifiers; the quickstart writes nothing else. */
 const JOURNAL_MAX_BYTES = 1_024;
 const JOURNAL_KEYS = ['origin', 'phase', 'k', 'c', 'm', 'h', 's'];
@@ -441,6 +465,12 @@ function checkedDsn(variable) {
  * behaviour — including every precondition it refuses on — is exactly what it was. A named root is
  * read, never created or emptied: this file writes one file into it and nothing else, and a root that
  * does not exist or is not private is a precondition, named by its variable and never by its value.
+ *
+ * The one path it would write is resolved here too, and refused when anything at all is already there:
+ * a regular file, a directory, any other entry, and a **symlink whose target does not exist** are each
+ * a prior artifact of the root rather than an absent path, because `lstat` answers for the entry and
+ * not for what it points at. Nothing about that entry is read, opened, removed or replaced — this run
+ * simply writes nothing — so a run that stops here cannot have disturbed an earlier one's evidence.
  */
 function retainedRoot() {
   if (!TERMINAL) return null;
@@ -454,6 +484,13 @@ function retainedRoot() {
   }
   if (!statSync(root).isDirectory()) fatal('CONVERSATIONS_HTTP_FIXTURE_ROOT must be an existing directory.');
   if ((statSync(root).mode & 0o077) !== 0) fatal('CONVERSATIONS_HTTP_FIXTURE_ROOT must be private (0700 or stricter).');
+  const prior = priorArtifactAt(join(root, TERMINAL_OBSERVATION_FILE));
+  if (prior.present) {
+    fatal(
+      `CONVERSATIONS_HTTP_FIXTURE_ROOT already holds ${TERMINAL_OBSERVATION_FILE}`
+        + ` (${prior.kind}): ${PRIOR_ARTIFACT_LABEL}, which this run refuses to replace.`,
+    );
+  }
   return root;
 }
 
@@ -510,13 +547,20 @@ const { APPLICATION, LEDGER, PYTHON, INSTALLATION, RETAINED_ROOT } = (() => {
  * assistant's complete close and the scan of both streams of each. A run that stopped anywhere, or that
  * left any later check failing, wrote no sample at all, so an earlier run's file is never mistaken for
  * this one's evidence.
+ *
+ * It is created **exclusively**, in the one call that also writes it: the file is private from the
+ * instant it exists — which is why no later `chmod` is needed — and a path that anything occupies is a
+ * refusal rather than a replacement. The preflight of that path happened before this run started, so a
+ * refusal here is the write race: `false` is answered and whatever is at the path stays byte for byte
+ * as it was.
  */
 function writeTerminalObservation(observation) {
-  if (RETAINED_ROOT === null) return null;
-  const path = join(RETAINED_ROOT, 'mounted-cli-terminal-observation.json');
-  writeFileSync(path, `${JSON.stringify(observation, null, 2)}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
-  return path;
+  if (RETAINED_ROOT === null) return false;
+  const { created } = createExclusiveFile(
+    join(RETAINED_ROOT, TERMINAL_OBSERVATION_FILE),
+    `${JSON.stringify(observation, null, 2)}\n`,
+  );
+  return created === true;
 }
 
 /** One bounded health read of one loopback origin. */
@@ -1061,6 +1105,16 @@ function createObserver() {
           }
           relayed['content-length'] = String(payload.length);
           record.delivered = true;
+          // The one extraction this relay ever makes, and only for the terminal repeat's own complete
+          // successful page answer: the membership it returned as an allowlisted `{messageId, role}`
+          // list, in the order it returned it. Nothing else of the entity is kept — no text, no
+          // instant, no header, no raw body — and an answer whose byte counter ran past the entity
+          // bound was not read whole, so it is recorded as extracted-nothing rather than compared on a
+          // truncated body. The pairs are compared with the durable rows and then dropped; neither they
+          // nor anything derived from them is printed.
+          if (TERMINAL && operation === 'page' && record.backendStatus === 200) {
+            record.pageMembers = extractPageMembers({ payload, overflow: size > ENTITY_LIMIT });
+          }
           outgoing.writeHead(record.backendStatus, relayed);
           outgoing.end(payload);
         });
@@ -1091,6 +1145,12 @@ function createObserver() {
       held: false,
       heldMs: null,
       heldReleased: false,
+      /**
+       * The allowlisted membership the terminal repeat's own page answer returned, or `null` when that
+       * answer was not read whole or was not a page of this surface. Every other exchange leaves it
+       * `undefined`, so "not a page" and "a page that was refused" are never the same fact.
+       */
+      pageMembers: undefined,
     };
     records.push(record);
     collectEntity(incoming)
@@ -1473,7 +1533,8 @@ async function readSettledFacts(conversationId, clientMessageId) {
       clientMessageId,
     );
     const members = await client.$queryRawUnsafe(
-      `SELECT v."sequence"::text AS sequence, v."role"::text AS role, v."provenance"::text AS provenance,
+      `SELECT v."messageId"::text AS "messageId", v."sequence"::text AS sequence,
+              v."role"::text AS role, v."provenance"::text AS provenance,
               (v."messageId" = receipt."messageId") AS "isReceipt"
          FROM "ConversationMessageVisibility" v
          LEFT JOIN "ConversationReceipt" receipt
@@ -1505,6 +1566,14 @@ async function readSettledFacts(conversationId, clientMessageId) {
       members: members.length,
       /** The committed order itself, as role and provenance only — never a sequence or a message id. */
       memberOrder: members.map((member) => `${member.role}:${member.provenance}`),
+      /**
+       * The same membership as the exact ids the page is projected from, in the sequence it is ordered
+       * by, each beside its role — and nothing else, so it is the one shape a delivered page's own
+       * allowlisted pairs can be compared with. This is an ephemeral value: it is compared and dropped,
+       * never printed, and the only place it survives a check is the stable snapshot each read resume
+       * is compared against.
+       */
+      memberRows: members.map((member) => ({ messageId: member.messageId, role: member.role })),
       customerMembers: members.filter((member) => member.role === 'customer').length,
       assistantMembers: members.filter((member) => member.role === 'assistant').length,
       replyMembers: members.filter((member) => member.role === 'assistant' && member.provenance === 'model_reply').length,
@@ -2417,13 +2486,13 @@ async function runHeldTransferLane(observer, providerBefore) {
  *
  * The reply that turn publishes is the listener's own asynchronous work, so this lane waits for the
  * settled continuation and its one reply through a scoped read of the application's rows instead of
- * assuming the instant it was written. That wait is why the page count the invocation itself reported
- * is allowed to be two — the admitted inbound and the prompt its challenge published — or three: the
- * reply may have committed between that page read and the wait. The two are never conflated. The
- * reported count is corroborated against the transcript as it then stands: it is either that number
- * of members or exactly one fewer, and the member that arrived in between is the one reply the wait
- * proved. Each later resume reads its page after the reply settled, so its count is the transcript's
- * own with nothing to allow for.
+ * assuming the instant it was written. That wait is why the count the invocation itself printed is
+ * allowed to be two — the admitted inbound and the prompt its challenge published — or three: the reply
+ * may have committed between that read and the wait, and the two are never conflated. The page is
+ * corroborated member by member rather than by that count alone: its own members are exactly that many
+ * rows at the start of the durable order, so a page that ends before the reply is durable is a valid
+ * durable prefix, with no instant of publication measured or implied. Each later resume reads its page
+ * after the reply settled, so its membership is the whole transcript.
  *
  * Both resumes are fresh processes on that read-phase journal with stdin closed: each reads State and
  * the page for the journal's own `C` and nothing else, both with no entity and both answered `200`,
@@ -2497,15 +2566,6 @@ async function runTerminalLane(observer) {
       && (page === 2 || page === 3),
     `code=${sole.code ?? 'none'} lines=${observed.length} page=${page}`,
   );
-  // The page this invocation read is a fact about the instant it read it, so it is corroborated
-  // against the transcript rather than assumed equal to it: one member — the reply — may have
-  // committed after that read and before this lane waited, and nothing else could have.
-  phase(
-    'the page it read is the transcript it had then, one reply short of the settled one at most',
-    page === settledFacts.members || page === settledFacts.members - 1,
-    `page=${page} members=${settledFacts.members}`,
-  );
-
   // ---- the journey's own exchanges, one at a time: nothing of it was held, refused or answered short.
   const exchange = (operation) => journeyRecords.filter((record) => record.operation === operation);
   const [start] = exchange('start');
@@ -2535,11 +2595,28 @@ async function runTerminalLane(observer) {
       && proof?.idempotencyKey === ''
       && send?.path === `${BASE_PATH}/${settled.c}/messages`
       && proof?.path === `${BASE_PATH}/${settled.c}/verification`
+      && pageRead?.idempotencyKey === ''
+      && pageRead?.path === `${BASE_PATH}/${settled.c}/messages`
       && journeyRecords
-        .filter((record) => record.operation === 'state' || record.operation === 'page')
+        .filter((record) => record.operation === 'state')
         .every((record) => record.idempotencyKey === '' && record.path.startsWith(`${BASE_PATH}/${settled.c}`)),
     `start_matches_journal=${start?.idempotencyKey === settled.k}`
       + ` send=${send?.idempotencyKey === ''} proof=${proof?.idempotencyKey === ''}`,
+  );
+  // That one delivered page read is the answer whose membership is evidence: the ids and roles the
+  // listener projected, in the order it projected them, compared with the ordered scoped visibility
+  // rows read on a separate connection. It claims only the rows it returned — two or three, at the
+  // printed length — and no instant at which the reply became durable, so a shorter answer is the
+  // durable prefix it is rather than a missing member.
+  const journeyMembers = pageRead?.pageMembers ?? null;
+  const journeyMembersMatch = Array.isArray(journeyMembers)
+    && journeyMembers.length === page
+    && isOrderedPrefix(journeyMembers, settledFacts.memberRows);
+  phase(
+    'the page it read is that many of the durable members, in the same order and with the same roles',
+    journeyMembersMatch,
+    `members=${Array.isArray(journeyMembers) ? journeyMembers.length : 'none'}`
+      + ` page=${page} durable=${settledFacts.memberRows.length}`,
   );
   check(
     'the transcript is the receipt-linked inbound, its one issued prompt and its one model reply, in order',
@@ -2619,6 +2696,7 @@ async function runTerminalLane(observer) {
     const shown = lines(resumed.stdout);
     const stateReads = requests.filter((record) => record.operation === 'state');
     const pageReads = requests.filter((record) => record.operation === 'page');
+    const captured = pageReads[0]?.pageMembers ?? null;
     phase(
       `read resume ${pass} ended at exit 0 on the same conversation and the settled page count`,
       resumed.code === 0
@@ -2650,6 +2728,17 @@ async function runTerminalLane(observer) {
         + ` status=${requests.map((record) => record.backendStatus ?? 'none').join(',')}`
         + ` bytes=${requests.map((record) => record.bodyBytes).join(',')}`,
     );
+    // A resume reads its page after the reply settled, so the membership it was answered with is the
+    // whole transcript, compared once against the durable scoped rows and then dropped.
+    const membersMatch = Array.isArray(captured)
+      && captured.length === baseline.settled.members
+      && sameOrderedMembers(captured, baseline.settled.memberRows);
+    phase(
+      `read resume ${pass} was answered the whole durable transcript, in order and with its roles`,
+      membersMatch,
+      `members=${Array.isArray(captured) ? captured.length : 'none'}`
+        + ` durable=${baseline.settled.memberRows.length}`,
+    );
 
     const after = {
       settled: await readSettledFacts(settled.c, settled.m),
@@ -2671,7 +2760,7 @@ async function runTerminalLane(observer) {
         + ` moved=${moved.issuanceInvocations},${moved.issuanceAcceptances}`
         + `,${moved.proofInvocations},${moved.proofResults}`,
     );
-    resumes.push(baseline.settled.members);
+    resumes.push({ count: baseline.settled.members, members: membersMatch });
   }
 
   const final = readJournal(lane);
@@ -2729,7 +2818,20 @@ async function runTerminalLane(observer) {
       completions: settledFacts.settledCompletions,
       continuations: settledFacts.settledContinuations,
     },
-    pages: { journey: page, resumes },
+    pages: {
+      journey: page,
+      resumes: resumes.map((pass) => pass.count),
+      /**
+       * The membership comparisons as the booleans they are — which part of the returned page each
+       * covered, never which member it was. The journey's own page is the prefix of that length it
+       * was answered with; each resume's is the whole durable transcript; and no instant of the
+       * reply's publication is named or implied by either.
+       */
+      members: {
+        journeyPrefix: journeyMembersMatch,
+        resumes: resumes.every((pass) => pass.members === true),
+      },
+    },
     requests: {
       total: records.length,
       journey: records.length - resumes.length * 2,
@@ -2887,14 +2989,24 @@ async function main() {
     if (TERMINAL) {
       if (failed === 0) {
         const { observation } = terminal;
-        const path = writeTerminalObservation(observation);
+        const created = writeTerminalObservation(observation);
+        // A create refused here is the write race the preflight cannot close: this run held, every check
+        // of it held, and the path it would write had become occupied anyway. Nothing was overwritten, so
+        // the run stops as the fixed prior-artifact stage it is and the count line below is never made —
+        // the withheld report that already follows a stopped run is what says no sample was retained.
+        phase(
+          'the observation path was still its own, so nothing a run left there was replaced',
+          RETAINED_ROOT === null || created,
+          `stage=${PRIOR_ARTIFACT_LABEL}`,
+        );
         console.log(
           `observation  requests=${observation.requests.total}`
             + ` conversation=${observation.conversation} transcript=${observation.transcript.members}`
             + ` pages=${observation.pages.journey},${observation.pages.resumes.join(',')}`
+            + ` members=${observation.pages.members.journeyPrefix}/${observation.pages.members.resumes}`
             + ` provider=${observation.provider.issuanceInvocations}/${observation.provider.issuanceAcceptances}`
             + `,${observation.provider.proofInvocations}/${observation.provider.proofResults}`
-            + ` retained=${path === null ? 'none' : 'yes'}`,
+            + ` retained=${created ? 'yes' : 'none'}`,
         );
       } else {
         console.log('observation  withheld stage=failed');
