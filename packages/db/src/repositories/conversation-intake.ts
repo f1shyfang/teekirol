@@ -481,7 +481,10 @@ export interface ReadReplayRetentionCandidatesInput {
   readonly companyId: string;
   /** The configured endpoint this pass serves; part of every candidate's principal. */
   readonly endpoint: string;
-  /** The instant the page is judged at: only windows that ended at or before it are due. */
+  /**
+   * The instant the page is judged at: an admission is due at or after the earlier of its own
+   * recovery window and its conversation's retirement deadline.
+   */
   readonly at: Date;
   /** The last row of the previous page; omitted for the first page. */
   readonly after?: ReplayRetentionCursor;
@@ -579,8 +582,8 @@ export type SpendExpiredAdmissionResult =
   /** Retention already spent it; a repeated pass reads the same disposition. */
   | { readonly kind: 'already_spent'; readonly receipt: IntakeReceipt }
   /**
-   * The stored deadline is not the one the pass read, or it has not ended at the sampled instant, so
-   * this pass may not dispose of the receipt yet.
+   * The stored deadline is not the one the pass read, or neither it nor the conversation's retirement
+   * deadline has ended at the sampled instant, so this pass may not dispose of the receipt yet.
    */
   | { readonly kind: 'not_due'; readonly receipt: IntakeReceipt }
   /**
@@ -2057,6 +2060,13 @@ export function createConversationIntakeRepository(
       // admission is due like any other, and a row a spend refuses must stay readable so a later pass
       // can progress it instead of losing it behind the page.
       //
+      // Due means the earlier of the two deadlines that close one admission: the recovery window the
+      // receipt was admitted under, and the retirement deadline of the conversation it belongs to. A
+      // conversation that reaches its 30-day deadline less than 24 hours after a recent admission is
+      // therefore due at that deadline and not a day later, and a receipt left behind by a retirement
+      // that committed first is still read here — the conversation's own deadline has already passed,
+      // so the page keeps returning it until the spend has closed it.
+      //
       // The seek is the row comparison over the same three columns the order names, so a page that
       // follows a cursor is the exact continuation of the page before it.
       const seek =
@@ -2081,7 +2091,8 @@ export function createConversationIntakeRepository(
           AND p."endpoint" = ${endpoint}
           AND r."state" = 'accepted'
           AND r."replayExpiresAt" IS NOT NULL
-          AND r."replayExpiresAt" <= ${at.toISOString()}::timestamptz
+          AND (r."replayExpiresAt" <= ${at.toISOString()}::timestamptz
+               OR c."retireAt" <= ${at.toISOString()}::timestamptz)
           AND r."messageId" IS NOT NULL
           AND r."checkpointId" IS NOT NULL
           AND r."decisionId" IS NOT NULL
@@ -2157,10 +2168,18 @@ export function createConversationIntakeRepository(
 
       if (receipt.state === 'negative') return { kind: 'negative_tombstone', receipt };
       if (receipt.state === 'spent') return { kind: 'already_spent', receipt };
+      // Two deadlines close one admission and the earlier of them decides: the recovery window of
+      // this receipt, and the retirement deadline of the conversation this transaction locked — a
+      // conversation retired less than 24 hours after a recent admission closes that admission at its
+      // own retirement, and a retirement that committed first still leaves the admission this call is
+      // allowed to dispose of. The receipt keeps its immutable deadline either way and the pass names
+      // that same deadline back, so the compare-and-set below is unchanged.
+      const closedByRetirement =
+        locked.retiredAt !== null || locked.retireAt.getTime() <= at.getTime();
       if (
         receipt.replayExpiresAt === null ||
         receipt.replayExpiresAt.getTime() !== expected.getTime() ||
-        receipt.replayExpiresAt.getTime() > at.getTime() ||
+        (receipt.replayExpiresAt.getTime() > at.getTime() && !closedByRetirement) ||
         receipt.messageId === null ||
         receipt.checkpointId === null ||
         receipt.decisionId === null
@@ -2193,10 +2212,11 @@ export function createConversationIntakeRepository(
       });
 
       // One conditional disposition of the row this transaction already holds: the exact accepted
-      // receipt, at the exact deadline the pass read, at or after that deadline at the instant sampled
-      // above. The predicate repeats the proof the lock gave rather than racing for it, and only the
-      // payload, the witness, the checkpoint pointer and the retry binding go: the identity, the
-      // decision, the admission order and the scoped inbound reference stay.
+      // receipt, at the exact deadline the pass read, at or after whichever of that deadline and the
+      // conversation's retirement deadline arrived first, at the instant sampled above. The predicate
+      // repeats the proof the lock gave rather than racing for it, and only the payload, the witness,
+      // the checkpoint pointer and the retry binding go: the identity, the decision, the admission
+      // order and the scoped inbound reference stay.
       const spentRows = await tx.$queryRaw<ConversationReceiptRow[]>`
         UPDATE "ConversationReceipt"
         SET "state" = 'spent',
@@ -2212,7 +2232,7 @@ export function createConversationIntakeRepository(
           AND "clientMessageId" = ${input.clientMessageId}::uuid
           AND "state" = 'accepted'
           AND "replayExpiresAt" = ${expected.toISOString()}::timestamptz
-          AND "replayExpiresAt" <= ${at.toISOString()}::timestamptz
+          AND ("replayExpiresAt" <= ${at.toISOString()}::timestamptz OR ${closedByRetirement}::boolean)
         RETURNING "conversationId", "clientMessageId", "companyId", "principalId", "messageId",
                   "inboundRef", "acceptedAt", "admissionOrdinal", "admittingKidId", "eligibleKidId",
                   "witnessDigest", "witnessKeyVersion", "witnessExpiresAt", "checkpointId",

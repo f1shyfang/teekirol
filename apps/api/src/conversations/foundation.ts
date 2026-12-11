@@ -29,6 +29,7 @@ import type { HeldReplyModelPort } from './held-reply.js';
 import type { ConversationSessionLock } from './ports.js';
 import { ConversationProofService, type ConversationProofSeams } from './proof-service.js';
 import { ConversationReadService, type TranscriptProjectionPort } from './read-service.js';
+import { ConversationRetentionService } from './retention-service.js';
 import { ConversationStartService } from './start-service.js';
 import { PrismaConversationStore } from './store.js';
 import { ConversationWorkProcessor } from './work-processor.js';
@@ -123,6 +124,17 @@ export interface ConversationFoundation {
    * exactly as it stands and no model, copy or placeholder outcome is reached.
    */
   readonly work: ConversationWorkProcessor;
+  /**
+   * The bounded maintenance pass that makes the two retention deadlines physical.
+   *
+   * It runs in the composition's own cadence ahead of the work drain, the issuance lifecycle and every
+   * continuation, so an admission whose 24-hour recovery window has ended and a conversation past its
+   * 30-day retirement are retired before anything reads them as work. Every candidate is re-read and
+   * acted on in a short transaction under that conversation's existing session lock, taken outside any
+   * row transaction; the scan itself holds nothing. It contacts no provider, records no verdict,
+   * publishes no reply, grants no continuation and reinstates no access, and its report is counts only.
+   */
+  readonly retention: ConversationRetentionService;
   /**
    * The fixture-only issuance lifecycle, or null when no explicit lifecycle fixture was opted into.
    *
@@ -483,6 +495,16 @@ export function createConversationFoundation(
             now,
           }),
     issuance,
+    // The retention pass shares the composition's store, clock and existing session lock, and it is
+    // composed whether or not any other stage is: disposal and retirement are the app's own physical
+    // obligation, not a fixture option.
+    retention: new ConversationRetentionService({
+      store: input.store,
+      withChatSession: input.withChatSession,
+      companyId: input.conversations.companyId,
+      endpoint: input.conversations.endpoint,
+      now,
+    }),
     work: new ConversationWorkProcessor({
       store: input.store,
       caseBind,

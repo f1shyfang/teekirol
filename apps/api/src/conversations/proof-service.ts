@@ -123,6 +123,10 @@ import {
 } from './outcomes.js';
 import type { ConversationSessionLock } from './ports.js';
 import type { TranscriptProjectionPort } from './read-service.js';
+import {
+  TerminalWithholdingRollback,
+  withholdTerminalIntent,
+} from './terminal-withholding.js';
 import { isLiveReceipt } from './work-processor.js';
 
 /** The one channel this fixture composition serves: the channel a challenge is delivered on. */
@@ -2518,70 +2522,14 @@ export class ConversationProofService {
   ): Promise<void> {
     if (verdict.result !== 'locked' && verdict.result !== 'expired') return;
     if (intent === null) return;
-    if (intent.state !== 'prepared' && intent.state !== 'contacting' && intent.state !== 'active') {
-      // A terminal intent is the withholding another pass already committed.
-      return;
-    }
-
-    // `expired` is only honest at or after the intent's own deadline; before it, the challenge ended
-    // for another reason and the intent is retired as unavailable.
-    const terminal: 'expired' | 'unavailable' =
-      at.getTime() >= intent.expiresAt.getTime() ? 'expired' : 'unavailable';
-    const ended = await tx.issuance.terminate({
-      companyId: intent.companyId,
-      intentId: intent.intentId,
-      expectedGeneration: intent.generation,
-      expectedState: intent.state,
-      state: terminal,
-      at,
-    });
-    if (ended.kind !== 'advanced') {
-      // The row this transaction locked is no longer the stage it read: nothing may claim the
-      // settlement without its withholding.
-      throw new TerminalWithholdingRollback();
-    }
-
-    await tx.audit.append({
-      contractVersion: CONTRACT_VERSION,
+    // The four facts of the withdrawal — the terminal stage at this exact generation, the opaque
+    // event, the held link and record of an active challenge, and the occupied turn — are written by
+    // the one shared rule retention closes an expired challenge with, so a settlement and a
+    // retirement can never disagree about what ending a challenge means.
+    await withholdTerminalIntent(tx, {
+      intent,
       eventId: withheldEventId(slot.companyId, slot.verificationId, verdict.submissionRef),
-      companyId: slot.companyId,
-      caseId: slot.caseId,
-      occurredAt: utcIso(at),
-      kind: 'verification_withheld',
-      details: { terminal },
-    });
-
-    if (intent.state === 'active') {
-      // The link and the record belong to an active challenge: the hold of exactly this message is
-      // cleared before the turn it occupied is released.
-      await tx.issuance.clearHeld({
-        companyId: slot.companyId,
-        conversationId: intent.conversationId,
-        clientMessageId: intent.clientMessageId,
-        caseId: intent.caseId,
-        verificationId: intent.verificationId,
-      });
-      // A challenge record this settlement already ended — a locked challenge's own locked record, a
-      // success — is left exactly as it stands; only one still waiting is retired, under its own
-      // compare-and-set, as expired at the deadline and abandoned otherwise.
-      const record = await tx.verifications.findById(slot.companyId, slot.verificationId);
-      if (record !== null && record.status === 'pending') {
-        await tx.verifications.settle({
-          companyId: slot.companyId,
-          verificationId: slot.verificationId,
-          expectedStatus: 'pending',
-          status: terminal === 'expired' ? 'expired' : 'abandoned',
-          ...(terminal === 'expired' ? { failureReason: 'expired' as const } : {}),
-          completedAt: utcIso(at),
-        });
-      }
-    }
-
-    // The occupied turn of exactly this message, released in the same commit as the withholding.
-    await tx.issuance.releaseTurn({
-      companyId: slot.companyId,
-      conversationId: intent.conversationId,
-      clientMessageId: intent.clientMessageId,
+      at,
     });
   }
 
@@ -2756,14 +2704,21 @@ export class ConversationProofService {
     // Current target, current revision and the clock decide one thing here: whether the continuation
     // this completion queues may run. They can neither withhold the history nor turn a closed window
     // into an open one — an unprovable or unavailable judgement is simply not live.
-    const live = await this.liveGrantInTransaction(
-      tx,
-      target.intent,
-      verification.startedAt,
-      verification.expiresAt,
-      verdict,
-      at,
-    );
+    //
+    // The challenge's configured window is not the only deadline a continuation has to survive: the
+    // admission's own 24-hour recovery window and the conversation's 30-day retirement are judged
+    // here too, so a repair that runs after either one records the same history and retires the
+    // continuation it queues instead of granting work past a deadline retention has closed.
+    const live =
+      (await this.liveGrantInTransaction(
+        tx,
+        target.intent,
+        verification.startedAt,
+        verification.expiresAt,
+        verdict,
+        at,
+      )) &&
+      (await this.retentionLeavesGrantLive(tx, preflight, conversation, completion.clientMessageId, at));
 
     // The exact channel the challenge was delivered on: the conversation's own stored address, linked
     // as of the grant instant so a repair after the deadline still records when it was earned.
@@ -2959,6 +2914,40 @@ export class ConversationProofService {
       return null;
     }
     return conversation;
+  }
+
+  /**
+   * Whether Conversations retention still leaves this exact admission open for a live continuation.
+   *
+   * The challenge's configured proof window is one deadline and not the whole answer. The recovery
+   * window the receipt was admitted under ends 24 hours after acceptance, and the conversation itself
+   * is retired 30 days after it was created; either one closes the admission whatever the separately
+   * configured window still says. Both are judged on the rows this transaction already holds — the
+   * conversation it locked and the receipt of exactly this `M` — so a repair that runs after a
+   * deadline records its history and retires the continuation it queues, and a completion that a
+   * still-open proof window would otherwise have carried forward cannot revive a closed admission.
+   *
+   * A conversation that is retired or past its deadline, and a receipt that is absent, spent or past
+   * its own deadline, all answer `false` and nothing more: this is a liveness judgement, never a
+   * withholding, so no row here is written by asking.
+   */
+  private async retentionLeavesGrantLive(
+    tx: ConciergeTransactionScope,
+    preflight: ProofPreflight,
+    conversation: IntakeConversation,
+    clientMessageId: string,
+    at: Date,
+  ): Promise<boolean> {
+    if (conversation.retiredAt !== null) return false;
+    if (conversation.retireAt.getTime() <= at.getTime()) return false;
+    const receipt = await tx.intake.readReceipt({
+      companyId: preflight.companyId,
+      principalId: preflight.principalId,
+      conversationId: preflight.conversationId,
+      clientMessageId,
+    });
+    if (receipt === null) return false;
+    return isLiveReceipt(receipt, at);
   }
 
   /**
@@ -3407,13 +3396,6 @@ class CompletionRollback extends Error {
 }
 
 /**
- * The terminal settlement could not write its own withholding.
- *
- * The withdrawal, the released turn and the verdict are one commit: a settlement that cannot close
- * the turn it ended rolls back rather than committing half of it, and the bodyless retry repairs both
- * halves from the same counted slot.
- */
-/**
  * One part of a held reply's commit did not take.
  *
  * The reply's row, its transcript stamp, the finished continuation and the released held turn are one
@@ -3425,12 +3407,5 @@ class HeldReplyRollback extends Error {
   constructor() {
     super('the held reply could not commit with its transcript member and release');
     this.name = 'HeldReplyRollback';
-  }
-}
-
-class TerminalWithholdingRollback extends Error {
-  constructor() {
-    super('the terminal proof settlement could not withhold its own turn');
-    this.name = 'TerminalWithholdingRollback';
   }
 }

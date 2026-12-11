@@ -65,6 +65,7 @@ export type ConversationFailureReason =
   | 'conversation_not_found'
   | 'text_too_large'
   | 'turn_occupied'
+  | 'retention_pending'
   | 'text_conflict'
   | 'witness_unavailable'
   | 'intake_not_committed'

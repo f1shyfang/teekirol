@@ -10,6 +10,7 @@ import {
   type IntakeKid,
   type IntakePrincipal,
   type IntakeReceipt,
+  type OccupiedTurnSlot,
 } from '@teekirol/db';
 import {
   assertUsableFingerprintKey,
@@ -764,9 +765,21 @@ export class ConversationSendService {
     const existing = await tx.intake.readReceipt(delivery);
     if (existing !== null) return this.replay(tx, conversation, existing, input, at);
 
-    if ((await tx.intake.readOccupiedTurn(delivery)) !== null) {
+    const occupied = await tx.intake.readOccupiedTurn(delivery);
+    if (occupied !== null) {
       // The conversation's single unresolved turn is another message's. Nothing is consumed for
       // this one, so its message id stays available once the turn is free.
+      //
+      // One occupied turn is not the ordinary case and is not answered as one: an admission whose own
+      // recovery window has already ended is cleanup's work, and this fresh turn is deferred retryably
+      // until that fenced retirement has run. It is deliberately neither a `turn_pending` refusal —
+      // which would tell the customer their message waits behind live work — nor a new admission
+      // queued behind expired work, and no receipt, checkpoint, spent key or slot is written for it.
+      if (await this.isRetentionOwed(tx, delivery, conversation, occupied, at)) {
+        return conversationFailure('temporarily_unavailable', 'retention_pending', {
+          retryAfterSeconds: TEMPORARY_RETRY_AFTER_SECONDS,
+        });
+      }
       await this.auditRefusal(tx, conversation, refusalScope, 'turn_pending', at);
       return conversationFailure('turn_pending', 'turn_occupied');
     }
@@ -822,6 +835,45 @@ export class ConversationSendService {
     if (reserved.kind === 'recorded') throw new IntakeUnavailableError('serialization_conflict');
     if (reserved.kind === 'not_open') throw new IntakeUnavailableError('persistence_unavailable');
     return accepted(reserved.receipt);
+  }
+
+  /**
+   * Whether the admission occupying this conversation's turn is cleanup's own outstanding work.
+   *
+   * The slot names the exact message id that holds it, so its receipt is read through the same scoped
+   * delivery and nothing else, and the conversation this transaction already holds is read beside it:
+   * the admission is closed at the earlier of the receipt's recovery deadline and the conversation's
+   * own retirement deadline, exactly as the retention pass judges it. A message accepted within 24
+   * hours of a conversation's 30-day retirement is therefore cleanup's work at that retirement, not a
+   * turn this customer waits behind. A receipt that is absent, spent, negative or still inside both
+   * windows is not this answer, and neither is a slot whose admission has already been disposed of.
+   *
+   * Nothing is written and nothing is consumed: the caller answers a fresh turn with a retryable
+   * deferral and leaves this message id free for the cleanup to release.
+   */
+  private async isRetentionOwed(
+    tx: ConciergeTransactionScope,
+    delivery: {
+      readonly companyId: string;
+      readonly principalId: string;
+      readonly conversationId: string;
+    },
+    conversation: IntakeConversation,
+    occupied: OccupiedTurnSlot,
+    at: Date,
+  ): Promise<boolean> {
+    const holding = await tx.intake.readReceipt({
+      companyId: delivery.companyId,
+      principalId: delivery.principalId,
+      conversationId: delivery.conversationId,
+      clientMessageId: occupied.clientMessageId,
+    });
+    if (holding === null || holding.state !== 'accepted') return false;
+    // The conversation's own retirement is the second deadline and the earlier one decides. It is
+    // read on the row this transaction holds, so no page and no clock decides it here.
+    if (conversation.retiredAt !== null || conversation.retireAt.getTime() <= at.getTime()) return true;
+    if (holding.replayExpiresAt === null) return false;
+    return holding.replayExpiresAt.getTime() <= at.getTime();
   }
 
   /**

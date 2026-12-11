@@ -39,6 +39,7 @@ import type {
   ConversationProofSeams,
 } from '../conversations/proof-service.js';
 import type { IssuanceLifecycleSummary } from '../conversations/fixture-issuance-lifecycle.js';
+import type { ConversationRetentionSummary } from '../conversations/retention-service.js';
 import type { ConversationWorkSummary } from '../conversations/work-processor.js';
 import type { ConversationAttachedReadFixtureConfig } from '../conversations/fixture-attached-read-config.js';
 import { assertAttachedReadFixtureIsLocal } from '../conversations/fixture-attached-read-config.js';
@@ -221,6 +222,14 @@ export interface MaintenanceReport {
    * nothing is scanned, projected, evaluated or exposed by default.
    */
   readonly analytics: AnalyticsMaintenanceReport | null;
+  /**
+   * The physical retention pass: the 24-hour disposal and the 30-day retirement.
+   *
+   * Null unless the programmatic fixture option composed the foundation. It runs ahead of the work
+   * drain and every continuation, so expired admissions stop being work before anything reads them,
+   * and it reports counts only: no identifier, no address and no deadline.
+   */
+  readonly conversationsRetention: ConversationRetentionSummary | null;
   /**
    * The local Conversations work pass.
    *
@@ -1205,6 +1214,31 @@ export async function createConciergeComposition(
         errors.push(`analytics: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    // The physical retention pass runs only when the programmatic fixture option composed the
+    // foundation, and it runs first: an admission whose 24-hour recovery window has ended and a
+    // conversation past its 30-day retirement are retired before any pass below can read them as
+    // work. Each candidate is acted on under its own conversation's session lock, so it serializes
+    // with the send, the retry and every other pass without ever holding a transaction open. It
+    // contacts no provider, grants nothing and reports counts only.
+    let conversationsRetention: ConversationRetentionSummary | null = null;
+    if (conversations !== null) {
+      try {
+        conversationsRetention = await conversations.retention.tick();
+        if (conversationsRetention !== null) {
+          const retained = conversationsRetention;
+          if (retained.scannedReplay > 0 || retained.scannedRetirements > 0) {
+            log(
+              `concierge conversations: retention scanned ${retained.scannedReplay} expired admission(s) and ${retained.scannedRetirements} due conversation(s), spent ${retained.spent}, released ${retained.released}, withheld ${retained.withheld}, deferred ${retained.deferred}, replayed ${retained.replayed}, paused ${retained.paused}, retired ${retained.retired}, retirements replayed ${retained.retirementsReplayed}, retirements paused ${retained.retirementsPaused}`,
+            );
+          }
+        }
+      } catch {
+        // A fixed sentence, never the exception: a maintenance line is printed, and a driver or a
+        // persistence error can carry a statement, an identifier or a value this line must not.
+        errors.push('conversations: the retention pass did not complete');
+      }
+    }
+
     // The Conversations pass runs only when the programmatic fixture option composed the foundation
     // and only inside this cadence: it drains admitted turns through the first-case bind into one
     // prepared issuance intent each, and answers a subsequent message of an already-proved case as an
@@ -1313,6 +1347,7 @@ export async function createConciergeComposition(
       recoveredOperations,
       coordination,
       analytics,
+      conversationsRetention,
       conversations: conversationsWork,
       conversationsIssuance,
       conversationsProofRepair,
@@ -1402,6 +1437,9 @@ export async function createConciergeComposition(
       // A local Conversations pass that is already draining is fenced and awaited before any pool
       // closes: a case and its prepared intent are never cut in half by process exit.
       if (conversations !== null) {
+        // The retention pass is fenced and awaited first: a disposal or a retirement it has already
+        // begun is never cut in half by process exit, and nothing it would start starts after this.
+        await conversations.retention.stop();
         await conversations.work.stop();
         // The lifecycle is fenced and awaited in the same way, and the fixture provider's own ledger
         // connection is closed only after its last pass has finished.

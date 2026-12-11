@@ -508,6 +508,17 @@ function transactionScope(world: World): ConciergeTransactionScope {
         world.log.push('intake:lockCaseConversation');
         return world.conversation();
       },
+      /**
+       * The receipt of exactly this `(C, M)`, read without locking it.
+       *
+       * Retention judges the admission's own 24-hour recovery window before a completion may carry a
+       * live continuation, so the same stored receipt the settlement and the work drain read is read
+       * here. It is deliberately not written to `world.log`: the reads a scenario already asserts are
+       * the ones that decide the outcome, and this probe decides one flag.
+       */
+      async readReceipt() {
+        return world.receipt();
+      },
     },
     verifications: {
       async findById() {
@@ -1502,6 +1513,31 @@ test('the internal repair pass writes the same history from durable facts and mi
   assert.deepEqual(await service.repair(), { scanned: 0, repaired: 0, retired: 0, replayed: 0, paused: 0 });
   assert.equal(world.audits.length, 1, 'no second success event was ever appended');
 });
+test('a repair after the conversation’s own retirement records the history and queues nothing live', async () => {
+  const { world } = await interruptedMatch();
+  // Nothing about the challenge has closed: its intent is still active, its policy is readable and
+  // its own window is open. What has closed is the conversation, at its 30-day retirement — and the
+  // repair still has to finish the history the settlement owes it.
+  world.conversationLive = false;
+  const { service } = harness({ world });
+
+  const summary = await service.repair();
+
+  assert.deepEqual(summary, { scanned: 1, repaired: 1, retired: 1, replayed: 0, paused: 0 });
+  // The completion and its verdict are kept exactly as the settlement wrote them; only the effect
+  // that can no longer run under a retired conversation is retired.
+  assert.equal(world.completions[0]?.state, 'completed');
+  assert.equal(world.continuations[0]?.state, 'retired');
+  assert.equal(world.links.length, 1);
+  assert.equal(world.links[0]?.linkedAt.toISOString(), now(60).toISOString());
+  assert.equal(world.audits.length, 1);
+  assert.equal(world.audits[0]?.kind, 'identity_verified');
+  // Nothing was asked of a provider and no access was granted for the retired conversation.
+  assert.equal(world.checks.length, 1);
+  assert.equal(world.lookups.length, 0);
+  assert.equal(world.verificationStatus, 'succeeded');
+});
+
 test('a verified retry of a grant whose window has closed answers the closed challenge, never verified', async () => {
   const { world, service, authorization, subject } = harness();
   world.setClock(now(60));
