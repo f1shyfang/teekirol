@@ -29,8 +29,8 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `origin-cutover` | partial | `bash rehearse-cutover.sh` | no process supervision, no live traffic move, no queued-workload replay |
 | `booking-fence` | partial | `http-fixture-acceptance.mjs`: the ordinary held appointment and its follow-up, the change decline, the explicit handoff and the zero-booking observation — an absent file at a named private ledger path, reported unmeasured and skipped when no such path is named | the broader invocation, operator, recovery and legacy matrix stays owed; legacy Pilot/Team/Coach commands are separate lanes and no external or production provider is provisioned |
 | `scope-and-bootstrap` | **paused** | — (never invoked) | its matrix needs the interrupted session-namespace and cross-owner adversarial verification steps, which are stopped: guessed private session ids both ways, duplicate K/M/S across subjects, two tenants and endpoints, rotated/revoked/expired kids and their foreign SQL and audit effects. The ordinary startup journeys live in the `bootstrap` subset, never here |
-| `intake-crashes` | partial | `durable-worker-acceptance.mjs`, plus `http-fixture-acceptance.mjs --mounted-intake` on its own fresh pair: the genuine admitted `202` dropped after its body with its committed receipt, immutable witness, checkpoint and occupied turn read back from the driver's own connection, the same `K` answered as an equal pair of concurrent replays and the same `M` as a second equal pair, one call per **real compiled listener** each, during held proof — replays of rows the lane had already committed, not first contentions on new rows (same conversation, same instant, same receipt, four distinct request ids, nothing added) — both old listeners proved closed before a fresh compiled process starts against the same fixture authority, the identical start key and the exact bodyless receipt retry, one proof with exactly one durable held publication and one completed continuation, and the ordinary read of that finalized transcript dropped and retried to the same message identities; provider counts on its own ledger connection — exactly one issue entry and one proof entry, one realized acceptance under one issue key and one matched result — and no booking write at a private run path that was named and really held none (reported unmeasured and skipped otherwise) | two equal or two different keys racing for a row no caller has committed yet, pretrim length, the equal-redaction conflict, a proof-in-text refusal, a checkpoint rollback and a killed intake transaction stay owed; a dropped answer proves a committed write is recoverable, not that an unfinished one rolls back, and no final reply is lost |
-| `single-turn` | partial | `single-turn-acceptance.mjs`: two separate short-lived compiled processes, each on the preparation-only foundation, present two distinct valid `M` of one owner with no drain running — one `202`, one audited `409 turn_pending`, only the winner's receipt and exact occupied turn, no losing `M` rows and zero provider calls — then a fresh process replays the exact winner and changes no durable fact. Separately `http-fixture-acceptance.mjs --mounted-single-turn` on its own fresh pair: one ordinary turn held at its stable awaiting-verification state (challenge active, no proof sent), a distinct valid `M` and the exact winner replay delivered together — one ordinary receipt, the typed `409 turn_pending`, exactly one owned `turn_pending` audit, no receipt/turn/fingerprint for the refused `M`, winner still sole occupant — then a valid proof whose committed `200` is dropped, the persisted verdict/completion/slot read back before and after a real restart of the compiled listener, the exact bodyless proof retry twice, exactly one finalized reply with one completed grant and the slot released, and finally the previously refused `M` admitted exactly once, its receipt compared with that answer, its slot still its own or already released only with its publication committed in the same read, and its own ordinary publication under that receipt's message id; the provider's own ledger is read immediately after the verified `200` and again after both retries, and holds exactly one proof entry and one matched result throughout | a process killed inside the proof transaction is **not** claimed: the only seam is a dropped committed answer, which proves recoverability of a committed verdict and says nothing about an unfinished settlement. A genuine pre-publication model or connector pause, a negative retry raced against a delayed original, cross-owner and malformed deliveries stay owed |
+| `intake-crashes` | partial | `durable-worker-acceptance.mjs`, plus `http-fixture-acceptance.mjs --mounted-intake` on its own fresh pair: the genuine admitted `202` dropped after its body with its committed receipt, immutable witness, checkpoint and occupied turn read back from the driver's own connection, the same `K` answered as an equal pair of concurrent replays and the same `M` as a second equal pair, one call per **real compiled listener** each, during held proof — replays of rows the lane had already committed, not first contentions on new rows (same conversation, same instant, same receipt, four distinct request ids, nothing added) — both old listeners proved closed before a fresh compiled process starts against the same fixture authority, the identical start key and the exact bodyless receipt retry, one proof with exactly one durable held publication and one completed continuation, and the ordinary read of that finalized transcript dropped and retried to the same message identities; provider counts on its own ledger connection — exactly one issue entry and one proof entry, one realized acceptance under one issue key and one matched result — and no booking write at a private run path that was named and really held none (reported unmeasured and skipped otherwise); plus `http-fixture-acceptance.mjs --mounted-first-writer` on a fresh pair of its own: the **first contentions of new rows** over two compiled listeners, each predetermined pair released only once both requests had reached their own Fetch — a tenant with no conversation at all, one start key presented twice at once (two `201`, one conversation and one created instant, exactly one committed start), that conversation's first message id presented twice at once (two `202`, one receipt and acceptance instant, one admission, one witness/checkpoint and the one occupied turn, nothing published), and a second first conversation whose own first turn is contended by two distinct valid first messages (one `202`, one contract-typed `409 turn_pending` with its own request id, one owned intake block, nothing at all for the refused `M`) — then both listeners closed and one ordinary process restarted, with both start keys replaying their own conversation and instant and both admitted messages recovered by the exact bodyless receipt retry, identities unchanged; one occupied turn, one issued prompt and no reply per conversation, one realized issuance per conversation and no proof entry | two different start keys racing for one new conversation, two unequal first messages racing where a committed predecessor already holds the turn, pretrim length, the equal-redaction conflict, a proof-in-text refusal, a checkpoint rollback and a killed intake transaction stay owed; a dropped answer proves a committed write is recoverable, not that an unfinished one rolls back, no final reply is lost, and the first-writer mode ends at each held first turn without a proof or a publication — its barrier proves concurrent dispatch, not an overlap inside the database transactions |
+| `single-turn` | partial | `single-turn-acceptance.mjs`: two separate short-lived compiled processes, each on the preparation-only foundation, present two distinct valid `M` of one owner with no drain running — one `202`, one audited `409 turn_pending`, only the winner's receipt and exact occupied turn, no losing `M` rows and zero provider calls — then a fresh process replays the exact winner and changes no durable fact. Separately `http-fixture-acceptance.mjs --mounted-single-turn` on its own fresh pair: one ordinary turn held at its stable awaiting-verification state (challenge active, no proof sent), a distinct valid `M` and the exact winner replay delivered together — one ordinary receipt, the typed `409 turn_pending`, exactly one owned `turn_pending` audit, no receipt/turn/fingerprint for the refused `M`, winner still sole occupant — then a valid proof whose committed `200` is dropped, the persisted verdict/completion/slot read back before and after a real restart of the compiled listener, the exact bodyless proof retry twice, exactly one finalized reply with one completed grant and the slot released, and finally the previously refused `M` admitted exactly once, its receipt compared with that answer, its slot still its own or already released only with its publication committed in the same read, and its own ordinary publication under that receipt's message id; the provider's own ledger is read immediately after the verified `200` and again after both retries, and holds exactly one proof entry and one matched result throughout; and, separately, `fixture-read-acceptance.mjs --publication-interruption` on a fresh pair of its own: the ordinary admission, preparation, issuance, matching proof and completion settle one verified case whose continuation is queued and whose slot is held, one compiled maintenance child composed with that driver's own in-process held reply stops **inside its local model port** after exactly one dispatch and before any draft (one fixed `PUBLICATION_DISPATCHED` marker, its own clean process exit, no signal and no publication transaction entered), the independent readback before and after that stop shows the same queued continuation, the same held slot, no reply, the same receipt and the same one verdict, completion, identity audit and provider entry and match, a fresh normal child then publishes the one guarded reply and releases exactly that slot, and one repeated pass afterwards changes no member, reply, continuation, counter, invocation or effect | a process killed inside the proof transaction is **not** claimed: the only seam is a dropped committed answer, which proves recoverability of a committed verdict and says nothing about an unfinished settlement. The publication interruption is a **service-port** stop at a local model port, before any draft and outside the publication transaction: it is not a mounted HTTP lane, it claims no in-transaction publication and no lost final reply, and no rollback. A negative retry raced against a delayed original, cross-owner and malformed deliveries stay owed |
 | `issue-and-proof` | partial | `fixture-issuance-acceptance.mjs`: the accepted-restart journey with its read-only unknown lookup, and `--expiry` on its own pair for the contacting intent at its immutable deadline | no definitive rejection, no no-slot or unknown settlement, no pending or matched verdict, no challenge tightening, mismatch or final lock, no stale `H`, wrong tuple or refusal to renew, and no mounted State-versus-SQL comparison across a restart |
 | `proof-race` | **missing** | — (no mapped command) | the plan's full delayed S1/S2 matrix in both orders with concurrent arrival and inverted A/B identities is deliberately not run, and no approved scope records which part of it the existing standalone proof fixture would stand for here |
 | `success-audit-and-authority` | partial | `fixture-proof-acceptance.mjs` (mapped independently of `proof-race`): matched settlement and its repaired completion, plus the `--pending`, `--expiry` and `--historical` lanes, each on its own app+ledger pair | no admitter revocation, no verify-only authority schedule, no read+send receipt retry and no kill-after-settlement, during-link/audit or after-commit repeat; the `proof-race` concurrent-arrival matrix is never claimed here |
@@ -43,8 +43,10 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
 session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
 exported — and `proof-race` is **MISSING**. `single-turn` is mapped **PARTIAL**: one ordinary
-pre-drain concurrency command and the mounted single-turn mode are wired, and the rest of its matrix
-is listed as unfinished. The
+pre-drain concurrency command, the mounted single-turn mode and the read driver's publication
+interruption mode are wired, and the rest of its matrix is listed as unfinished. `intake-crashes` maps
+three commands, including the mounted first-writer mode, and stays **PARTIAL**: the schedules it does
+not run are listed as unfinished there. The
 intentionally partial full release gate therefore exits nonzero on every run by construction. That is
 the intended report, not a defect. Nothing here calls a paused or missing check, and no prior
 suspended scenario is replayed.
@@ -140,6 +142,35 @@ node tests/acceptance/conversations/single-turn-acceptance.mjs
 It creates no database, applies no schema, mounts no listener, starts no external endpoint and prints
 no text, credential, DSN, key or row value.
 
+### The held publication, stopped at its own model port
+
+`fixture-read-acceptance.mjs --publication-interruption` is the group's third command, on its own slots
+`publication-app` and `publication-ledger` (`CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_PUBLICATION_APP_DSN`
+and `…_LEDGER_DSN`). It needs the same three things as that driver's other lanes and nothing else:
+`pnpm build`'s compiled artifacts, a freshly migrated application database, a provider ledger carrying
+`fixture-issuance-ledger.sql`, and `CONVERSATIONS_OFFLINE_CONSUMER_DIR` for the admission it reuses. It
+drafts through its own in-process model port, so it reads neither
+`CONVERSATIONS_LOCAL_ASSISTANT_PORT` nor `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`.
+
+Its sequence is the ordinary one — admission, preparation, issuance, matching proof, completion — so the
+case ends verified with one queued continuation, its slot held and the two committed turns. One compiled
+maintenance child is then composed with that driver's own `conversationsHeldReply: { model: … }` port and
+stops **inside it**, after its one dispatch and before it returns a draft: it writes one fixed
+`PUBLICATION_DISPATCHED` marker synchronously and leaves its own process with exit `0`. That seam is a
+flag beside the ordinary maintenance role, so no public route, no persisted fake state and no new product
+seam is involved, and the stop is the child's own clean process boundary rather than a signal or a timed
+kill. Because the model call precedes the publication transaction, nothing of that pass is committed:
+the independent readback before and after it finds the same queued continuation, the same held slot, no
+reply, the same receipt, the same one verdict, completion, identity audit and provider entry and match.
+
+A fresh normal child then publishes the one guarded reply — the held sentence, answering that receipt —
+and releases exactly that slot; one repeated pass afterwards replies nothing and changes no member,
+reply, continuation, counter, invocation or effect. This is a **service-port** interruption on a local
+model port, documented separately from the mounted HTTP lanes: it makes no claim about a stop inside a
+database transaction, a lost final reply or a rollback, and the mounted rollback and pre-publication
+seams that the composition does not wire stay explicitly unsupported. The group stays **PARTIAL** and
+lists the schedules it still owes.
+
 ## Environment
 
 Every variable is a scratch **loopback** database this run only reads and writes through the
@@ -159,6 +190,10 @@ export CONVERSATIONS_ACCEPTANCE_RETENTION_PREPARED_APP_DSN=postgresql://...@127.
 export CONVERSATIONS_ACCEPTANCE_RETENTION_PREPARED_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_prepared_ledger
 export CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_APP_DSN=postgresql://...@127.0.0.1:5432/conv_single_turn
 export CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_single_turn_ledger
+export CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_PUBLICATION_APP_DSN=postgresql://...@127.0.0.1:5432/conv_publication
+export CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_PUBLICATION_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_publication_ledger
+export CONVERSATIONS_ACCEPTANCE_INTAKE_CRASHES_MOUNTED_FIRST_WRITER_APP_DSN=postgresql://...@127.0.0.1:5432/conv_first_writer
+export CONVERSATIONS_ACCEPTANCE_INTAKE_CRASHES_MOUNTED_FIRST_WRITER_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_first_writer_ledger
 
 # prerequisites the drivers themselves document
 export CONVERSATIONS_HTTP_PYTHON=/abs/path/to/python        # http-fixture units only
@@ -174,6 +209,7 @@ export CONVERSATIONS_OPENAPI_LINT_NODE=/abs/node               # optional, defau
 # optional, non-secret HTTP controls, forwarded unchanged to the driver
 export CONVERSATIONS_HTTP_APP_PORT=16472
 export CONVERSATIONS_HTTP_AI_PORT=16471
+export CONVERSATIONS_HTTP_SECOND_APP_PORT=16473   # the second compiled listener, intake and first-writer
 export CONVERSATIONS_HTTP_FIXTURE_ROOT=/abs/private/evidence
 export CONVERSATIONS_PREPARED_APP_PORT=16482   # the mounted pre-activation lane's own two ports
 export CONVERSATIONS_PREPARED_AI_PORT=16481
@@ -401,16 +437,17 @@ that permits only loopback (or an equivalent enforced egress denial); `run.mjs` 
 an environment nor adds configuration for one, and it is an operator or CI responsibility. The HTTP
 driver binds the literal loopback ports it checks and starts nothing external.
 
-## The mounted intake and single-turn modes
+## The mounted intake, single-turn and first-writer modes
 
-`http-fixture-acceptance.mjs` also carries two explicit opt-in modes of its own. Each is selected by
-naming exactly one of them on the command line, each writes into a fresh pair of its own, and neither
-runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes the ordinary journey runs:
+`http-fixture-acceptance.mjs` also carries three explicit opt-in modes of its own. Each is selected by
+naming exactly one of them on the command line, each writes into a fresh pair of its own, and none of
+them runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes the ordinary journey runs:
 
 | Mode | What it exercises |
 | --- | --- |
 | `--mounted-intake` | one conversation over the compiled listener: a genuine admitted `202` read and dropped in the observing Fetch after its body; the committed receipt (server message id, acceptance instant, immutable witness digest), its checkpoint and its occupied turn read back from the driver's own connection before anything is restarted; that same `K` answered as an equal pair of concurrent calls and that same `M` as a second equal pair, one call per **real compiled listener** each, while the case is held at its challenge with no proof sent — four requests that replay rows the lane had already committed, answering the same conversation, the same instant and the same receipt with four distinct request ids and no added admission, receipt, member or fingerprint; both old listeners confirmed closed (the child exited and nothing answers on its port) before a fresh compiled process starts against the same fixture authority, after which those rows are unchanged; the identical start key replaying the same conversation and instant and the exact bodyless receipt retry answering the same message; one ordinary proof with one persisted verified verdict, one completed continuation and exactly one durable held publication with the turn released; and the ordinary read of that finalized transcript dropped and retried to the same message identities. Its provider ledger is counted on its own connection — exactly one issue entry and one proof entry, one realized acceptance under one issue key and one matched result — and its booking ledger is claimed absent only when the private run path was named and the read itself answered ENOENT, and is otherwise reported unmeasured and skipped |
 | `--mounted-single-turn` | one ordinary turn held at its own stable awaiting-verification state (challenge active, no proof sent), then a distinct valid `M` of the same principal and the exact winner replay delivered together: exactly one ordinary accepted receipt, the typed `409 turn_pending`, exactly one owned `turn_pending` intake audit, no receipt, turn or fingerprint for the refused `M`, winner still the sole occupied turn; one valid proof whose committed `200` is dropped; the persisted verdict, completion, identity audit and slot read back before the actual compiled listener is restarted and again after; the exact bodyless proof retry issued twice; exactly one finalized reply, one completed grant and continuation, the slot released; and finally the previously refused `M` presented with explicit ordinary text, admitted exactly once with its own receipt — whose server message id and acceptance instant are compared with that answer — a slot that may be still its own or already released only with its publication committed in the same read, and its own ordinary publication under that receipt's message id, the first turn's members staying the ordered prefix; the provider's ledger read on its own connection immediately after the verified `200` (exactly one proof entry and one matched result, from a zero baseline) and again immediately after both retries (still exactly one entry and the same result, correlation and issuance facts), so a deduplicated extra entry fails |
+| `--mounted-first-writer` | the first contention of new rows, on **two** compiled listeners and a bounded in-process arrival barrier that releases each predetermined pair only once both requests have reached their own Fetch, so neither is forwarded before both are in flight: on a tenant that holds no conversation at all, one start key presented twice at once — two `201` answers naming one conversation and one created instant, each its own request with its own id, and exactly one committed start; that conversation's first message id presented twice at once — two `202` answers with one receipt and one acceptance instant, and in the committed rows one admission, one receipt with its witness and decision, its one bound checkpoint and the one occupied turn, with nothing published; a second first conversation of the same tenant whose first turn is contended by two distinct valid first messages — exactly one ordinary `202` receipt and exactly one contract-typed `409 turn_pending` carrying its own request id, exactly one owned intake block of this company, and no receipt, turn or fingerprint for the refused message; both listeners then proved closed and replaced by one ordinary compiled process, after which both start keys replay their own conversation and created instant and both admitted messages are recovered by the exact bodyless receipt retry, with the committed receipt identities, witnesses, decision and checkpoint bindings and reservation instants unchanged. One occupied turn, one issued prompt, no reply and one realized issuance per conversation, and no proof entry at all |
 
 The modes need the driver's usual prerequisites — `pnpm build`'s compiled artifacts, an
 `@teekirol/conversations` installed outside the repository and named by
@@ -422,20 +459,25 @@ database of the journeys or of the negative lane:
 | --- | --- | --- | --- |
 | `--mounted-intake` | `CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN` | `CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN` | `CONVERSATIONS_HTTP_APP_PORT`, `CONVERSATIONS_HTTP_AI_PORT`, `CONVERSATIONS_HTTP_SECOND_APP_PORT` |
 | `--mounted-single-turn` | `CONVERSATIONS_HTTP_TURN_APPLICATION_DSN` | `CONVERSATIONS_HTTP_TURN_LEDGER_DSN` | `CONVERSATIONS_HTTP_APP_PORT`, `CONVERSATIONS_HTTP_AI_PORT` |
+| `--mounted-first-writer` | `CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN` | `CONVERSATIONS_HTTP_FIRST_WRITER_LEDGER_DSN` | `CONVERSATIONS_HTTP_APP_PORT`, `CONVERSATIONS_HTTP_AI_PORT`, `CONVERSATIONS_HTTP_SECOND_APP_PORT` |
 
 Under `run.mjs` those slots are exported as `CONVERSATIONS_ACCEPTANCE_INTAKE_CRASHES_MOUNTED_INTAKE_APP_DSN`
-with `…_MOUNTED_INTAKE_LEDGER_DSN`, and `CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_MOUNTED_TURN_APP_DSN`
-with `…_MOUNTED_TURN_LEDGER_DSN`; the two application databases are migrated and the two ledgers carry
-`fixture-issuance-ledger.sql`, exactly like every other pair. A private `CONVERSATIONS_HTTP_FIXTURE_ROOT`
-records each mode's bounded observation file (`mounted-intake-observation.json`,
-`mounted-single-turn-observation.json`).
+with `…_MOUNTED_INTAKE_LEDGER_DSN`, `CONVERSATIONS_ACCEPTANCE_INTAKE_CRASHES_MOUNTED_FIRST_WRITER_APP_DSN`
+with `…_MOUNTED_FIRST_WRITER_LEDGER_DSN`, and `CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_MOUNTED_TURN_APP_DSN`
+with `…_MOUNTED_TURN_LEDGER_DSN`; every application database is freshly migrated and every ledger carries
+`fixture-issuance-ledger.sql`, exactly like every other pair. Each mode needs its own two fresh stores:
+no database of the journeys, of the negative lane or of another mode may be reused. A private
+`CONVERSATIONS_HTTP_FIXTURE_ROOT` records each mode's bounded observation file
+(`mounted-intake-observation.json`, `mounted-single-turn-observation.json`,
+`mounted-first-writer-observation.json`).
 
-Both groups stay **PARTIAL**. Neither mode claims a process killed inside an intake or proof
-transaction, a lost final reply, an equal or different `K`/`M` race, the pretrim, conflict or
-proof-in-text refusals, a checkpoint rollback, a genuine pre-publication model or connector pause, a
-negative retry raced against a delayed original, or any cross-owner, adversarial or malformed
-delivery. A dropped committed answer shows only that committed work is recoverable through the
-documented retry; each mode prints that distinction and lists what it leaves unproven.
+Both groups stay **PARTIAL**. Neither group's modes claim a process killed inside an intake or proof
+transaction, a lost final reply, the pretrim, conflict or proof-in-text refusals, a checkpoint rollback,
+a genuine pre-publication model or connector pause, a negative retry raced against a delayed original, or
+any cross-owner, adversarial or malformed delivery. A dropped committed answer shows only that committed
+work is recoverable through the documented retry, and the first-writer mode proves concurrent dispatch —
+both requests in flight before either was forwarded — not an overlap inside the database transactions.
+Each mode prints that distinction and lists what it leaves unproven.
 
 ## Exit codes
 

@@ -161,10 +161,11 @@
  *                                      negative lane. The selected mode's pair is required and the
  *                                      other one is simply unused
  *   CONVERSATIONS_HTTP_SECOND_APP_PORT  the second compiled listener's own literal loopback port
- *                                      (16473), bound by `--mounted-intake`'s replay lane only,
- *                                      and refused if it repeats another port of this run
+ *                                      (16473), bound by `--mounted-intake`'s replay lane and by
+ *                                      `--mounted-first-writer`'s races, and refused if it repeats
+ *                                      another port of this run
  *
- * Two explicit modes replace the journey below, each selected by naming exactly one of them on the
+ * Three explicit modes replace the journey below, each selected by naming exactly one of them on the
  * command line, each on its own pair, each with its own fixed identities and its own deterministic
  * assistant. `--mounted-intake` exercises the admitted send's dropped `202` and its committed
  * receipt, checkpoint and turn across a fresh compiled process, that start key and that message id
@@ -175,9 +176,14 @@
  * `M` and the exact winner replay arriving together — one ordinary receipt, one audited `409
  * turn_pending` and nothing written for the refused `M` — then a valid proof whose committed `200` is
  * dropped, the exact bodyless proof retry twice across a restart of the compiled listener, exactly
- * one finalized reply and release, and the previously refused `M` admitted for fresh input. Neither
- * mode runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes, and each reports the
- * cases it deliberately leaves unproven.
+ * one finalized reply and release, and the previously refused `M` admitted for fresh input.
+ * `--mounted-first-writer` exercises the first contention of new rows instead: one start key presented
+ * twice at once, that conversation's first message id presented twice at once, and two distinct valid
+ * first messages racing for a second first conversation's own turn, each pair released only once both
+ * requests had reached their own Fetch — then both listeners closed, an ordinary process restarted and
+ * both admitted receipts recovered bodylessly, with no answer dropped anywhere in that mode. None of
+ * the three runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes, and each reports
+ * the cases it deliberately leaves unproven.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -403,6 +409,16 @@ const POLL_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 500;
 const CAPTURE_LIMIT = 8 * 1024;
 
+/**
+ * How long one request of a racing pair waits at the arrival barrier for its partner.
+ *
+ * The two requests are prepared in one process and released by the same barrier, so a partner that
+ * has not arrived inside this bound is a fact about this lane rather than a slow server: the wait ends
+ * with `timeout` and the lane's own assertion fails, instead of the run waiting on a request that will
+ * never be made.
+ */
+const ARRIVAL_BOUND_MS = 30_000;
+
 /** One `curl` child's bound on the wire, and the bound on the child itself, which is longer. */
 const CURL_TIMEOUT_SECONDS = 20;
 const CURL_CHILD_BOUND_MS = (CURL_TIMEOUT_SECONDS + 10) * 1_000;
@@ -432,7 +448,7 @@ function sparePort(base) {
 const AI_MISMATCH_PORT = sparePort(AI_PORT);
 
 /**
- * The two selectable modes of this file, and the one this run selected.
+ * The three selectable modes of this file, and the one this run selected.
  *
  * With no argument this driver is the ordinary journey documented above: flag off, provisioning, the
  * two startup refusals, the SDK journey, the wire, size and `curl` lanes and the observation. A mode
@@ -452,12 +468,23 @@ const AI_MISMATCH_PORT = sparePort(AI_PORT);
  *                          `409 turn_pending`, nothing written for the refused `M`), then a valid proof
  *                          whose committed `200` is dropped, the exact bodyless proof retry twice across
  *                          a restart of the compiled listener, exactly one finalized reply and release,
- *                          and finally the previously refused `M` admitted for fresh input.
+ *                          and finally the previously refused `M` admitted for fresh input;
+ *   --mounted-first-writer the first contention of new rows, on two real compiled listeners and three
+ *                          predetermined request pairs released together by an in-process arrival
+ *                          barrier: one start key presented twice at once (two `201`, one conversation
+ *                          and instant, one committed start), the first message id of that conversation
+ *                          presented twice at once (two `202`, one receipt and acceptance instant, one
+ *                          admission, one witness/checkpoint and one owned slot), and — on a second
+ *                          first conversation of the same tenant — two distinct valid first sends racing
+ *                          while the winner's own work holds awaiting proof (one `202` and one owned
+ *                          `409 turn_pending`, nothing written for the refused `M`); both listeners
+ *                          then closed, an ordinary process restarted and each committed identity
+ *                          recovered bodylessly and compared. No answer is dropped in this mode.
  *
- * Each mode writes into a fresh pair of its own, named together, and neither is a database of the
- * journeys or of the negative lane.
+ * Each mode writes into a fresh pair of its own, named together, and no one of them is a database of
+ * the journeys or of the negative lane.
  */
-const MOUNTED_MODE_FLAGS = ['--mounted-intake', '--mounted-single-turn'];
+const MOUNTED_MODE_FLAGS = ['--mounted-intake', '--mounted-single-turn', '--mounted-first-writer'];
 const MODE = (() => {
   const argv = process.argv.slice(2);
   if (argv.length === 0) return null;
@@ -725,27 +752,47 @@ const EXTRA = (() => {
   return { application: extraApplication, ledger: extraLedger };
 })();
 
-// ------------------------------------------------------- the opt-in mounted intake and single-turn lanes
+// -------------------------------------------------- the opt-in mounted intake, single-turn and first-writer lanes
 
 /**
- * The mounted intake lane's own fresh pair, and the single-turn lane's.
+ * The mounted intake lane's own fresh pair, the single-turn lane's and the first-writer lane's.
  *
- * Both are resolved here, after the preconditions that own the compiled artifacts and the installed
- * contract, and both are refused if they name a database of the journeys or of the negative lane. The
- * selection itself is read before any precondition, so a misspelled argument is a usage refusal and
- * not a report about a missing artifact.
+ * All three are resolved here, after the preconditions that own the compiled artifacts and the
+ * installed contract, and each is refused if it names a database of the journeys or of the negative
+ * lane. The selection itself is read before any precondition, so a misspelled argument is a usage
+ * refusal and not a report about a missing artifact.
  */
 const INTAKE_PAIR = namedPair('CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', 'CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN');
 const TURN_PAIR = namedPair('CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', 'CONVERSATIONS_HTTP_TURN_LEDGER_DSN');
+const FIRST_WRITER_PAIR = namedPair(
+  'CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN',
+  'CONVERSATIONS_HTTP_FIRST_WRITER_LEDGER_DSN',
+);
+
+/** The pair each mounted mode writes into, and the two variables that name it. */
+const MODE_PAIRS = {
+  '--mounted-intake': {
+    pair: INTAKE_PAIR,
+    variables: ['CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', 'CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN'],
+  },
+  '--mounted-single-turn': {
+    pair: TURN_PAIR,
+    variables: ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', 'CONVERSATIONS_HTTP_TURN_LEDGER_DSN'],
+  },
+  '--mounted-first-writer': {
+    pair: FIRST_WRITER_PAIR,
+    variables: [
+      'CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN',
+      'CONVERSATIONS_HTTP_FIRST_WRITER_LEDGER_DSN',
+    ],
+  },
+};
 
 /** The selected mode's pair, or null when no mode was named. */
-const SELECTED_PAIR = MODE === '--mounted-intake' ? INTAKE_PAIR : MODE === '--mounted-single-turn' ? TURN_PAIR : null;
+const SELECTED_PAIR = MODE === null ? null : MODE_PAIRS[MODE].pair;
 
 if (MODE !== null && SELECTED_PAIR === null) {
-  const variables = MODE === '--mounted-intake'
-    ? ['CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', 'CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN']
-    : ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', 'CONVERSATIONS_HTTP_TURN_LEDGER_DSN'];
-  fatal(`${MODE} needs its own fresh pair: name ${variables.join(' and ')}.`);
+  fatal(`${MODE} needs its own fresh pair: name ${MODE_PAIRS[MODE].variables.join(' and ')}.`);
 }
 
 // A mode pair is a fresh store of its own: it may be neither database of the journeys nor either of
@@ -753,6 +800,7 @@ if (MODE !== null && SELECTED_PAIR === null) {
 for (const [flag, candidate] of [
   ['CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', INTAKE_PAIR],
   ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', TURN_PAIR],
+  ['CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN', FIRST_WRITER_PAIR],
 ]) {
   if (candidate === null) continue;
   const claimed = [
@@ -767,12 +815,13 @@ for (const [flag, candidate] of [
 }
 
 /**
- * The second compiled listener's own port, bound only by `--mounted-intake`'s replay lane.
+ * The second compiled listener's own port, bound only by `--mounted-intake`'s replay lane and by
+ * `--mounted-first-writer`'s two-listener races.
  *
- * Two real processes are what each equal replay pair has to reach — one call per listener — so this
- * is a listener of its own and never one of the ports above. It is taken from the environment when
- * the operator names it and otherwise from the first free neighbour of the documented defaults, and
- * a named value that is one of the other ports is refused rather than silently replaced.
+ * Two real processes are what each equal replay pair and each racing pair has to reach — one call per
+ * listener — so this is a listener of its own and never one of the ports above. It is taken from the
+ * environment when the operator names it and otherwise from the first free neighbour of the documented
+ * defaults, and a named value that is one of the other ports is refused rather than silently replaced.
  */
 const SECOND_APP_PORT = (() => {
   const taken = new Set([APP_PORT, AI_PORT, AI_MISMATCH_PORT]);
@@ -2849,9 +2898,47 @@ const DEFAULT_EXPECTED = Object.freeze(
 );
 
 /**
+ * One bounded, in-process arrival barrier for a predetermined pair of requests.
+ *
+ * The two requests of one race are prepared separately and must both be in flight before either is
+ * forwarded, so this is a rendezvous in the caller lane rather than a delay: each request records its
+ * own arrival and then waits for the other, and only the last arrival releases every waiter. The wait
+ * is bounded, so a request that never arrives fails the lane's own assertion instead of hanging the
+ * run, and the outcome is carried on each record so a timeout can never be read back as an overlap.
+ *
+ * What this proves is concurrent dispatch: both ordinary requests were on the wire together. It says
+ * nothing about how the two transactions overlap inside the database, which is the server's own
+ * ordering and is observed afterwards through the committed rows.
+ */
+function createArrivalBarrier({ parties, timeoutMs = ARRIVAL_BOUND_MS }) {
+  const arrivals = [];
+  let release;
+  const allArrived = new Promise((settle) => {
+    release = settle;
+  });
+  return {
+    /** Record one arrival, then wait until every party has arrived, inside one bound. */
+    async arrive(label) {
+      arrivals.push(label);
+      if (arrivals.length >= parties) release();
+      const bound = boundedDelay(timeoutMs);
+      const settled = await Promise.race([allArrived.then(() => 'released'), bound.promise.then(() => 'timeout')]);
+      bound.clear();
+      return { outcome: settled, arrivals: arrivals.length };
+    },
+    /** Every arrival this barrier recorded, in arrival order. */
+    arrivals,
+    /** How many requests reached this barrier at all. */
+    get count() {
+      return arrivals.length;
+    },
+  };
+}
+
+/**
  * The observing Fetch this driver gives the real installed SDK.
  *
- * Three jobs, all in the caller's lane and none of them a server behaviour:
+ * Four jobs, all in the caller's lane and none of them a server behaviour:
  *
  *  * every request is addressed to the one literal loopback origin this lane checked — the
  *    application's own port, or the second listener's when a lane binds one — and is then handed to
@@ -2859,15 +2946,24 @@ const DEFAULT_EXPECTED = Object.freeze(
  *  * one chosen normal answer may be *dropped*: the response the server already committed is read
  *    into this process's memory and the caller sees a transport failure, exactly as a lost answer
  *    looks. What the drop kept is returned only for an equality assertion against the recovery;
+ *  * when the lane gives it an arrival barrier, the request records that arrival and waits there for
+ *    the other request of its pair before it is forwarded at all, so a racing pair is dispatched
+ *    together rather than one after the other;
  *  * the exact request target is kept, so the bytes the installed SDK prepared are compared with
  *    fixed bytes this driver computes itself rather than with the SDK's own encoding.
  *
  * Each record also carries the operation the request's own method and suffixes name, the answer that
  * operation owes on *this* lane (declared here, before any answer exists), whether the request
- * travelled bodyless and the response headers themselves, so attribution, the expected answer and
- * the required headers are all facts rather than readings of the body.
+ * travelled bodyless, the barrier's own answer for this request and the response headers themselves,
+ * so attribution, the expected answer, the overlap and the required headers are all facts rather than
+ * readings of the body.
  */
-function createObservingFetch({ dropOperation = null, expectedResponses = DEFAULT_EXPECTED, port = APP_PORT } = {}) {
+function createObservingFetch({
+  dropOperation = null,
+  expectedResponses = DEFAULT_EXPECTED,
+  port = APP_PORT,
+  arrival = null,
+} = {}) {
   const records = [];
   let dropped = null;
   const observing = async (input, init) => {
@@ -2877,6 +2973,7 @@ function createObservingFetch({ dropOperation = null, expectedResponses = DEFAUL
     }
     const method = String(init?.method ?? 'GET').toUpperCase();
     const operation = classifyOperation(method, url);
+    const reached = arrival === null ? null : await arrival.arrive(`${operation}:${port}`);
     const response = await fetch(input, init);
     const text = await response.clone().text();
     let body;
@@ -2897,6 +2994,7 @@ function createObservingFetch({ dropOperation = null, expectedResponses = DEFAUL
       headers: response.headers,
       target: String(input),
       body,
+      arrival: reached,
     };
     records.push(record);
     if (dropOperation !== null && dropped === null && operation === dropOperation) {
@@ -4019,6 +4117,20 @@ const TURN_WINNER = 'bbbb0002-0002-4002-8002-000000000002';
 const TURN_LOSER = 'bbbb0003-0003-4003-8003-000000000003';
 const TURN_SUBMISSION = 'bbbb0004-0004-4004-8004-000000000004';
 
+/**
+ * The first-writer lane's own fixed inputs: one start key presented twice at once, the first message
+ * id of that conversation presented twice at once, a second start key of the same tenant, and the two
+ * distinct valid first messages that race for that second conversation's own first turn.
+ *
+ * Every one of them is this fixture's predetermined literal, so the requests are the same on every run
+ * and no random value decides which row is contended.
+ */
+const FIRST_WRITER_START_KEY = 'cccc0001-0001-4001-8001-000000000001';
+const FIRST_WRITER_MESSAGE = 'cccc0002-0002-4002-8002-000000000002';
+const FIRST_WRITER_SECOND_START_KEY = 'cccc0003-0003-4003-8003-000000000003';
+const FIRST_WRITER_RACE_A = 'cccc0004-0004-4004-8004-000000000004';
+const FIRST_WRITER_RACE_B = 'cccc0005-0005-4005-8005-000000000005';
+
 /** One stored instant as this driver compares it, and null when the row holds none. */
 function instantOf(value) {
   if (value === null || value === undefined) return null;
@@ -4305,6 +4417,24 @@ async function readIntakeRefusalCount(rule) {
     return await client.guardDecisionRecord.count({
       where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block', winningRule: rule },
     });
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * How many conversations this fixture's tenant holds at all, read on this driver's own connection.
+ *
+ * A first-writer lane has no conversation id to read before its first delivery, so this is how it
+ * states that the row it is about to contend for does not exist yet: one count, no identifier. A read
+ * that fails is `null` rather than a zero, so an unavailable store is never mistaken for an empty one.
+ */
+async function readTenantConversationCount() {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    return await client.conversation.count({ where: { companyId: COMPANY_ID } });
   } catch {
     return null;
   } finally {
@@ -5479,6 +5609,461 @@ async function runMountedSingleTurnLane({ sdk }) {
   }
 }
 
+/**
+ * `--mounted-first-writer`: the first contention of new rows, on two real compiled listeners.
+ *
+ * What this lane exercises, in order: a fresh pair on which the conversation the first race contends
+ * for does not exist at all; one start key presented twice at once, each request reaching its own
+ * listener's Fetch after preparation and neither forwarded until both had arrived, so the two
+ * deliveries are genuinely dispatched together — two `201` answers naming one conversation and one
+ * created instant, and exactly one committed start; that conversation's first message id presented
+ * twice at once the same way — two `202` answers, one receipt, one acceptance instant, one admission,
+ * one witness/checkpoint binding and one occupied turn in the committed rows, with nothing published;
+ * a second first conversation of the same tenant, whose own first turn is then contended by two
+ * distinct valid first messages dispatched together — exactly one ordinary `202` receipt and exactly
+ * one contract-typed `409 turn_pending`, one owned intake block of this company, and no receipt, turn
+ * or replay fingerprint for the refused message; both listeners then proved closed and replaced by one
+ * ordinary compiled process, after which both start keys replay their own conversation and instant and
+ * both admitted messages are recovered by the exact bodyless receipt retry, with the committed receipt
+ * identities, witness, decision, checkpoint bindings and reservation instants unchanged.
+ *
+ * The arrival barrier is a rendezvous in this process: both requests are in flight before either is
+ * forwarded, which is concurrent dispatch. It is not a proof that the two transactions overlap inside
+ * the database — that ordering is the server's own and is observed afterwards in the committed rows.
+ * Nothing here drops a response, kills a process, sends a proof or publishes a reply: each lane ends
+ * at its own held first turn, awaiting verification.
+ */
+async function runMountedFirstWriterLane({ sdk }) {
+  const prefix = 'mounted first writer';
+  await prepareMountedLane({ prefix, lanePair: SELECTED_PAIR });
+
+  const live = [];
+  const closeLive = async () => {
+    for (const listener of live) {
+      await stopProcess(listener.state);
+      untrackApplication(listener.state);
+    }
+  };
+
+  const origins = [APP_ORIGIN, SECOND_APP_ORIGIN];
+
+  /**
+   * One predetermined pair, on the two listeners, released together by its own arrival barrier.
+   *
+   * `request` is handed one lane client per listener and its index, so a pair of equal requests and a
+   * pair of different ones are the same mechanism. The two assertions here are the mechanism's own:
+   * both requests reached a Fetch before either was forwarded, and each is its own request on its own
+   * listener with its own id.
+   */
+  const raceOnBothListeners = async (label, request) => {
+    const barrier = createArrivalBarrier({ parties: 2 });
+    const lanes = [
+      createObservingFetch({ arrival: barrier }),
+      createObservingFetch({ port: SECOND_APP_PORT, arrival: barrier }),
+    ];
+    const outcomes = await Promise.allSettled([
+      request(laneClient({ sdk, origin: APP_ORIGIN, lane: lanes[0] }), 0),
+      request(laneClient({ sdk, origin: SECOND_APP_ORIGIN, lane: lanes[1] }), 1),
+    ]);
+    check(
+      `${prefix}: both ${label} requests reached their own Fetch before either was forwarded`,
+      barrier.count === 2
+        && lanes.every((lane) => lane.records.length === 1 && lane.records[0].arrival?.outcome === 'released'),
+      `arrivals=${barrier.count}`
+        + ` outcomes=${lanes.map((lane) => lane.records[0]?.arrival?.outcome ?? 'none').join(',')}`,
+    );
+    check(
+      `${prefix}: the ${label} pair is two own requests on two listeners, with distinct request ids`,
+      lanes.every((lane, index) => lane.records.length === 1 && lane.records[0].target.startsWith(`${origins[index]}/`))
+        && (lanes[0].records[0]?.requestId ?? '') !== ''
+        && lanes[0].records[0].requestId !== lanes[1].records[0]?.requestId,
+      `requests=${lanes.map((lane) => lane.records.length).join(',')}`,
+    );
+    return { barrier, lanes, outcomes };
+  };
+
+  /** The stable point of one held first turn: one inbound member and its one issued prompt. */
+  const awaitAttachment = (where, conversationId) =>
+    waitFor(`${prefix}: ${where} bound challenge's attachment`, async () => {
+      const state = await readMountedState(conversationId);
+      if (state === null) return null;
+      return transcriptCount(state, 'customer', 'receipt_linked_inbound') === 1
+        && transcriptCount(state, 'assistant', 'issued_prompt') === 1
+        ? state
+        : null;
+    });
+
+  try {
+    // ---- the fresh pair holds nothing: the row the first race contends for does not exist yet.
+    const empty = await readTenantConversationCount();
+    check(
+      `${prefix}: the fresh pair holds no conversation of this tenant before the first delivery`,
+      empty === 0,
+      `conversations=${empty === null ? 'unavailable' : empty}`,
+    );
+    if (empty !== 0) return null;
+
+    const first = await startMountedListener({ prefix: `${prefix} first` });
+    const second = await startMountedListener({ prefix: `${prefix} second`, port: SECOND_APP_PORT });
+    live.push(first, second);
+    const client = laneClient({ sdk, origin: APP_ORIGIN, lane: createObservingFetch() });
+
+    // ---- 1. one start key, two first writers, both in flight before either is forwarded.
+    const startRace = await raceOnBothListeners('start', (lane) =>
+      lane.startConversation({ idempotencyKey: FIRST_WRITER_START_KEY }));
+    const startAnswers = startRace.outcomes
+      .filter((outcome) => outcome.status === 'fulfilled')
+      .map((outcome) => outcome.value);
+    check(
+      `${prefix}: both equal start deliveries answer the one conversation and the one created instant`,
+      startAnswers.length === 2
+        && UUID.test(startAnswers[0].conversationId ?? '')
+        && startAnswers.every((answer) =>
+          answer.conversationId === startAnswers[0].conversationId
+            && answer.createdAt === startAnswers[0].createdAt),
+      `answers=${startAnswers.length}`,
+    );
+    const conversationId = startAnswers[0]?.conversationId ?? null;
+    if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+    const startedAt = startAnswers[0].createdAt;
+    check(
+      `${prefix}: each racing start is its own declared 201 on its own listener`,
+      startRace.lanes.every((lane) => lane.records[0]?.operation === 'start' && lane.records[0]?.status === 201),
+      startRace.lanes.map((lane) => lane.records[0]?.status ?? 'none').join(','),
+    );
+    check(
+      `${prefix}: each equal start answer carries that conversation's canonical Location and no-store`,
+      startRace.lanes.every((lane) =>
+        lane.records[0]?.location === startLocation(conversationId) && lane.records[0]?.cacheControl === 'no-store'),
+    );
+    const afterStart = await readTenantConversationCount();
+    check(
+      `${prefix}: the equal-K contention committed exactly one durable start`,
+      afterStart === 1,
+      `conversations=${afterStart === null ? 'unavailable' : afterStart}`,
+    );
+    const beforeSend = await readMountedState(conversationId);
+    check(
+      `${prefix}: that conversation had no admission, receipt or turn before its first message`,
+      beforeSend !== null
+        && beforeSend.admissions === 0
+        && beforeSend.receipts.length === 0
+        && beforeSend.turns.length === 0,
+      beforeSend === null ? 'observation_unavailable' : `receipts=${beforeSend.receipts.length}`,
+    );
+    if (beforeSend === null) return null;
+
+    // ---- 2. that conversation's first message id, presented twice at once.
+    const duplicateRace = await raceOnBothListeners('first message', (lane) =>
+      lane.sendMessage({ conversationId, clientMessageId: FIRST_WRITER_MESSAGE, text: M1_TEXT }));
+    const duplicateAnswers = duplicateRace.outcomes
+      .filter((outcome) => outcome.status === 'fulfilled')
+      .map((outcome) => outcome.value);
+    check(
+      `${prefix}: both equal first-message deliveries answer the one receipt and acceptance instant`,
+      duplicateAnswers.length === 2
+        && duplicateAnswers.every((answer) =>
+          answer.status === 'accepted'
+            && answer.clientMessageId === FIRST_WRITER_MESSAGE
+            && UUID.test(answer.messageId ?? '')
+            && answer.messageId === duplicateAnswers[0].messageId
+            && answer.acceptedAt === duplicateAnswers[0].acceptedAt),
+      `answers=${duplicateAnswers.length}`,
+    );
+    const receipt = duplicateAnswers[0] ?? null;
+    if (receipt === null) return null;
+    check(
+      `${prefix}: each duplicate first message is its own declared 202 on its own listener`,
+      duplicateRace.lanes.every((lane) => lane.records[0]?.operation === 'send' && lane.records[0]?.status === 202),
+      duplicateRace.lanes.map((lane) => lane.records[0]?.status ?? 'none').join(','),
+    );
+
+    const challenge = await waitFor(`${prefix}: the first conversation's challenge`, async () => {
+      const state = await client.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    check(
+      `${prefix}: the challenge is exposed while that first turn is held and unproved`,
+      UUID.test(challenge.challengeId) && Number.isFinite(Date.parse(challenge.expiresAt ?? '')),
+    );
+
+    const attachedFirst = await awaitAttachment('the first conversation', conversationId);
+    const firstReceipt = receiptFor(attachedFirst, FIRST_WRITER_MESSAGE);
+    check(
+      `${prefix}: the equal-M contention committed one admission, one receipt, its checkpoint and its turn`,
+      attachedFirst.admissions === 1
+        && attachedFirst.receipts.length === 1
+        && attachedFirst.checkpoints.length === 1
+        && attachedFirst.turns.length === 1
+        && attachedFirst.turn?.clientMessageId === FIRST_WRITER_MESSAGE
+        && firstReceipt?.messageId === receipt.messageId
+        && firstReceipt?.acceptedAt === instantOf(receipt.acceptedAt)
+        && (firstReceipt?.witness ?? '') !== ''
+        && attachedFirst.checkpoints[0].checkpointId === firstReceipt?.checkpointId
+        && attachedFirst.checkpoints[0].decisionId === firstReceipt?.decisionId,
+      `admissions=${attachedFirst.admissions} receipts=${attachedFirst.receipts.length}`
+        + ` turns=${attachedFirst.turns.length} checkpoints=${attachedFirst.checkpoints.length}`,
+    );
+    check(
+      `${prefix}: that first turn is the one owned slot, with one fingerprint and nothing published`,
+      attachedFirst.fingerprints === 1
+        && attachedFirst.conversations === 1
+        && attachedFirst.members.length === 2
+        && attachedFirst.verdicts.length === 0
+        && attachedFirst.completions.length === 0
+        && attachedFirst.continuations.length === 0
+        && transcriptCount(attachedFirst, 'assistant', 'model_reply') === 0,
+      `fingerprints=${attachedFirst.fingerprints} members=${attachedFirst.members.length}`
+        + ` replies=${transcriptCount(attachedFirst, 'assistant', 'model_reply')}`,
+    );
+
+    // ---- 3. another first conversation of the same tenant: two distinct valid first messages race.
+    const secondStartLane = createObservingFetch();
+    const secondStartAnswer = await laneClient({ sdk, origin: APP_ORIGIN, lane: secondStartLane })
+      .startConversation({ idempotencyKey: FIRST_WRITER_SECOND_START_KEY });
+    const secondConversationId = secondStartAnswer.conversationId;
+    check(
+      `${prefix}: the second first conversation is its own canonical conversation`,
+      secondStartLane.records.length === 1
+        && secondStartLane.records[0].operation === 'start'
+        && secondStartLane.records[0].status === 201
+        && UUID.test(secondConversationId ?? '')
+        && secondConversationId !== conversationId,
+      `status=${secondStartLane.records[0]?.status ?? 'none'}`,
+    );
+    if (typeof secondConversationId !== 'string' || !UUID.test(secondConversationId)) return null;
+    const refusalsBefore = await readIntakeRefusalCount('turn_pending');
+
+    const distinctMessages = [FIRST_WRITER_RACE_A, FIRST_WRITER_RACE_B];
+    const distinctRace = await raceOnBothListeners('distinct first message', (lane, index) =>
+      lane.sendMessage({ conversationId: secondConversationId, clientMessageId: distinctMessages[index], text: M1_TEXT }));
+    const acceptedIndex = distinctRace.outcomes.findIndex(
+      (outcome) => outcome.status === 'fulfilled' && outcome.value.status === 'accepted',
+    );
+    const refusedIndex = distinctRace.outcomes.findIndex((outcome) => outcome.status === 'rejected');
+    check(
+      `${prefix}: exactly one of the two distinct first messages answers an ordinary accepted receipt`,
+      acceptedIndex !== -1
+        && refusedIndex !== -1
+        && acceptedIndex !== refusedIndex
+        && distinctRace.outcomes.filter((outcome) => outcome.status === 'fulfilled').length === 1,
+      distinctRace.outcomes.map((outcome) => outcome.status).join(','),
+    );
+    if (acceptedIndex === -1 || refusedIndex === -1) return null;
+    const winnerMessage = distinctMessages[acceptedIndex];
+    const refusedMessage = distinctMessages[refusedIndex];
+    const winnerReceipt = distinctRace.outcomes[acceptedIndex].value;
+    const refused = distinctRace.outcomes[refusedIndex].reason;
+    check(
+      `${prefix}: the other distinct first message is refused the contract's typed 409 turn_pending`,
+      refused?.name === 'ConversationsError' && refused?.status === 409 && refused?.code === 'turn_pending',
+      refused === null ? 'no_refusal' : `${refused.name}:${refused.code}:${refused.status}`,
+    );
+    check(
+      `${prefix}: the race answers one 202 and one 409, each an own send on its own listener`,
+      distinctRace.lanes.filter((lane) => lane.records[0]?.status === 202).length === 1
+        && distinctRace.lanes.filter((lane) => lane.records[0]?.status === 409).length === 1
+        && distinctRace.lanes.every((lane) => lane.records[0]?.operation === 'send'),
+      distinctRace.lanes.map((lane) => lane.records[0]?.status ?? 'none').join(','),
+    );
+    const refusedLane = distinctRace.lanes[refusedIndex];
+    check(
+      `${prefix}: the observed refusal is the contract's own 409 envelope for that request`,
+      refusedLane.records[0]?.body?.error?.code === 'turn_pending'
+        && typeof refused?.requestId === 'string'
+        && refusedLane.records[0]?.body?.error?.requestId === refused.requestId
+        && refusedLane.records[0]?.requestId === refused.requestId,
+      `code=${refusedLane.records[0]?.body?.error?.code ?? 'none'}`,
+    );
+
+    const attachedSecond = await awaitAttachment('the second conversation', secondConversationId);
+    const secondReceipt = receiptFor(attachedSecond, winnerMessage);
+    const refusalsAfter = await readIntakeRefusalCount('turn_pending');
+    check(
+      `${prefix}: the refused first message is exactly one owned intake block of this company`,
+      refusalsBefore === 0 && refusalsAfter === 1,
+      `before=${refusalsBefore ?? 'unavailable'} after=${refusalsAfter ?? 'unavailable'}`,
+    );
+    check(
+      `${prefix}: that conversation committed one receipt — the winner's own — its checkpoint and its turn`,
+      attachedSecond.admissions === 1
+        && attachedSecond.receipts.length === 1
+        && attachedSecond.checkpoints.length === 1
+        && attachedSecond.turns.length === 1
+        && attachedSecond.turn?.clientMessageId === winnerMessage
+        && secondReceipt?.messageId === winnerReceipt.messageId
+        && secondReceipt?.acceptedAt === instantOf(winnerReceipt.acceptedAt)
+        && (secondReceipt?.witness ?? '') !== '',
+      `admissions=${attachedSecond.admissions} receipts=${attachedSecond.receipts.length}`
+        + ` turns=${attachedSecond.turns.length}`,
+    );
+    check(
+      `${prefix}: the refused message left no receipt, turn or fingerprint and nothing was published`,
+      receiptFor(attachedSecond, refusedMessage) === null
+        && attachedSecond.fingerprints === 2
+        && attachedSecond.conversations === 2
+        && attachedSecond.members.length === 2
+        && attachedSecond.verdicts.length === 0
+        && transcriptCount(attachedSecond, 'assistant', 'model_reply') === 0,
+      `fingerprints=${attachedSecond.fingerprints} members=${attachedSecond.members.length}`,
+    );
+
+    // ---- 4. both listeners closed, an ordinary process restarted, every identity recovered.
+    await closeMountedListener(`${prefix} second`, second);
+    await closeMountedListener(`${prefix} first`, first);
+    live.length = 0;
+    const restarted = await startMountedListener({ prefix: `${prefix} restarted` });
+    live.push(restarted);
+
+    const recoveryLane = createObservingFetch();
+    const recoveryClient = laneClient({ sdk, origin: APP_ORIGIN, lane: recoveryLane });
+    const restartStart = await recoveryClient.startConversation({ idempotencyKey: FIRST_WRITER_START_KEY });
+    check(
+      `${prefix}: the same start key replays the same conversation and created instant`,
+      restartStart.conversationId === conversationId && restartStart.createdAt === startedAt,
+    );
+    const restartReceipt = await recoveryClient.retryMessage({
+      conversationId,
+      clientMessageId: FIRST_WRITER_MESSAGE,
+    });
+    check(
+      `${prefix}: the exact bodyless receipt retry answers the same message and acceptance instant`,
+      restartReceipt.status === 'accepted'
+        && restartReceipt.messageId === receipt.messageId
+        && restartReceipt.acceptedAt === receipt.acceptedAt,
+    );
+    const secondStartReplay = await recoveryClient.startConversation({
+      idempotencyKey: FIRST_WRITER_SECOND_START_KEY,
+    });
+    check(
+      `${prefix}: the second start key replays the second conversation and its created instant`,
+      secondStartReplay.conversationId === secondConversationId
+        && secondStartReplay.createdAt === secondStartAnswer.createdAt,
+    );
+    const secondReceiptReplay = await recoveryClient.retryMessage({
+      conversationId: secondConversationId,
+      clientMessageId: winnerMessage,
+    });
+    check(
+      `${prefix}: its bodyless receipt retry answers that winner's own message and instant`,
+      secondReceiptReplay.status === 'accepted'
+        && secondReceiptReplay.messageId === winnerReceipt.messageId
+        && secondReceiptReplay.acceptedAt === winnerReceipt.acceptedAt,
+    );
+    check(
+      `${prefix}: each recovery is its own request and each receipt retry travelled bodyless`,
+      recoveryLane.records.length === 4
+        && recoveryLane.records.filter((record) => record.operation === 'send_retry').length === 2
+        && recoveryLane.records.filter((record) => record.operation === 'start').length === 2
+        && recoveryLane.records
+          .filter((record) => record.operation === 'send_retry')
+          .every((record) => record.bodyless === true)
+        && recoveryLane.records.every((record) => (record.requestId ?? '') !== '')
+        && new Set(recoveryLane.records.map((record) => record.requestId)).size === 4,
+      `requests=${recoveryLane.records.map((record) => record.operation).join(',')}`,
+    );
+
+    const recoveredFirst = await readMountedState(conversationId);
+    const recoveredSecond = await readMountedState(secondConversationId);
+    check(
+      `${prefix}: the restart finds each committed receipt, witness, checkpoint and slot unchanged`,
+      recoveredFirst !== null
+        && recoveredSecond !== null
+        && JSON.stringify(receiptIdentities(recoveredFirst)) === JSON.stringify(receiptIdentities(attachedFirst))
+        && JSON.stringify(checkpointIdentities(recoveredFirst)) === JSON.stringify(checkpointIdentities(attachedFirst))
+        && recoveredFirst.turn?.clientMessageId === FIRST_WRITER_MESSAGE
+        && recoveredFirst.turn?.reservedAt === attachedFirst.turn?.reservedAt
+        && JSON.stringify(receiptIdentities(recoveredSecond)) === JSON.stringify(receiptIdentities(attachedSecond))
+        && JSON.stringify(checkpointIdentities(recoveredSecond)) === JSON.stringify(checkpointIdentities(attachedSecond))
+        && recoveredSecond.turn?.clientMessageId === winnerMessage
+        && recoveredSecond.turn?.reservedAt === attachedSecond.turn?.reservedAt,
+      recoveredFirst === null || recoveredSecond === null ? 'observation_unavailable' : 'identity_mismatch',
+    );
+    check(
+      `${prefix}: each held first turn still holds its one issued prompt and published nothing`,
+      [recoveredFirst, recoveredSecond].every((state) =>
+        state !== null
+          && state.admissions === 1
+          && state.receipts.length === 1
+          && state.turns.length === 1
+          && state.members.length === 2
+          && transcriptCount(state, 'customer', 'receipt_linked_inbound') === 1
+          && transcriptCount(state, 'assistant', 'issued_prompt') === 1
+          && transcriptCount(state, 'assistant', 'model_reply') === 0
+          && state.verdicts.length === 0
+          && state.completions.length === 0),
+      `turns=${recoveredFirst?.turns.length ?? 'unavailable'}/${recoveredSecond?.turns.length ?? 'unavailable'}`,
+    );
+    check(
+      `${prefix}: the tenant holds exactly the two conversations and two fingerprints this lane wrote`,
+      recoveredFirst?.conversations === 2
+        && recoveredFirst?.fingerprints === 2
+        && recoveredSecond?.conversations === 2
+        && recoveredSecond?.fingerprints === 2,
+      `conversations=${recoveredFirst?.conversations ?? 'unavailable'}`
+        + ` fingerprints=${recoveredFirst?.fingerprints ?? 'unavailable'}`,
+    );
+
+    const ledger = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the provider realized one issuance effect per conversation and entered no proof check`,
+      ledger !== null
+        && ledger.issuanceInvocations === 2
+        && ledger.issuanceAcceptances === 2
+        && ledger.issuanceKeys === 2
+        && ledger.proofInvocations === 0
+        && ledger.proofCorrelations === 0
+        && ledger.results === 0
+        && ledger.matchedResults === 0,
+      ledger === null
+        ? 'unavailable'
+        : `issuance=${ledger.issuanceInvocations} proof=${ledger.proofInvocations} results=${ledger.results}`,
+    );
+    if (recoveredFirst === null || recoveredSecond === null) return null;
+
+    const summary = {
+      label: 'conversations-mounted-first-writer',
+      conversations: [digest(conversationId), digest(secondConversationId)],
+      statuses: { start: [201, 201], firstMessage: [202, 202], distinctFirst: [202, 409] },
+      counts: {
+        conversations: recoveredFirst.conversations,
+        admissions: [recoveredFirst.admissions, recoveredSecond.admissions],
+        receipts: [recoveredFirst.receipts.length, recoveredSecond.receipts.length],
+        turns: [recoveredFirst.turns.length, recoveredSecond.turns.length],
+        members: [recoveredFirst.members.length, recoveredSecond.members.length],
+        modelReplies: [
+          transcriptCount(recoveredFirst, 'assistant', 'model_reply'),
+          transcriptCount(recoveredSecond, 'assistant', 'model_reply'),
+        ],
+        fingerprints: recoveredFirst.fingerprints,
+        turnPending: refusalsAfter,
+      },
+      provider: ledger,
+      listeners: { first: APP_PORT, second: SECOND_APP_PORT },
+    };
+    const path = writeMountedObservationFile('mounted-first-writer-observation.json', summary);
+    console.log(
+      path === null
+        ? `observation mounted-first-writer conversations=${summary.counts.conversations}`
+          + ` turns=${summary.counts.turns.join(',')}`
+        : `observation mounted-first-writer written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+    );
+    reportMountedLaneRemaining(
+      prefix,
+      'every lane ends at a held first turn: no proof is sent, nothing is published and nothing is '
+        + 'released, so a publication, a final reply and a checkpoint rollback stay owed here. Two '
+        + 'distinct start keys racing for one new conversation, unequal first messages racing where a '
+        + 'committed predecessor already holds the turn, a process killed inside the intake transaction '
+        + 'and a lost final reply are not run either. What the barrier proves is concurrent dispatch — '
+        + 'both requests in flight before either was forwarded — not an overlap inside the database '
+        + 'transactions, which this lane reads back from the committed rows instead.',
+    );
+    return summary;
+  } finally {
+    await closeLive();
+  }
+}
+
 /** Dispatch the one selected mounted mode, on its own pair and with its own ports. */
 async function runMountedMode({ sdk }) {
   if (MODE === '--mounted-intake') {
@@ -5487,6 +6072,13 @@ async function runMountedMode({ sdk }) {
       extra: [['second compiled listener', SECOND_APP_PORT]],
     });
     return runMountedIntakeLane({ sdk });
+  }
+  if (MODE === '--mounted-first-writer') {
+    await requireFreePorts({
+      includeRefusal: false,
+      extra: [['second compiled listener', SECOND_APP_PORT]],
+    });
+    return runMountedFirstWriterLane({ sdk });
   }
   await requireFreePorts({ includeRefusal: false });
   return runMountedSingleTurnLane({ sdk });

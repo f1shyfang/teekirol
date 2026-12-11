@@ -75,6 +75,21 @@
  *    walk afterwards reaches the later member. Nothing about the default run changes: its own journey,
  *    clocks, fixtures and report are the ones documented above.
  *
+ * And one further opt-in mode interrupts the publication of the held turn at its own local model port:
+ *
+ *  * `--publication-interruption` — on its own fresh pair, the ordinary admission, preparation,
+ *    issuance, matching proof and completion settle one verified case whose continuation is queued and
+ *    whose slot is held. One compiled maintenance child is then composed with the same in-process
+ *    `conversationsHeldReply: { model: { draft(view) } }` port the read journey already drafts through,
+ *    and stops inside that port after its one dispatch and before it returns a draft: it writes one
+ *    fixed `PUBLICATION_DISPATCHED` marker and leaves its own process, outside any publication
+ *    transaction and with no signal from this driver. The independent readback before and after that
+ *    stop shows the same queued continuation, the same held slot, no reply, the same receipt and the
+ *    same one proof, audit and provider effect. A fresh normal maintenance child then publishes the one
+ *    guarded reply and releases exactly that slot, and one repeated pass afterwards changes no
+ *    identity, invocation or effect. This is a service-port interruption on a local model port: it is
+ *    not a mounted HTTP lane and it makes no claim about a stop inside a database transaction.
+ *
  * Usage (a reviewer provisions and migrates the scratch application database and applies
  * `fixture-issuance-ledger.sql` to the existing ledger):
  *
@@ -89,11 +104,16 @@
  *
  *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --membership
  *
+ * The publication-interruption lane asks for exactly the same three things, again on a fresh pair and
+ * no other variable: the two DSNs, the offline provisioner's directory and `pnpm build`'s artifacts.
+ *
+ *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --publication-interruption
+ *
  * Exit `0` means every check passed, `1` means one did not, `2` means a precondition is missing.
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -201,6 +221,13 @@ const SECOND_CONTINUE_CLOCK = at(375);
 const SECOND_REPLY_CLOCK = at(390);
 /** The first walk's absolute deadline: its own encoding instant plus the fixed fifteen minutes. */
 const CURSOR_DEADLINE_CLOCK = new Date(Date.parse(SECOND_WALK_CLOCK) + 15 * 60 * 1000).toISOString();
+
+/**
+ * The publication-interruption lane's own dispatch instant: after the completion at `150` and before
+ * the ordinary publication at `HELD_REPLY_CLOCK`, so the interrupted pass is a later pass of the same
+ * queued continuation and not a replay of the completed one.
+ */
+const PUBLICATION_DISPATCH_CLOCK = at(210);
 
 /** The handoff journeys' own instants, all after the proof settled: nothing here reads a wall clock. */
 const UNAVAILABLE_CLOCK = at(210);
@@ -381,12 +408,14 @@ function fixtureEnv(databaseUrl, fixtureDir, assistant = null) {
 const argv = process.argv.slice(2);
 
 /**
- * The opt-in parent modes: one trusted handoff journey each, and the membership lane.
+ * The opt-in parent modes: one trusted handoff journey each, the membership lane and the publication
+ * interruption lane.
  *
  * A run names at most one, and every mode composes the same ordinary processes this file already
  * spawns; nothing here is a child role.
  */
-const MODE = ['--assistant', '--text-first', '--explicit-first', '--membership'].find((flag) => argv.includes(flag)) ?? null;
+const MODE = ['--assistant', '--text-first', '--explicit-first', '--membership', '--publication-interruption']
+  .find((flag) => argv.includes(flag)) ?? null;
 
 /** The roles this file also serves as its own children. Each one is one ordinary process. */
 const ROLE = ['--state', '--page', '--seed', '--maintain', '--handoff', '--operator'].find((flag) => argv.includes(flag)) ?? null;
@@ -802,6 +831,13 @@ async function runSeedChild() {
  * text) — or, named by `WORKER_HELD_MODEL=assistant`, the composition's own adapter over the real signed
  * loopback assistant. The guard still decides the text at publication, and the writer, the stamp, the
  * finished continuation and the released hold all remain the composition's own.
+ *
+ * `WORKER_PUBLICATION_SEAM=before-draft` is this file's one publication-interruption seam: it is a flag
+ * on the pass, never an operation, and it is honoured inside the same local model port this file
+ * already drafts through. The child records the view it was dispatched with, writes one fixed
+ * `PUBLICATION_DISPATCHED` marker and leaves its own process before any draft exists — so the pass ends
+ * at the model call, outside every publication transaction, with no signal and nothing invented in its
+ * place.
  */
 async function runMaintenanceChild() {
   apiRequire('reflect-metadata');
@@ -814,6 +850,13 @@ async function runMaintenanceChild() {
   const heldModel = process.env.WORKER_HELD_MODEL?.trim() || 'model';
   if (heldModel !== 'model' && heldModel !== 'assistant') {
     fatal('WORKER_HELD_MODEL must name `model` or `assistant`.');
+  }
+  const publicationSeam = process.env.WORKER_PUBLICATION_SEAM?.trim() || null;
+  if (publicationSeam !== null && publicationSeam !== 'before-draft') {
+    fatal('WORKER_PUBLICATION_SEAM must be `before-draft` or unset.');
+  }
+  if (publicationSeam === 'before-draft' && heldModel !== 'model') {
+    fatal('WORKER_PUBLICATION_SEAM stops this file\'s own in-process model port and needs WORKER_HELD_MODEL=model.');
   }
   const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-held-'));
 
@@ -834,6 +877,16 @@ async function runMaintenanceChild() {
         summaryPresent: heldView.requestSummary !== null,
         summaryMatchesCustomer: heldView.requestSummary === CUSTOMER_TEXT,
       };
+      if (publicationSeam === 'before-draft') {
+        // The one stop this file's publication lane makes: the dispatch is recorded, the marker is
+        // written to the pipe synchronously so no byte of it can be lost, and the process leaves
+        // before a draft value exists. No publication transaction has been entered at this point, and
+        // this process's own transient fixture directory is discarded on the way out because the
+        // ordinary `finally` below does not run past an exit.
+        writeSync(1, `PUBLICATION_DISPATCHED ${JSON.stringify({ clock, seam: publicationSeam, ...view })}\n`);
+        rmSync(fixtureDir, { recursive: true, force: true });
+        process.exit(0);
+      }
       return { kind: 'reply', text: HELD_REPLY_TEXT };
     },
   };
@@ -1129,6 +1182,7 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
       WORKER_PAGE_LIMIT: extra.limit === undefined || extra.limit === null ? null : `${extra.limit}`,
       WORKER_TEXT_CHOICE: extra.textChoice ?? null,
       WORKER_HELD_MODEL: extra.heldModel ?? null,
+      WORKER_PUBLICATION_SEAM: extra.publicationSeam ?? null,
       WORKER_SEED_COUNT: extra.seedCount === undefined || extra.seedCount === null ? null : `${extra.seedCount}`,
       WORKER_SEED_LABEL: extra.seedLabel ?? null,
       CONVERSATIONS_LOCAL_ASSISTANT_PORT: assistant === null ? null : assistant.port,
@@ -1140,6 +1194,7 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
     ok: run.status === 0,
     report: run.json(prefix),
     heldView: run.json('HELD_VIEW '),
+    dispatch: run.json('PUBLICATION_DISPATCHED '),
     maintenance: run.json('MAINTENANCE_REPORT '),
     handoff: run.json('HANDOFF_REPORT '),
     operator: run.json('OPERATOR_REPORT '),
@@ -2779,6 +2834,181 @@ async function main() {
   );
 }
 
+/**
+ * `--publication-interruption`: the held turn's publication stopped inside its own model port.
+ *
+ * The ordinary admission, preparation, issuance, matching proof and completion settle one verified case
+ * whose continuation is queued, whose slot is held and whose transcript is the two committed turns. One
+ * compiled maintenance child then composes the same foundation with this file's own in-process held
+ * reply and stops at `WORKER_PUBLICATION_SEAM=before-draft`: its one model dispatch is recorded, its
+ * fixed marker is written and the process leaves before a draft exists, which is outside the
+ * publication transaction by construction and needs no signal from this driver.
+ *
+ * Around that stop the parent reads the application's own rows and the provider's own ledger on its own
+ * connections, before and after, and compares bounded facts: the same queued continuation, the same
+ * held slot, no reply, the same receipt, the same one verdict, completion, identity audit and provider
+ * effect. A fresh normal child then publishes the one guarded reply and releases exactly that slot, and
+ * one repeated pass afterwards changes no identity, invocation or effect.
+ *
+ * This is a service-port interruption on a local model port. It is not a mounted HTTP lane and it makes
+ * no claim about a stop inside a database transaction.
+ */
+async function publicationInterruptionJourney(application, ledger) {
+  const verified = await verifiedCase(application, ledger, { textChoice: 'standard' });
+  if (verified === null) return;
+  const { conversationId, challenge } = verified;
+
+  const members = (facts) =>
+    JSON.stringify(facts.members.map((member) => `${member.sequence}:${member.role}:${member.provenance}`));
+  /** The bounded facts one read states about the queued continuation and the held slot. */
+  const held = (facts) =>
+    `${facts.continuations.length} continuation(s) state=${facts.continuations[0]?.state ?? 'none'}`
+    + ` openTurns=${facts.openTurns} reply=${facts.replyDigestPresent}`;
+  /** Whether the provider's own ledger is still exactly one entry and one realized match. */
+  const oneCheck = (counts) =>
+    counts !== null
+    && counts.invocations === 1
+    && counts.results === 1
+    && JSON.stringify(counts.outcomes) === JSON.stringify(['matched']);
+
+  const before = await readApplicationFacts(application.url, challenge, conversationId);
+  const ledgerBefore = await readProviderLedger(ledger.url, challenge);
+  check(
+    'the verified case holds one queued continuation, the held slot and no final reply',
+    members(before) === JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
+      before.continuations.length === 1 &&
+      before.continuations[0].state === 'queued' &&
+      before.continuations[0].completedAt === null &&
+      before.openTurns === 1 &&
+      before.replyDigestPresent === false &&
+      JSON.stringify(before.verdicts) === JSON.stringify(['verified']) &&
+      before.completions.length === 1 &&
+      before.identityVerifiedEvents === 1 &&
+      oneCheck(ledgerBefore),
+    held(before),
+  );
+
+  // 1. The interruption: one compiled maintenance child, stopped inside its own model port.
+  const interrupted = runReadRole('--maintain', application.url, ledger.url, PUBLICATION_DISPATCH_CLOCK, {
+    conversationId,
+    heldModel: 'model',
+    publicationSeam: 'before-draft',
+  });
+  check(
+    'the interrupted pass stopped at its own model port after exactly one dispatch and before any draft',
+    interrupted.ok === true &&
+      interrupted.dispatch?.seam === 'before-draft' &&
+      interrupted.dispatch.calls === 1 &&
+      interrupted.dispatch.view?.conversationMatches === true &&
+      interrupted.dispatch.view?.textMatchesCustomer === true &&
+      interrupted.dispatch.clock === PUBLICATION_DISPATCH_CLOCK &&
+      interrupted.heldView === null &&
+      interrupted.maintenance === null,
+    interrupted.output,
+  );
+
+  const after = await readApplicationFacts(application.url, challenge, conversationId);
+  const ledgerAfter = await readProviderLedger(ledger.url, challenge);
+  check(
+    'the interruption changed nothing: the same queued continuation, held slot, receipt and proof',
+    JSON.stringify(after.continuations) === JSON.stringify(before.continuations) &&
+      after.openTurns === before.openTurns &&
+      after.heldLinks === before.heldLinks &&
+      after.replyDigestPresent === false &&
+      members(after) === members(before) &&
+      after.customerDigest === before.customerDigest &&
+      after.promptDigest === before.promptDigest &&
+      after.conversation?.admissionCounter === before.conversation?.admissionCounter &&
+      after.conversation?.visibilityCounter === before.conversation?.visibilityCounter &&
+      JSON.stringify(after.completions) === JSON.stringify(before.completions) &&
+      JSON.stringify(after.verdicts) === JSON.stringify(before.verdicts) &&
+      JSON.stringify(after.slots) === JSON.stringify(before.slots) &&
+      JSON.stringify(after.slotSubmissionBindings) === JSON.stringify(before.slotSubmissionBindings) &&
+      after.identityVerifiedEvents === 1 &&
+      oneCheck(ledgerAfter),
+    held(after),
+  );
+
+  // 2. A fresh normal child publishes the one guarded reply and releases exactly that slot.
+  const published = runReadRole('--maintain', application.url, ledger.url, HELD_REPLY_CLOCK, {
+    conversationId,
+    heldModel: 'model',
+  });
+  check(
+    'a fresh normal pass publishes the one guarded reply and pauses or withholds nothing',
+    published.ok === true &&
+      published.maintenance?.heldModel === 'model' &&
+      published.maintenance.errors === 0 &&
+      published.maintenance.proof?.scanned === 1 &&
+      published.maintenance.proof.replied === 1 &&
+      published.maintenance.proof.withheld === 0 &&
+      published.maintenance.proof.paused === 0,
+    published.output,
+  );
+
+  const publishedFacts = await readApplicationFacts(application.url, challenge, conversationId);
+  const ledgerPublished = await readProviderLedger(ledger.url, challenge);
+  check(
+    'the published reply is the guarded held sentence answering that receipt, and the slot is released',
+    publishedFacts.replyDigestPresent === true &&
+      publishedFacts.reply?.textIsExpected === true &&
+      publishedFacts.reply.direction === 'outbound' &&
+      publishedFacts.reply.createdAt === HELD_REPLY_CLOCK &&
+      publishedFacts.reply.inReplyToMemberDigest === publishedFacts.customerDigest &&
+      members(publishedFacts) ===
+        JSON.stringify([
+          '1:customer:receipt_linked_inbound',
+          '2:assistant:issued_prompt',
+          '3:assistant:model_reply',
+        ]) &&
+      publishedFacts.continuations.length === 1 &&
+      publishedFacts.continuations[0].state === 'completed' &&
+      publishedFacts.continuations[0].completedAt !== null &&
+      publishedFacts.openTurns === 0 &&
+      publishedFacts.heldLinks === 0 &&
+      JSON.stringify(publishedFacts.verdicts) === JSON.stringify(['verified']) &&
+      publishedFacts.completions.length === 1 &&
+      oneCheck(ledgerPublished),
+    held(publishedFacts),
+  );
+
+  // 3. One repeated pass: no second reply, and no identity, invocation or effect moved.
+  const repeated = runReadRole('--maintain', application.url, ledger.url, REPEAT_CLOCK, {
+    conversationId,
+    heldModel: 'model',
+  });
+  check(
+    'the repeated pass replies nothing and withholds nothing',
+    repeated.ok === true &&
+      repeated.maintenance?.errors === 0 &&
+      repeated.maintenance.proof?.replied === 0 &&
+      repeated.maintenance.proof.withheld === 0 &&
+      repeated.maintenance.heldModel === 'model',
+    repeated.output,
+  );
+  const repeatedFacts = await readApplicationFacts(application.url, challenge, conversationId);
+  const ledgerRepeated = await readProviderLedger(ledger.url, challenge);
+  check(
+    'the repeated pass changed no identity, invocation or effect',
+    JSON.stringify(repeatedFacts.members) === JSON.stringify(publishedFacts.members) &&
+      repeatedFacts.customerDigest === publishedFacts.customerDigest &&
+      repeatedFacts.promptDigest === publishedFacts.promptDigest &&
+      repeatedFacts.replyDigest === publishedFacts.replyDigest &&
+      JSON.stringify(repeatedFacts.reply) === JSON.stringify(publishedFacts.reply) &&
+      JSON.stringify(repeatedFacts.continuations) === JSON.stringify(publishedFacts.continuations) &&
+      JSON.stringify(repeatedFacts.completions) === JSON.stringify(publishedFacts.completions) &&
+      repeatedFacts.openTurns === 0 &&
+      repeatedFacts.heldLinks === 0 &&
+      repeatedFacts.conversation?.visibilityCounter === publishedFacts.conversation?.visibilityCounter &&
+      JSON.stringify(ledgerRepeated) === JSON.stringify(ledgerPublished),
+    held(repeatedFacts),
+  );
+
+  note(
+    'the publication interruption is a service-port stop on this file\'s own local model port, before any draft and outside the publication transaction: it is separate from the mounted HTTP lanes and claims nothing about a stop inside a database transaction, a lost final reply or a rollback',
+  );
+}
+
 const ROLE_RUNNERS = {
   '--state': runStateChild,
   '--page': runPageChild,
@@ -2799,6 +3029,9 @@ async function runMode() {
   );
   // The membership lane drafts nothing, so it needs none of the assistant's two fixture values.
   if (MODE === '--membership') return membershipWalkJourney(application, ledger);
+  // The publication-interruption lane drafts through this file's own in-process model port, so it needs
+  // no assistant either: the only values it reads are the two DSNs and the offline provisioner.
+  if (MODE === '--publication-interruption') return publicationInterruptionJourney(application, ledger);
   // Each handoff journey drafts through the real assistant, so its two fixture values are a precondition.
   assistantEndpoint();
   return MODE === '--text-first'
