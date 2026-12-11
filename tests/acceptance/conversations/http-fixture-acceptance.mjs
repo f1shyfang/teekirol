@@ -4599,13 +4599,16 @@ async function runMountedIntakeLane({ sdk }) {
     // The checkpoint's sanitized intake status and the presence or absence of a proof scope are
     // exactly what the listener's normal maintenance pass may advance between the answer and this
     // read, so neither is asserted; the committed receipt, checkpoint binding and occupied turn are,
-    // beside the two facts nothing but a proof and a publication could have written.
+    // beside the two facts nothing but a proof and a publication could have written. The transcript
+    // members are not asserted at this instant either: the `202` commits the receipt, and the case
+    // bind and the issuance that follow it are what write the message's one inbound member and the
+    // bound challenge's one prompt, so the lane waits for that attachment below, at the same bound
+    // checkpoint identity, instead of reading it here.
     check(
       `${prefix}: before the restart no proof was settled and no reply was published`,
       beforeRestart.verdicts.length === 0
         && beforeRestart.completions.length === 0
-        && transcriptCount(beforeRestart, 'assistant', 'model_reply') === 0
-        && transcriptCount(beforeRestart, 'customer', 'receipt_linked_inbound') === 1,
+        && transcriptCount(beforeRestart, 'assistant', 'model_reply') === 0,
       `verdicts=${beforeRestart.verdicts.length}`
         + ` replies=${transcriptCount(beforeRestart, 'assistant', 'model_reply')}`,
     );
@@ -4618,6 +4621,37 @@ async function runMountedIntakeLane({ sdk }) {
     check(
       `${prefix}: the challenge is exposed while the turn is held and unproved`,
       UUID.test(challenge.challengeId) && Number.isFinite(Date.parse(challenge.expiresAt ?? '')),
+    );
+
+    // ---- the attachment the commit leaves to the case bind and to the issuance after it.
+    //
+    // The committed `202` is the receipt, its bound checkpoint and the occupied turn; the message's
+    // one `receipt_linked_inbound` member and the one prompt the bound challenge issues are written
+    // by the passes that follow that commit, so they are waited for rather than read at the answer's
+    // instant. This is the stable point the two replay pairs are then compared across: exactly two
+    // transcript members on the very checkpoint identity the `202` bound, and still nothing a proof
+    // or a publication could have written.
+    const attached = await waitFor(`${prefix}: the bound challenge's attachment`, async () => {
+      const state = await readMountedState(conversationId);
+      if (state === null) return null;
+      return transcriptCount(state, 'customer', 'receipt_linked_inbound') === 1
+        && transcriptCount(state, 'assistant', 'issued_prompt') === 1
+        ? state
+        : null;
+    });
+    check(
+      `${prefix}: the bound challenge attaches one inbound member and issues its one prompt`,
+      attached.members.length === 2
+        && JSON.stringify(checkpointIdentities(attached))
+          === JSON.stringify(checkpointIdentities(beforeRestart))
+        && receiptFor(attached, INTAKE_MESSAGE)?.messageId === receipt.messageId
+        && attached.verdicts.length === 0
+        && attached.completions.length === 0
+        && transcriptCount(attached, 'assistant', 'model_reply') === 0,
+      `members=${attached.members.length}`
+        + ` checkpoints=${attached.checkpoints.length}`
+        + ` inbound=${transcriptCount(attached, 'customer', 'receipt_linked_inbound')}`
+        + ` prompts=${transcriptCount(attached, 'assistant', 'issued_prompt')}`,
     );
 
     // ---- a second real compiled listener of the same fixture authority, on its own port.
@@ -4762,6 +4796,9 @@ async function runMountedIntakeLane({ sdk }) {
         && afterRestart?.receipts.length === beforeRestart.receipts.length
         && afterRestart?.conversations === 1
         && afterRestart?.verdicts.length === 0
+        && afterRestart?.members.length === 2
+        && transcriptCount(afterRestart, 'customer', 'receipt_linked_inbound') === 1
+        && transcriptCount(afterRestart, 'assistant', 'issued_prompt') === 1
         && transcriptCount(afterRestart, 'assistant', 'model_reply') === 0,
       afterRestart === null
         ? 'observation_unavailable'
@@ -5002,14 +5039,19 @@ async function runMountedSingleTurnLane({ sdk }) {
     const held = await readMountedState(conversationId);
     check(`${prefix}: the held lane can be read back`, held !== null, 'observation_unavailable');
     if (held === null) return null;
+    // A held, unproved challenge has no proof scope: the product registers the scope inside the
+    // submission's own transaction (`proof-service.ts`, `registerScope`), from the binding the
+    // challenge already committed and never from a caller, so what exists before the proof is the
+    // admitted turn, no scope and no verdict.
     check(
-      `${prefix}: the held turn is the admitted winner and no proof was settled`,
+      `${prefix}: the held turn is the admitted winner and no proof scope or verdict was written`,
       held.turns.length === 1
         && held.turn?.clientMessageId === TURN_WINNER
         && held.admissions === 1
         && held.verdicts.length === 0
-        && held.proofScopes === 1,
-      `turns=${held.turns.length} admissions=${held.admissions} verdicts=${held.verdicts.length}`,
+        && held.proofScopes === 0,
+      `turns=${held.turns.length} admissions=${held.admissions}`
+        + ` verdicts=${held.verdicts.length} scopes=${held.proofScopes}`,
     );
     const turnPendingAudit = await readIntakeRefusalCount('turn_pending');
     check(`${prefix}: no occupied-turn refusal was recorded before this lane's own`, turnPendingAudit === 0);
@@ -5036,6 +5078,18 @@ async function runMountedSingleTurnLane({ sdk }) {
       `${prefix}: the distinct message is refused with the contract's typed 409 turn_pending`,
       refused?.name === 'ConversationsError' && refused?.status === 409 && refused?.code === 'turn_pending',
       refused === null ? 'no_refusal' : `${refused.name}:${refused.code}:${refused.status}`,
+    );
+    // The same refusal as this lane's own Fetch observed it: the raw answer of that one request, its
+    // contract envelope and the one request id carried both in that envelope and in its header.
+    check(
+      `${prefix}: the observed refusal answer is the contract's 409 envelope for that request`,
+      loserLane.records[0]?.status === 409
+        && loserLane.records[0]?.body?.error?.code === 'turn_pending'
+        && typeof refused?.requestId === 'string'
+        && loserLane.records[0]?.body?.error?.requestId === refused.requestId
+        && loserLane.records[0]?.requestId === refused.requestId,
+      `status=${loserLane.records[0]?.status ?? 'none'}`
+        + ` code=${loserLane.records[0]?.body?.error?.code ?? 'none'}`,
     );
     check(
       `${prefix}: the two deliveries are two requests with distinct request ids`,
@@ -5067,9 +5121,12 @@ async function runMountedSingleTurnLane({ sdk }) {
           + ` admissions=${afterRefusal.admissions}`,
     );
     check(
-      `${prefix}: the winner is still the sole occupied turn and nothing was published`,
+      `${prefix}: the winner is still the sole occupied turn, still unproved and unpublished`,
       afterRefusal !== null
+        && afterRefusal.proofScopes === 0
+        && afterRefusal.verdicts.length === 0
         && transcriptCount(afterRefusal, 'assistant', 'model_reply') === 0,
+      afterRefusal === null ? 'observation_unavailable' : `scopes=${afterRefusal.proofScopes}`,
     );
 
     const ledgerBeforeProof = await readProviderLedgerCounts();
@@ -5102,14 +5159,17 @@ async function runMountedSingleTurnLane({ sdk }) {
 
     const afterProof = await readMountedState(conversationId);
     check(
-      `${prefix}: the committed proof is one persisted verified verdict before the restart`,
+      `${prefix}: the committed proof is one registered scope, one verified verdict and one completion`,
       afterProof !== null
+        && afterProof.proofScopes === 1
         && afterProof.verdicts.length === 1
         && afterProof.verdicts[0].result === 'verified'
         && afterProof.completions.length === 1
         && afterProof.continuations.length === 1
         && afterProof.admissions === held.admissions,
-      afterProof === null ? 'observation_unavailable' : `verdicts=${afterProof.verdicts.length}`,
+      afterProof === null
+        ? 'observation_unavailable'
+        : `scopes=${afterProof.proofScopes} verdicts=${afterProof.verdicts.length}`,
     );
 
     // ---- the old listener proved closed, then the exact bodyless proof retry twice on the restart.
@@ -5150,8 +5210,9 @@ async function runMountedSingleTurnLane({ sdk }) {
 
     const settled = await readMountedState(conversationId);
     check(
-      `${prefix}: the restart kept the persisted proof and settled it exactly once`,
+      `${prefix}: the restart kept the persisted proof scope and settled it exactly once`,
       settled !== null
+        && settled.proofScopes === 1
         && settled.verdicts.length === 1
         && settled.verdicts[0].result === 'verified'
         && settled.verdicts[0].settledAt === afterProof?.verdicts[0]?.settledAt
@@ -5159,7 +5220,9 @@ async function runMountedSingleTurnLane({ sdk }) {
         && settled.completions[0].state === 'completed'
         && settled.continuations.length === 1
         && settled.continuations[0].state === 'completed',
-      settled === null ? 'observation_unavailable' : `completions=${settled.completions.length}`,
+      settled === null
+        ? 'observation_unavailable'
+        : `scopes=${settled.proofScopes} completions=${settled.completions.length}`,
     );
     check(
       `${prefix}: exactly one final reply was published and the one turn released`,
@@ -5215,6 +5278,7 @@ async function runMountedSingleTurnLane({ sdk }) {
     check(
       `${prefix}: the fresh turn published one more reply and released its slot`,
       final !== null
+        && final.proofScopes === 1
         && transcriptCount(final, 'assistant', 'model_reply') === 2
         && final.turns.length === 0
         && final.verdicts.length === 1
