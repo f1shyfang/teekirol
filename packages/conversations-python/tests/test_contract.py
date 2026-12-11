@@ -1597,6 +1597,10 @@ def test_provisional_contract_reference_decoding_matches_fixed_values() -> None:
         with pytest.raises(ADAPTER.QueryDecodeError):
             ADAPTER.decode_query_component(malformed)
     assert ADAPTER.decode_query_component("+") == "+"
+    # One extra fixed reference case for the reference reading only: a lowercase
+    # escape is read exactly like its uppercase spelling, while the four prepared
+    # targets above keep their uppercase wire form.
+    assert ADAPTER.decode_query_component("%2b") == "+"
     assert [target.case for target in PREPARED_TARGETS] == [
         "no_query",
         "limit_one",

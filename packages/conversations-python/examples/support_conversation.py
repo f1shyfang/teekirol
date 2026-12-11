@@ -9,11 +9,15 @@ against a loopback fixture or a partner origin::
     TEEKIROL_SUBJECT=partner-alias_9f3c2a \\
     python examples/support_conversation.py
 
-This example keeps its identifiers in memory only. The shipped console script is
-the durable path: it journals each step under one private attempt directory and
-continues the same attempt after an interruption with::
+This example keeps its identifiers in memory only and creates no journal, so it
+cannot itself be resumed. The shipped console script is the durable path: it
+journals each step under one private attempt directory, and *that* quickstart-owned
+journal continues after an interruption with::
 
     teekirol-conversations-quickstart --resume /path/to/attempt.json
+
+An ambiguity in this example is therefore reported, not resumed: it names the IDs
+to keep, exits 75 and leaves the manual recovery to the caller.
 
 Message text and the proof code are read from standard input and never from argv,
 the environment or a file. Piped input is never echoed. At an interactive terminal
@@ -32,7 +36,8 @@ consume it, so an interrupted step is recoverable in the documented way:
 
 The flow below reports the recovery it needs instead of retrying a write on its
 own. The two recovery helpers are the whole authorized recovery; call them from
-your own retry path, or continue with the installed quickstart above.
+your own retry path with the IDs the report names, or run the console script with
+``--state PATH`` when you want the journaled attempt instead of this example.
 """
 
 from __future__ import annotations
@@ -140,13 +145,18 @@ def read_proof() -> str | None:
 async def read_settled_state(
     client: ConversationsClient, conversation_id: str
 ) -> ConversationState:
-    """Poll the conversation a bounded number of times until a step is possible."""
+    """Poll the conversation a bounded number of times until a step is possible.
+
+    Verified access with verification still ``checking`` is not settled: the
+    transcript is already readable, so the poll continues until the check finishes
+    or the attempts run out, and the caller then reads the page it is entitled to.
+    """
     state = await client.get_conversation(conversation_id=conversation_id)
     for attempt in range(POLL_ATTEMPTS):
         settled = (
-            state.verification_state == "answerable"
-            or state.access == "verified"
-            or state.verification_state in {"locked", "expired", "unavailable"}
+            (state.access == "verified" and state.verification_state != "checking")
+            or state.verification_state
+            in {"answerable", "locked", "expired", "unavailable"}
             or state.handoff is not None
         )
         if settled:
@@ -174,12 +184,18 @@ async def submit_saved_proof(
 
 
 def _paused(step: str, keep: str, recovery: str) -> SystemExit:
-    """A bounded pause: which identifier to keep, and how to continue."""
-    return SystemExit(
-        f"paused: the {step} may have been committed; keep {keep} and {recovery},"
-        " or continue the journaled attempt with"
-        " teekirol-conversations-quickstart --resume PATH; do not resend"
+    """A bounded pause: which identifier to keep, and how to continue.
+
+    This example writes no journal, so ``--resume`` is not the answer here. It
+    reports the identifiers to keep and exits 75, the ambiguous-or-paused code,
+    and leaves every retry to the caller.
+    """
+    print(
+        f"paused: the {step} may have been committed; this example creates no"
+        f" journal, so keep {keep} and {recovery}; do not resend",
+        file=sys.stderr,
     )
+    return SystemExit(75)
 
 
 async def main() -> int:
