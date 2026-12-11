@@ -1,0 +1,118 @@
+# Conversations acceptance entry point
+
+`run.mjs` maps the thirteen acceptance groups of
+[the approved plan](../../../docs/conversations-api-sdk-plan.md#acceptance-entry-points-and-independent-oracles)
+to the checked-in local runners. It creates no fixture, opens no connection and installs nothing:
+each group is a command this directory already ships, run one at a time, in the listed order, with
+an explicit environment. Every unit is reported with one of five distinct standings:
+
+| Standing | Meaning |
+| --- | --- |
+| **FULL** | every observation the plan asks of the group is mapped here and passed — the only group pass |
+| **PARTIAL** | the wired commands cover the unit's declared subset only; the group is unfinished |
+| **PAUSED** | the group's matrix needs checks that are stopped here; nothing is mapped and nothing is ever invoked |
+| **MISSING** | no approved mapping exists here for the group's matrix; nothing is invoked |
+| **SUBSET** | an ordinary local lane; it is never a group and never a group pass |
+
+```sh
+pnpm test:conversations                              # the full gate: all thirteen groups
+pnpm test:conversations --group retention            # one named group
+pnpm test:conversations --subset bootstrap           # one documented ordinary subset
+pnpm test:conversations --list                       # groups, subsets and their exact variables
+```
+
+## What each group is worth here
+
+| Group | Standing | Wired command | What it does not cover |
+| --- | --- | --- | --- |
+| `origin-cutover` | partial | `bash rehearse-cutover.sh` | no process supervision, no live traffic move, no queued-workload replay |
+| `booking-fence` | partial | `http-fixture-acceptance.mjs`: the ordinary held appointment and its follow-up, the change decline, the explicit handoff and the zero-booking observation | the broader invocation, operator, recovery and legacy matrix stays owed; legacy Pilot/Team/Coach commands are separate lanes and no external or production provider is provisioned |
+| `scope-and-bootstrap` | **paused** | — (never invoked) | its matrix needs the interrupted session-namespace and cross-owner adversarial verification steps, which are stopped: guessed private session ids both ways, duplicate K/M/S across subjects, two tenants and endpoints, rotated/revoked/expired kids and their foreign SQL and audit effects. The ordinary startup journeys live in the `bootstrap` subset, never here |
+| `intake-crashes` | partial | `durable-worker-acceptance.mjs` | no K/M races, pretrim or conflict lanes, no post-commit response loss |
+| `single-turn` | **missing** | — (no mapped command) | the whole concurrent `turn_pending` matrix |
+| `issue-and-proof` | partial | `fixture-issuance-acceptance.mjs` | no expiry, prepared-predecessor or challenge-tightening lane |
+| `proof-race` | **missing** | — (no mapped command) | the plan's full delayed S1/S2 matrix in both orders with concurrent arrival and inverted A/B identities is deliberately not run, and no approved scope records which part of it the existing standalone proof fixture would stand for here |
+| `success-audit-and-authority` | partial | `fixture-proof-acceptance.mjs` (mapped independently of `proof-race`) | matched settlement and its repaired completion only; no admitter revocation and no verify-only authority schedule |
+| `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
+| `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair | no shared-case race, no transactional fault, no empty/locked/foreign case |
+| `retention` | partial | `retention-acceptance.mjs` | no cleanup raced with a retry or send, no candidate matrix |
+| `parser-and-contract` | partial | `http-fixture-acceptance.mjs` | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
+| `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball | the mock Fetch is not a live surface; the CLI stage is opt-in |
+
+No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
+session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
+exported — and `single-turn` and `proof-race` are **MISSING**. The intentionally partial full
+release gate therefore exits nonzero on every run by construction. That is the intended report, not
+a defect. Nothing here calls a paused or missing check, and no prior suspended scenario is
+replayed.
+
+## Ordinary subsets
+
+`--subset` runs one documented local lane on its own; none of them changes a group's standing.
+
+| Subset | Scope |
+| --- | --- |
+| `bootstrap` | the supported startup and disabled-fixture journeys that the standard HTTP driver already runs: flag off with `/v1/conversations` absent, the guard-settings publication, offline provisioning, the two ordinary startup refusals and the flag-on readiness line. It contains no stopped check and claims nothing of the paused group |
+| `extra-lanes` | the HTTP driver's opt-in ordinary negative lane over `curl` and the installed SDK, needing four explicitly provisioned databases |
+| `fresh-sdk` | `npm pack` plus `offline-consumer.sh`: the external consumer that the other units reuse |
+| `pages` | the read driver's guarded pagination fixtures only |
+| `regression` | `node tests/acceptance/run.mjs --quiet`, the repository's standard local regression |
+
+## Environment
+
+Every variable is a scratch **loopback** database this run only reads and writes through the
+drivers; `--list` prints the exact name for each unit. Nothing is created, migrated, emptied or
+dropped by `run.mjs`.
+
+```sh
+# one application database per unit and, where the unit reads the provider, one ledger
+export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_APP_DSN=postgresql://...@127.0.0.1:5432/conv_issuance
+export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_ledger
+export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EMPTY_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_ledger_empty
+
+# prerequisites the drivers themselves document
+export CONVERSATIONS_HTTP_PYTHON=/abs/path/to/python        # http-fixture units only
+export CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR=/abs/consumer  # optional: reuse an installed SDK
+export CONVERSATIONS_ACCEPTANCE_CLI_INPUT=/abs/protected    # optional: 0600 stdin for the CLI stage
+
+# optional, non-secret HTTP controls, forwarded unchanged to the driver
+export CONVERSATIONS_HTTP_APP_PORT=16472
+export CONVERSATIONS_HTTP_AI_PORT=16471
+export CONVERSATIONS_HTTP_FIXTURE_ROOT=/abs/private/evidence
+```
+
+`CONVERSATIONS_HTTP_FIXTURE_ROOT` is how independently captured mounted evidence reaches the
+review: it must already exist and be private (`0700` or stricter), and it holds the run's bounded
+observation file and the named booking ledger. Nothing here creates, empties or defaults it, and it
+carries no secret — the same option is documented in the HTTP driver's own header.
+
+Before a unit runs: `pnpm build`, `pnpm db:migrate:deploy` against that unit's application
+database, and `psql … -f tests/acceptance/conversations/fixture-issuance-ledger.sql` against each
+provider ledger. Each unit needs its own fresh pair, and the slots are separate variables: two
+slots of one command may not name the same database, and no database may be named by two selected
+units. A database reached as `localhost`, `127.0.0.1` or `::1` is one store, so a second spelling
+is refused before anything starts. The drivers still verify their own isolation at run time and
+refuse a stale fixture; this file proves the slot arithmetic only. Without
+`CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR` the external SDK is packed and installed once by the
+checked-in offline helper, which needs `npm` and a standalone `tsc` (`TSC=/abs/path/to/tsc`) that
+resolves outside this checkout.
+
+### Egress
+
+The one command that still depends on host-enforced egress isolation is the external consumer lane:
+the packed-tarball `npm install --offline` and the standalone TypeScript compiler, run by
+`offline-consumer.sh` for the `offline-consumer` group and the `fresh-sdk` subset, and reused by
+every unit that needs an installed SDK. The plan requires that install to run in an environment
+that permits only loopback (or an equivalent enforced egress denial); `run.mjs` neither creates such
+an environment nor adds configuration for one, and it is an operator or CI responsibility. The HTTP
+driver binds the literal loopback ports it checks and starts nothing external.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | every wired command of the selection passed (a partial group or a subset says so explicitly) |
+| `1` | a command failed, or a group has no runnable local evidence (paused, missing); the full gate also exits `1` whenever a group is not FULL |
+| `2` | usage error (unknown flag, group or subset), or in group/subset mode a required variable is absent or invalid |
+
+No DSN, credential, proof, message text or key is printed: a refusal names the variable only.

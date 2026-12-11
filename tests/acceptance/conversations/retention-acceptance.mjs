@@ -1332,7 +1332,7 @@ async function drive() {
   );
 
   console.log(
-    `\nretention journey: C=${conversationId} admission=${ADMISSION_CLOCK} replayBefore=${BEFORE_REPLAY_CLOCK} disposal=${REPLAY_DEADLINE} retirement=${RETIREMENT_DEADLINE}`,
+    `\nretention journey: C=${digest(conversationId)} admission=${ADMISSION_CLOCK} replayBefore=${BEFORE_REPLAY_CLOCK} disposal=${REPLAY_DEADLINE} retirement=${RETIREMENT_DEADLINE}`,
   );
 }
 

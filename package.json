@@ -18,6 +18,7 @@
     "test:pilot": "node tests/acceptance/pilot/run-pilot.mjs",
     "test:team": "node tests/acceptance/team/run-team.mjs",
     "test:coach": "node tests/acceptance/coach/run-coach.mjs",
+    "test:conversations": "node tests/acceptance/conversations/run.mjs",
     "db:migrate:deploy": "dotenv -e .env -- pnpm --filter @teekirol/db db:migrate:deploy"
   },
   "devDependencies": {

@@ -1,0 +1,1008 @@
+#!/usr/bin/env node
+/**
+ * Conversations acceptance entry point: the plan's thirteen named groups, mapped to the checked-in
+ * local runners that actually exist, with no invented evidence.
+ *
+ *   node tests/acceptance/conversations/run.mjs                    # the full gate: every group
+ *   node tests/acceptance/conversations/run.mjs --group retention   # one group
+ *   node tests/acceptance/conversations/run.mjs --subset bootstrap  # one documented local subset
+ *   node tests/acceptance/conversations/run.mjs --list              # groups, subsets, exact variables
+ *   pnpm test:conversations --group retention                       # the same, through the root script
+ *
+ * This file owns no fixture, opens no connection, creates no database, installs no package and
+ * starts no service of its own. It selects checked-in commands, checks the environment those
+ * commands document, runs them one at a time, in the order they are listed, with an explicit
+ * environment, and reports one of five distinct standings for each unit:
+ *
+ *   FULL     every observation the approved plan asks of the group is mapped here and passed;
+ *   PARTIAL  the wired commands cover the unit's declared subset only; the group is unfinished;
+ *   PAUSED   the group's own matrix needs checks that are stopped in this environment. Nothing is
+ *            mapped for it and nothing is ever invoked, not even when its inputs are exported;
+ *   MISSING  no approved mapping exists here for the group's matrix, so nothing is invoked;
+ *   SUBSET   an ordinary local lane of its own; it is never a group and never a group pass.
+ *
+ * A subset is an ordinary local lane and never a group: `--subset` reports SUBSET PASSED and says
+ * nothing about any mandatory group. A partial group that passes reports PARTIAL GROUP, which is
+ * also not a group pass. Only FULL is a pass, and the full gate is green only when all thirteen
+ * groups are FULL; this tree maps none of them completely, so the release gate stays nonzero on
+ * every run by construction. That is the intended report, not a defect.
+ *
+ * The sequential lane. Each unit's commands run one child at a time, in the listed order, and the
+ * next command starts only after the previous child exited, so no two units and no two commands of
+ * one unit share a provider ledger or race the same fixture.
+ *
+ * Isolation. Every group and every subset names its own database slots, and the slots are separate
+ * variables: no two selected units can share an application database or a provider ledger, and a
+ * repeated database is refused before anything starts — within one command as well as across
+ * units. A literal loopback spelling is canonicalized first, so `localhost`, `127.0.0.1` and `::1`
+ * naming one database is one store and cannot slip in twice. The drivers still verify their own
+ * isolation at run time and refuse a stale fixture; this file proves the slot arithmetic only.
+ * Databases, the ledger DDL and the interpreter stay the operator's explicitly provisioned inputs —
+ * this file never creates, migrates, empties or drops one.
+ *
+ * Egress. This file creates no network namespace and adds no configuration for one. The external
+ * consumer lane — an offline `npm install` and a standalone TypeScript compiler the operator
+ * provisions — still depends on host-enforced egress isolation, as the plan requires, and is
+ * documented as such in the README. Everything else here is loopback-only by construction. A run
+ * may pass `CONVERSATIONS_HTTP_FIXTURE_ROOT` through to the HTTP driver: an existing private
+ * directory (never created or emptied by anything here) that holds independently captured mounted
+ * evidence, including the named booking ledger whose absent write is the zero-booking observation.
+ *
+ * Exit codes: `0` every wired command of the selection passed, including a partial group's declared
+ * subset; `1` a command failed, or the selected group has no runnable local evidence at all
+ * (paused or missing) — the full gate also exits `1` whenever any group is not FULL; `2` a usage
+ * error (unknown flag, group or subset) or, in group/subset mode, an absent or invalid required
+ * variable, so nothing ran.
+ *
+ * Nothing here prints, logs or writes a DSN, a credential, a proof, a message text or a key: a
+ * refusal names the variable, never its value.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SELF = fileURLToPath(import.meta.url);
+const HERE = resolve(SELF, '..');
+const ROOT = resolve(HERE, '..', '..', '..');
+const REHEARSAL = join(HERE, 'rehearse-cutover.sh');
+const OFFLINE_CONSUMER = join(HERE, 'offline-consumer.sh');
+const LOCAL_REGRESSION = join(ROOT, 'tests', 'acceptance', 'run.mjs');
+const PACKAGE_DIR = join(ROOT, 'packages', 'conversations');
+const HTTP_DRIVER = join(HERE, 'http-fixture-acceptance.mjs');
+const READ_DRIVER = join(HERE, 'fixture-read-acceptance.mjs');
+const PROOF_DRIVER = join(HERE, 'fixture-proof-acceptance.mjs');
+const ISSUANCE_DRIVER = join(HERE, 'fixture-issuance-acceptance.mjs');
+const WORKER_DRIVER = join(HERE, 'durable-worker-acceptance.mjs');
+const RETENTION_DRIVER = join(HERE, 'retention-acceptance.mjs');
+
+/**
+ * The HTTP driver's own optional, non-secret controls, passed through unchanged when the operator
+ * sets them: two literal loopback ports and the existing private directory that keeps this run's
+ * bounded observation file and the named booking ledger — the mounted evidence an independently
+ * captured run is reviewed on. None of them is created, emptied or defaulted here.
+ */
+const HTTP_PASSTHROUGH = [
+  'CONVERSATIONS_HTTP_APP_PORT',
+  'CONVERSATIONS_HTTP_AI_PORT',
+  'CONVERSATIONS_HTTP_FIXTURE_ROOT',
+];
+
+const USAGE = [
+  'usage: node tests/acceptance/conversations/run.mjs [--group <name>] [--subset <name>] [--list] [--quiet]',
+  '',
+  '  (no selection)      the full gate: every one of the thirteen named groups',
+  '  --group <name>      one named group; an unknown name is a usage error',
+  '  --subset <name>     one documented ordinary subset; an unknown name is a usage error',
+  '  --list              print the groups, the subsets and the exact variables each one needs',
+  '  --quiet             omit each printed command line; child output and results still print',
+  '',
+  'Standings: FULL is the only group pass. PARTIAL covers its declared subset only, PAUSED and',
+  'MISSING run nothing at all, and a subset is an ordinary lane that never speaks for a group. The',
+  'full gate is green only when all thirteen groups are FULL, so it is nonzero on every run here.',
+  '',
+  'Environment: every variable is optional at this level and required only by the unit that needs',
+  'it. `--list` prints the exact name for each unit, and the optional, non-secret variables a unit',
+  'passes through. Nothing is created, migrated or installed here except a scratch directory outside',
+  'the repository when the external SDK has to be produced; that offline install depends on',
+  'host-enforced egress isolation, which this file neither creates nor weakens.',
+].join('\n');
+
+// ------------------------------------------------------------------------------ loopback databases
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/**
+ * One loopback store is one store whatever its literal spelling: `localhost`, `127.0.0.1` and
+ * `::1` are collapsed before two slots are compared, and the port is normalized, so the same
+ * database cannot arrive twice under two spellings of the same server.
+ */
+const LOOPBACK_STORE_HOST = 'loopback';
+
+function storeIdentity(url, database) {
+  const host = url.hostname.toLowerCase();
+  const storeHost = LOOPBACK_HOSTS.has(host) ? LOOPBACK_STORE_HOST : host;
+  return `${storeHost}:${url.port === '' ? '5432' : url.port}/${database}`;
+}
+
+/**
+ * The database URL rules this file itself needs: a plain, named, literal loopback PostgreSQL
+ * database with no query or fragment, mirroring the compiled check the drivers use.
+ *
+ * The answer carries the database it names so two slots can be proven to be two stores. The value
+ * is never printed: a refusal names the variable only.
+ */
+function checkDsn(variable, raw) {
+  const value = raw.trim();
+  if (value === '') return { ok: false, issue: `${variable} is required: this run has no default database` };
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return { ok: false, issue: `${variable} must be a postgresql URL` };
+  }
+  if (!/^postgres(ql)?:$/u.test(url.protocol)) return { ok: false, issue: `${variable} must be a postgresql URL` };
+  if (!LOOPBACK_HOSTS.has(url.hostname)) {
+    return { ok: false, issue: `${variable} must point at loopback PostgreSQL` };
+  }
+  if (url.search !== '' || url.hash !== '') {
+    return { ok: false, issue: `${variable} must carry no query or fragment` };
+  }
+  if (url.pathname.length <= 1) return { ok: false, issue: `${variable} must name a database` };
+  let database;
+  try {
+    database = decodeURIComponent(url.pathname.slice(1));
+  } catch {
+    return { ok: false, issue: `${variable} must percent-encode its database name` };
+  }
+  if (database === '') return { ok: false, issue: `${variable} must name a database` };
+  return {
+    ok: true,
+    url: value,
+    database,
+    store: storeIdentity(url, database),
+  };
+}
+
+/** `scope-and-bootstrap` → `SCOPE_AND_BOOTSTRAP`; the one spelling rule for variable names. */
+const slug = (name) => name.toUpperCase().replace(/[^A-Z0-9]+/gu, '_');
+
+/** The variable an operator exports for one database slot of one unit. */
+const slotVariable = (unit, slot) => `CONVERSATIONS_ACCEPTANCE_${slug(unit)}_${slug(slot)}_DSN`;
+
+// ---------------------------------------------------------------------------------- group table
+
+/**
+ * The thirteen group names of the approved plan, in the plan's own order.
+ *
+ * `status` is this tree's honest standing, not a target:
+ *   `full`    every observation the plan asks of the group is mapped to the wired commands;
+ *   `partial` the wired commands cover the declared scope only, and the group as a whole is unfinished;
+ *   `paused`  the group's own matrix needs checks that are stopped here: no command is mapped and
+ *             nothing is ever invoked, even when the operator exports inputs for those checks;
+ *   `missing` no approved mapping exists for the group's matrix, so nothing is invoked.
+ */
+const GROUPS = [
+  {
+    name: 'origin-cutover',
+    status: 'partial',
+    scope:
+      'Populated parent-migration history from the pinned parent commit, positive and ambiguous origin classification, quarantine of queued effects, the writer-generation barrier, the old role drained and made NOLOGIN, and a rollback that resurrects no capability. Runs the disposable-container SQL rehearsal.',
+    remaining:
+      'no process supervision, no live traffic move and no replay of queued workloads; the rehearsal is the SQL half of the cutover only.',
+    commands: [
+      {
+        label: 'cutover rehearsal',
+        argv: ['bash', REHEARSAL],
+        passthrough: ['CONVERSATIONS_CUTOVER_PARENT_COMMIT', 'KEEP'],
+      },
+    ],
+  },
+  {
+    name: 'booking-fence',
+    status: 'partial',
+    scope:
+      "The ordinary appointment and booking observations the compiled HTTP fixture driver already makes: the held turn whose guarded reply states the configured booking's own date, start time and zone from the trusted fixture seed, the verified follow-up that asks when the appointment is and is answered from that same seed, the later follow-up asking for a change this channel cannot make and its fixed guarded decline that offers an adviser and requests nothing, the documented explicit adviser request with its idempotent replay as the case's only request, and — when a private retained root is named — the truthful record that this run realized no booking write at all.",
+    remaining:
+      'the group’s broader invocation, operator, recovery and legacy matrix stays owed: the model/text/direct/held/legacy-cross-entry paths, the lookup-only synthetic found and late projection lanes, the manual-outcome route with an eligible operator for the API and legacy controls, the per-path fixture invocation ledger comparison and the one legacy confirmed change with its matching provider reference and single charge after restart are unrun here. Legacy Pilot, Team and Coach commands are separate lanes, and no external or production provider is provisioned.',
+    commands: [
+      {
+        label: 'HTTP fixture driver (ordinary appointment, decline, handoff and zero booking)',
+        argv: [HTTP_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
+      },
+    ],
+  },
+  {
+    name: 'scope-and-bootstrap',
+    status: 'paused',
+    note:
+      'the group matrix needs the interrupted session-namespace and cross-owner adversarial verification steps — guessed private session ids in both directions, duplicate K/M/S across subjects, two tenants and two endpoints, a second principal of one company, rotated, revoked and expired kids, partial scopes, and the foreign SQL and audit effects each of those would leave. Those checks are stopped in this environment, so they stay paused and unmapped and this run never invokes them, not even when their inputs are exported. The ordinary startup and disabled-fixture journeys that do exist are an ordinary local subset (`bootstrap`), never this group.',
+    commands: [],
+  },
+  {
+    name: 'intake-crashes',
+    status: 'partial',
+    scope:
+      "The admitted turn's decision, sanitized checkpoint, receipt witness, replay fingerprints and occupied turn across a fresh worker process and a second one after it, with no rewrite, no case-linked grant, no outbound message, no operation and no local booking effect — rewritten from the driver's own connections.",
+    remaining:
+      'no equal or different K/M races, pretrim length, equal-redaction conflict or proof-in-text refusal, and no post-commit response loss or lost final reply; the dropped-answer lanes live in the HTTP driver.',
+    commands: [
+      {
+        label: 'durable worker driver',
+        argv: [WORKER_DRIVER],
+        dsn: { DATABASE_URL: 'app' },
+        consumer: 'offline',
+      },
+    ],
+  },
+  {
+    name: 'single-turn',
+    status: 'missing',
+    note:
+      'no approved mapping exists for the concurrent distinct-message matrix: one 202 and one audited 409 turn_pending with no losing M rows, the interrupted proof resumed twice, one final reply and the losing ID available for fresh input. Nothing here is wired or invoked.',
+    commands: [],
+  },
+  {
+    name: 'issue-and-proof',
+    status: 'partial',
+    scope:
+      'One prepared intent through the real provider ledger: the trusted acceptance seam after the provider committed and before the app activated, an initialized ledger that holds no row answering unknown, ordinary recovery that issues, activates and publishes exactly once, a further process adding nothing, and the immutable tuple compared.',
+    remaining:
+      'no expiry lane, no prepared-predecessor rerun and no challenge tightening in this command; each of those is a separately documented driver lane that needs its own provisioned pair.',
+    commands: [
+      {
+        label: 'fixture issuance driver',
+        argv: [ISSUANCE_DRIVER],
+        dsn: {
+          DATABASE_URL: 'app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger',
+          CONVERSATIONS_FIXTURE_LEDGER_EMPTY_DSN: 'empty-ledger',
+        },
+        consumer: 'offline',
+      },
+    ],
+  },
+  {
+    name: 'proof-race',
+    status: 'missing',
+    note:
+      'no command is mapped. The plan’s proof-race row asks for the delayed S1/S2 matrix in both orders with concurrent arrival, a kill before and after the check entry, inverted A/B identities and the held and released late results — the full matrix, which is deliberately not run from here, and no approved scope records which part of it the existing standalone proof fixture would stand for in this group. Its ordinary matched-settlement half is mapped separately under `success-audit-and-authority`, on its own database slots.',
+    commands: [],
+  },
+  {
+    name: 'success-audit-and-authority',
+    status: 'partial',
+    scope:
+      'Mapped independently of `proof-race`, and not as that group’s matrix: the fixture proof driver’s ordinary matched settlement — one counted matching slot settled through the trusted after-settlement seam with its completion still outstanding, the fresh bodyless retry that answers verified from the persisted verdict and repairs that completion in the same call, one repeated acknowledgement of the same completion, and the grant, link, success event and continuation read back on the driver’s own connection.',
+    remaining:
+      'the group’s own authority schedule is unrun: no revocation of the admitting kid, no verify-only settlement without model, final reply or transfer, and no read+send receipt retry. The proof driver’s mismatching slot and its before-completion-commit seam are part of what it runs; they are not claimed as proof-race evidence here, and the plan’s concurrent-arrival matrix is not run at all.',
+    commands: [
+      {
+        label: 'fixture proof driver (matched settlement and completion)',
+        argv: [PROOF_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'offline',
+      },
+    ],
+  },
+  {
+    name: 'projection-and-pages',
+    status: 'partial',
+    scope:
+      'The State and Page of one attached case: the pre-case and locked refusals that write nothing, the verified page, a size-one walk whose cursor captures the committed high water, a reply published above that watermark excluded from the continued walk, a repeated cursor answering the same position, the continuation inheriting its bound size and the cursor expiry refusal.',
+    remaining:
+      'no 237+ seeded tied timestamps, no foreign or unknown provenance rows, no concurrent insert and late attach, no tampered or crossed cursor matrix and no separate projection outage.',
+    commands: [
+      {
+        label: 'fixture read driver',
+        argv: [READ_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'offline',
+      },
+    ],
+  },
+  {
+    name: 'handoff-queue',
+    status: 'partial',
+    scope:
+      'Two opt-in trusted handoff journeys, each on its own fresh pair: the customer who asks for a person, whose continuation is genuinely unavailable once and whose retry queues the request and publishes the fixed sentence, then a fresh replay and an ordinary operator session; and the direct request whose audit write is unavailable once, its retry, a restart and the operator session. Each journey reads its request-only audit, the claim event that follows it and the persisted transfer back on its own connection.',
+    remaining:
+      'no shared-case race of a text and an explicit request, no transactional fault injection, and no empty, locked or foreign case matrix.',
+    commands: [
+      {
+        label: 'fixture read driver (text-triggered handoff)',
+        argv: [READ_DRIVER, '--text-first'],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture read driver (explicit handoff)',
+        argv: [READ_DRIVER, '--explicit-first'],
+        dsn: { DATABASE_URL: 'app-2', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger-2' },
+        consumer: 'offline',
+      },
+    ],
+  },
+  {
+    name: 'retention',
+    status: 'partial',
+    scope:
+      'One pre-case admission across its two deadlines: at 24 hours the ordinary maintenance pass spends the witnessed replay material, clears the checkpoint pointer and releases the turn while the spent identity, decision, disposition and scoped reference survive and the retry answers 409 replay_unavailable; a second pass writes nothing; at 30 days the conversation is retired once, its State, page and retry answer 404, the spent start key cannot recreate it and every row stays.',
+    remaining:
+      'no cleanup raced with a retry or a send, no held or large candidate matrix, and no stale cursor or alias after retirement.',
+    commands: [
+      {
+        label: 'retention driver',
+        argv: [RETENTION_DRIVER],
+        dsn: { DATABASE_URL: 'app' },
+      },
+    ],
+  },
+  {
+    name: 'parser-and-contract',
+    status: 'partial',
+    scope:
+      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the checked-in OpenAPI artifact: statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation.',
+    remaining:
+      'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage and no OpenAPI 3.1 lint beyond the artifact reader that loads the contract. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
+    commands: [
+      {
+        label: 'HTTP fixture driver (wire and contract)',
+        argv: [HTTP_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
+      },
+    ],
+  },
+  {
+    name: 'offline-consumer',
+    status: 'partial',
+    scope:
+      'The packed tarball installed offline into a fresh project outside the repository, its strict TypeScript consumer compiled against the installed declarations, all eight methods imported and actually invoked, the archive contents and manifest asserted, and — when a protected input file is named — the packaged quickstart state/resume exits with its journal at mode 0600 and no text, code or token in any output.',
+    remaining:
+      'the mock Fetch stands in for a live loopback surface, no fixture ledger is read, and the CLI stage is opt-in, so an unrun CLI is never evidence that it passed.',
+    commands: [{ label: 'offline consumer helper', external: 'offline-consumer' }],
+  },
+];
+
+/**
+ * The ordinary local subsets this tree can run deliberately, each with the scope it does and does
+ * not cover. A subset is never a group: its own pass says nothing about a mandatory group.
+ */
+const SUBSETS = [
+  {
+    name: 'bootstrap',
+    status: 'subset',
+    scope:
+      "The supported startup and disabled-fixture journeys that the standard HTTP fixture driver already runs, and nothing of the paused group: the compiled process with the fixture flag off, where `GET /health` answers, `POST /v1/conversations` is not a route at all and the ordinary guard-settings publication succeeds; the offline provisioning entry that writes its private manifest and prints no secret; the two ordinary startup refusals that exit nonzero with one fixed sentence naming their stage; and the flag-on readiness line reporting the revision in force. This subset contains no stopped check: the interrupted session-namespace and cross-owner adversarial verification steps are not in this driver, are not selected here and are never invoked, so the paused `scope-and-bootstrap` group keeps its own standing whatever this lane reports.",
+    commands: [
+      {
+        label: 'HTTP fixture driver (startup and disabled fixture journeys)',
+        argv: [HTTP_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
+      },
+    ],
+  },
+  {
+    name: 'extra-lanes',
+    status: 'subset',
+    scope:
+      "The HTTP driver's opt-in ordinary negative lane over both curl and the installed SDK: three wrong answers and then a locked challenge, a fresh send refused with no receipt, and retries of a message that was never sent. It needs four explicitly provisioned databases of its own — a fresh migrated application database and an initialized provider ledger for the base journey, plus a second initialized pair for the lane — and none may be a group's.",
+    commands: [
+      {
+        label: 'HTTP fixture driver (opt-in negative lane)',
+        argv: [HTTP_DRIVER],
+        dsn: {
+          DATABASE_URL: 'app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger',
+          CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN: 'extra-app',
+          CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN: 'extra-ledger',
+        },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
+      },
+    ],
+  },
+  {
+    name: 'fresh-sdk',
+    status: 'subset',
+    scope:
+      'Produce and validate the external consumer itself: `npm pack` of `@teekirol/conversations` and the checked-in offline helper, in a scratch directory outside the repository. It prints the tarball digest and the consumer directory the other units reuse. With CONVERSATIONS_ACCEPTANCE_CLI_INPUT it also runs the packaged quickstart against the loopback fixture named by TEEKIROL_URL, TEEKIROL_TOKEN and TEEKIROL_SUBJECT.',
+    commands: [{ label: 'offline consumer helper', external: 'offline-consumer' }],
+  },
+  {
+    name: 'pages',
+    status: 'subset',
+    scope:
+      "The read driver's guarded pagination fixtures alone, on their own pair: the size-one walk, the continuation bound to its captured high-water mark, the inherited limit and the cursor expiry refusal. It claims the pagination half only and nothing about the projection group.",
+    commands: [
+      {
+        label: 'fixture read driver (pages)',
+        argv: [READ_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'offline',
+      },
+    ],
+  },
+  {
+    name: 'regression',
+    status: 'subset',
+    scope:
+      "The repository's standard local regression, `node tests/acceptance/run.mjs --quiet`: the measurement and counting rules on synthetic data, with no database, no credentials and no network. It is opt-in here and says nothing about Conversations. A wider `pnpm verify` regression stays a separate operator command and is deliberately not started from this file.",
+    commands: [{ label: 'local acceptance regression', argv: [LOCAL_REGRESSION, '--quiet'] }],
+  },
+];
+
+// ------------------------------------------------------------------------------------ execution
+
+/** Only the paths and locale a child needs; nothing of this process's own settings is inherited. */
+const BASE_VARIABLES = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SHELL', 'USER', 'LOGNAME'];
+
+function baseEnv() {
+  const env = {};
+  for (const name of BASE_VARIABLES) {
+    const value = process.env[name];
+    if (typeof value === 'string' && value !== '') env[name] = value;
+  }
+  return env;
+}
+
+/** The absolute path of one executable on PATH, or `null` when it is not installed. */
+function onPath(name) {
+  const path = process.env.PATH ?? '';
+  for (const entry of path.split(delimiter)) {
+    if (entry === '') continue;
+    const candidate = join(entry, name);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+    } catch {
+      continue;
+    }
+    return candidate;
+  }
+  return null;
+}
+
+/** The milliseconds one command may take; a reviewer may raise or lower it explicitly. */
+function commandTimeout() {
+  const raw = process.env.CONVERSATIONS_ACCEPTANCE_TIMEOUT_MS?.trim() ?? '';
+  if (raw === '') return 1_800_000;
+  if (!/^\d{4,9}$/u.test(raw)) return null;
+  return Number(raw);
+}
+
+/** A command line fit for a report: repository paths relative, the Node binary spelled `node`. */
+function display(argv) {
+  return argv
+    .map((argument) => {
+      if (argument === process.execPath) return 'node';
+      if (!isAbsolute(argument)) return argument;
+      const inside = relative(ROOT, argument);
+      return inside.startsWith('..') || inside === '' ? argument : inside;
+    })
+    .join(' ');
+}
+
+/**
+ * The external consumer directory: the operator's, or one this run produces with the checked-in
+ * helper. The directory has to be a real directory outside the repository, exactly as the drivers
+ * require, because a workspace copy is not the package a partner installs.
+ */
+let consumer = null;
+
+function outsideRepository(absolute) {
+  return !`${absolute}${sep}`.startsWith(`${realpathSync(ROOT)}${sep}`);
+}
+
+function packTarball() {
+  const npm = onPath('npm');
+  if (npm === null) return { ok: false, issue: 'npm was not found on PATH: packing the SDK needs `npm pack`.' };
+  if (!existsSync(join(PACKAGE_DIR, 'package.json'))) {
+    return { ok: false, issue: 'packages/conversations is missing from this checkout.' };
+  }
+  const destination = mkdtempSync(join(tmpdir(), 'teekirol-conversations-pack-'));
+  const packed = spawnSync(npm, ['pack', '--pack-destination', destination], {
+    cwd: PACKAGE_DIR,
+    env: baseEnv(),
+    encoding: 'utf8',
+    timeout: commandTimeout() ?? 1_800_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (packed.status !== 0) {
+    return { ok: false, issue: `\`npm pack\` failed (exit ${packed.status ?? 'timeout'}); run \`pnpm build\` first.` };
+  }
+  const archives = readdirSync(destination).filter((entry) => entry.endsWith('.tgz'));
+  if (archives.length !== 1) {
+    return { ok: false, issue: '`npm pack` did not leave exactly one tarball in its scratch directory.' };
+  }
+  return { ok: true, path: join(destination, archives[0]) };
+}
+
+/**
+ * One run of the checked-in offline helper, on a freshly packed tarball.
+ *
+ * The helper owns everything the external install needs: the archive inspection, the offline
+ * install outside the repository, the strict TypeScript consumer, all eight methods and, when a
+ * protected input file is named, the packaged quickstart.
+ */
+function runOfflineHelper(cliInput) {
+  const bash = onPath('bash');
+  if (bash === null) return { state: 'precondition-missing', issue: 'bash was not found on PATH.' };
+  if (!existsSync(OFFLINE_CONSUMER)) {
+    return { state: 'precondition-missing', issue: 'the checked-in offline consumer helper is missing.' };
+  }
+  const pack = packTarball();
+  if (!pack.ok) return { state: 'precondition-missing', issue: pack.issue };
+  const argv = [OFFLINE_CONSUMER, '--keep-consumer-dir', pack.path];
+  if (cliInput !== null) argv.push('--cli', cliInput);
+  const env = baseEnv();
+  for (const name of ['TEEKIROL_URL', 'TEEKIROL_TOKEN', 'TEEKIROL_SUBJECT']) {
+    const value = process.env[name];
+    if (typeof value === 'string' && value !== '') env[name] = value;
+  }
+  const run = spawnSync(bash, argv, {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+    timeout: commandTimeout() ?? 1_800_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const output = `${run.stdout ?? ''}${run.stderr ?? ''}`;
+  const dir = /^CONVERSATIONS_OFFLINE_CONSUMER_DIR=(.+)$/mu.exec(output)?.[1]?.trim() ?? null;
+  const state = run.status === 0 ? 'passed' : run.status === 2 ? 'precondition-missing' : 'failed';
+  const issue =
+    state === 'passed'
+      ? undefined
+      : run.status === null
+        ? `the offline helper did not finish inside ${commandTimeout() ?? 1_800_000} ms`
+        : state === 'precondition-missing'
+          ? 'the offline helper reported a missing precondition (exit 2); its own line above names it'
+          : `the offline helper exited ${run.status}`;
+  return { state, issue, output, dir };
+}
+
+/** The one consumer directory this invocation reuses, produced on demand or named by the operator. */
+function consumerDir() {
+  if (consumer !== null) return consumer;
+  const named = process.env.CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR?.trim() ?? '';
+  if (named !== '') {
+    if (!isAbsolute(named) || !existsSync(named) || !statSync(named).isDirectory()) {
+      consumer = { state: 'precondition-missing', issue: 'CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR must be an existing absolute directory.' };
+      return consumer;
+    }
+    const real = realpathSync(named);
+    if (!outsideRepository(real)) {
+      consumer = { state: 'precondition-missing', issue: 'CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR must be outside the repository: the installed package is the evidence.' };
+      return consumer;
+    }
+    consumer = { state: 'passed', dir: real };
+    return consumer;
+  }
+  const produced = runOfflineHelper(null);
+  if (produced.state !== 'passed' || produced.dir === null) {
+    consumer = {
+      state: produced.state,
+      issue: produced.issue ?? 'the offline helper did not report the consumer directory it installed.',
+      output: produced.output,
+    };
+    return consumer;
+  }
+  if (!outsideRepository(realpathSync(produced.dir))) {
+    consumer = { state: 'precondition-missing', issue: 'the helper installed the package inside the repository.' };
+    return consumer;
+  }
+  consumer = { state: 'passed', dir: realpathSync(produced.dir) };
+  return consumer;
+}
+
+/** Every database this invocation has already used, so no two units can share one store. */
+const usedStores = new Map();
+
+/**
+ * One command, with the environment it documents and nothing else.
+ *
+ * The slot arithmetic is checked before a child is ever spawned, twice over: the slots of this one
+ * command must name distinct databases, and none of them may be a database another selected unit has
+ * already claimed. Both comparisons use the canonical store identity, so one database spelled
+ * `localhost` here and `127.0.0.1` there is one collision rather than two free slots. A refusal
+ * names the variables at fault, never a value.
+ *
+ * Returns the bounded result the report needs: a state, a line and, when a check refused, the
+ * variable it names. A DSN value never leaves this function.
+ */
+function runCommand(unitName, command, quiet) {
+  const env = baseEnv();
+  const checked = [];
+
+  for (const [variable, slot] of Object.entries(command.dsn ?? {})) {
+    const name = slotVariable(unitName, slot);
+    const declared = checked.find((earlier) => earlier.name === name);
+    if (declared !== undefined) {
+      return {
+        state: 'precondition-missing',
+        issue: `${variable} and ${declared.variable} declare the same slot: one slot variable names one database.`,
+        variable: name,
+      };
+    }
+    const result = checkDsn(name, process.env[name] ?? '');
+    if (!result.ok) return { state: 'precondition-missing', issue: result.issue, variable: name };
+    env[variable] = result.url;
+    checked.push({ variable, name, store: result.store });
+  }
+
+  for (let position = 0; position < checked.length; position += 1) {
+    const entry = checked[position];
+    const twin = checked.slice(0, position).find((earlier) => earlier.store === entry.store);
+    if (twin !== undefined) {
+      return {
+        state: 'precondition-missing',
+        issue: `${entry.name} and ${twin.name} name the same database in this one command: an application store and a provider ledger are separate databases.`,
+        variable: entry.name,
+      };
+    }
+    const owner = usedStores.get(entry.store);
+    if (owner !== undefined) {
+      return {
+        state: 'precondition-missing',
+        issue: `${entry.name} names a database ${owner} already used: each unit needs its own fresh pair in one invocation.`,
+        variable: entry.name,
+      };
+    }
+  }
+  for (const entry of checked) usedStores.set(entry.store, unitName);
+
+  if (command.consumer !== undefined) {
+    const shipped = consumerDir();
+    if (shipped.state !== 'passed') {
+      return { state: shipped.state, issue: shipped.issue, output: shipped.output };
+    }
+    env[command.consumer === 'http' ? 'CONVERSATIONS_HTTP_CONSUMER_DIR' : 'CONVERSATIONS_OFFLINE_CONSUMER_DIR'] =
+      shipped.dir;
+  }
+
+  if (command.python === true) {
+    const python = process.env.CONVERSATIONS_HTTP_PYTHON?.trim() ?? '';
+    if (python === '') {
+      return {
+        state: 'precondition-missing',
+        issue: 'CONVERSATIONS_HTTP_PYTHON is required: the assistant and the contract reader are one interpreter.',
+        variable: 'CONVERSATIONS_HTTP_PYTHON',
+      };
+    }
+    if (!isAbsolute(python) || !existsSync(python)) {
+      return {
+        state: 'precondition-missing',
+        issue: 'CONVERSATIONS_HTTP_PYTHON must be an existing absolute interpreter path.',
+        variable: 'CONVERSATIONS_HTTP_PYTHON',
+      };
+    }
+    env.CONVERSATIONS_HTTP_PYTHON = python;
+  }
+
+  for (const name of command.passthrough ?? []) {
+    const value = process.env[name];
+    if (typeof value === 'string' && value.trim() !== '') env[name] = value.trim();
+  }
+
+  const [head, ...rest] = command.argv;
+  const tool = head === 'bash' ? onPath('bash') : process.execPath;
+  if (tool === null) return { state: 'precondition-missing', issue: 'bash was not found on PATH.' };
+  const args = head === 'bash' ? rest : command.argv;
+
+  if (!quiet) process.stdout.write(`\n$ ${display([head === 'bash' ? tool : 'node', ...args])}\n`);
+  const run = spawnSync(tool, args, {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+    timeout: commandTimeout() ?? 1_800_000,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  const output = `${run.stdout ?? ''}${run.stderr ?? ''}`;
+  if (output !== '') process.stdout.write(output.endsWith('\n') ? output : `${output}\n`);
+  if (run.status === 0) return { state: 'passed' };
+  if (run.status === 2) {
+    return { state: 'precondition-missing', issue: 'the command reported a missing precondition (exit 2)', output };
+  }
+  if (run.status === null) {
+    return { state: 'failed', issue: `the command did not finish inside ${commandTimeout() ?? 1_800_000} ms`, output };
+  }
+  return { state: 'failed', issue: `the command exited ${run.status}`, output };
+}
+
+/**
+ * The offline-consumer external lane, run as one unit instead of as a prerequisite.
+ *
+ * The command line is printed before anything is packed: the tarball does not exist yet, and its
+ * scratch path is this run's own business rather than a report line.
+ */
+function runExternalUnit(quiet) {
+  const cliInput = process.env.CONVERSATIONS_ACCEPTANCE_CLI_INPUT?.trim() ?? '';
+  if (!quiet) {
+    const helper = relative(ROOT, OFFLINE_CONSUMER);
+    const cli = cliInput === '' ? '' : ' --cli <protected input file>';
+    process.stdout.write(`\n$ bash ${helper} --keep-consumer-dir <freshly packed tarball>${cli}\n`);
+  }
+  const result = runOfflineHelper(cliInput === '' ? null : cliInput);
+  if (result.output !== undefined && result.output !== '') {
+    process.stdout.write(result.output.endsWith('\n') ? result.output : `${result.output}\n`);
+  }
+  return result;
+}
+
+// -------------------------------------------------------------------------------------- reporting
+
+const STATE_LABEL = {
+  passed: 'PASSED',
+  failed: 'FAILED',
+  'precondition-missing': 'NOT RUN (missing precondition)',
+};
+
+/**
+ * The five standings a unit can report, kept distinct on purpose: only `FULL` is a group pass, a
+ * `SUBSET` is an ordinary local lane, and `PARTIAL`, `PAUSED` and `MISSING` are never a pass.
+ */
+const STANDING_LABEL = {
+  full: 'FULL',
+  partial: 'PARTIAL',
+  paused: 'PAUSED',
+  missing: 'MISSING',
+  subset: 'SUBSET',
+};
+
+/** The environment a unit needs, spelled for `--list` and for a refusal's own line. */
+function requiredVariables(unit) {
+  const names = new Set();
+  for (const command of unit.commands) {
+    for (const slot of Object.values(command.dsn ?? {})) names.add(slotVariable(unit.name, slot));
+    if (command.python === true) names.add('CONVERSATIONS_HTTP_PYTHON');
+  }
+  return [...names].sort();
+}
+
+/** The optional variables a unit forwards unchanged; none of them is created or defaulted here. */
+function optionalVariables(unit) {
+  const names = new Set();
+  for (const command of unit.commands) {
+    for (const name of command.passthrough ?? []) names.add(name);
+  }
+  return [...names].sort();
+}
+
+function printUnit(unit, kind) {
+  process.stdout.write(`\n== ${kind} ${unit.name} — ${STANDING_LABEL[unit.status] ?? unit.status}\n`);
+  if (unit.scope !== undefined) process.stdout.write(`   scope: ${unit.scope}\n`);
+  if (unit.note !== undefined) {
+    const heading = unit.status === 'paused' ? 'stopped' : unit.status === 'missing' ? 'unmapped' : 'note';
+    process.stdout.write(`   ${heading}: ${unit.note}\n`);
+  }
+  if (unit.remaining !== undefined) process.stdout.write(`   unfinished: ${unit.remaining}\n`);
+  if (unit.commands.length === 0) return;
+  const needs = requiredVariables(unit);
+  if (needs.length !== 0) process.stdout.write(`   needs: ${needs.join(', ')}\n`);
+  const optional = optionalVariables(unit);
+  if (optional.length !== 0) process.stdout.write(`   optional: ${optional.join(', ')}\n`);
+  for (const command of unit.commands) {
+    if (command.argv !== undefined) {
+      process.stdout.write(`   command: ${display(command.argv)}\n`);
+    } else if (command.external === 'offline-consumer') {
+      process.stdout.write(
+        `   command: bash ${relative(ROOT, OFFLINE_CONSUMER)} --keep-consumer-dir <a freshly packed tarball>\n`,
+      );
+    }
+  }
+}
+
+function listUnits() {
+  process.stdout.write('conversations acceptance — groups\n');
+  for (const group of GROUPS) printUnit(group, 'group');
+  process.stdout.write('\nconversations acceptance — ordinary subsets\n');
+  for (const subset of SUBSETS) printUnit(subset, 'subset');
+  process.stdout.write(
+    '\nEach variable is one explicitly provisioned scratch loopback database. Provider ledgers need\n' +
+      '`tests/acceptance/conversations/fixture-issuance-ledger.sql` applied with psql; every application\n' +
+      'database needs `pnpm db:migrate:deploy`. This file never creates, migrates, empties or drops one.\n' +
+      'A unit\'s database slots must be distinct after loopback canonicalization, and no database may be\n' +
+      'named by two units of one invocation. CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR,\n' +
+      'CONVERSATIONS_ACCEPTANCE_CLI_INPUT and the optional lines above are the operator\'s to set;\n' +
+      'without the first, the external SDK is packed and installed by the checked-in offline helper\n' +
+      'once per run, and that offline install depends on host-enforced egress isolation.\n' +
+      'Only FULL is a group pass: PARTIAL, PAUSED and MISSING keep the full gate nonzero.\n',
+  );
+}
+
+// ------------------------------------------------------------------------------------------- main
+
+const argv = process.argv.slice(2);
+const selection = { group: null, subset: null, quiet: false };
+
+function usageError(message) {
+  process.stderr.write(`${message}\n${USAGE}\n`);
+  process.exit(2);
+}
+
+for (let index = 0; index < argv.length; index += 1) {
+  const argument = argv[index];
+  if (argument === '--help' || argument === '-h') {
+    process.stdout.write(`${USAGE}\n`);
+    process.exit(0);
+  } else if (argument === '--list') {
+    listUnits();
+    process.exit(0);
+  } else if (argument === '--quiet') {
+    selection.quiet = true;
+  } else if (argument === '--group' || argument === '--subset') {
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) usageError(`${argument} needs a name.`);
+    selection[argument.slice(2)] = value;
+    index += 1;
+  } else if (argument.startsWith('--group=') || argument.startsWith('--subset=')) {
+    const [flag, value] = [argument.slice(2, argument.indexOf('=')), argument.slice(argument.indexOf('=') + 1)];
+    if (value === '') usageError(`--${flag} needs a name.`);
+    selection[flag] = value;
+  } else {
+    usageError(`unknown argument "${argument}"`);
+  }
+}
+
+if (commandTimeout() === null) {
+  usageError('CONVERSATIONS_ACCEPTANCE_TIMEOUT_MS must be a number of milliseconds.');
+}
+
+if (selection.group !== null && selection.subset !== null) {
+  usageError('--group and --subset are taken one at a time: they select different promises.');
+}
+
+const knownGroups = GROUPS.map((group) => group.name);
+const knownSubsets = SUBSETS.map((subset) => subset.name);
+
+let selected;
+let kind;
+let single = false;
+if (selection.group !== null) {
+  selected = GROUPS.find((group) => group.name === selection.group);
+  if (selected === undefined) usageError(`unknown group "${selection.group}"; known groups: ${knownGroups.join(', ')}`);
+  kind = 'group';
+  single = true;
+} else if (selection.subset !== null) {
+  selected = SUBSETS.find((subset) => subset.name === selection.subset);
+  if (selected === undefined) usageError(`unknown subset "${selection.subset}"; known subsets: ${knownSubsets.join(', ')}`);
+  kind = 'subset';
+  single = true;
+} else {
+  selected = null;
+  kind = 'group';
+}
+
+const units = selected === null ? GROUPS : [selected];
+
+process.stdout.write(
+  [
+    'conversations acceptance',
+    `selection: ${selected === null ? `the full gate (${GROUPS.length} groups)` : `${kind} ${selected.name}`}`,
+    'checkout: this worktree; nothing is created, migrated, dropped or published here',
+  ].join('\n') + '\n',
+);
+
+const outcome = [];
+let usageExit = false;
+
+for (const unit of units) {
+  printUnit(unit, kind);
+  const record = { unit, kind, status: unit.status, commands: [] };
+  if (unit.commands.length === 0) {
+    process.stdout.write(
+      unit.status === 'paused'
+        ? '   result: PAUSED — the checks this group needs are stopped and were not invoked\n'
+        : '   result: MISSING — no approved local evidence is mapped for this group\n',
+    );
+    outcome.push(record);
+    continue;
+  }
+  for (const command of unit.commands) {
+    const result =
+      command.external === 'offline-consumer'
+        ? runExternalUnit(selection.quiet)
+        : runCommand(unit.name, command, selection.quiet);
+    if (result.issue !== undefined) {
+      const line = `${STATE_LABEL[result.state] ?? result.state} — ${result.issue}`;
+      process.stdout.write(`   ${line}\n`);
+    } else {
+      process.stdout.write(`   ${STATE_LABEL[result.state] ?? result.state}\n`);
+    }
+    record.commands.push(result);
+    if (result.state === 'precondition-missing' && single) usageExit = true;
+  }
+  const failed = record.commands.some((command) => command.state !== 'passed');
+  record.passed = !failed;
+  if (failed) {
+    const blocked = record.commands.some((command) => command.state === 'precondition-missing');
+    process.stdout.write(
+      blocked
+        ? '   result: NOT RUN — a wired command stopped on a missing precondition; nothing of this unit is evidence\n'
+        : '   result: FAILED — a wired command did not pass\n',
+    );
+  } else if (unit.status === 'full') {
+    process.stdout.write('   result: FULL GROUP PASS — every observation this group needs was mapped and passed\n');
+  } else if (unit.status === 'subset') {
+    process.stdout.write('   result: SUBSET PASSED — an ordinary local lane; it is not any mandatory group pass\n');
+  } else {
+    process.stdout.write(
+      '   result: PARTIAL GROUP — its declared subset passed; the group itself is unfinished and this is not a group pass\n',
+    );
+  }
+  outcome.push(record);
+}
+
+// ------------------------------------------------------------------------------------- the verdict
+
+const counts = { full: 0, partial: 0, subset: 0, paused: 0, missing: 0, failed: 0, blocked: 0 };
+const lines = [];
+for (const record of outcome) {
+  const blocked = record.commands.some((command) => command.state === 'precondition-missing');
+  let ran;
+  if (record.commands.length === 0) {
+    ran = record.unit.status === 'paused' ? 'not run (stopped)' : 'not run (unmapped)';
+  } else if (record.passed) {
+    ran = record.unit.status === 'full' ? 'group pass' : 'subset passed';
+  } else {
+    ran = blocked ? 'not run (precondition)' : 'failed';
+  }
+  if (record.commands.length === 0) {
+    if (record.unit.status === 'paused') counts.paused += 1;
+    else counts.missing += 1;
+  } else if (record.passed) {
+    if (record.unit.status === 'full') counts.full += 1;
+    else if (record.unit.status === 'subset') counts.subset += 1;
+    else counts.partial += 1;
+  } else if (blocked) {
+    counts.blocked += 1;
+  } else {
+    counts.failed += 1;
+  }
+  lines.push(
+    `${record.unit.name.padEnd(28)} ${(STANDING_LABEL[record.unit.status] ?? record.unit.status).padEnd(8)} ${ran}`,
+  );
+}
+
+process.stdout.write(`\n${lines.join('\n')}\n`);
+
+const incomplete = outcome.filter((record) => record.unit.status !== 'full' || record.passed !== true).length;
+const passed = selected !== null && outcome[0].passed === true;
+const verdict =
+  selected === null
+    ? incomplete === 0
+      ? `PASSING — every one of the ${GROUPS.length} groups is FULL`
+      : `NOT PASSING — ${incomplete} of ${outcome.length} groups are not FULL; the release gate is intentionally nonzero`
+    : passed === false
+      ? 'NOT PASSING — this selection has no passing local evidence'
+      : selected.status === 'subset'
+        ? 'SUBSET PASSED — an ordinary local lane, not a mandatory group pass; the full gate stays nonzero'
+        : selected.status === 'partial'
+          ? 'PARTIAL GROUP — its declared subset passed; the group and the full gate stay nonzero'
+          : 'NOT PASSING';
+
+process.stdout.write(
+  [
+    '',
+    `Units: ${outcome.length} — full group pass ${counts.full}, partial group subset passed ${counts.partial}, subset passed ${counts.subset}, paused ${counts.paused}, missing ${counts.missing}, not run for want of a precondition ${counts.blocked}, failed ${counts.failed}.`,
+    `Verdict: ${verdict}.`,
+    `The full gate is green only when all ${GROUPS.length} groups are FULL; this tree maps ${GROUPS.filter((group) => group.status === 'full').length} of them completely, so the intentionally partial release gate stays nonzero and a passing subset never changes that.`,
+  ].join('\n') + '\n',
+);
+
+if (usageExit) process.exit(2);
+if (selected === null) process.exit(incomplete === 0 ? 0 : 1);
+if (outcome[0].commands.length === 0) process.exit(1);
+process.exit(outcome[0].passed === true ? 0 : 1);
