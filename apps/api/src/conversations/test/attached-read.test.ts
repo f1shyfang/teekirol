@@ -8,6 +8,7 @@ import type {
   ConversationChallengeIssuanceState,
   ConversationChallengeVerificationStatus,
   IntakeConversation,
+  UnactivatedIssuanceRead,
 } from '@teekirol/db';
 
 import type { ConversationAuthenticator } from '../authenticator.js';
@@ -33,9 +34,12 @@ const PRINCIPAL = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OWNER = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const CONVERSATION = '33333333-3333-4333-8333-333333333333';
 const CASE = '55555555-5555-4555-8555-555555555555';
+const OTHER_CASE = '55555555-5555-4555-8555-555555555556';
 const CHALLENGE = '66666666-6666-4666-8666-666666666666';
 const CLIENT_MESSAGE = '77777777-7777-4777-8777-777777777777';
 const VERIFICATION = '88888888-8888-4888-8888-888888888888';
+/** A trusted verification of this same case that is not the intent's own. */
+const OTHER_VERIFICATION = '88888888-8888-4888-8888-888888888889';
 const INBOUND_MESSAGE = '99999999-9999-4999-8999-999999999999';
 const PROMPT_MESSAGE = 'abababab-abab-4bab-8bab-abababababab';
 const SUBJECT = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -78,18 +82,13 @@ interface World {
   completionState: 'outstanding' | 'completed' | null;
   challenge: ChallengeFacts | null;
   /**
-   * The conversation's own terminal, never-activated issuance, as the narrow issuance read reports it.
+   * What the bounded issuance read answers when no challenge was read.
    *
-   * It is what a challenge that never activated has instead of a record, and it is only ever returned
-   * when no challenge was activated at all — the store's own exclusive shape.
+   * It is the distinction only the lifecycle row can make: a never-activated terminal intent, an
+   * activation whose required history does or does not resolve, or no fact at all. It is only ever
+   * asked when the challenge read answered nothing.
    */
-  terminalIssuance: {
-    intentId: string;
-    clientMessageId: string;
-    state: 'expired' | 'unavailable';
-    terminalAt: Date;
-    expiresAt: Date;
-  } | null;
+  issuanceRead: UnactivatedIssuanceRead;
   /** What the directory says about the exact presentation address. */
   directory: 'holder' | 'private' | 'shared' | 'other' | 'unavailable';
   /** What the directory says about the resource the verification was scoped to. */
@@ -109,6 +108,25 @@ interface World {
   lockCalls: number;
   /** How many times the final disclosure transaction fenced the guard's settings. */
   fenceCalls: number;
+  /** What the State read asked past its decision: the handoff hint, and the challenge row it described. */
+  handoffReads: number;
+  /** The exact identities the bounded issuance read was asked for. */
+  issuanceInput: unknown;
+  /** How many times this read asked the conversation's own challenge row. */
+  challengeReads: number;
+  /**
+   * The read number on which this conversation's activated challenge becomes visible: `2` models an
+   * activation that committed between the authority's first challenge read and its retry.
+   */
+  challengeAppearsOnRead: number;
+  /**
+   * The record the challenge's own verification id resolves to: this company's and this case's, none at
+   * all, or one that names another case.
+   */
+  verificationRecord: 'own' | 'absent' | 'other_case';
+  /** How many times the optional completion and directory reads were asked. */
+  completionReads: number;
+  directoryReads: number;
   revokedAfterLocks: number | null;
 }
 
@@ -133,7 +151,7 @@ function world(overrides: Partial<World> = {}): World {
     verificationStatus: 'succeeded',
     completionState: 'completed',
     challenge: activeChallenge(),
-    terminalIssuance: null,
+    issuanceRead: { kind: 'absent' },
     directory: 'holder',
     resource: 'owned',
     committed: 2n,
@@ -175,6 +193,13 @@ function world(overrides: Partial<World> = {}): World {
     projectionUnavailable: false,
     lockCalls: 0,
     fenceCalls: 0,
+    handoffReads: 0,
+    issuanceInput: null,
+    challengeReads: 0,
+    challengeAppearsOnRead: 1,
+    verificationRecord: 'own',
+    completionReads: 0,
+    directoryReads: 0,
     revokedAfterLocks: null,
     ...overrides,
   };
@@ -268,13 +293,27 @@ function scopeFor(state: World): ConciergeTransactionScope {
     },
     verifications: {
       async findById() {
-        if (!state.caseAttached) return null;
-        return verificationOf(state);
+        if (!state.caseAttached || state.verificationRecord === 'absent') return null;
+        const record = verificationOf(state);
+        return state.verificationRecord === 'other_case' ? { ...record, caseId: OTHER_CASE } : record;
+      },
+    },
+    issuance: {
+      async readUnactivatedIssuance(input: unknown) {
+        state.issuanceInput = input;
+        return state.issuanceRead;
       },
     },
     proof: {
       async readConversationChallenge(): Promise<Record<string, unknown> | null> {
-        if (!state.caseAttached || state.challenge === null) return null;
+        state.challengeReads += 1;
+        if (
+          !state.caseAttached ||
+          state.challenge === null ||
+          state.challengeReads < state.challengeAppearsOnRead
+        ) {
+          return null;
+        }
         return {
           challengeAlias: CHALLENGE,
           caseId: CASE,
@@ -295,6 +334,7 @@ function scopeFor(state: World): ConciergeTransactionScope {
         };
       },
       async readCompletion(): Promise<Pick<ApiProofCompletion, 'state'> | null> {
+        state.completionReads += 1;
         if (state.completionState === null) return null;
         return { state: state.completionState };
       },
@@ -327,6 +367,7 @@ function scopeFor(state: World): ConciergeTransactionScope {
         };
       },
       async readLatestHandoff() {
+        state.handoffReads += 1;
         return {
           handoffId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
           status: 'requested',
@@ -390,6 +431,7 @@ function authenticatorFor(): ConversationAuthenticator {
 function directoryFor(state: World): ResourceDirectoryPort {
   return {
     async describe() {
+      state.directoryReads += 1;
       if (state.resource === 'unavailable') throw new Error('the directory is down');
       if (state.resource === 'absent') return { kind: 'not_found' as const };
       const owner = state.resource === 'foreign' ? OTHER_SUBJECT : SUBJECT;
@@ -405,6 +447,7 @@ function directoryFor(state: World): ResourceDirectoryPort {
       };
     },
     async subjectsForContact() {
+      state.directoryReads += 1;
       if (state.directory === 'unavailable') throw new Error('the directory is down');
       if (state.directory === 'shared') return [SUBJECT, OTHER_SUBJECT];
       if (state.directory === 'other') return [OTHER_SUBJECT];
@@ -581,6 +624,224 @@ test('an incomplete success audit reads locked with checking and the challenge h
   assert.equal(state.challenge?.challengeId, CHALLENGE);
   assert.equal(state.handoff, null);
   assert.equal(state.retrySubmissionId, null);
+});
+
+/** The conversation's own never-activated terminal intent, as the bounded issuance read reports it. */
+function terminalIssuance(
+  state: 'expired' | 'unavailable',
+): Extract<UnactivatedIssuanceRead, { kind: 'terminal' }> {
+  return {
+    kind: 'terminal',
+    issuance: {
+      intentId: '77777777-7777-4777-8777-7777777777aa',
+      clientMessageId: CLIENT_MESSAGE,
+      state,
+      terminalAt: new Date(NOW.getTime() - MINUTE),
+      expiresAt: new Date(NOW.getTime() - MINUTE),
+    },
+  };
+}
+
+/**
+ * The activated issuance whose required record joined: the intent's own admitted message and
+ * verification id, as the bounded lifecycle read reports them.
+ *
+ * The caller's one bounded re-read has to name both, so a fixture can hand this answer either the
+ * challenge's own identities or a trusted same-case pair that is not that challenge's.
+ */
+function historyResolved(
+  overrides: Partial<
+    Pick<Extract<UnactivatedIssuanceRead, { kind: 'activated_with_history' }>, 'clientMessageId' | 'verificationId'>
+  > = {},
+): Extract<UnactivatedIssuanceRead, { kind: 'activated_with_history' }> {
+  return {
+    kind: 'activated_with_history',
+    clientMessageId: CLIENT_MESSAGE,
+    verificationId: VERIFICATION,
+    ...overrides,
+  };
+}
+
+test('an activated issuance whose required history is missing is one bounded 503 and no State', async () => {
+  // The conversation's own issuance records an activation whose required record this deployment cannot
+  // resolve. No stage may be reported for it, so the read takes its bounded unavailability before it
+  // builds a State at all: no 200 body exists, no hint is described and the optional handoff read is
+  // never asked. Nothing is written and nothing internal is disclosed.
+  const state = world({
+    challenge: null,
+    issuanceRead: { kind: 'activated_without_history' },
+  });
+
+  const refused = await serviceFor(state, true).readState(REQUEST);
+
+  assert.equal(refused.ok, false);
+  if (refused.ok) return assert.fail('a refusal was expected');
+  assert.equal(refused.code, 'temporarily_unavailable');
+  assert.equal(refused.status, 503);
+  assert.equal(refused.reason, 'persistence_unavailable');
+  assert.equal(typeof refused.retryAfterSeconds, 'number');
+  assert.equal((refused as { state?: unknown }).state, undefined);
+  assert.equal(state.handoffReads, 0);
+  assert.equal(state.completionReads, 0);
+  assert.equal(state.directoryReads, 0);
+  // The lifecycle read is asked for exactly the conversation, case, principal, owner and private
+  // address this read already holds — never for a value a caller could name.
+  assert.deepEqual(state.issuanceInput, {
+    companyId: COMPANY,
+    conversationId: CONVERSATION,
+    caseId: CASE,
+    principalId: PRINCIPAL,
+    ownerId: OWNER,
+    address: ADDRESS,
+  });
+});
+
+test('a page of an activated issuance without its required history is the same bounded 503', async () => {
+  // A page is not answered over history the authority could not classify either: no message, no cursor
+  // and no partial page, and the optional projections are never reached.
+  const state = world({
+    challenge: null,
+    issuanceRead: { kind: 'activated_without_history' },
+  });
+
+  const refused = await serviceFor(state, true).readMessages(REQUEST);
+
+  assert.equal(refused.ok, false);
+  if (refused.ok) return assert.fail('a refusal was expected');
+  assert.equal(refused.code, 'temporarily_unavailable');
+  assert.equal(refused.status, 503);
+  assert.equal((refused as { page?: unknown }).page, undefined);
+  assert.equal(state.fenceCalls, 0);
+});
+
+test('an ambiguity of exact candidates, and a row shape this release cannot classify, are the same 503', async () => {
+  // Two exact candidates and one unclassifiable row are neither the stage the issuance stage owns nor
+  // the terminal fact: no classification may be invented for them, so both take the bounded
+  // unavailability instead of an `issuing` answer nobody committed.
+  for (const issuanceRead of [{ kind: 'ambiguous' }, { kind: 'unresolved' }] as const) {
+    const state = world({ challenge: null, issuanceRead });
+
+    const refused = await serviceFor(state, true).readState(REQUEST);
+
+    assert.equal(refused.ok, false, issuanceRead.kind);
+    if (refused.ok) continue;
+    assert.equal(refused.code, 'temporarily_unavailable', issuanceRead.kind);
+    assert.equal(refused.status, 503, issuanceRead.kind);
+    assert.equal((refused as { state?: unknown }).state, undefined, issuanceRead.kind);
+    assert.equal(state.handoffReads, 0, issuanceRead.kind);
+    assert.equal(state.completionReads, 0, issuanceRead.kind);
+    assert.equal(state.directoryReads, 0, issuanceRead.kind);
+  }
+});
+
+test('an activation whose challenge is still not readable on the one retry is the same 503', async () => {
+  // The fallback proved an activation with its required record, but the one bounded re-read still
+  // answers nothing — history this read cannot resolve into a challenge. It is not "issuing", so the
+  // read answers its bounded unavailability and describes no State at all.
+  const state = world({ challenge: null, issuanceRead: historyResolved() });
+
+  const refused = await serviceFor(state, true).readState(REQUEST);
+
+  assert.equal(refused.ok, false);
+  if (refused.ok) return assert.fail('a refusal was expected');
+  assert.equal(refused.code, 'temporarily_unavailable');
+  assert.equal(refused.status, 503);
+  assert.equal((refused as { state?: unknown }).state, undefined);
+  // Exactly one retry: the authority's own read and that one re-read, and no State body to build.
+  assert.equal(state.challengeReads, 2);
+  assert.equal(state.handoffReads, 0);
+});
+
+test('a required record that does not resolve for this case short-circuits before the optional reads', async () => {
+  // The challenge read proves this intent activated, so the record its activation writes is required. A
+  // missing one, or one that names another case, is inconsistent history: it is answered before any
+  // optional completion, proof hint or directory call, and no State is disclosed.
+  for (const verificationRecord of ['absent', 'other_case'] as const) {
+    const state = world({ verificationRecord });
+
+    const refused = await serviceFor(state, true).readState(REQUEST);
+
+    assert.equal(refused.ok, false, verificationRecord);
+    if (refused.ok) continue;
+    assert.equal(refused.code, 'temporarily_unavailable', verificationRecord);
+    assert.equal(refused.status, 503, verificationRecord);
+    assert.equal((refused as { state?: unknown }).state, undefined, verificationRecord);
+    assert.equal(state.completionReads, 0, verificationRecord);
+    assert.equal(state.directoryReads, 0, verificationRecord);
+    assert.equal(state.handoffReads, 0, verificationRecord);
+  }
+});
+
+test('a genuinely prepared issuance is still the ordinary issuing State, never an outage', async () => {
+  // The other side of the distinction: a `prepared` (or `contacting`) issuance is the issuance stage's
+  // own next step, so the State says so and nothing is called inconsistent.
+  const state = world({ challenge: null, issuanceRead: { kind: 'pending' } });
+
+  const body = await stateOf(serviceFor(state, true));
+
+  assert.equal(body.access, 'locked');
+  assert.equal(body.verificationState, 'issuing');
+  assert.equal(body.challenge, null);
+});
+
+test('a never-activated terminal issuance keeps its own classification and is not an outage', async () => {
+  // The other half of the distinction: an intent that ended before it ever activated wrote no record,
+  // so its terminal stage is an ordinary answer — the State describes it and nothing is called missing.
+  const expired = await stateOf(
+    serviceFor(world({ challenge: null, issuanceRead: terminalIssuance('expired') }), true),
+  );
+  assert.equal(expired.access, 'locked');
+  assert.equal(expired.verificationState, 'expired');
+  assert.equal(expired.challenge, null);
+
+  const withdrawn = await stateOf(
+    serviceFor(world({ challenge: null, issuanceRead: terminalIssuance('unavailable') }), true),
+  );
+  assert.equal(withdrawn.access, 'locked');
+  assert.equal(withdrawn.verificationState, 'locked');
+});
+
+test('an activation that carries its history now is read again and described ordinarily', async () => {
+  // The first challenge read answered nothing because the activation committed after it. The issuance
+  // row reports that activation with the record it requires, so the challenge is read once more: the
+  // State is the ordinary verified one and no integrity answer is invented for work newer than the read.
+  const state = world({ challengeAppearsOnRead: 2, issuanceRead: historyResolved() });
+
+  const body = await stateOf(serviceFor(state, true));
+
+  assert.equal(body.access, 'verified');
+  assert.equal(body.verificationState, 'verified');
+  // A verified access carries no challenge hint, exactly as it did before the retry existed.
+  assert.equal(body.challenge, null);
+  // The authority's own read, its retry, and the State body's own read of the challenge it describes.
+  assert.equal(state.challengeReads, 3);
+});
+
+test('a same-case re-read of another activation is never this issuance and stays unavailable', async () => {
+  // The fallback proved an activation whose own admitted message, or whose own verification id, is not
+  // the one the bounded re-read answers — a trusted sibling activation of this same case. Correlating
+  // by the case alone would describe that sibling as this conversation's own issuance, so both are
+  // unresolved history: the bounded unavailability, with no State, no hint and no further read.
+  for (const intent of [
+    historyResolved({ clientMessageId: PROMPT_MESSAGE }),
+    historyResolved({ verificationId: OTHER_VERIFICATION }),
+  ]) {
+    const state = world({ challengeAppearsOnRead: 2, issuanceRead: intent });
+
+    const refused = await serviceFor(state, true).readState(REQUEST);
+
+    assert.equal(refused.ok, false);
+    if (refused.ok) continue;
+    assert.equal(refused.code, 'temporarily_unavailable');
+    assert.equal(refused.status, 503);
+    assert.equal((refused as { state?: unknown }).state, undefined);
+    // Exactly one re-read, and nothing decided, described or written past it.
+    assert.equal(state.challengeReads, 2);
+    assert.equal(state.completionReads, 0);
+    assert.equal(state.directoryReads, 0);
+    assert.equal(state.handoffReads, 0);
+    assert.equal(state.fenceCalls, 0);
+  }
 });
 
 test('a counted slot still being decided exposes its own exact public S with the checking state', async () => {

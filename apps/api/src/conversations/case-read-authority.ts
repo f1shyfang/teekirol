@@ -67,25 +67,47 @@ const READABLE_CASE_STATUSES: ReadonlySet<string> = new Set([
 const READ_PERMISSION: Permission = 'read';
 
 /**
+ * The refusals that are the challenge's own proof rather than authority this read lost.
+ *
+ * These are the ordinary course of a challenge that has not completed yet: a link a completed
+ * verification has not written, a record that has not completed, lapsed or can no longer be applied,
+ * and an own issuance that ended before it ever activated a record. Each of them is reported beside
+ * the challenge's own persisted stage, so the send, the State projection and the page answer with the
+ * stage the conversation actually reached instead of pretending authority was lost.
+ */
+export type ChallengeProofRefusal =
+  | 'link_absent'
+  | 'link_mismatch'
+  | 'verification_pending'
+  | 'verification_unissued'
+  | 'verification_lapsed'
+  | 'verification_unusable';
+
+/**
  * Why an attached case read was refused. Internal telemetry, never a wire field.
  *
- * The names separate the two very different situations a refusal can mean, because the State
- * projection answers them differently: `verification_pending` and the two link refusals are the
- * ordinary course of a challenge that has not completed yet, while every other refusal is authority
- * this read has *lost* and must therefore suppress rather than describe.
+ * The names separate the situations a refusal can mean, because the State projection answers them
+ * differently: `verification_pending` and the two link refusals are the ordinary course of a challenge
+ * that has not completed yet, while every other refusal is authority this read has *lost* and must
+ * therefore suppress rather than describe.
+ *
+ * `issuance_unresolved` is neither: the conversation's own issuance could not be resolved into a fact
+ * or a stage. That is an inconsistency of persisted state or an activation this read could not read
+ * again — an activated intent whose required record does not resolve, an ambiguity of exact
+ * candidates, a row shape this release cannot classify, or an activation whose challenge is still not
+ * readable — or is not that intent's own — on the one bounded retry. It is not a stage, so it carries
+ * no classification at all and is answered by the caller's bounded unavailability rather than by a
+ * pending, historical-success or terminal-unactivated answer. It is decided after the case's own
+ * authority, which answers exactly as it always did.
  */
 export type CaseReadRefusal =
   | 'case_absent'
   | 'case_unproven'
   | 'case_not_readable'
-  | 'link_absent'
-  | 'link_mismatch'
+  | ChallengeProofRefusal
   | 'verification_absent'
-  | 'verification_unissued'
   | 'verification_mismatch'
-  | 'verification_pending'
-  | 'verification_lapsed'
-  | 'verification_unusable'
+  | 'issuance_unresolved'
   | 'resource_absent'
   | 'resource_mismatch'
   | 'owner_mismatch'
@@ -139,6 +161,19 @@ export interface CaseReadFacts {
    * instants, and nothing a caller could present as a proof.
    */
   readonly terminalIssuance: TerminalUnactivatedIssuance | null;
+  /**
+   * Whether this conversation's own issuance could not be resolved into a fact or a stage at all.
+   *
+   * It is the one integrity fact of this read: an activation whose required record does not resolve,
+   * an ambiguity of exact candidates, a stored row shape this release cannot classify, or an
+   * activation this read could not read again as this intent's own challenge. None of them is a stage,
+   * so nothing is classified from them and the caller answers its own bounded unavailability.
+   *
+   * It is never inferred from an optional row: a slot the provider may still answer, a completion the
+   * app still owes and a retired provider route are all legitimately outstanding or already spent, and
+   * each of them keeps its own ordinary answer.
+   */
+  readonly issuanceUnresolved: boolean;
   /** The verification record this conversation's own challenge names, or null. */
   readonly verification: Verification | null;
   /** The completion of this challenge's success, or null. */
@@ -161,6 +196,10 @@ export interface CaseReadFacts {
  * challenge), `checking` (work the provider may still settle, or a success still owed its audit),
  * and the two terminal states no fresh proof can be requested on — `expired` (its window closed) and
  * `locked` (it ended without success, or its intent was withheld).
+ *
+ * There is no sixth state: an issuance this read could not resolve into a fact or a stage is refused
+ * as `issuance_unresolved` and carries no proof state at all, so no caller can read an unknown stage
+ * out of rows nobody classified.
  */
 export type ChallengeProofState = 'issuing' | 'answerable' | 'checking' | 'expired' | 'locked';
 
@@ -259,9 +298,10 @@ export function challengeProofState(facts: {
  * issuance that ended before it ever activated a record are the ordinary course of a challenge. Every
  * other refusal — a case that is gone, unproven or no longer readable, a resource the directory no
  * longer names, an owner or an address that is somebody else's — is authority this read has lost, and
- * says nothing about the challenge.
+ * says nothing about the challenge. The one integrity refusal, `issuance_unresolved`, is neither: it is
+ * not a proof refusal either, so no stage is reported beside it.
  */
-export function isChallengeProofRefusal(reason: CaseReadRefusal): boolean {
+export function isChallengeProofRefusal(reason: CaseReadRefusal): reason is ChallengeProofRefusal {
   return (
     reason === 'link_absent' ||
     reason === 'link_mismatch' ||
@@ -292,16 +332,36 @@ export type CaseReadDecision =
       readonly addressBinding: CaseAddressBinding;
     }
   | {
+      readonly kind: 'challenge_proof';
       readonly ok: false;
-      readonly reason: CaseReadRefusal;
+      /** The proof refusal, one of the challenge's own rather than authority this read lost. */
+      readonly reason: ChallengeProofRefusal;
       /**
        * The challenge's own proof state beside the refusal, classified by the shared rule above.
        *
        * It is what lets a caller tell a challenge that is over from authority that was lost: the
        * reason names which check refused, and this names the stage the conversation's own challenge
-       * had reached when it did.
+       * had reached when it did. It is one of the five stages and never a name for uncertainty, which
+       * is why it exists only on this member.
        */
       readonly proofState: ChallengeProofState;
+    }
+  | {
+      readonly kind: 'issuance_unresolved';
+      readonly ok: false;
+      /** The one integrity answer: an issuance this read could not resolve into a fact or a stage. */
+      readonly reason: 'issuance_unresolved';
+    }
+  | {
+      readonly kind: 'lost_authority';
+      readonly ok: false;
+      /**
+       * Authority this read has lost: the case, the address, the record or the resource.
+       *
+       * It carries no proof state at all, so a caller cannot describe a stage this read did not
+       * classify, and the State projection suppresses the state rather than reporting one.
+       */
+      readonly reason: Exclude<CaseReadRefusal, ChallengeProofRefusal | 'issuance_unresolved'>;
     };
 
 /** One instant, as the identity rules read it. */
@@ -368,6 +428,31 @@ function refusalOfDenial(reason: ResumeDenialReason): CaseReadRefusal {
 }
 
 /**
+ * Whether the record an activated challenge requires resolves to exactly this company, case and
+ * verification.
+ *
+ * The activation writes the record in the same transaction in which it activates, so the record this
+ * challenge names is not an optional row: one that is missing, or one of another company, another case
+ * or another verification, is history this read cannot resolve — never a proof that has not completed
+ * and never a terminal stage. It is one rule because the decision and the reads that feed it both have
+ * to answer the same question the same way.
+ */
+function verificationResolves(facts: {
+  readonly companyId: string;
+  readonly caseId: string;
+  readonly challenge: ConversationChallengeState;
+  readonly verification: Verification | null;
+}): boolean {
+  const { verification } = facts;
+  return (
+    verification !== null &&
+    verification.companyId === facts.companyId &&
+    verification.caseId === facts.caseId &&
+    verification.verificationId === facts.challenge.verificationId
+  );
+}
+
+/**
  * The rules, in the order they fail closed.
  *
  * The order matters as much as the rules: the case has to exist and be this composition's own before
@@ -381,18 +466,26 @@ function refusalOfDenial(reason: ResumeDenialReason): CaseReadRefusal {
  */
 export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   const { caseId } = facts;
-  // Every refusal reports the challenge's own proof state beside its reason, classified once by the
-  // shared rule the send, the State projection and the page all read.
-  const refuse = (reason: CaseReadRefusal): CaseReadDecision => ({
-    ok: false,
-    reason,
-    proofState: challengeProofState({
-      challenge: facts.challenge,
-      terminalIssuance: facts.terminalIssuance,
-      completionState: facts.completion === null ? null : facts.completion.state,
-      at: facts.at,
-    }),
-  });
+  // A proof refusal reports the challenge's own state beside its reason, classified once by the shared
+  // rule the send, the State projection and the page all read; every other refusal reports none, so no
+  // caller can describe a stage this decision did not classify.
+  const refuse = (reason: CaseReadRefusal): CaseReadDecision => {
+    if (reason === 'issuance_unresolved') return { ok: false, kind: 'issuance_unresolved', reason };
+    if (isChallengeProofRefusal(reason)) {
+      return {
+        ok: false,
+        kind: 'challenge_proof',
+        reason,
+        proofState: challengeProofState({
+          challenge: facts.challenge,
+          terminalIssuance: facts.terminalIssuance,
+          completionState: facts.completion === null ? null : facts.completion.state,
+          at: facts.at,
+        }),
+      };
+    }
+    return { ok: false, kind: 'lost_authority', reason };
+  };
   if (caseId === null) return refuse('case_absent');
 
   const serviceCase = facts.serviceCase;
@@ -414,6 +507,14 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     return refuse('case_not_readable');
   }
 
+  // An own issuance this read could not resolve into a fact or a stage is not a stage at all: there is
+  // nothing committed to classify, so the refusal is the inconsistency itself and claims no proof
+  // state. It is answered after the case's own authority above, because a case that is gone, unproven or
+  // no longer readable answers exactly as it always did.
+  if (facts.issuanceUnresolved) {
+    return refuse('issuance_unresolved');
+  }
+
   // No challenge activated yet is the issuance stage's own next step, which is a pending proof and not
   // a lost authority; a challenge of another case is a record this read cannot describe at all.
   //
@@ -427,24 +528,16 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   }
   if (challenge.caseId !== caseId) return refuse('verification_absent');
 
+  // The challenge read proves this intent activated, and the activation writes its record in the same
+  // transaction: a challenge whose own record this read cannot resolve to exactly this company, case
+  // and verification is inconsistent history, not a proof that has not completed and not a terminal
+  // one — neither answer may be inferred from a relation that is required and missing.
   const verification = facts.verification;
-  if (verification === null) {
-    // Nothing was activated under this exact challenge. That is the challenge's own terminal proof when
-    // its own intent already ended — an intent that expired or was withheld never wrote a record — and
-    // otherwise the ordinary "not activated yet" answer. A record of another company, case or
-    // verification is judged by the check below and stays ordinary lost authority.
-    return refuse(
-      terminalIssuanceState(challenge.issuanceState) === null
-        ? 'verification_absent'
-        : 'verification_unissued',
-    );
-  }
   if (
-    verification.companyId !== facts.companyId ||
-    verification.caseId !== caseId ||
-    verification.verificationId !== challenge.verificationId
+    verification === null ||
+    !verificationResolves({ companyId: facts.companyId, caseId, challenge, verification })
   ) {
-    return refuse('verification_absent');
+    return refuse('issuance_unresolved');
   }
 
   // The fixed scope: the record has to be for the kind of resource and the action this case's own
@@ -580,6 +673,113 @@ export interface CaseReadHost {
   readonly caseId: string | null;
 }
 
+/** The host of one conversation row, from the row a caller already holds under its own locks. */
+export function caseReadHostOf(conversation: IntakeConversation): CaseReadHost {
+  return {
+    companyId: conversation.companyId,
+    conversationId: conversation.conversationId,
+    principalId: conversation.principalId,
+    ownerId: conversation.ownerId,
+    address: conversation.address,
+    caseId: conversation.caseId,
+  };
+}
+
+/**
+ * What one observation of a conversation's own issuance says.
+ *
+ * The three answers are structurally exclusive: an activated challenge, the never-activated terminal
+ * fact, or the fact that neither could be resolved. A read that observed nothing at all is none of
+ * them — `challenge` and `terminalIssuance` are null and `unresolved` is false, which is the issuance
+ * stage's own next step.
+ */
+export interface ChallengeObservation {
+  /** This conversation's own activated challenge, or null when none is readable. */
+  readonly challenge: ConversationChallengeState | null;
+  /** The never-activated terminal issuance its own row describes, or null. */
+  readonly terminalIssuance: TerminalUnactivatedIssuance | null;
+  /** Whether the issuance could not be resolved into a fact or a stage at all. */
+  readonly unresolved: boolean;
+}
+
+/**
+ * Observe one conversation's own issuance, once.
+ *
+ * The challenge read describes an activated issuance and nothing else, so a read that answers nothing is
+ * checked against the conversation's own lifecycle row — scoped by the identities the caller already
+ * holds, and never by a value a caller could name:
+ *
+ *  * a never-activated terminal intent is that terminal fact;
+ *  * a live `prepared` or `contacting` issuance, or no row at all, is genuinely still the issuance
+ *    stage's next step, so nothing is reported and nothing is claimed;
+ *  * an activation whose required record joined is work newer than the challenge read, so the challenge
+ *    is read exactly once more — bounded, and correlated to the intent's own case, admitted message and
+ *    verification id, because neither an activation of another case nor another same-case activation is
+ *    the one this conversation's own row proves;
+ *  * an activation whose required record did not join, an ambiguity of exact candidates, a row shape
+ *    this release cannot classify, and an activation whose challenge is still not readable — or is not
+ *    this intent's own challenge — on that one retry are all `unresolved`: none of them is a stage, so
+ *    no caller classifies anything from them.
+ *
+ * Both the shared read authority and the worker's first-case branch ask this same question here, so a
+ * decision about an issuance is taken in one place instead of re-derived per caller.
+ */
+export async function observeConversationChallenge(
+  tx: ConciergeTransactionScope,
+  host: CaseReadHost,
+): Promise<ChallengeObservation> {
+  const lookup = {
+    companyId: host.companyId,
+    conversationId: host.conversationId,
+  } as const;
+  const challenge = await tx.proof.readConversationChallenge(lookup);
+  // An activation is described by the challenge read itself; a conversation that names no case has
+  // issued nothing, so there is no lifecycle row to ask about.
+  if (challenge !== null || host.caseId === null) {
+    return { challenge, terminalIssuance: null, unresolved: false };
+  }
+
+  const issuance = await tx.issuance.readUnactivatedIssuance({
+    companyId: host.companyId,
+    conversationId: host.conversationId,
+    caseId: host.caseId,
+    principalId: host.principalId,
+    ownerId: host.ownerId,
+    address: host.address,
+  });
+  switch (issuance.kind) {
+    case 'terminal':
+      return { challenge: null, terminalIssuance: issuance.issuance, unresolved: false };
+    case 'activated_with_history': {
+      // The activation committed between the challenge read and the lifecycle read. Its required record
+      // is there now, so the challenge is read exactly once more rather than being called missing — and
+      // the challenge the read answers now has to be *this intent's own*: the same case the fallback
+      // proved, the same admitted message the intent was prepared for, and the same verification id the
+      // intent names. Correlation by the case alone would describe a sibling activation of the case as
+      // this conversation's own issuance, so an absent re-read or one naming a different same-case
+      // identity is history this read could not resolve.
+      const reread = await tx.proof.readConversationChallenge(lookup);
+      if (
+        reread === null ||
+        reread.caseId !== host.caseId ||
+        reread.clientMessageId !== issuance.clientMessageId ||
+        reread.verificationId !== issuance.verificationId
+      ) {
+        return { challenge: null, terminalIssuance: null, unresolved: true };
+      }
+      return { challenge: reread, terminalIssuance: null, unresolved: false };
+    }
+    case 'activated_without_history':
+    case 'ambiguous':
+    case 'unresolved':
+      return { challenge: null, terminalIssuance: null, unresolved: true };
+    case 'absent':
+    case 'pending':
+      // No row at all, or one the issuance stage still owns: the ordinary unanswered challenge.
+      return { challenge: null, terminalIssuance: null, unresolved: false };
+  }
+}
+
 /** The reads one authority needs, all of them inside the caller's transaction and none of them locked. */
 export async function readCaseReadAuthority(
   tx: ConciergeTransactionScope,
@@ -588,34 +788,64 @@ export async function readCaseReadAuthority(
   at: Date,
 ): Promise<CaseReadDecision> {
   // A conversation that names no case has issued nothing, so no challenge exists to classify: the
-  // refusal is the absent case itself and the proof state is the empty one.
-  if (host.caseId === null) return { ok: false, reason: 'case_absent', proofState: 'issuing' };
+  // refusal is the absent case itself.
+  if (host.caseId === null) return { ok: false, kind: 'lost_authority', reason: 'case_absent' };
+  const caseId = host.caseId;
 
-  const serviceCase = await tx.cases.findById(host.companyId, host.caseId);
-  const origin = serviceCase === null ? null : await tx.origin.read(host.companyId, host.caseId);
-  const challenge = await tx.proof.readConversationChallenge({
-    companyId: host.companyId,
-    conversationId: host.conversationId,
-  });
-  // A challenge that never activated wrote no verification, scope, slot or completion, so the
-  // conversation's own committed issuance is the only row that can describe it. That read is asked
-  // only when nothing activated, and only for the exact identities this host holds: the narrow
-  // terminal, never-activated fact — the intent's lifecycle identity and its terminal instants, with
-  // no public alias, submission, verification or handle, because the row has none.
-  const terminalIssuance =
-    challenge === null
-      ? await tx.issuance.readTerminalUnactivatedIssuance({
-          companyId: host.companyId,
-          conversationId: host.conversationId,
-          caseId: host.caseId,
-          principalId: host.principalId,
-          ownerId: host.ownerId,
-          address: host.address,
-        })
-      : null;
-
+  const serviceCase = await tx.cases.findById(host.companyId, caseId);
+  const origin = serviceCase === null ? null : await tx.origin.read(host.companyId, caseId);
+  // The conversation's own issuance, observed once: its challenge, the never-activated terminal fact it
+  // has instead of one, or the fact that neither could be resolved.
+  const observed = await observeConversationChallenge(tx, host);
+  const challenge = observed.challenge;
   const verification =
     challenge === null ? null : await tx.verifications.findById(host.companyId, challenge.verificationId);
+
+  // Everything the decision needs that is not an optional read. The two returns below differ only in the
+  // rows that may be skipped, so the facts they are decided from are built in one place.
+  const base: Omit<
+    CaseReadFacts,
+    'issuanceUnresolved' | 'completion' | 'directoryResource' | 'directorySubjects'
+  > = {
+    companyId: host.companyId,
+    address: host.address,
+    caseId,
+    serviceCase:
+      serviceCase === null
+        ? null
+        : {
+            companyId: serviceCase.companyId,
+            caseId: serviceCase.caseId,
+            status: serviceCase.status,
+            workflow: serviceCase.workflow,
+            linkedChannels: serviceCase.linkedChannels,
+          },
+    origin,
+    challenge,
+    terminalIssuance: observed.terminalIssuance,
+    verification,
+    at,
+  };
+
+  // An issuance this read could not resolve, and an activated challenge whose own record does not
+  // resolve to exactly this company, case and verification, are both decided here — before any optional
+  // row is read: no completion, no proof hint and no directory call, so nothing is described for rows
+  // nobody classified. The case's own authority still answers first, because the decision is taken from
+  // the facts and orders those checks before this one.
+  const unresolvedRecord =
+    challenge !== null &&
+    challenge.caseId === caseId &&
+    !verificationResolves({ companyId: host.companyId, caseId, challenge, verification });
+  if (observed.unresolved || unresolvedRecord) {
+    return decideCaseRead({
+      ...base,
+      issuanceUnresolved: true,
+      completion: null,
+      directoryResource: null,
+      directorySubjects: null,
+    });
+  }
+
   const completion =
     challenge === null
       ? null
@@ -657,27 +887,11 @@ export async function readCaseReadAuthority(
   }
 
   return decideCaseRead({
-    companyId: host.companyId,
-    address: host.address,
-    caseId: host.caseId,
-    serviceCase:
-      serviceCase === null
-        ? null
-        : {
-            companyId: serviceCase.companyId,
-            caseId: serviceCase.caseId,
-            status: serviceCase.status,
-            workflow: serviceCase.workflow,
-            linkedChannels: serviceCase.linkedChannels,
-          },
-    origin,
-    directorySubjects,
-    directoryResource,
-    challenge,
-    terminalIssuance,
-    verification,
+    ...base,
+    issuanceUnresolved: false,
     completion: completion === null ? null : { state: completion.state },
-    at,
+    directoryResource,
+    directorySubjects,
   });
 }
 
@@ -692,17 +906,5 @@ export async function readConversationCaseAuthority(
   directory: ResourceDirectoryPort,
   input: { readonly conversation: IntakeConversation; readonly at: Date },
 ): Promise<CaseReadDecision> {
-  return readCaseReadAuthority(
-    tx,
-    directory,
-    {
-      companyId: input.conversation.companyId,
-      conversationId: input.conversation.conversationId,
-      principalId: input.conversation.principalId,
-      ownerId: input.conversation.ownerId,
-      address: input.conversation.address,
-      caseId: input.conversation.caseId,
-    },
-    input.at,
-  );
+  return readCaseReadAuthority(tx, directory, caseReadHostOf(input.conversation), input.at);
 }

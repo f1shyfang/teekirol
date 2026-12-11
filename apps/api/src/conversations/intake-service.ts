@@ -25,7 +25,6 @@ import type { WebContentGate } from '../guardrails/content-gate.js';
 import type { ResourceDirectoryPort } from '../cases/ports.js';
 import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
 import {
-  isChallengeProofRefusal,
   isTerminalChallengeProof,
   readConversationCaseAuthority,
   type TerminalChallengeProofState,
@@ -1018,8 +1017,8 @@ export class ConversationSendService {
    * Only a conversation that names a case is judged: a first message, an exact replay and a message
    * whose turn is still occupied never reach this check. A composition without the follow-up seam
    * has no directory, and then nothing is asked and nothing is refused. A directory that did not
-   * answer is an outage rather than a decision about the case, so it rolls the whole intake back and
-   * is answered retryably.
+   * answer, and an own issuance this read could not resolve into a fact or a stage, are outages
+   * rather than decisions about the case: they roll the whole intake back and are answered retryably.
    */
   private async newCaseRefusal(
     tx: ConciergeTransactionScope,
@@ -1037,9 +1036,19 @@ export class ConversationSendService {
     if (authority.reason === 'directory_unavailable') {
       throw new IntakeUnavailableError('persistence_unavailable');
     }
-    const proofState = authority.proofState;
-    if (isChallengeProofRefusal(authority.reason) && isTerminalChallengeProof(proofState)) {
-      const refusal = TERMINAL_CHALLENGE_REFUSALS[proofState];
+    // The conversation's own issuance could not be resolved into a fact or a stage — an activation whose
+    // required record does not resolve, an ambiguity of exact candidates, a row shape this release cannot
+    // classify, or an activation this read could not read again. That is the same unavailability as a
+    // directory that did not answer: nothing is decided about this case, so no refusal is recorded, no
+    // message id is spent and no turn is taken, and the whole intake rolls back for the caller to retry.
+    if (authority.kind === 'issuance_unresolved') {
+      throw new IntakeUnavailableError('persistence_unavailable');
+    }
+    // The challenge's own persisted stage, where this refusal is one of the challenge's rather than lost
+    // authority: only a terminal stage answers `409 verification_unavailable`, and a refusal that
+    // classifies nothing (the integrity answer above) never reaches this branch.
+    if (authority.kind === 'challenge_proof' && isTerminalChallengeProof(authority.proofState)) {
+      const refusal = TERMINAL_CHALLENGE_REFUSALS[authority.proofState];
       await this.auditRefusal(
         tx,
         conversation,

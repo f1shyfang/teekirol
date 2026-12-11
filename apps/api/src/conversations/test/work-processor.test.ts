@@ -9,6 +9,7 @@ import type {
   IntakeKid,
   IntakePrincipal,
   IntakeReceipt,
+  UnactivatedIssuanceRead,
 } from '@teekirol/db';
 import { webChatMessageId } from '@teekirol/integrations';
 
@@ -61,6 +62,26 @@ const MESSAGE_ID = webChatMessageId({
   address: ADDRESS,
   clientMessageId: CLIENT_MESSAGE_ID,
 });
+
+/**
+ * The activated issuance whose required record joined, as the bounded lifecycle read reports it.
+ *
+ * It carries the intent's own admitted message and verification id, because the caller's one bounded
+ * re-read has to name both beside the case: a test hands it this conversation's own proof message and
+ * verification, or a same-case pair that is not.
+ */
+function historyResolved(
+  overrides: Partial<
+    Pick<Extract<UnactivatedIssuanceRead, { kind: 'activated_with_history' }>, 'clientMessageId' | 'verificationId'>
+  > = {},
+): Extract<UnactivatedIssuanceRead, { kind: 'activated_with_history' }> {
+  return {
+    kind: 'activated_with_history',
+    clientMessageId: PROOF_MESSAGE_ID,
+    verificationId: VERIFICATION_ID,
+    ...overrides,
+  };
+}
 
 /** One stored conversation this pass can act on; the bind fake sets `caseId` as the seam would. */
 interface MutableConversation extends Omit<IntakeConversation, 'caseId'> {
@@ -182,6 +203,15 @@ class FakeWorkStore {
   checkpointStatus: 'pending' | 'completed' = 'pending';
   /** The activation challenge this conversation reads, as its own message id and nothing else. */
   challenge: { readonly clientMessageId: string } | null = null;
+  /** The challenge read on which that challenge becomes visible: `2` is an activation landing in between. */
+  challengeVisibleOnRead = 1;
+  /** How many times this pass asked the conversation's own challenge. */
+  challengeReads = 0;
+  /**
+   * What the conversation's own issuance answers when the challenge read answered nothing: no row, the
+   * stage the issuance stage still owns, a never-activated terminal fact, or a row nobody can classify.
+   */
+  issuanceRead: UnactivatedIssuanceRead = { kind: 'absent' };
   /** The scopes the locked kid grants: a test can take read or send away from the one credential. */
   kidScopes: IntakeKid['scopes'] = ['conversations_start', 'conversations_send', 'conversations_read'];
   /** The owner of the conversation's case, as the current row reports it. */
@@ -321,7 +351,8 @@ class FakeWorkStore {
       proof: {
         async readConversationChallenge() {
           store.calls.push('challenge');
-          if (store.challenge === null) return null;
+          store.challengeReads += 1;
+          if (store.challenge === null || store.challengeReads < store.challengeVisibleOnRead) return null;
           return {
             challengeAlias: CHALLENGE_ALIAS,
             caseId: CASE_ID,
@@ -481,6 +512,12 @@ class FakeWorkStore {
         },
       },
       issuance: {
+        // The conversation's own issuance, asked only when the challenge read answered nothing and only
+        // for the identities this lock already holds.
+        async readUnactivatedIssuance() {
+          store.calls.push('issuance');
+          return store.issuanceRead;
+        },
         async releaseTurn() {
           store.calls.push('release');
           store.released += 1;
@@ -848,6 +885,110 @@ test('the challenge that names this message keeps the first-case preparation', a
   assert.equal(summary?.prepared, 1);
   assert.equal(summary?.replied, 0);
   assert.equal(store.calls.includes('prepare'), true);
+});
+
+/**
+ * An attached conversation whose challenge read answers nothing is not first-case work by default.
+ *
+ * Its own issuance is asked first, for the exact identities the lock returned, and only a fact it can
+ * classify continues: an issuance nobody could classify — an activation without its record, an
+ * ambiguity, a row shape this release does not describe, or an activation whose own challenge is still
+ * unreadable on the one bounded retry — pauses the turn having written nothing at all.
+ */
+test('an unclassifiable issuance pauses the first-case branch before anything is written', async () => {
+  for (const issuanceRead of [
+    { kind: 'activated_without_history' },
+    { kind: 'ambiguous' },
+    { kind: 'unresolved' },
+    // Activation with its record, but the one bounded re-read still answers nothing: not a stage either.
+    historyResolved(),
+  ] as const) {
+    const store = new FakeWorkStore();
+    store.seedBound();
+    store.issuanceRead = issuanceRead;
+
+    const summary = await store.processor().tick();
+
+    assert.deepEqual(
+      summary?.outcomes,
+      [{ kind: 'paused', conversationId: CONVERSATION_ID, reason: 'issuance_unresolved' }],
+      issuanceRead.kind,
+    );
+    assert.equal(summary?.prepared, 0, issuanceRead.kind);
+    assert.equal(summary?.replied, 0, issuanceRead.kind);
+    // No inbound, no case, no attachment, no issuance intent, no model, no fact read, no handoff.
+    assert.equal(store.materialized.length, 0, issuanceRead.kind);
+    assert.equal(store.binds.length, 0, issuanceRead.kind);
+    assert.equal(store.issuances.length, 0, issuanceRead.kind);
+    for (const call of ['prepare', 'stamp', 'reply', 'publish', 'model', 'appointment', 'revision']) {
+      assert.equal(store.calls.includes(call), false, `${issuanceRead.kind}: no ${call}`);
+    }
+    assert.equal(store.gateLinks, 0, issuanceRead.kind);
+    assert.equal(store.released, 0, issuanceRead.kind);
+    // The issuance row was asked exactly once, and the challenge at most twice (the fallback's retry).
+    assert.equal(store.calls.filter((call) => call === 'issuance').length, 1, issuanceRead.kind);
+    assert.equal(
+      store.challengeReads,
+      issuanceRead.kind === 'activated_with_history' ? 2 : 1,
+      issuanceRead.kind,
+    );
+  }
+});
+
+test('an activation that carries its history now is read again and answered as the follow-up it is', async () => {
+  // The activation committed between the admission's own challenge read and the issuance read, so the
+  // turn is a later message of a case that already exists: it is answered as an ordinary follow-up and no
+  // second issuance intent is prepared for it.
+  const store = new FakeWorkStore();
+  store.seedBound();
+  store.challenge = { clientMessageId: PROOF_MESSAGE_ID };
+  store.challengeVisibleOnRead = 2;
+  store.issuanceRead = historyResolved();
+  store.followUpComposed = true;
+
+  const summary = await store.processor().tick();
+
+  assert.equal(summary?.outcomes[0]?.kind, 'replied');
+  assert.equal(summary?.replied, 1);
+  assert.equal(summary?.prepared, 0, 'a follow-up prepares no second issuance intent');
+  assert.equal(store.issuances.length, 0);
+  assert.equal(store.materialized.length, 1);
+  assert.equal(store.published, 1);
+  assert.equal(store.challengeReads >= 2, true, 'the one bounded re-read found the activation');
+});
+
+test('no issuance row, a prepared issuance and a terminal fact all keep the first-case preparation', async () => {
+  // The three answers that are facts a pass may act on: nothing issued yet, the stage the issuance stage
+  // still owns, and an issuance that ended before it activated. None of them is an outage, so the turn
+  // continues through the first-case preparation exactly as before and the issuance stage answers for it.
+  for (const issuanceRead of [
+    { kind: 'absent' },
+    { kind: 'pending' },
+    {
+      kind: 'terminal',
+      issuance: {
+        intentId: '77777777-7777-4777-8777-7777777777aa',
+        clientMessageId: CLIENT_MESSAGE_ID,
+        state: 'expired',
+        terminalAt: new Date(NOW.getTime() - MINUTE),
+        expiresAt: new Date(NOW.getTime() - MINUTE),
+      },
+    },
+  ] as const) {
+    const store = new FakeWorkStore();
+    store.seedBound();
+    store.issuanceRead = issuanceRead;
+
+    const summary = await store.processor().tick();
+
+    assert.deepEqual(
+      summary?.outcomes,
+      [{ kind: 'awaiting_verification', conversationId: CONVERSATION_ID, caseId: CASE_ID, replayed: false }],
+      issuanceRead.kind,
+    );
+    assert.equal(summary?.prepared, 1, issuanceRead.kind);
+    assert.equal(store.calls.includes('prepare'), true, issuanceRead.kind);
+  }
 });
 
 /**

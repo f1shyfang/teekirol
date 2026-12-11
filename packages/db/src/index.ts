@@ -186,8 +186,9 @@ export type {
   SyncCaseVerificationInput,
   TerminalIssuanceState,
   TerminalUnactivatedIssuance,
-  TerminalUnactivatedIssuanceLookupInput,
   TerminateIssuanceInput,
+  UnactivatedIssuanceLookupInput,
+  UnactivatedIssuanceRead,
 } from './repositories/conversation-issuance.js';
 export {
   LEGACY_ENTITIES,

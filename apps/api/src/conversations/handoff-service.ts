@@ -257,8 +257,10 @@ export class ConversationHandoffService {
   /**
    * The shared case authority of this conversation, read inside the caller's transaction.
    *
-   * A lost authority is the contract's `403 verification_required`; a directory that did not answer is
-   * the deployment's own bounded `503`, with one `Retry-After` and no detail of what failed.
+   * A lost authority is the contract's `403 verification_required`; a directory that did not answer, and
+   * an own issuance this deployment could not resolve into a fact or a stage, are the deployment's own
+   * bounded `503`, with one `Retry-After` and no detail of what failed. A `503` here is decided before
+   * the guard fence and before the queue write, so this request writes nothing at all.
    */
   private async provedCase(
     tx: ConciergeTransactionScope,
@@ -267,7 +269,7 @@ export class ConversationHandoffService {
   ): Promise<{ readonly ok: true; readonly authority: ProvenCaseAuthority } | ConversationFailure> {
     const authority = await readConversationCaseAuthority(tx, this.directory, { conversation, at });
     if (authority.ok === false) {
-      return authority.reason === 'directory_unavailable'
+      return authority.reason === 'directory_unavailable' || authority.reason === 'issuance_unresolved'
         ? this.temporaryFailure('persistence_unavailable')
         : conversationFailure('verification_required', 'case_unproven');
     }

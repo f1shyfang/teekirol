@@ -8,12 +8,14 @@ import type {
   ConversationChallengeVerificationStatus,
   ConversationScope,
   IntakeConversation,
+  UnactivatedIssuanceRead,
 } from '@teekirol/db';
 
 import type { WebContentGate } from '../../guardrails/content-gate.js';
 import type { ResourceDirectoryPort } from '../../cases/ports.js';
 import { ConversationAuthenticator } from '../authenticator.js';
 import { challengeProofState } from '../case-read-authority.js';
+import { ConversationHandoffService } from '../handoff-service.js';
 import { ConversationSendService } from '../intake-service.js';
 import type { ConversationSessionLock } from '../ports.js';
 import { bearerToken, allScopes, storedKid, testKeyrings } from './support.js';
@@ -46,6 +48,8 @@ const CHECKPOINT = '66666666-6666-4666-8666-666666666666';
 const DECISION = '99999999-9999-4999-8999-999999999999';
 const BOOKING = 'cccccccc-0001-4001-8001-cccccccccccc';
 const VERIFICATION = 'aaaaaaaa-0001-4001-8001-aaaaaaaaaaaa';
+/** A trusted verification of this same case that is not the activation's own. */
+const OTHER_VERIFICATION = 'aaaaaaaa-0001-4001-8001-aaaaaaaaaaab';
 const SUBJECT = 'bbbbbbbb-0001-4001-8001-bbbbbbbbbbbb';
 const CHALLENGE_ALIAS = 'dddddddd-0001-4001-8001-dddddddddddd';
 const PROOF_MESSAGE = '55555555-5555-4555-8555-5555555555aa';
@@ -118,10 +122,16 @@ interface World {
    */
   readonly challengeAbsent?: boolean;
   /**
-   * The conversation's own terminal, never-activated issuance, as the narrow issuance read reports it,
-   * or null when the issuance has not ended (or ended after activation).
+   * What the bounded issuance read answers when the proof read returned nothing: one of the
+   * distinctions only the lifecycle row can make. Default: no issuance row at all.
    */
-  readonly terminalIssuance?: TerminalIssuanceFacts | null;
+  readonly issuanceRead?: UnactivatedIssuanceRead;
+  /**
+   * The read number on which this conversation's activated challenge becomes visible, so one world can
+   * model an activation that committed between the challenge read and the issuance read. `1` (the
+   * default) is an ordinary read; `2` is an activation that lands in between.
+   */
+  readonly challengeAppearsOnRead?: number;
   /** The one turn of the conversation another message already holds. */
   readonly occupied?: boolean;
   /** Whether the trusted directory answers at all. */
@@ -130,24 +140,22 @@ interface World {
   readonly kidScopes?: readonly ConversationScope[];
 }
 
-/** The exact terminal issuance fact: the lifecycle identity and its terminal instants. */
-interface TerminalIssuanceFacts {
-  readonly intentId: string;
-  readonly clientMessageId: string;
-  readonly state: 'expired' | 'unavailable';
-  readonly terminalAt: Date;
-  readonly expiresAt: Date;
-}
-
 interface Calls {
   admitted: number;
   reserved: number;
   refusals: string[];
   directory: number;
+  /** How many times this read asked the conversation's own challenge, and the issuance row it asked. */
+  challenge: number;
+  issuanceInput: unknown;
+  /** Every write a handoff would make: the guard fence, the queue read and the queue write. */
+  fences: number;
+  handoffQueueReads: number;
 }
 
 function harness(world: World = {}): {
   readonly send: ConversationSendService;
+  readonly handoff: ConversationHandoffService;
   readonly calls: Calls;
 } {
   const caseId = world.caseId === undefined ? CASE : world.caseId;
@@ -158,7 +166,16 @@ function harness(world: World = {}): {
   const verificationStatus = world.verificationStatus ?? 'succeeded';
   const challenge = activeChallenge(world.challenge);
   const kidScopes = world.kidScopes ?? allScopes();
-  const calls: Calls = { admitted: 0, reserved: 0, refusals: [], directory: 0 };
+  const calls: Calls = {
+    admitted: 0,
+    reserved: 0,
+    refusals: [],
+    directory: 0,
+    challenge: 0,
+    issuanceInput: null,
+    fences: 0,
+    handoffQueueReads: 0,
+  };
 
   const receipt = {
     conversationId: CONVERSATION,
@@ -242,16 +259,34 @@ function harness(world: World = {}): {
               ],
             },
     },
-    origin: { read: async () => origin },
-    // The conversation's own committed issuance: the narrow fact a challenge that never activated is
-    // described by, read only when the proof read answered nothing.
+    // The store's lock order for a case: the tenant anchor first, then the origin it carries. The handoff
+    // path takes both before it decides anything about the case.
+    origin: {
+      read: async () => origin,
+      lock: async () => origin,
+    },
+    // The conversation's own committed issuance: what a challenge the proof read could not describe is
+    // answered by, read only when the proof read answered nothing and only for the identities this
+    // caller already holds.
     issuance: {
-      readTerminalUnactivatedIssuance: async () =>
-        caseId === null || world.challengeAbsent !== true ? null : (world.terminalIssuance ?? null),
+      readUnactivatedIssuance: async (input: {
+        readonly companyId: string;
+        readonly conversationId: string;
+        readonly caseId: string;
+        readonly principalId: string;
+        readonly ownerId: string;
+        readonly address: string;
+      }) => {
+        calls.issuanceInput = input;
+        return world.issuanceRead ?? ({ kind: 'absent' } as const);
+      },
     },
     proof: {
-      readConversationChallenge: async () =>
-        caseId === null || world.challengeAbsent === true
+      readConversationChallenge: async () => {
+        calls.challenge += 1;
+        return caseId === null ||
+          world.challengeAbsent === true ||
+          calls.challenge < (world.challengeAppearsOnRead ?? 1)
           ? null
           : {
               challengeAlias: CHALLENGE_ALIAS,
@@ -268,7 +303,8 @@ function harness(world: World = {}): {
               pendingSubmissionId: null,
               pendingSubmissionExpiresAt: null,
               verifiedSubmissionId: null,
-            },
+            };
+      },
       readCompletion: async () => ({ state: 'completed' as const }),
     },
     verifications: {
@@ -291,7 +327,20 @@ function harness(world: World = {}): {
               secretsRecorded: false,
             },
     },
-    guard: {},
+    guard: {
+      settings: {
+        fence: async () => {
+          calls.fences += 1;
+        },
+        readActive: async () => ({ companyId: COMPANY, revision: 1 }),
+      },
+    },
+    handoffs: {
+      listForCase: async () => {
+        calls.handoffQueueReads += 1;
+        return [];
+      },
+    },
   };
 
   const store = {
@@ -343,6 +392,12 @@ function harness(world: World = {}): {
 
   return {
     calls,
+    handoff: new ConversationHandoffService({
+      store: store as unknown as ConciergeStore,
+      authenticator,
+      directory: directory as unknown as ResourceDirectoryPort,
+      now: () => NOW,
+    }),
     send: new ConversationSendService({
       store: store as unknown as ConciergeStore,
       authenticator,
@@ -568,58 +623,30 @@ test('a challenge still being decided keeps the ordinary 403 and creates nothing
   assert.equal(calls.reserved, 0);
 });
 
-test('an exact own issuance that ended unactivated is terminal, and no record stays ordinary', async () => {
-  // An intent that expired or was withheld before activation never wrote a verification record, so the
-  // challenge's own terminal stage is all there is to judge — and it is a terminal proof refusal, not
-  // lost authority. A challenge whose own intent may still carry it keeps the ordinary 403.
-  const ended = harness({
-    verificationAbsent: true,
-    challenge: { issuanceState: 'unavailable' as const, verificationStatus: 'pending' as const },
-  });
+test('an activated challenge whose own record cannot be resolved is an outage, not a proof stage', async () => {
+  // The challenge read proves an activation, and the activation writes its record in the same
+  // transaction. A challenge whose record this read cannot resolve therefore describes history that is
+  // required and missing, whatever stage the intent now carries: it is neither a pending proof, nor a
+  // historical success, nor the never-activated terminal classification — nothing is decided about the
+  // case at all, so nothing is recorded, admitted or reserved, and no fresh 409 is invented for it.
+  for (const issuanceState of ['active', 'expired', 'unavailable'] as const) {
+    const { send, calls } = harness({
+      verificationAbsent: true,
+      challenge: { issuanceState, verificationStatus: 'pending' as const },
+    });
 
-  const terminal = await ended.send.send(request());
+    const outcome = await send.send(request());
 
-  assert.equal(terminal.ok, false);
-  if (!terminal.ok) {
-    assert.equal(terminal.code, 'verification_unavailable');
-    assert.equal(terminal.status, 409);
-    assert.equal(terminal.reason, 'challenge_settled');
+    assert.equal(outcome.ok, false, issuanceState);
+    if (outcome.ok) continue;
+    assert.equal(outcome.code, 'temporarily_unavailable', issuanceState);
+    assert.equal(outcome.status, 503, issuanceState);
+    assert.deepEqual(calls.refusals, [], issuanceState);
+    assert.equal(calls.admitted, 0, issuanceState);
+    assert.equal(calls.reserved, 0, issuanceState);
+    // No record to describe and no record to bind: the directory is not asked at all.
+    assert.equal(calls.directory, 0, issuanceState);
   }
-  assert.deepEqual(ended.calls.refusals, ['challenge_not_pending']);
-  assert.equal(ended.calls.admitted, 0);
-  assert.equal(ended.calls.reserved, 0);
-  // No record to describe and no record to bind: the directory is not asked at all.
-  assert.equal(ended.calls.directory, 0);
-
-  // An intent that expired before activation is over too.
-  const expiredIssuance = harness({
-    verificationAbsent: true,
-    challenge: { issuanceState: 'expired' as const, verificationStatus: 'pending' as const },
-  });
-
-  const expired = await expiredIssuance.send.send(request());
-
-  assert.equal(expired.ok, false);
-  if (!expired.ok) {
-    assert.equal(expired.code, 'verification_unavailable');
-    assert.equal(expired.reason, 'challenge_expired');
-  }
-  assert.deepEqual(expiredIssuance.calls.refusals, ['challenge_expired']);
-
-  const carried = harness({
-    verificationAbsent: true,
-    challenge: { issuanceState: 'active' as const, verificationStatus: 'pending' as const },
-  });
-
-  const ordinary = await carried.send.send(request());
-
-  assert.equal(ordinary.ok, false);
-  if (ordinary.ok) return;
-  assert.equal(ordinary.code, 'verification_required');
-  assert.equal(ordinary.status, 403);
-  assert.deepEqual(carried.calls.refusals, ['verification_required']);
-  assert.equal(carried.calls.admitted, 0);
-  assert.equal(carried.calls.reserved, 0);
 });
 
 test('terminal challenge rows never turn lost case authority into a 409', async () => {
@@ -644,15 +671,53 @@ test('terminal challenge rows never turn lost case authority into a 409', async 
 });
 
 /** The exact terminal, never-activated issuance of this conversation, as its lifecycle committed it. */
-function terminalIssuance(state: 'expired' | 'unavailable'): TerminalIssuanceFacts {
+function terminalIssuance(state: 'expired' | 'unavailable'): UnactivatedIssuanceRead {
   return {
-    intentId: '77777777-7777-4777-8777-7777777777aa',
-    clientMessageId: PROOF_MESSAGE,
-    state,
-    terminalAt: new Date(NOW.getTime() - MINUTE),
-    expiresAt: new Date(NOW.getTime() - MINUTE),
+    kind: 'terminal',
+    issuance: {
+      intentId: '77777777-7777-4777-8777-7777777777aa',
+      clientMessageId: PROOF_MESSAGE,
+      state,
+      terminalAt: new Date(NOW.getTime() - MINUTE),
+      expiresAt: new Date(NOW.getTime() - MINUTE),
+    },
   };
 }
+
+/** The one never-activated terminal fact, as the shared classifier reads it. */
+function terminalFact(state: 'expired' | 'unavailable') {
+  const read = terminalIssuance(state);
+  if (read.kind !== 'terminal') throw new TypeError('a terminal fact was expected');
+  return read.issuance;
+}
+
+/**
+ * An activated issuance whose required history the bounded read could not resolve, and one whose
+ * history it resolved on the read after the challenge read had already answered nothing.
+ */
+const HISTORY_UNRESOLVED: UnactivatedIssuanceRead = { kind: 'activated_without_history' };
+
+/**
+ * The activation whose required record resolved, carrying the intent's own admitted message and
+ * verification id.
+ *
+ * Those two are what the bounded re-read has to name beside the case, so a fixture can hand this
+ * answer either this conversation's own challenge identities or a trusted same-case pair that is not.
+ */
+function historyResolved(
+  overrides: Partial<
+    Pick<Extract<UnactivatedIssuanceRead, { kind: 'activated_with_history' }>, 'clientMessageId' | 'verificationId'>
+  > = {},
+): Extract<UnactivatedIssuanceRead, { kind: 'activated_with_history' }> {
+  return {
+    kind: 'activated_with_history',
+    clientMessageId: PROOF_MESSAGE,
+    verificationId: VERIFICATION,
+    ...overrides,
+  };
+}
+
+const HISTORY_RESOLVED: UnactivatedIssuanceRead = historyResolved();
 
 test('a persisted terminal issuance that never activated is refused verification_unavailable', async () => {
   // The finding: a challenge that expired before its first activation wrote no verification record, so
@@ -674,7 +739,7 @@ test('a persisted terminal issuance that never activated is refused verification
   ]) {
     const { send, calls } = harness({
       challengeAbsent: true,
-      terminalIssuance: terminalIssuance(variant.state),
+      issuanceRead: terminalIssuance(variant.state),
     });
 
     const outcome = await send.send(request());
@@ -697,7 +762,7 @@ test('a persisted terminal issuance that never activated is refused verification
 test('no activated challenge and no terminal fact keeps the ordinary 403', async () => {
   // The other half: an issuance that has not ended is the issuance stage's next step. Nothing has
   // terminated, so the customer is asked to prove the case exactly as before.
-  const { send, calls } = harness({ challengeAbsent: true, terminalIssuance: null });
+  const { send, calls } = harness({ challengeAbsent: true, issuanceRead: { kind: 'absent' } });
 
   const outcome = await send.send(request());
 
@@ -717,7 +782,7 @@ test('a terminal fact never turns lost case authority into a 409', async () => {
   const { send, calls } = harness({
     origin: null,
     challengeAbsent: true,
-    terminalIssuance: terminalIssuance('expired'),
+    issuanceRead: terminalIssuance('expired'),
   });
 
   const outcome = await send.send(request());
@@ -731,13 +796,177 @@ test('a terminal fact never turns lost case authority into a 409', async () => {
   assert.equal(calls.reserved, 0);
 });
 
+test('an activated issuance missing its required history is answered retryably and records nothing', async () => {
+  // The exact owned row records an activation whose required relation does not resolve. It is not
+  // pending, not a historical success and not a terminal never-activated stage, so no proof refusal may
+  // be decided from it and no fresh 409 may be invented: the send rolls the whole intake back and
+  // answers the deployment's bounded `503`, so no refusal is recorded, no message id is spent and no
+  // turn is taken.
+  const { send, calls } = harness({ challengeAbsent: true, issuanceRead: HISTORY_UNRESOLVED });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'temporarily_unavailable');
+  assert.equal(outcome.status, 503);
+  assert.equal(outcome.reason, 'persistence_unavailable');
+  assert.equal(typeof outcome.retryAfterSeconds, 'number');
+  assert.deepEqual(calls.refusals, []);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
+  assert.equal(calls.directory, 0);
+  // The lifecycle read is asked for exactly the identities this caller already holds, and for nothing a
+  // caller could name: one bounded, unscoped lookup never runs.
+  assert.deepEqual(calls.issuanceInput, {
+    companyId: COMPANY,
+    conversationId: CONVERSATION,
+    caseId: CASE,
+    principalId: PRINCIPAL,
+    ownerId: OWNER,
+    address: ADDRESS,
+  });
+});
+
+test('an activation that carries its history now is read again instead of being called missing', async () => {
+  // The challenge read answered nothing because the activation committed after it. The issuance row
+  // reports that activation *with* the record it requires, so the challenge is read once more and the
+  // ordinary decision is taken — never an integrity answer for work that is simply newer than the read.
+  const { send, calls } = harness({ challengeAppearsOnRead: 2, issuanceRead: HISTORY_RESOLVED });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, true);
+  assert.equal(calls.challenge, 2);
+  assert.deepEqual(calls.refusals, []);
+  assert.equal(calls.admitted, 1);
+  assert.equal(calls.reserved, 1);
+});
+
+test('no issuance row and a genuinely prepared issuance keep the ordinary 403', async () => {
+  // No row at all, and the one stage the issuance stage still owns: both describe an issuance that has
+  // not ended, so the customer is asked to prove the case exactly as before — never a 503, which is
+  // reserved for rows nobody could classify.
+  for (const issuanceRead of [{ kind: 'absent' }, { kind: 'pending' }] as const) {
+    const { send, calls } = harness({ challengeAbsent: true, issuanceRead });
+
+    const outcome = await send.send(request());
+
+    assert.equal(outcome.ok, false, issuanceRead.kind);
+    if (outcome.ok) continue;
+    assert.equal(outcome.code, 'verification_required', issuanceRead.kind);
+    assert.equal(outcome.status, 403, issuanceRead.kind);
+    assert.deepEqual(calls.refusals, ['verification_required'], issuanceRead.kind);
+    assert.equal(calls.admitted, 0, issuanceRead.kind);
+    assert.equal(calls.reserved, 0, issuanceRead.kind);
+  }
+});
+
+test('an ambiguous or unclassifiable issuance is the same bounded 503 as a missing record', async () => {
+  // Two exact candidates and one row whose shape this release cannot classify are as undecidable as an
+  // activation without its record: no stage may be read out of them, so the send answers the
+  // deployment's bounded unavailability and records nothing at all.
+  for (const issuanceRead of [{ kind: 'ambiguous' }, { kind: 'unresolved' }] as const) {
+    const { send, calls } = harness({ challengeAbsent: true, issuanceRead });
+
+    const outcome = await send.send(request());
+
+    assert.equal(outcome.ok, false, issuanceRead.kind);
+    if (outcome.ok) continue;
+    assert.equal(outcome.code, 'temporarily_unavailable', issuanceRead.kind);
+    assert.equal(outcome.status, 503, issuanceRead.kind);
+    assert.equal(outcome.reason, 'persistence_unavailable', issuanceRead.kind);
+    assert.equal(typeof outcome.retryAfterSeconds, 'number', issuanceRead.kind);
+    assert.deepEqual(calls.refusals, [], issuanceRead.kind);
+    assert.equal(calls.admitted, 0, issuanceRead.kind);
+    assert.equal(calls.reserved, 0, issuanceRead.kind);
+    assert.equal(calls.directory, 0, issuanceRead.kind);
+  }
+});
+
+test('an activation whose challenge is still not readable on the one retry is the same bounded 503', async () => {
+  // The fallback proved an activation whose record is there, and the one bounded re-read of the
+  // conversation's own challenge still answers nothing. That is history this read cannot resolve into a
+  // challenge, not an issuance that has not started: the intake rolls back rather than admitting a
+  // message to a case nobody could describe, and nothing is written or recorded.
+  const { send, calls } = harness({ challengeAbsent: true, issuanceRead: HISTORY_RESOLVED });
+
+  const outcome = await send.send(request());
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'temporarily_unavailable');
+  assert.equal(outcome.status, 503);
+  assert.equal(typeof outcome.retryAfterSeconds, 'number');
+  assert.deepEqual(calls.refusals, []);
+  assert.equal(calls.admitted, 0);
+  assert.equal(calls.reserved, 0);
+  assert.equal(calls.directory, 0);
+  // Exactly one retry, and no dependence on any identity beyond the ones this caller already holds.
+  assert.equal(calls.challenge, 2);
+});
+
+test('an activation of another same-case challenge is the same bounded 503 and records nothing', async () => {
+  // The fallback proved an activation whose own admitted message, or whose own verification id, is not
+  // the one the bounded re-read answers — a trusted sibling activation of this same case. Correlating
+  // by the case alone would admit this message under that sibling's issuance, so both are unresolved
+  // history: the intake rolls back and answers the deployment's bounded unavailability, with no
+  // refusal recorded, no message id spent and no turn taken.
+  for (const issuanceRead of [
+    historyResolved({ clientMessageId: OTHER_MESSAGE }),
+    historyResolved({ verificationId: OTHER_VERIFICATION }),
+  ]) {
+    const { send, calls } = harness({ challengeAppearsOnRead: 2, issuanceRead });
+
+    const outcome = await send.send(request());
+
+    assert.equal(outcome.ok, false);
+    if (outcome.ok) continue;
+    assert.equal(outcome.code, 'temporarily_unavailable');
+    assert.equal(outcome.status, 503);
+    assert.equal(outcome.reason, 'persistence_unavailable');
+    assert.equal(typeof outcome.retryAfterSeconds, 'number');
+    assert.deepEqual(calls.refusals, []);
+    assert.equal(calls.admitted, 0);
+    assert.equal(calls.reserved, 0);
+    assert.equal(calls.directory, 0);
+    // One re-read, and nothing else asked: no optional read follows an unresolved activation.
+    assert.equal(calls.challenge, 2);
+    assert.equal(calls.fences, 0);
+  }
+});
+
+test('a handoff on an unclassifiable issuance is one bounded 503 that writes nothing', async () => {
+  // The same integrity answer on the mounted handoff path: it is decided before the guard fence and
+  // before any queue read, so no queue item, no audit event and no case status is written — and nothing
+  // about the row is disclosed.
+  const { handoff, calls } = harness({ challengeAbsent: true, issuanceRead: HISTORY_UNRESOLVED });
+
+  const outcome = await handoff.requestHandoff({
+    authorization: bearerToken(KID, 'fixture-kid-secret'),
+    subject: 'fixture-subject-alpha-0001',
+    conversationId: CONVERSATION,
+  });
+
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 'temporarily_unavailable');
+  assert.equal(outcome.status, 503);
+  assert.equal(outcome.reason, 'persistence_unavailable');
+  assert.equal(typeof outcome.retryAfterSeconds, 'number');
+  assert.equal((outcome as { handoff?: unknown }).handoff, undefined);
+  assert.equal(calls.fences, 0, 'the guard fence is never reached');
+  assert.equal(calls.handoffQueueReads, 0, 'the queue is never read and never written');
+  assert.equal(calls.directory, 0);
+});
+
 test('an occupied turn answers before any terminal issuance is read', async () => {
   // The occupied-turn refusal keeps its precedence: another message's live turn is answered as
   // `turn_pending`, and neither the proof read nor the issuance fact is consulted for this one.
   const { send, calls } = harness({
     occupied: true,
     challengeAbsent: true,
-    terminalIssuance: terminalIssuance('expired'),
+    issuanceRead: terminalIssuance('expired'),
   });
 
   const outcome = await send.send(request());
@@ -772,7 +1001,7 @@ test('an activated challenge is never described by the pre-activation fact', asy
     pendingSubmissionExpiresAt: null,
     verifiedSubmissionId: null,
   };
-  const fact = terminalIssuance('expired');
+  const fact = terminalFact('expired');
 
   assert.equal(
     challengeProofState({ challenge: activated, terminalIssuance: fact, completionState: null, at: NOW }),
@@ -794,7 +1023,7 @@ test('an activated challenge is never described by the pre-activation fact', asy
   assert.equal(
     challengeProofState({
       challenge: null,
-      terminalIssuance: terminalIssuance('unavailable'),
+      terminalIssuance: terminalFact('unavailable'),
       completionState: null,
       at: NOW,
     }),

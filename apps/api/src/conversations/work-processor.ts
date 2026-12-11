@@ -32,7 +32,11 @@ import {
   type FirstCaseUnavailable,
   type LockedReceiptContext,
 } from './case-bind-service.js';
-import { readConversationCaseAuthority } from './case-read-authority.js';
+import {
+  caseReadHostOf,
+  observeConversationChallenge,
+  readConversationCaseAuthority,
+} from './case-read-authority.js';
 import type { BookingFactOutcome } from './booking-appointment.js';
 import {
   followUpReplyMessageId,
@@ -169,6 +173,15 @@ export type ConversationWorkPause =
    * from, read under or published.
    */
   | 'case_unproven'
+  /**
+   * The conversation's own issuance could not be resolved into a fact or a stage: an activation whose
+   * required record does not resolve, an ambiguity of exact candidates, a stored row shape this release
+   * cannot classify, or an activation whose own challenge was still not readable on the one bounded
+   * retry. None of them is a stage, so this pass pauses on it — before the model, the read-only fact
+   * reader, the materialization, the issuance intent and the handoff, whichever branch it reached it
+   * from — and decides nothing from rows nobody classified.
+   */
+  | 'issuance_unresolved'
   /**
    * A current-revision re-check of the follow-up's stored text or of the case summary could not
    * decide, or the revision in force could not be read: nothing is dispatched from text nobody could
@@ -613,12 +626,18 @@ export class ConversationWorkProcessor {
     // Which turn is this? The conversation's newest activated challenge names the message that opened
     // the proof path, read here on the rows this transaction holds. A later message of the same
     // conversation is an ordinary follow-up turn of the case that proof already established; the
-    // challenge's own message, and a conversation with no activated challenge at all, continue
-    // through the first-case preparation exactly as they did.
-    const challenge = await tx.proof.readConversationChallenge({
-      companyId: conversation.companyId,
-      conversationId: conversation.conversationId,
-    });
+    // challenge's own message, and a conversation that has activated nothing at all, continue through
+    // the first-case preparation exactly as they did.
+    //
+    // The shared observation is what answers it, so this branch decides nothing by itself. An attached
+    // conversation whose challenge read answers nothing therefore asks the conversation's own issuance
+    // for the exact identities this lock holds before it is called first-case work: an issuance this
+    // deployment could not resolve into a fact or a stage is an outage, not an unanswered challenge, and
+    // this pass pauses on it below having written nothing — no materialization, no bind, no issuance
+    // intent, no model, no fact read and no handoff.
+    const observed = await observeConversationChallenge(tx, caseReadHostOf(conversation));
+    if (observed.unresolved) return settledAs(paused(candidate, 'issuance_unresolved'));
+    const challenge = observed.challenge;
     const followUp = challenge !== null && challenge.clientMessageId !== candidate.clientMessageId;
 
     if (followUp) {
@@ -1567,6 +1586,9 @@ export class ConversationWorkProcessor {
       conversation,
       at: provedAt,
     });
+    // Every refusal pauses this pass — an own issuance this deployment could not resolve into a fact or
+    // a stage included — and returning here is what keeps the model, the fact read, the handoff and the
+    // publication from running on rows nobody classified.
     if (!authority.ok) return { ok: false, reason: 'case_unproven' };
     if (authority.caseId !== caseId) return { ok: false, reason: 'case_unproven' };
     return {

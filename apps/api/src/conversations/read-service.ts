@@ -12,7 +12,6 @@ import {
 import type { ResourceDirectoryPort } from '../cases/ports.js';
 import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
 import {
-  isChallengeProofRefusal,
   readCaseReadAuthority,
   type CaseReadDecision,
   type CaseReadRefusal,
@@ -580,6 +579,12 @@ export class ConversationReadService {
         const at = this.now();
 
         const authority = await this.authorityIn(tx, conversation, at);
+        // An own issuance this read could not resolve into a fact or a stage is an outage of this
+        // deployment, not a stage of the challenge: it is answered before any State is built and before
+        // any optional hint is fetched, so nothing is disclosed about rows nobody classified.
+        if (authority.ok === false && authority.kind === 'issuance_unresolved') {
+          return this.authorityFailure(authority.reason);
+        }
         // The challenge is this conversation's own activated issuance: its intent is committed before
         // any reservation exists, so a challenge nobody has answered yet is still described here.
         const challenge = await tx.proof.readConversationChallenge({
@@ -932,10 +937,12 @@ export class ConversationReadService {
     // link is only written by a completed verification, so an answerable, issuing or checking challenge
     // is described by its own stage and never as authority this read lost. `checking` is the only state
     // that may carry the routing hint `S` and the challenge alias H.
-    if (isChallengeProofRefusal(authority.reason)) return authority.proofState;
-    // Every other refusal — a case that is gone, unproven or no longer readable, a resource the
-    // directory no longer names, an owner or an address that is somebody else's, a directory that did
-    // not answer — is lost resource authority, and its state is suppressed rather than described.
+    if (authority.kind === 'challenge_proof') return authority.proofState;
+    // Every other refusal — a case that is gone, unproven or no longer readable, an own issuance this
+    // read could not resolve into a fact or a stage, a resource the directory no longer names, an owner
+    // or an address that is somebody else's, a directory that did not answer — is not a stage of this
+    // challenge, so its state is suppressed rather than described. The integrity answer is answered as a
+    // bounded `503` before a State is built at all; this is the same suppression if it is ever read here.
     return 'unavailable';
   }
 
@@ -1006,11 +1013,12 @@ export class ConversationReadService {
   /**
    * A refusal of the shared case authority, as the wire answer it corresponds to.
    *
-   * A lost authority is a `403 verification_required`; a directory that did not answer is a `503`,
-   * because it is an outage of the deployment and not a decision about this caller.
+   * A lost authority is a `403 verification_required`; a directory that did not answer, and an own
+   * issuance this deployment could not resolve into a fact or a stage, are a `503`, because they are
+   * outages of the deployment and not a decision about this caller.
    */
   private authorityFailure(reason: CaseReadRefusal): ConversationFailure {
-    if (reason === 'directory_unavailable') {
+    if (reason === 'directory_unavailable' || reason === 'issuance_unresolved') {
       return conversationFailure('temporarily_unavailable', 'persistence_unavailable', {
         retryAfterSeconds: TEMPORARY_RETRY_AFTER_SECONDS,
       });
