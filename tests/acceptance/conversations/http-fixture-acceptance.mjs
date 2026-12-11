@@ -160,6 +160,12 @@
  *                                      together and never a database of the journeys or of the
  *                                      negative lane. The selected mode's pair is required and the
  *                                      other one is simply unused
+ *   CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN, CONVERSATIONS_HTTP_ROLLOUT_LEDGER_DSN
+ *                                      the origin-rollout lane's own fresh pair, on the same terms
+ *   CONVERSATIONS_HTTP_COMPATIBLE_TREE  the approved previous fence-aware checkout the origin-rollout
+ *                                      lane hands over from: an absolute directory whose Git HEAD has
+ *                                      to be the pinned commit and whose compiled main has to exist.
+ *                                      Required by that one mode and by nothing else here
  *   CONVERSATIONS_HTTP_SECOND_APP_PORT  the second compiled listener's own literal loopback port
  *                                      (16473), bound by `--mounted-intake`'s replay lane and by
  *                                      `--mounted-first-writer`'s races, and refused if it repeats
@@ -183,7 +189,12 @@
  * requests had reached their own Fetch — then both listeners closed, an ordinary process restarted and
  * both admitted receipts recovered bodylessly, with no answer dropped anywhere in that mode. None of
  * the three runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes, and each reports
- * the cases it deliberately leaves unproven.
+ * the cases it deliberately leaves unproven. `--mounted-origin-rollout` is the one mode that starts a
+ * process of *another* tree: it hands over from the pinned previous fence-aware binary, puts its own
+ * ordinary legacy traffic through that process and through the same tree as a rollback, holds one
+ * Conversations turn across the whole ordered handoff, and finishes it with one ordinary proof of its
+ * own challenge once the candidate returns. It moves no SQL: the cutover rehearsal is a
+ * separate command and its evidence is never restated here.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -203,7 +214,7 @@
  * missing. This is one fixture journey, not the release suite: no root script runs it, and it starts
  * no external service, helper or network peer.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -498,6 +509,52 @@ const AI_MISMATCH_PORT = sparePort(AI_PORT);
  *                          decision, and the proof bounds exactly as the lock settled them. What that
  *                          last refusal states is that this lock renewed nothing; renewal after an
  *                          expiry is the compiled prepared-recovery lane's own observation.
+ *   --mounted-origin-rollout
+ *                          one ordinary process handoff of an origin cutover, on one loopback port
+ *                          reused in order. The approved previous fence-aware tree is named by
+ *                          `CONVERSATIONS_HTTP_COMPATIBLE_TREE`, read once at lane start: its Git HEAD
+ *                          is the pinned commit, its compiled `apps/api/dist/main.js` exists, and the
+ *                          digest of that artifact and of this checkout's candidate are printed as
+ *                          labels. Both flag-off processes of the lane are handed one private
+ *                          `CONCIERGE_CHAT_SESSION_FILE` of the lane's own — the legacy session store
+ *                          is a file in both revisions — so the session one of them starts is the
+ *                          session the other finds again; the enabled candidate is not handed it,
+ *                          because no request of this lane reads a legacy session from that surface.
+ *                          A flag-off process of that tree answers mounted health, starts one ordinary
+ *                          legacy web-chat session and reads that session's own conversation back
+ *                          under its exact header, and answers no v1 route; it is then stopped with its
+ *                          own SIGTERM and must leave without escalation, having still been running
+ *                          when the signal was sent, after which the port it bound really refuses
+ *                          connections. Every writer of the lane is admitted the same way: a real
+ *                          `SIGTERM` exit without escalation and a port that refuses connections are
+ *                          the prerequisite of starting the next one, and a missing prerequisite stops
+ *                          the lane with one fixed diagnostic instead of putting traffic beside a
+ *                          process that may still be alive. Each of the four processes is read from
+ *                          `/proc` — the interpreter it runs and the entry its own argument vector
+ *                          names — and has to be a distinct process before its traffic is scored. This
+ *                          checkout's principal is provisioned after the old process is gone and
+ *                          before the enabled candidate exists, never beside a writer. The enabled
+ *                          candidate then starts on the same port and holds one ordinary start and one
+ *                          ordinary send at its stable awaiting-verification state, whose committed
+ *                          rows and the provider's own separate counts are read on the driver's
+ *                          connections. It stops normally, the flag-off compatible process takes the
+ *                          port as a rollback, answers mounted health, no v1 route, the same legacy
+ *                          session resumed and fresh legacy traffic, and leaves the held Conversations
+ *                          identity and the provider counts exactly as the candidate committed them —
+ *                          so the disabled process is shown not to have drained that work. Finally the
+ *                          enabled candidate returns as a distinct process, replays the exact start key
+ *                          and the exact bodyless receipt retry without entering the provider, and then
+ *                          finishes the held turn: the exact challenge the earlier candidate issued,
+ *                          answered with this fixture's code as one ordinary new proof, is read back as
+ *                          one verified verdict, one completed continuation, one published reply and
+ *                          the released slot, with exactly one matched provider proof and no second
+ *                          receipt. That completion is pending verification recovery — a turn this
+ *                          lane knowingly left awaiting verification — followed by an ordinary new
+ *                          proof, not the reconciliation of a preexisting pending, in-flight or unknown
+ *                          legacy mutation; nothing of this lane ever was ambiguous. What it does not
+ *                          claim is stated in its own line: no exclusive database-principal
+ *                          revocation, no in-flight mutation drain, no stale-lease takeover, no
+ *                          pre-fence SQL writer and no queued legacy operation reconciled.
  *
  * Each mode writes into a fresh pair of its own, named together, and no one of them is a database of
  * the journeys or of the negative lane.
@@ -507,6 +564,7 @@ const MOUNTED_MODE_FLAGS = [
   '--mounted-single-turn',
   '--mounted-first-writer',
   '--mounted-proof-bounds',
+  '--mounted-origin-rollout',
 ];
 const MODE = (() => {
   const argv = process.argv.slice(2);
@@ -795,6 +853,10 @@ const PROOF_BOUNDS_PAIR = namedPair(
   'CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN',
   'CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN',
 );
+const ROLLOUT_PAIR = namedPair(
+  'CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN',
+  'CONVERSATIONS_HTTP_ROLLOUT_LEDGER_DSN',
+);
 
 /** The pair each mounted mode writes into, and the two variables that name it. */
 const MODE_PAIRS = {
@@ -820,6 +882,10 @@ const MODE_PAIRS = {
       'CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN',
     ],
   },
+  '--mounted-origin-rollout': {
+    pair: ROLLOUT_PAIR,
+    variables: ['CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN', 'CONVERSATIONS_HTTP_ROLLOUT_LEDGER_DSN'],
+  },
 };
 
 /** The selected mode's pair, or null when no mode was named. */
@@ -836,6 +902,7 @@ for (const [flag, candidate] of [
   ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', TURN_PAIR],
   ['CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN', FIRST_WRITER_PAIR],
   ['CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN', PROOF_BOUNDS_PAIR],
+  ['CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN', ROLLOUT_PAIR],
 ]) {
   if (candidate === null) continue;
   const claimed = [
@@ -1282,14 +1349,19 @@ function appEnv({ flag, port = APP_PORT, overrides = {} }) {
  * this run started — the restarted one included — is always something the close has to stop. A
  * boot that never becomes ready keeps its documented refusal exit; what is registered here is what a
  * later failure, or the ordinary end of the run, still closes.
+ *
+ * `entry` and `cwd` are how one lane starts a *different* compiled tree: the origin-cutover lane
+ * hands over from the approved previous fence-aware checkout, whose own `apps/api/dist/main.js` runs
+ * inside its own root. Every other caller leaves both at this checkout's values, so the journeys and
+ * the other mounted lanes are unchanged.
  */
-async function startApplication({ label, env, origin = APP_ORIGIN }) {
+async function startApplication({ label, env, origin = APP_ORIGIN, entry = join(API_DIR, 'dist/main.js'), cwd = ROOT }) {
   const state = captureProcess({
     label,
     command: process.execPath,
-    args: [join(API_DIR, 'dist/main.js')],
+    args: [entry],
     env,
-    cwd: ROOT,
+    cwd,
   });
   started.applications.push(state);
   await waitForHealth(state, origin);
@@ -4788,10 +4860,21 @@ async function readProviderLedgerCounts() {
  * the ledger has to carry its four tables already; the deterministic assistant starts with its
  * held-reply fixture and answers health; a flag-off compiled process answers health and publishes the
  * real Guardrails default revision under the local operator session; the compiled offline provisioner
- * provisions this run's principal and both kids from the private manifest; and the caller starts the
- * enabled listeners.
+ * provisions this run's principal and both kids from the private manifest once that process has
+ * stopped — or later still, when the caller keeps that process and provisions itself after its own
+ * handoff; and the caller starts the enabled listeners.
+ *
+ * `flagOff` and `retainFlagOff` exist for the one lane that hands over from another tree: a compiled
+ * entry and root of the approved previous fence-aware checkout replace this checkout's flag-off main,
+ * and that process is left running so the caller can put its own legacy traffic through it before it
+ * stops. `flagOffEnv` adds that caller's own explicit environment — the one legacy session file both
+ * of its flag-off processes have to name — to the same process and to nothing else. A retained
+ * process is still registered for the lifecycle close, so a failure after this point cannot leave it
+ * behind, and the offline provisioning is left to the caller: it writes this run's principal and kids
+ * into the lane's database, so the caller runs it once that process is gone and before the first
+ * enabled listener of its own exists, rather than beside a writer.
  */
-async function prepareMountedLane({ prefix, lanePair }) {
+async function prepareMountedLane({ prefix, lanePair, flagOff = null, retainFlagOff = false, flagOffEnv = {} }) {
   activePair = lanePair;
   await requireFreshApplicationDatabase({
     variable: lanePair.application.variable,
@@ -4808,7 +4891,11 @@ async function prepareMountedLane({ prefix, lanePair }) {
   await waitForHealth(assistant, AI_ORIGIN);
   check(`${prefix}: the deterministic assistant answers health`, true);
 
-  const flagOff = await startApplication({ label: `${prefix}-flag-off`, env: appEnv({ flag: 'false' }) });
+  const previous = await startApplication({
+    label: `${prefix}-flag-off`,
+    env: appEnv({ flag: 'false', overrides: flagOffEnv }),
+    ...(flagOff === null ? {} : { entry: flagOff.main, cwd: flagOff.tree }),
+  });
   const health = await httpJson(`${APP_ORIGIN}/health`);
   check(`${prefix}: health answers ok`, health.status === 200 && health.body?.status === 'ok', `status=${health.status}`);
   const published = await httpJson(`${APP_ORIGIN}/guard-settings/versions`, {
@@ -4821,10 +4908,19 @@ async function prepareMountedLane({ prefix, lanePair }) {
     published.status === 200 && published.body?.revision?.revision === 1,
     `status=${published.status}`,
   );
-  await stopProcess(flagOff);
-  untrackApplication(flagOff);
+
+  if (retainFlagOff) {
+    // The caller hands its own legacy traffic to this process and stops it itself, and provisions the
+    // lane's principal itself once it has: this process is left running here and nothing else is
+    // written beside it.
+    return { flagOff: previous, provisioned: false };
+  }
+
+  await stopProcess(previous);
+  untrackApplication(previous);
 
   await runOfflineProvisioning({ prefix: `${prefix}: `, processLabel: `${prefix}-provision` });
+  return { flagOff: null };
 }
 
 /**
@@ -6843,6 +6939,842 @@ async function runMountedFirstWriterLane({ sdk }) {
   }
 }
 
+// ---------------------------------------------------------- the ordinary origin-cutover handoff
+
+/**
+ * The caller-chosen identities of the rollout lane: one start key, one admitted message and the one
+ * submission that answers the challenge that message's turn issued.
+ *
+ * The submission is a new literal of this lane and not one any other lane presented, so the proof it
+ * settles is this lane's own attempt against this lane's own challenge, and its recovery is never a
+ * retry of somebody else's row.
+ */
+const ROLLOUT_START_KEY = 'cccc0001-0001-4001-8001-000000000001';
+const ROLLOUT_MESSAGE = 'cccc0002-0002-4002-8002-000000000002';
+const ROLLOUT_SUBMISSION = 'cccc0003-0003-4003-8003-000000000003';
+
+/**
+ * The two fixed diagnostics this lane stops on, and nothing else.
+ *
+ * A stopped lane says the same sentence whatever value failed it: the facts that did fail are already
+ * their own scored lines, and a diagnostic assembled from a failing value is exactly what this file
+ * refuses to print. Neither sentence claims that anything after the gate was observed, because
+ * nothing after it was run.
+ */
+const HANDOFF_GATE_FAILURE = 'the handoff prerequisite was not met, so no successor writer was started, no traffic '
+  + 'was put through one and no later stage of this lane is claimed';
+const PROCESS_GATE_FAILURE = 'the expected compiled process could not be shown to be a distinct process of its own '
+  + 'entry, so no traffic was put through it and no stage it would have answered is claimed';
+
+/** The one line a stopped lane prints, in the driver's own bounded form. */
+function reportLaneStop(prefix, reason) {
+  console.log(`${prefix}: STOPPED — ${reason}`);
+}
+
+/**
+ * The commit the approved previous fence-aware tree has to be checked out at.
+ *
+ * It is a commit, not a branch or a tag: a tree that moved forward would be a different binary, and
+ * the lane's whole claim is that the process it hands over *from* is the one this pin names. The pin
+ * is compared once, at lane start, before any process of this run exists.
+ */
+const COMPATIBLE_TREE_PIN = 'fb133fac83ee3a0bf977ce887a1039f0cdeb02fa';
+
+/** The legacy surface both flag-off processes of this lane answer, and the header its session travels in. */
+const LEGACY_SESSION_ROUTE = '/channels/web-chat/sessions';
+const LEGACY_CONVERSATION_ROUTE = '/channels/web-chat/conversation';
+const CHAT_SESSION_HEADER = 'x-teekirol-chat-session';
+/** The contract's own session-id shape (`CHAT_SESSION_ID_PATTERN`), so a real session is recognizable. */
+const CHAT_SESSION_PATTERN = /^[A-Za-z0-9_-]{24,96}$/u;
+
+/**
+ * The approved previous fence-aware tree, resolved from the one variable that names it.
+ *
+ * Nothing is inferred and no default is offered: the operator names an absolute directory, that
+ * directory's own `apps/api/dist/main.js` has to exist, and its Git HEAD is read once here. The tree is
+ * never built, checked out, fetched, written to or asked for a second revision — one `git rev-parse`
+ * inside it, whose stdout is parsed and never printed, and then only the verdict and a digest label.
+ *
+ * This is the *post-fence* previous binary: it is fence-aware, which is why it can hand over from the
+ * migrated schema at all. It is deliberately not the pre-fence SQL writer, and no observation of this
+ * lane can stand for that writer's phase — the SQL half of the cutover is the rehearsal's own command.
+ */
+function requireCompatibleTree() {
+  const named = process.env.CONVERSATIONS_HTTP_COMPATIBLE_TREE?.trim() ?? '';
+  if (named === '') {
+    fatal('CONVERSATIONS_HTTP_COMPATIBLE_TREE is required: it names the approved previous fence-aware tree.');
+  }
+  let tree;
+  try {
+    tree = realpathSync(named);
+  } catch {
+    fatal('CONVERSATIONS_HTTP_COMPATIBLE_TREE must be an existing directory.');
+  }
+  if (!statSync(tree).isDirectory()) fatal('CONVERSATIONS_HTTP_COMPATIBLE_TREE must be an existing directory.');
+  const main = join(tree, 'apps', 'api', 'dist', 'main.js');
+  if (!existsSync(main)) {
+    fatal('the compatible tree has no compiled apps/api/dist/main.js: build it in that tree first.');
+  }
+  const head = spawnSync('git', ['-C', tree, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+    timeout: 20_000,
+    maxBuffer: 1_024,
+  });
+  if (head.status !== 0 || typeof head.stdout !== 'string') {
+    fatal("the compatible tree's Git HEAD could not be read: it must be a Git checkout.");
+  }
+  const revision = head.stdout.trim();
+  if (!/^[0-9a-f]{40}$/u.test(revision)) fatal("the compatible tree's Git HEAD is not a commit id.");
+  return { tree, main, revision, pinned: revision === COMPATIBLE_TREE_PIN };
+}
+
+/** One compiled artifact's own label: a digest of its bytes, or the fact that it could not be read. */
+function artifactDigest(path) {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex').slice(0, 12);
+  } catch {
+    return 'unreadable';
+  }
+}
+
+/**
+ * The process one compiled entry really is, read from the kernel rather than asserted.
+ *
+ * A child can be the entry it was handed only if the image the kernel runs is the interpreter this
+ * driver spawned *and* the child's own argument vector names that exact entry. `/proc/<pid>/exe` is the
+ * image — for a Node child that is the interpreter, which is why the artifact itself is settled by
+ * `/proc/<pid>/cmdline` — and both facts are reduced to booleans before anything is printed. Where
+ * `/proc` is not mounted the observation is reported `unmeasured` instead of being scored as a pass.
+ */
+function processIdentity(state, entry) {
+  const pid = state?.child?.pid;
+  if (!Number.isInteger(pid)) {
+    return { pid: null, observed: 'unmeasured', exeMatches: null, cmdlineMatches: null };
+  }
+  try {
+    const image = realpathSync(`/proc/${pid}/exe`);
+    const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\u0000').filter((part) => part !== '');
+    return {
+      pid,
+      observed: 'read',
+      exeMatches: image === realpathSync(process.execPath),
+      cmdlineMatches: argv.includes(realpathSync(entry)),
+    };
+  } catch {
+    return { pid, observed: 'unmeasured', exeMatches: null, cmdlineMatches: null };
+  }
+}
+
+/**
+ * One lane process's kernel identity, admitted only as a distinct process of the entry it should be.
+ *
+ * The identity itself is `processIdentity`'s: the interpreter `/proc/<pid>/exe` names and the entry
+ * the child's own argument vector names. What this adds is the refusal to use it. A PID this lane
+ * already admitted is not a new process, an unreadable `/proc` is not the entry asked for, and a
+ * writer admitted on either would score traffic nobody can attribute — so all three are one gate, and
+ * a process that fails it puts no request of this lane through itself.
+ */
+function requireLaneProcess(prefix, stage, state, entry, seen) {
+  const identity = processIdentity(state, entry);
+  const own = identity.observed === 'read'
+    && identity.exeMatches === true
+    && identity.cmdlineMatches === true;
+  const distinct = Number.isInteger(identity.pid) && !seen.has(identity.pid);
+  check(
+    `${prefix}: the ${stage} process is a distinct process of its own compiled entry`,
+    own && distinct,
+    `pid=${identity.pid ?? 'none'} observed=${identity.observed} distinct=${distinct}`,
+  );
+  if (!(own && distinct)) {
+    reportLaneStop(prefix, PROCESS_GATE_FAILURE);
+    return null;
+  }
+  seen.add(identity.pid);
+  return identity;
+}
+
+/**
+ * Stop one handoff child on its own termination signal and report exactly how it left.
+ *
+ * `stopProcess` is the driver's bound and does escalate; the handoff lane has to *report* the
+ * escalation instead of hiding it, because a child that needed `SIGKILL` did not accept its signal and
+ * that is a different fact from an exit code. The grace is the same ten seconds, so a failing run
+ * still ends and still leaves nothing behind.
+ *
+ * Two facts are reported beside the exit itself, because a stop that was never a handoff cannot stand
+ * for one: `preExited` says the child had already gone before this lane signalled it, and `signalled`
+ * says the signal was really passed to a child that was still there.
+ */
+async function stopHandoff(state) {
+  if (state === null || state === undefined) {
+    return { exited: false, code: undefined, signal: undefined, escalated: false, preExited: false, signalled: false };
+  }
+  if (state.code !== undefined) {
+    return {
+      exited: true,
+      code: state.code,
+      signal: state.signal,
+      escalated: false,
+      preExited: true,
+      signalled: false,
+    };
+  }
+  const signalled = state.child.kill('SIGTERM');
+  const grace = boundedDelay(10_000);
+  const settled = await Promise.race([state.exited, grace.promise]);
+  grace.clear();
+  if (settled === null && state.code === undefined) {
+    state.child.kill('SIGKILL');
+    await state.exited;
+    return {
+      exited: true,
+      code: state.code,
+      signal: state.signal,
+      escalated: true,
+      preExited: false,
+      signalled,
+    };
+  }
+  return {
+    exited: true,
+    code: state.code,
+    signal: state.signal,
+    escalated: false,
+    preExited: false,
+    signalled,
+  };
+}
+
+/** The first transport code on a failed request's own cause chain, and nothing else about it. */
+function transportCode(error) {
+  for (let current = error; current !== null && current !== undefined; current = current.cause) {
+    if (typeof current.code === 'string' && /^E[A-Z0-9]{1,16}$/u.test(current.code)) return current.code;
+  }
+  return 'unmeasured';
+}
+
+/**
+ * Whether the loopback port one process bound now refuses connections.
+ *
+ * `closed` is earned by the transport's own `ECONNREFUSED` and by nothing else. A request that runs
+ * into this driver's own timeout is `unmeasured` and fails the claim: an unanswered probe cannot tell a
+ * process that left from a listener that is alive and busy, or a socket that lingers in the kernel.
+ * The states are the finding, so a later start is never released on a timeout read as closure.
+ */
+async function observePortClosure(origin) {
+  try {
+    await fetch(`${origin}/health`, { signal: AbortSignal.timeout(1_000) });
+    return 'open';
+  } catch (error) {
+    return transportCode(error) === 'ECONNREFUSED' ? 'closed' : 'unmeasured';
+  }
+}
+
+/**
+ * Stop one writer of the handoff and refuse to release the next one unless the handoff really happened.
+ *
+ * This is a gate and not a scored assertion, because the three facts it states are the prerequisites of
+ * starting a successor at all: the child was still running when this lane signalled it, it left on that
+ * signal with no escalation and no killed code, and the port it bound then really refused connections.
+ * A `SIGKILL` earns nothing here — an escalation is a different fact from an exit — and neither does a
+ * stop of a child that had already gone, which proves nothing about what would have happened to a
+ * running writer. On a failing prerequisite the lane stops with one fixed diagnostic: no successor is
+ * started, and no stage after this one is claimed.
+ */
+async function requireHandoffGate(prefix, stage, state) {
+  const exit = await stopHandoff(state);
+  untrackApplication(state);
+  const ordinary = exit.exited
+    && exit.preExited === false
+    && exit.signalled === true
+    && exit.escalated === false
+    && (exit.code === 0 || exit.signal === 'SIGTERM');
+  check(
+    `${prefix}: the ${stage} process leaves on the SIGTERM this lane sent it, having still been running`,
+    ordinary,
+    `code=${exit.code ?? 'none'} signal=${exit.signal ?? 'none'} pre_exited=${exit.preExited}`
+      + ` signalled=${exit.signalled} escalated=${exit.escalated}`,
+  );
+  if (!ordinary) {
+    reportLaneStop(prefix, HANDOFF_GATE_FAILURE);
+    return { ok: false, exit };
+  }
+  const closure = await observePortClosure(APP_ORIGIN);
+  check(
+    `${prefix}: the port the ${stage} process bound refuses connections before the next writer starts`,
+    closure === 'closed',
+    `observed=${closure}`,
+  );
+  if (closure !== 'closed') {
+    reportLaneStop(prefix, HANDOFF_GATE_FAILURE);
+    return { ok: false, exit };
+  }
+  return { ok: true, exit, closure };
+}
+
+/**
+ * One flag-off compiled process of the approved previous tree, on this lane's own loopback port.
+ *
+ * `overrides` is the caller's own explicit environment for that process — this lane hands both of its
+ * flag-off processes the one legacy session file they share — and it is empty everywhere else.
+ */
+async function startCompatibleProcess({ prefix, compatible, label, overrides = {} }) {
+  return startApplication({
+    label: `${prefix}-${label}`,
+    env: appEnv({ flag: 'false', overrides }),
+    entry: compatible.main,
+    cwd: compatible.tree,
+  });
+}
+
+/** One ordinary legacy web-chat session, started by whichever process answers on this origin. */
+async function startLegacySession(origin) {
+  const answer = await httpJson(`${origin}${LEGACY_SESSION_ROUTE}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  const sessionId = answer.body?.session?.sessionId;
+  return {
+    status: answer.status,
+    sessionId: typeof sessionId === 'string' && CHAT_SESSION_PATTERN.test(sessionId) ? sessionId : null,
+    transcriptEntries: Array.isArray(answer.body?.transcript) ? answer.body.transcript.length : null,
+  };
+}
+
+/** The legacy conversation that session may read on this origin, under its exact own header. */
+async function readLegacyConversation(origin, sessionId) {
+  const answer = await httpJson(`${origin}${LEGACY_CONVERSATION_ROUTE}`, {
+    headers: { [CHAT_SESSION_HEADER]: sessionId },
+  });
+  return {
+    status: answer.status,
+    sessionId: answer.body?.session?.sessionId ?? null,
+    transcriptEntries: Array.isArray(answer.body?.transcript) ? answer.body.transcript.length : null,
+  };
+}
+
+/**
+ * `--mounted-origin-rollout`: one ordinary ordered process handoff and the mounted traffic around it.
+ *
+ * What this lane is: an application-level cutover proof on one literal loopback port, reused in order
+ * by four real processes — the approved previous fence-aware tree flag off, this checkout's enabled
+ * candidate, that same previous tree flag off as a rollback, and this checkout's enabled candidate
+ * again. Between them the lane adds the ordinary legacy traffic the pilot already answers (one session
+ * and its own conversation read, resumed later by the rollback process and beside fresh legacy
+ * traffic), one admitted Conversations turn left at its stable awaiting-verification state across two
+ * process changes, and then the exact start-key replay, the exact bodyless receipt retry and one
+ * ordinary proof of that turn's own challenge once the candidate returns.
+ *
+ * The phases are a prerequisite chain rather than a scoreboard. Each writer is signalled while it is
+ * still running, has to leave on that signal without escalation, and the port it bound has to refuse
+ * connections before the next one is started; each of the four is read from `/proc` and has to be a
+ * distinct process of the entry it should be before any request of this lane is put through it. A
+ * missing prerequisite stops the lane with one fixed diagnostic and claims nothing after it. The
+ * lane's own credentials are provisioned with no listener of this lane alive — after the old process
+ * is gone and before the enabled candidate exists, never beside a writer.
+ *
+ * The last phase finishes the turn the lane knowingly left awaiting verification: the exact challenge
+ * the earlier candidate issued is answered with this fixture's code as one ordinary new proof, and
+ * what is read back is one verified verdict, one completion, one published reply and the released
+ * slot, with exactly one matched provider proof and no second receipt. That is pending verification
+ * recovery followed by an ordinary new proof — not the reconciliation of a preexisting pending,
+ * in-flight or unknown legacy mutation, of which this lane has none: every row it proves was committed
+ * by a process it started, in front of it.
+ *
+ * What it is not, and says so: no database principal is revoked, no role is drained or made NOLOGIN,
+ * nothing is quarantined, no writer-generation barrier is moved, no in-flight mutation is drained, no
+ * stale lease is taken over, no queued legacy operation is reconciled, and the process it hands over
+ * from is fence-aware — never the pre-fence SQL writer. The SQL half of the cutover is
+ * `rehearse-cutover.sh`, a separate command that this lane neither runs nor restates. Its own three
+ * phases are reported separately: the SQL rehearsal is untouched, the process phase is the ordered
+ * handoff, and the mounted phase is the traffic above.
+ */
+async function runMountedOriginRolloutLane({ sdk }) {
+  const prefix = 'mounted origin rollout';
+  const compatible = requireCompatibleTree();
+  const candidateMain = join(API_DIR, 'dist/main.js');
+  check(
+    `${prefix}: the compatible tree is the pinned fence-aware commit`,
+    compatible.pinned,
+    `revision=${compatible.revision.slice(0, 12)} pinned=${COMPATIBLE_TREE_PIN.slice(0, 12)}`,
+  );
+  if (!compatible.pinned) {
+    reportMountedLaneRemaining(
+      prefix,
+      'the tree named by CONVERSATIONS_HTTP_COMPATIBLE_TREE is not the pinned commit, so nothing was '
+        + 'handed over, no traffic was moved and no mounted fact is claimed.',
+    );
+    return null;
+  }
+  console.log(
+    `${prefix}: artifacts compatible=${artifactDigest(compatible.main)} candidate=${artifactDigest(candidateMain)}`,
+  );
+
+  // One private file both flag-off processes of this lane are handed. The legacy session store is a
+  // file that both revisions already read through `CONCIERGE_CHAT_SESSION_FILE`, and its default lives
+  // in the per-process `CONCIERGE_FIXTURE_DIR` that `appEnv` makes new for every child — so without
+  // this one path the session the previous process starts is a session the rollback process has never
+  // heard of. It is this lane's own file under its own private directory, written by whichever flag-off
+  // process answers at the time, and the previous one is gone before the rollback exists, so the two
+  // never hold it at once. The enabled candidate is deliberately not handed it: no request of this
+  // lane reads a legacy session from that surface.
+  const legacySessionFile = join(privateDir('legacy-sessions-'), 'chat-sessions.json');
+
+  const prepared = await prepareMountedLane({
+    prefix,
+    lanePair: SELECTED_PAIR,
+    flagOff: compatible,
+    retainFlagOff: true,
+    flagOffEnv: { CONCIERGE_CHAT_SESSION_FILE: legacySessionFile },
+  });
+  const previous = prepared.flagOff;
+  if (previous === null) return null;
+  const seenPids = new Set();
+
+  try {
+    // ---- phase 1: the ordinary legacy surface the previous fence-aware process already answers.
+    const previousIdentity = requireLaneProcess(prefix, 'handed-over', previous, compatible.main, seenPids);
+    if (previousIdentity === null) return null;
+    const legacyFirst = await startLegacySession(APP_ORIGIN);
+    check(
+      `${prefix}: the previous process starts one ordinary legacy session`,
+      legacyFirst.status === 201 && legacyFirst.sessionId !== null && legacyFirst.transcriptEntries === 0,
+      `status=${legacyFirst.status}`,
+    );
+    const legacySessionId = legacyFirst.sessionId;
+    if (legacySessionId === null) return null;
+    const legacyResumeBefore = await readLegacyConversation(APP_ORIGIN, legacySessionId);
+    check(
+      `${prefix}: that session reads its own empty legacy conversation back`,
+      legacyResumeBefore.status === 200
+        && legacyResumeBefore.sessionId === legacySessionId
+        && legacyResumeBefore.transcriptEntries === 0,
+      `status=${legacyResumeBefore.status}`,
+    );
+    const previousV1 = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${randomUUID()}`, {
+      headers: { authorization: `Bearer ${BEARER}` },
+    });
+    check(
+      `${prefix}: the previous process answers no v1 route`,
+      previousV1.status === 404,
+      `status=${previousV1.status}`,
+    );
+
+    // ---- phase 2: the ordinary handoff, as a prerequisite. The old child has to still be running when
+    // this lane signals it, leave on that signal without escalation, and its port has to refuse
+    // connections before anything is allowed to take it.
+    const handoff = await requireHandoffGate(prefix, 'previous', previous);
+    if (!handoff.ok) return null;
+
+    // The principal is provisioned here and not before: the manifest's credentials are written into
+    // the lane's database with no listener of this lane alive — after the old process really left and
+    // before the enabled candidate exists — so nothing of this lane is provisioned beside a writer.
+    await runOfflineProvisioning({ prefix: `${prefix}: `, processLabel: `${prefix}-provision` });
+
+    // ---- phase 3: the enabled candidate of this checkout, on the same port, holding one turn.
+    const candidate = await startMountedListener({ prefix: `${prefix} candidate` });
+    const candidateIdentity = requireLaneProcess(prefix, 'candidate', candidate.state, candidateMain, seenPids);
+    if (candidateIdentity === null) return null;
+    const startLane = createObservingFetch();
+    const client = laneClient({ sdk, origin: APP_ORIGIN, lane: startLane });
+    const startAnswer = await client.startConversation({ idempotencyKey: ROLLOUT_START_KEY });
+    const conversationId = startAnswer.conversationId;
+    check(
+      `${prefix}: the candidate SDK start names a canonical conversation`,
+      typeof conversationId === 'string' && UUID.test(conversationId),
+    );
+    if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+    const admitted = await client.sendMessage({
+      conversationId,
+      clientMessageId: ROLLOUT_MESSAGE,
+      text: M1_TEXT,
+    });
+    check(
+      `${prefix}: the candidate admits one ordinary first message`,
+      admitted.status === 'accepted' && admitted.clientMessageId === ROLLOUT_MESSAGE && UUID.test(admitted.messageId ?? ''),
+    );
+    const heldChallenge = await waitFor(`${prefix}: the held challenge`, async () => {
+      const state = await client.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    check(
+      `${prefix}: the challenge is exposed while the turn is held and unproved`,
+      UUID.test(heldChallenge.challengeId) && Number.isFinite(Date.parse(heldChallenge.expiresAt ?? '')),
+    );
+    const held = await readMountedState(conversationId);
+    const heldProvider = await readProviderLedgerCounts();
+    check(`${prefix}: the candidate's committed rows are readable`, held !== null, 'observation_unavailable');
+    if (held === null) return null;
+    const heldReceipt = receiptFor(held, ROLLOUT_MESSAGE);
+    check(
+      `${prefix}: the candidate committed one admitted turn and no proof, verdict or reply`,
+      held.turns.length === 1
+        && held.turn?.clientMessageId === ROLLOUT_MESSAGE
+        && held.admissions === 1
+        && held.verdicts.length === 0
+        && held.proofScopes === 0
+        && transcriptCount(held, 'assistant', 'model_reply') === 0,
+      `turns=${held.turns.length} admissions=${held.admissions} verdicts=${held.verdicts.length}`
+        + ` scopes=${held.proofScopes}`,
+    );
+    check(
+      `${prefix}: the held turn realized one issuance and no proof entry`,
+      heldProvider !== null
+        && heldProvider.issuanceAcceptances === 1
+        && heldProvider.issuanceKeys === 1
+        && heldProvider.proofInvocations === 0
+        && heldProvider.proofCorrelations === 0
+        && heldProvider.results === 0,
+      heldProvider === null ? 'ledger_unavailable' : `acceptances=${heldProvider.issuanceAcceptances}`
+        + ` proof=${heldProvider.proofInvocations} results=${heldProvider.results}`,
+    );
+
+    const candidateStop = await requireHandoffGate(prefix, 'candidate', candidate.state);
+    if (!candidateStop.ok) return null;
+
+    // ---- phase 4: the rollback is the previous tree flag off again, handed the same legacy session
+    // file the handed-over process wrote. It answers mounted health, no v1 route, the same legacy
+    // session and fresh legacy traffic, and it changes nothing of the held work.
+    const rollback = await startCompatibleProcess({
+      prefix,
+      compatible,
+      label: 'rollback',
+      overrides: { CONCIERGE_CHAT_SESSION_FILE: legacySessionFile },
+    });
+    const rollbackIdentity = requireLaneProcess(prefix, 'rollback', rollback, compatible.main, seenPids);
+    if (rollbackIdentity === null) return null;
+    const rollbackHealth = await httpJson(`${APP_ORIGIN}/health`);
+    check(
+      `${prefix}: the rollback process answers mounted health`,
+      rollbackHealth.status === 200 && rollbackHealth.body?.status === 'ok',
+      `status=${rollbackHealth.status}`,
+    );
+    const rollbackV1 = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}`, {
+      headers: { authorization: `Bearer ${BEARER}` },
+    });
+    check(
+      `${prefix}: the rollback process answers no v1 route at all`,
+      rollbackV1.status === 404,
+      `status=${rollbackV1.status}`,
+    );
+    const resumed = await readLegacyConversation(APP_ORIGIN, legacySessionId);
+    check(
+      `${prefix}: the same legacy session resumes on the rollback process`,
+      resumed.status === 200 && resumed.sessionId === legacySessionId,
+      `status=${resumed.status}`,
+    );
+    const freshLegacy = await startLegacySession(APP_ORIGIN);
+    check(
+      `${prefix}: fresh legacy traffic is answered by the rollback process`,
+      freshLegacy.status === 201 && freshLegacy.sessionId !== null && freshLegacy.sessionId !== legacySessionId,
+      `status=${freshLegacy.status}`,
+    );
+    const heldUnderRollback = await readMountedState(conversationId);
+    const providerUnderRollback = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the disabled process left the held Conversations identity exactly as it stood`,
+      heldUnderRollback !== null
+        && heldUnderRollback.receipts.length === held.receipts.length
+        && heldUnderRollback.turns.length === 1
+        && heldUnderRollback.turn?.clientMessageId === ROLLOUT_MESSAGE
+        && heldUnderRollback.turn?.reservedAt === held.turn?.reservedAt
+        && heldUnderRollback.admissions === held.admissions
+        && heldUnderRollback.fingerprints === held.fingerprints
+        && heldUnderRollback.cases === held.cases
+        && heldUnderRollback.verdicts.length === 0
+        && transcriptCount(heldUnderRollback, 'assistant', 'model_reply') === 0,
+      heldUnderRollback === null
+        ? 'observation_unavailable'
+        : `receipts=${heldUnderRollback.receipts.length} turns=${heldUnderRollback.turns.length}`
+          + ` admissions=${heldUnderRollback.admissions}`,
+    );
+    const rollbackReceipt = heldUnderRollback === null ? null : receiptFor(heldUnderRollback, ROLLOUT_MESSAGE);
+    check(
+      `${prefix}: the receipt the candidate committed is the one the rollback process left`,
+      rollbackReceipt !== null
+        && rollbackReceipt.messageId === heldReceipt?.messageId
+        && rollbackReceipt.acceptedAt === heldReceipt?.acceptedAt
+        && rollbackReceipt.witness === heldReceipt?.witness,
+    );
+    check(
+      `${prefix}: the disabled process invoked no provider and published nothing`,
+      providerUnderRollback !== null
+        && heldProvider !== null
+        && providerUnderRollback.issuanceInvocations === heldProvider.issuanceInvocations
+        && providerUnderRollback.issuanceAcceptances === heldProvider.issuanceAcceptances
+        && providerUnderRollback.proofInvocations === heldProvider.proofInvocations
+        && providerUnderRollback.proofCorrelations === heldProvider.proofCorrelations
+        && providerUnderRollback.results === heldProvider.results,
+      providerUnderRollback === null ? 'ledger_unavailable' : `issuance=${providerUnderRollback.issuanceInvocations}`
+        + ` proof=${providerUnderRollback.proofInvocations}`,
+    );
+
+    const rollbackStop = await requireHandoffGate(prefix, 'rollback', rollback);
+    if (!rollbackStop.ok) return null;
+
+    // ---- phase 5: the enabled candidate returns, as a distinct process, and replays the exact
+    // identities. A re-enabled surface answers the work it already committed and adds no provider entry
+    // of its own; the turn is still held here, at the same awaiting-verification state, and is finished
+    // further below.
+    const restored = await startMountedListener({ prefix: `${prefix} restored` });
+    const restoredIdentity = requireLaneProcess(prefix, 'restored', restored.state, candidateMain, seenPids);
+    if (restoredIdentity === null) return null;
+    const replayLane = createObservingFetch();
+    const replayClient = laneClient({ sdk, origin: APP_ORIGIN, lane: replayLane });
+    const startReplay = await replayClient.startConversation({ idempotencyKey: ROLLOUT_START_KEY });
+    check(
+      `${prefix}: the exact start key replays its own conversation and created instant`,
+      startReplay.conversationId === conversationId && startReplay.createdAt === startAnswer.createdAt,
+    );
+    const receiptReplay = await replayClient.retryMessage({ conversationId, clientMessageId: ROLLOUT_MESSAGE });
+    check(
+      `${prefix}: the exact bodyless receipt retry answers the receipt the candidate committed`,
+      receiptReplay.status === 'accepted'
+        && receiptReplay.clientMessageId === ROLLOUT_MESSAGE
+        && receiptReplay.messageId === admitted.messageId
+        && receiptReplay.acceptedAt === admitted.acceptedAt,
+    );
+    const restoredProvider = await readProviderLedgerCounts();
+    check(
+      `${prefix}: re-enabling the candidate invoked no further provider entry`,
+      restoredProvider !== null
+        && heldProvider !== null
+        && restoredProvider.issuanceInvocations === heldProvider.issuanceInvocations
+        && restoredProvider.issuanceAcceptances === heldProvider.issuanceAcceptances
+        && restoredProvider.proofInvocations === heldProvider.proofInvocations
+        && restoredProvider.results === heldProvider.results,
+      restoredProvider === null ? 'ledger_unavailable' : `issuance=${restoredProvider.issuanceInvocations}`
+        + ` proof=${restoredProvider.proofInvocations}`,
+    );
+    const restoredState = await readMountedState(conversationId);
+    check(
+      `${prefix}: the restored candidate left the same receipt, turn and held state`,
+      restoredState !== null
+        && restoredState.receipts.length === held.receipts.length
+        && restoredState.turns.length === 1
+        && restoredState.turns[0]?.reservedAt === held.turn?.reservedAt
+        && restoredState.admissions === held.admissions
+        && restoredState.proofScopes === 0
+        && restoredState.verdicts.length === 0
+        && transcriptCount(restoredState, 'assistant', 'model_reply') === 0,
+      restoredState === null ? 'observation_unavailable' : `receipts=${restoredState.receipts.length}`
+        + ` turns=${restoredState.turns.length}`,
+    );
+
+    // ---- the held turn finished: the exact challenge the earlier candidate issued, answered by one
+    // ordinary new proof.
+    //
+    // The order is the claim. This is pending verification recovery on a turn this lane itself left
+    // awaiting verification across two process changes, followed by an ordinary new proof carrying the
+    // fixture's own code — not the reconciliation of a preexisting pending, in-flight or unknown
+    // mutation: the challenge, the receipt and the occupied turn were committed by a process this lane
+    // started, in front of it, and nothing about them was ever unknown. What the proof settled is read
+    // back independently of every answer above, on this driver's own connections.
+    const restoredChallenge = await waitFor(`${prefix}: the challenge the candidate issued`, async () => {
+      const state = await replayClient.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    check(
+      `${prefix}: the restored candidate exposes the exact challenge that was issued`,
+      restoredChallenge.challengeId === heldChallenge.challengeId
+        && restoredChallenge.expiresAt === heldChallenge.expiresAt,
+    );
+    const proofLane = createObservingFetch();
+    const proofClient = laneClient({ sdk, origin: APP_ORIGIN, lane: proofLane });
+    const verdict = await proofClient.submitVerification({
+      conversationId,
+      challengeId: heldChallenge.challengeId,
+      submissionId: ROLLOUT_SUBMISSION,
+      code: VERIFICATION_CODE,
+    });
+    check(
+      `${prefix}: the ordinary valid proof of the held challenge settles as verified`,
+      verdict.outcome === 'verified',
+      `outcome=${verdict.outcome}`,
+    );
+    // A verdict that is not `verified` fails the line above on its own; the two bounds below are waited
+    // for only when the proof really settled as verified, so a refusal ends with the honest reads of what
+    // it left rather than with a bound expiring over work nothing claims.
+    const proved = verdict.outcome === 'verified';
+    if (proved) {
+      await waitFor(`${prefix}: the case authority to be proved`, async () => {
+        const state = await proofClient.getConversation({ conversationId });
+        return state.access === 'verified' ? state : null;
+      });
+    }
+    const finalized = proved
+      ? await waitFor(`${prefix}: the held turn's finalized reply`, async () => {
+        const page = await proofClient.listMessages({ conversationId, limit: 100 });
+        return page.messages.filter((message) => message.role !== 'customer').length >= 2 ? page : null;
+      })
+      : null;
+    check(
+      `${prefix}: the held turn holds its one admitted inbound and one visible reply`,
+      finalized !== null && finalized.messages.filter((message) => message.role === 'customer').length === 1,
+      finalized === null ? `outcome=${verdict.outcome}` : `messages=${finalized.messages.length}`,
+    );
+    const publishedReply = finalized?.messages.filter((message) => message.role !== 'customer').at(-1) ?? null;
+    check(`${prefix}: the finalized reply is a server message of its own`, UUID.test(publishedReply?.messageId ?? ''));
+
+    const completed = await readMountedState(conversationId);
+    check(`${prefix}: the proved turn can be read back`, completed !== null, 'observation_unavailable');
+    if (completed === null) return null;
+    check(
+      `${prefix}: the proof is one persisted verified verdict with one completed continuation`,
+      completed.verdicts.length === 1
+        && completed.verdicts[0].result === 'verified'
+        && completed.completions.length === 1
+        && completed.completions[0].state === 'completed'
+        && completed.continuations.length === 1
+        && completed.continuations[0].state === 'completed',
+      `verdicts=${completed.verdicts.length} completions=${completed.completions.length}`,
+    );
+    check(
+      `${prefix}: exactly one reply was published and the exact slot was released`,
+      transcriptCount(completed, 'assistant', 'model_reply') === 1
+        && completed.turns.length === 0
+        && completed.admissions === held.admissions,
+      `replies=${transcriptCount(completed, 'assistant', 'model_reply')} turns=${completed.turns.length}`,
+    );
+    check(
+      `${prefix}: the conversation still holds the one receipt the candidate committed`,
+      completed.receipts.length === held.receipts.length
+        && receiptFor(completed, ROLLOUT_MESSAGE)?.messageId === heldReceipt?.messageId
+        && receiptFor(completed, ROLLOUT_MESSAGE)?.acceptedAt === heldReceipt?.acceptedAt,
+      `receipts=${completed.receipts.length}`,
+    );
+    const settledProvider = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the provider issued nothing further and realized exactly one matched proof`,
+      settledProvider !== null
+        && heldProvider !== null
+        && settledProvider.issuanceInvocations === heldProvider.issuanceInvocations
+        && settledProvider.issuanceAcceptances === heldProvider.issuanceAcceptances
+        && settledProvider.issuanceKeys === heldProvider.issuanceKeys
+        && settledProvider.proofInvocations === 1
+        && settledProvider.proofCorrelations === 1
+        && settledProvider.results === 1
+        && settledProvider.matchedResults === 1,
+      settledProvider === null ? 'ledger_unavailable' : `issuance=${settledProvider.issuanceInvocations}`
+        + ` proof=${settledProvider.proofInvocations} matched=${settledProvider.matchedResults}`,
+    );
+
+    // The last writer of the lane starts no successor, so its own stop is scored rather than gated —
+    // and an escalation still earns nothing: a child that needed `SIGKILL` did not accept its signal.
+    const restoredExit = await stopHandoff(restored.state);
+    untrackApplication(restored.state);
+    check(
+      `${prefix}: the restored candidate stops on its own termination signal`,
+      restoredExit.exited
+        && restoredExit.preExited === false
+        && restoredExit.signalled === true
+        && restoredExit.escalated === false
+        && (restoredExit.code === 0 || restoredExit.signal === 'SIGTERM'),
+      `code=${restoredExit.code ?? 'none'} signal=${restoredExit.signal ?? 'none'}`
+        + ` escalated=${restoredExit.escalated}`,
+    );
+
+    const summary = {
+      label: 'conversations-mounted-origin-rollout',
+      phases: {
+        sql: 'separate-command-unchanged',
+        process: 'previous-candidate-rollback-candidate',
+        mounted: 'legacy-held-replay-proof',
+      },
+      artifacts: {
+        compatible: artifactDigest(compatible.main),
+        candidate: artifactDigest(candidateMain),
+        pinned: compatible.pinned,
+      },
+      processes: {
+        previousPid: previousIdentity.pid,
+        candidatePid: candidateIdentity.pid,
+        rollbackPid: rollbackIdentity.pid,
+        restoredPid: restoredIdentity.pid,
+        distinct: seenPids.size === 4,
+        exitedNormally: handoff.exit.code === 0 || handoff.exit.signal === 'SIGTERM',
+        escalated: handoff.exit.escalated
+          || candidateStop.exit.escalated
+          || rollbackStop.exit.escalated
+          || restoredExit.escalated,
+      },
+      mounted: {
+        legacyStart: legacyFirst.status,
+        legacyResumeBefore: legacyResumeBefore.sessionId === legacySessionId,
+        legacyResumeUnderRollback: resumed.sessionId === legacySessionId,
+        freshLegacyUnderRollback: freshLegacy.status === 201,
+        v1AbsentUnderRollback: rollbackV1.status === 404,
+        heldUnchangedUnderRollback: heldUnderRollback?.turns.length === 1
+          && heldUnderRollback?.admissions === held.admissions,
+        providerUnchangedUnderRollback: providerUnderRollback?.issuanceInvocations === heldProvider?.issuanceInvocations,
+        startKeyReplayed: startReplay.conversationId === conversationId,
+        receiptReplayed: receiptReplay.messageId === admitted.messageId,
+        challengeRecovered: restoredChallenge.challengeId === heldChallenge.challengeId,
+        heldTurnVerified: verdict.outcome === 'verified',
+        visibleReplyPublished: UUID.test(publishedReply?.messageId ?? ''),
+        exactSlotReleased: completed.turns.length === 0,
+      },
+      digests: {
+        conversation: digest(conversationId),
+        message: digest(admitted.messageId ?? ''),
+        legacySession: digest(legacySessionId),
+        startKey: digest(ROLLOUT_START_KEY),
+        submission: digest(ROLLOUT_SUBMISSION),
+        challenge: digest(heldChallenge.challengeId),
+      },
+      counts: {
+        receipts: held.receipts.length,
+        receiptsAfterProof: completed.receipts.length,
+        turns: held.turns.length,
+        turnsAfterProof: completed.turns.length,
+        admissions: held.admissions,
+        verdicts: completed.verdicts.length,
+        modelReplies: transcriptCount(completed, 'assistant', 'model_reply'),
+        issuanceAcceptances: heldProvider?.issuanceAcceptances ?? null,
+        proofInvocations: settledProvider?.proofInvocations ?? null,
+        matchedResults: settledProvider?.matchedResults ?? null,
+      },
+      listeners: { port: APP_PORT },
+    };
+    const path = writeMountedObservationFile('mounted-origin-rollout-observation.json', summary);
+    console.log(
+      path === null
+        ? `observation mounted-origin-rollout receipts=${summary.counts.receipts} turns=${summary.counts.turns}`
+          + ` verdicts=${summary.counts.verdicts}`
+        : `observation mounted-origin-rollout written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+    );
+    console.log(
+      `${prefix}: phases — sql rehearsal=separate command, unchanged and not run here;`
+        + ' process=previous-candidate-rollback-candidate on one loopback port;'
+        + ' mounted=legacy session, held turn, start-key replay, bodyless receipt retry and one proof',
+    );
+    reportMountedLaneRemaining(
+      prefix,
+      'the turn this lane left awaiting verification is finished by one ordinary proof of the exact '
+        + 'challenge its own candidate issued, presented to the candidate that returned: that is pending '
+        + 'verification recovery followed by a new proof, and not the reconciliation of a preexisting '
+        + 'pending, in-flight or unknown legacy mutation, of which this lane has none. No queued legacy '
+        + 'operation is reconciled, no database principal was revoked, no role was drained or made '
+        + 'NOLOGIN, nothing was quarantined, no writer-generation barrier moved, no in-flight mutation '
+        + 'drained, no stale lease taken over and no barrier overlap measured; the process this lane '
+        + 'hands over from is the fence-aware previous binary and never the pre-fence SQL writer, whose '
+        + 'phase is the SQL rehearsal command alone. The rollback states only that the disabled process '
+        + 'left the held Conversations rows and the provider counts exactly as the candidate committed '
+        + 'them — not that it would drain nothing under a live load — and the fresh legacy session it '
+        + 'answers is not resumed by any later process of this lane.',
+    );
+    return summary;
+  } finally {
+    // Every process of this lane is registered for the lifecycle close; this only makes its own
+    // ordering explicit, so a failure inside the lane still ends with nothing of it still listening.
+    for (const state of [...started.applications]) {
+      await stopProcess(state);
+      untrackApplication(state);
+    }
+  }
+}
+
 /** Dispatch the one selected mounted mode, on its own pair and with its own ports. */
 async function runMountedMode({ sdk }) {
   if (MODE === '--mounted-intake') {
@@ -6862,6 +7794,10 @@ async function runMountedMode({ sdk }) {
   if (MODE === '--mounted-proof-bounds') {
     await requireFreePorts({ includeRefusal: false });
     return runMountedProofBoundsLane({ sdk });
+  }
+  if (MODE === '--mounted-origin-rollout') {
+    await requireFreePorts({ includeRefusal: false });
+    return runMountedOriginRolloutLane({ sdk });
   }
   await requireFreePorts({ includeRefusal: false });
   return runMountedSingleTurnLane({ sdk });
