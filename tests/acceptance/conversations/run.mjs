@@ -93,10 +93,15 @@
  * evidence, including the named booking ledger: a read there that answers ENOENT is the zero-booking
  * observation, and with no root named that observation is reported unmeasured and skipped.
  *
- * The handoff-queue lane. Both commands of that group draft through the trusted deterministic loopback
- * assistant the operator already runs, so exactly those two commands receive its loopback port and its
+ * The handoff-queue lane. Two of that group's three commands draft through the trusted deterministic
+ * loopback assistant the operator already runs, so exactly those two receive its loopback port and its
  * synthetic bearer and no other unit inherits either one; nothing here starts, probes or defaults the
- * assistant, and neither value is printed, reported or written.
+ * assistant, and neither value is printed, reported or written. The third command is the operator
+ * progression: it drafts nothing, so it is given neither value and needs no separate service — it asks
+ * for a person through the composition's own handoff port, walks one case through separately restarted
+ * authenticated operator sessions of the compiled case service, and reads that case back between the
+ * steps on its own connection. It mounts no operator route, injects no fault and claims no same-case
+ * overlap, so the group stays PARTIAL and mounted operator HTTP stays owed.
  *
  * Exit codes: `0` every wired command of the selection passed, including a partial group's declared
  * subset; `1` a command failed, or the selected group has no runnable local evidence at all
@@ -541,9 +546,9 @@ const GROUPS = [
     name: 'handoff-queue',
     status: 'partial',
     scope:
-      'Two opt-in trusted handoff journeys, each on its own fresh pair: the customer who asks for a person, whose continuation is genuinely unavailable once and whose retry queues the request and publishes the fixed sentence, then a fresh replay and an ordinary operator session; and the direct request whose audit write is unavailable once, its retry, a restart and the operator session. Each journey reads its request-only audit, the claim event that follows it and the persisted transfer back on its own connection.',
+      'Three opt-in trusted handoff journeys, each on its own fresh pair. The customer who asks for a person, whose continuation is genuinely unavailable once and whose retry queues the request and publishes the fixed sentence, then a fresh replay and an ordinary operator session; and the direct request whose audit write is unavailable once, its retry, a restart and the operator session. Each journey reads its request-only audit, the claim event that follows it and the persisted transfer back on its own connection. The third is the operator progression: one authorized verified case, the customer\'s request through the composition\'s own handoff port, then separately restarted authenticated operator sessions of the compiled `OperatorCaseService` — discovery, the claim at the version that discovery named, a fresh discovery-and-claim replay at the accepted current owner version, the release from a second restart, and a later observation — followed by the customer\'s typed terminal refusal, every step at its own instant and the same case read back between the steps on this driver\'s own connection.',
     remaining:
-      'no shared-case race of a text and an explicit request, no transactional fault injection, and no empty, locked or foreign case matrix.',
+      'no shared-case race of a text and an explicit request, no transactional fault injection, and no empty, locked or foreign case matrix. The progression command adds no same-case overlap, no empty or locked case and no foreign case: it drives one case one step at a time and uses no control of that kind. It needs no new dependency for the operator path — the same compiled artifacts, one fresh pair and the installed SDK\'s admission — and it mounts no operator route, so mounted operator HTTP and a transactional outage stay owed.',
     commands: [
       {
         label: 'fixture read driver (text-triggered handoff)',
@@ -558,6 +563,12 @@ const GROUPS = [
         dsn: { DATABASE_URL: 'app-2', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger-2' },
         consumer: 'offline',
         assistant: true,
+      },
+      {
+        label: 'fixture read driver (operator progression: discovery, claim, release and the terminal refusal)',
+        argv: [READ_DRIVER, '--operator-progression'],
+        dsn: { DATABASE_URL: 'app-3', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger-3' },
+        consumer: 'offline',
       },
     ],
   },
@@ -1255,10 +1266,10 @@ function listUnits() {
       'PATH that resolves outside. The pass is explicit because pnpm prepends this workspace\'s\n' +
       'node_modules/.bin, whose tsc the helper refuses by design.\n' +
       'CONVERSATIONS_LOCAL_ASSISTANT_PORT and CONVERSATIONS_LOCAL_ASSISTANT_TOKEN name the trusted\n' +
-      'deterministic loopback assistant the operator already runs: the two handoff-queue journeys\n' +
-      'draft through it, so both commands of that group require the pair. It is never started,\n' +
-      'probed or defaulted here, only those two commands receive it, and the synthetic bearer is\n' +
-      'never printed, reported or written.\n' +
+      'deterministic loopback assistant the operator already runs: two of that group\'s three\n' +
+      'commands draft through it, so those two require the pair, while its operator progression\n' +
+      'drafts nothing and is given neither value. It is never started, probed or defaulted here,\n' +
+      'and the synthetic bearer is never printed, reported or written.\n' +
       'Only FULL is a group pass: PARTIAL, PAUSED and MISSING keep the full gate nonzero.\n',
   );
 }

@@ -44,7 +44,7 @@
  * both are production behaviour. A release reports `automation` and no active transfer on its own DTO
  * while the persisted transfer is `completed` and the verified customer State still reports `completed`.
  *
- * Three opt-in modes run one trusted handoff journey each, on their own fresh pair, instead of the read
+ * Four opt-in modes run one trusted handoff journey each, on their own fresh pair, instead of the read
  * journey above:
  *
  *  * `--assistant` — the read journey with the real signed loopback assistant as the held model;
@@ -55,11 +55,18 @@
  *  * `--explicit-first` — a direct request first whose audit write is genuinely unavailable once (its own
  *    temporary audit-write refusal, answered as one bounded `503` with nothing written), the ordinary
  *    retry, then a restart, an ordinary operator session, and the held turn's own fixed terminal
- *    sentence through the real assistant.
+ *    sentence through the real assistant;
+ *  * `--operator-progression` — one requested transfer followed through the same case by separately
+ *    restarted, authenticated operator sessions: discovery, the claim at the version that discovery
+ *    named, a fresh discovery-and-claim replay at the accepted current owner version, the release that
+ *    completes the transfer, a later observation, and the customer's typed terminal refusal — each at
+ *    its own exact instant, with an independent readback of the same case between the steps and no
+ *    injected fault anywhere.
  *
- * Those three read `CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`: the
- * already running assistant's loopback port and its synthetic bearer. Those two values, and no other
- * host or service setting, are forwarded to the children that draft a reply.
+ * The first three read `CONVERSATIONS_LOCAL_ASSISTANT_PORT` and `CONVERSATIONS_LOCAL_ASSISTANT_TOKEN`:
+ * the already running assistant's loopback port and its synthetic bearer. Those two values, and no other
+ * host or service setting, are forwarded to the children that draft a reply. The fourth drafts nothing,
+ * so it reads neither of them.
  *
  * One further opt-in mode runs the membership lane instead of either journey above:
  *
@@ -148,6 +155,12 @@
  * other variable: the two DSNs, the offline provisioner's directory, and the compiled artifacts.
  *
  *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --continuation-queue
+ *
+ * The operator-progression lane asks for those same three things once more, again on a fresh pair and no
+ * other variable. It drafts nothing, so it needs no assistant: every call it makes is one of the
+ * composition's own ports — the customer's handoff and State, and the compiled operator case service.
+ *
+ *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --operator-progression
  *
  * Exit `0` means every check passed, `1` means one did not, `2` means a precondition is missing.
  */
@@ -328,6 +341,24 @@ const HANDOFF_REPLAY_CLOCK = at(270);
 const OPERATOR_CLOCK = at(300);
 const TERMINAL_CLOCK = at(330);
 const ENDED_CLOCK = at(360);
+
+/**
+ * The operator-progression lane's own instants: the request, the repeat of that same request, the
+ * operator's discovery, its claim, the fresh discovery-and-claim replay, the release, the later
+ * observation and the customer's terminal refusal.
+ *
+ * Every one is distinct, so the request, the acceptance and the completion of the one transfer, and the
+ * appends of each step, each land at an instant no other step of this lane writes. All of them sit
+ * inside the issued challenge's own window, so the verified case authority still holds throughout.
+ */
+const PROGRESSION_REQUEST_CLOCK = at(240);
+const PROGRESSION_REQUEST_REPLAY_CLOCK = at(270);
+const PROGRESSION_DISCOVERY_CLOCK = at(300);
+const PROGRESSION_CLAIM_CLOCK = at(330);
+const PROGRESSION_CLAIM_REPLAY_CLOCK = at(360);
+const PROGRESSION_RELEASE_CLOCK = at(390);
+const PROGRESSION_OBSERVE_CLOCK = at(420);
+const PROGRESSION_CLOSED_CLOCK = at(450);
 
 /**
  * The membership lane's own numbers and instants.
@@ -552,6 +583,7 @@ const MODE = [
   '--assistant',
   '--text-first',
   '--explicit-first',
+  '--operator-progression',
   '--membership',
   '--publication-interruption',
   '--continuation-queue',
@@ -574,11 +606,16 @@ const isChild = ROLE !== null;
 /**
  * The compiled artifacts this file loads in either mode: a stale tree is refused, not half-loaded.
  *
- * Both roles load the same two: the database rule each one checks its DSNs with, and the read service
- * whose own fixed withholding sentence the parent compares a child's page against. A parent copy of
- * either would be a second implementation of a product rule, so neither is redefined here.
+ * Both roles load the same three: the database rule each one checks its DSNs with, the read service
+ * whose own fixed withholding sentence the parent compares a child's page against, and the intake
+ * service that owns the derivation of a handoff request's audit identity. A parent copy of any of them
+ * would be a second implementation of a product rule, so none is redefined here.
  */
-for (const artifact of ['conversations/database-url.js', 'conversations/read-service.js']) {
+for (const artifact of [
+  'conversations/database-url.js',
+  'conversations/read-service.js',
+  'handoffs/handoff-intake.service.js',
+]) {
   if (!existsSync(join(API_DIR, 'dist', artifact))) fatal(`${artifact} is missing. Run \`pnpm build\` first.`);
 }
 if (isChild) {
@@ -1138,11 +1175,185 @@ function ownershipReport(result) {
 }
 
 /**
+ * The ordinary operator session: one authenticated process that discovers the queue, claims the entry it
+ * found there, reads that case and releases it again, all at this process's one instant.
+ */
+async function ordinaryOperatorSession(composed, clock) {
+  const { OperatorCaseService } = apiRequire('./dist/handoffs/operator-case.service.js');
+  const cases = composed.app.get(OperatorCaseService);
+  const principal = await composed.composition.operator.authenticator.authenticate(
+    composed.config.operator.token,
+  );
+  const report = {
+    clock,
+    session: principal === null ? 'none' : 'authenticated',
+    discovered: 0,
+    handoffStatus: null,
+    ownerKind: null,
+    claim: null,
+    read: null,
+    release: null,
+  };
+  if (principal === null) {
+    console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+    return;
+  }
+  const queue = await cases.listQueue(principal, { statuses: ['awaiting_operator'], limit: 5 });
+  if (queue.ok !== true) {
+    report.queueFailure = queue.error.code;
+    console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+    return;
+  }
+  const entry = queue.value.entries[0] ?? null;
+  report.discovered = queue.value.entries.length;
+  report.handoffStatus = entry?.handoff?.status ?? null;
+  report.ownerKind = entry?.owner?.kind ?? null;
+  if (entry === null) {
+    console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+    return;
+  }
+  report.claim = ownershipReport(
+    await cases.claimCase(principal, entry.caseId, { expectedClaimVersion: entry.owner.claimVersion }),
+  );
+  const detail = await cases.getCase(principal, entry.caseId);
+  report.read =
+    detail.ok === true
+      ? {
+          ok: true,
+          status: detail.value.status,
+          ownerKind: detail.value.ownership.owner.kind,
+          handoffStatus: detail.value.handoff?.status ?? null,
+        }
+      : { ok: false, code: detail.error.code };
+  if (report.claim.ok === true) {
+    report.release = ownershipReport(
+      await cases.releaseCase(principal, entry.caseId, {
+        expectedClaimVersion: report.claim.claimVersion,
+      }),
+    );
+  }
+  console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+}
+
+/** The four staged calls of the operator-progression lane; each one is a process of its own. */
+const OPERATOR_STAGES = ['discover', 'claim', 'release', 'observe'];
+
+/**
+ * One staged operator call of the operator-progression lane.
+ *
+ * `WORKER_OPERATOR_CASE_ID` is the concrete case this driver read back for itself, and it is the only
+ * thing any of these calls acts on: the queue is searched for that case rather than taken by position,
+ * the claim carries the owner version that same discovery reported for it, and the release carries the
+ * version its own fresh read reported. `discover` and `observe` write nothing at all: they are one
+ * authenticated session's look at the queue and the case.
+ *
+ * A process is given `WORKER_OPERATOR_STAGE`, so several restarts of the same ordinary role walk one
+ * case through its ownership versions at instants this driver chose, never at the host's.
+ */
+async function progressionOperatorSession(composed, clock, stage) {
+  if (!OPERATOR_STAGES.includes(stage)) {
+    fatal('WORKER_OPERATOR_STAGE must name one of the four staged operator calls.');
+  }
+  const caseId = process.env.WORKER_OPERATOR_CASE_ID?.trim() ?? '';
+  if (!CANONICAL_UUID.test(caseId)) fatal('WORKER_OPERATOR_CASE_ID must be the canonical UUID of one case.');
+  const { OperatorCaseService } = apiRequire('./dist/handoffs/operator-case.service.js');
+  const cases = composed.app.get(OperatorCaseService);
+  const principal = await composed.composition.operator.authenticator.authenticate(
+    composed.config.operator.token,
+  );
+  const report = {
+    clock,
+    stage,
+    caseDigest: digest(caseId),
+    session: principal === null ? 'none' : 'authenticated',
+    discovered: 0,
+    containsCase: false,
+    handoffStatus: null,
+    ownerKind: null,
+    claimVersion: null,
+    claim: null,
+    read: null,
+    release: null,
+  };
+  const finish = () => console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+  if (principal === null) {
+    finish();
+    return;
+  }
+  const queue = await cases.listQueue(principal, { statuses: ['awaiting_operator'], limit: 5 });
+  if (queue.ok !== true) {
+    report.queueFailure = queue.error.code;
+    finish();
+    return;
+  }
+  const entry = queue.value.entries.find((candidate) => candidate.caseId === caseId) ?? null;
+  report.discovered = queue.value.entries.length;
+  report.containsCase = entry !== null;
+  report.ownerKind = entry?.owner?.kind ?? null;
+  report.claimVersion = entry?.owner?.claimVersion ?? null;
+  report.handoffStatus = entry?.handoff?.status ?? null;
+
+  /** The case as this session's own detail answers it: status, owner, version and any current transfer. */
+  const readCase = async () => {
+    const detail = await cases.getCase(principal, caseId);
+    report.read =
+      detail.ok === true
+        ? {
+            ok: true,
+            status: detail.value.status,
+            ownerKind: detail.value.ownership.owner.kind,
+            claimVersion: detail.value.ownership.claimVersion,
+            isYours: detail.value.ownership.isYours,
+            releaseAllowed: detail.value.ownership.release.allowed,
+            handoffStatus: detail.value.handoff?.status ?? null,
+          }
+        : { ok: false, code: detail.error.code };
+    return report.read;
+  };
+
+  if (stage === 'discover') {
+    finish();
+    return;
+  }
+  if (stage === 'claim') {
+    if (entry === null) {
+      report.claim = { ok: false, code: 'not_discovered' };
+      finish();
+      return;
+    }
+    report.claim = ownershipReport(
+      await cases.claimCase(principal, caseId, { expectedClaimVersion: entry.owner.claimVersion }),
+    );
+    await readCase();
+    finish();
+    return;
+  }
+  if (stage === 'release') {
+    const observed = await readCase();
+    if (observed.ok !== true) {
+      finish();
+      return;
+    }
+    report.release = ownershipReport(
+      await cases.releaseCase(principal, caseId, { expectedClaimVersion: observed.claimVersion }),
+    );
+    finish();
+    return;
+  }
+  // `observe` writes nothing: it is one later session's read of the same case.
+  await readCase();
+  finish();
+}
+
+/**
  * `--operator`: one ordinary operator session over the same composition, its own DI use case and the
  * deployment's configured operator principal — discover, claim, read, then release.
  *
  * This process is the restart: it composes the ordinary module again from nothing but the same
  * environment, and every answer is reported as enum members, counts and booleans only.
+ *
+ * With `WORKER_OPERATOR_STAGE` set it makes one staged call of the operator-progression lane instead,
+ * against the one case that call names; with no stage it is the ordinary session above, unchanged.
  */
 async function runOperatorChild() {
   apiRequire('reflect-metadata');
@@ -1161,60 +1372,9 @@ async function runOperatorChild() {
       heldReply: null,
     });
     try {
-      const { OperatorCaseService } = apiRequire('./dist/handoffs/operator-case.service.js');
-      const cases = composed.app.get(OperatorCaseService);
-      const principal = await composed.composition.operator.authenticator.authenticate(
-        composed.config.operator.token,
-      );
-      const report = {
-        clock,
-        session: principal === null ? 'none' : 'authenticated',
-        discovered: 0,
-        handoffStatus: null,
-        ownerKind: null,
-        claim: null,
-        read: null,
-        release: null,
-      };
-      if (principal === null) {
-        console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
-        return;
-      }
-      const queue = await cases.listQueue(principal, { statuses: ['awaiting_operator'], limit: 5 });
-      if (queue.ok !== true) {
-        report.queueFailure = queue.error.code;
-        console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
-        return;
-      }
-      const entry = queue.value.entries[0] ?? null;
-      report.discovered = queue.value.entries.length;
-      report.handoffStatus = entry?.handoff?.status ?? null;
-      report.ownerKind = entry?.owner?.kind ?? null;
-      if (entry === null) {
-        console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
-        return;
-      }
-      report.claim = ownershipReport(
-        await cases.claimCase(principal, entry.caseId, { expectedClaimVersion: entry.owner.claimVersion }),
-      );
-      const detail = await cases.getCase(principal, entry.caseId);
-      report.read =
-        detail.ok === true
-          ? {
-              ok: true,
-              status: detail.value.status,
-              ownerKind: detail.value.ownership.owner.kind,
-              handoffStatus: detail.value.handoff?.status ?? null,
-            }
-          : { ok: false, code: detail.error.code };
-      if (report.claim.ok === true) {
-        report.release = ownershipReport(
-          await cases.releaseCase(principal, entry.caseId, {
-            expectedClaimVersion: report.claim.claimVersion,
-          }),
-        );
-      }
-      console.log(`OPERATOR_REPORT ${JSON.stringify(report)}`);
+      const stage = process.env.WORKER_OPERATOR_STAGE?.trim() || null;
+      if (stage === null) await ordinaryOperatorSession(composed, clock);
+      else await progressionOperatorSession(composed, clock, stage);
     } finally {
       await composed.app.close().catch(() => undefined);
       await composed.composition.stop().catch(() => undefined);
@@ -1633,6 +1793,8 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
       WORKER_PUBLICATION_SEAM: extra.publicationSeam ?? null,
       WORKER_SEED_COUNT: extra.seedCount === undefined || extra.seedCount === null ? null : `${extra.seedCount}`,
       WORKER_SEED_LABEL: extra.seedLabel ?? null,
+      WORKER_OPERATOR_STAGE: extra.operatorStage ?? null,
+      WORKER_OPERATOR_CASE_ID: extra.operatorCaseId ?? null,
       CONVERSATIONS_LOCAL_ASSISTANT_PORT: assistant === null ? null : assistant.port,
       CONVERSATIONS_LOCAL_ASSISTANT_TOKEN: assistant === null ? null : assistant.token,
     }),
@@ -1665,6 +1827,17 @@ function runHandoff(databaseUrl, ledgerDsn, clock, extra = {}) {
 /** One ordinary operator session, in a process of its own: this is the restart. */
 function runOperator(databaseUrl, ledgerDsn, clock) {
   return runReadRole('--operator', databaseUrl, ledgerDsn, clock, {});
+}
+
+/**
+ * One staged operator call of the progression lane, in a process of its own: every step is a restart of
+ * the same ordinary role, and each names the concrete case this driver read back for itself.
+ */
+function runOperatorStep(databaseUrl, ledgerDsn, clock, { stage, operatorCaseId }) {
+  return runReadRole('--operator', databaseUrl, ledgerDsn, clock, {
+    operatorStage: stage,
+    operatorCaseId,
+  });
 }
 
 /** One continuation-queue role of this file, in a process of its own, with this lane's explicit inputs. */
@@ -1714,8 +1887,14 @@ const isoOrNull = (value) => (value === null || value === undefined ? null : new
  * `unlinked` is a transfer audit that names no transfer of this case, `offCase` one written against a
  * case this conversation is not bound to, and `unclassified` one that fits no expected shape. A replay,
  * a refusal or a rollback has to leave every count exactly where it was.
+ *
+ * `expected` names the instants this run expects a claim and a release to be written at. Both default to
+ * the one operator instant the ordinary journeys make their whole session at, so a lane that walks the
+ * operator through several restarts passes its own two instants and nothing else changes.
  */
-function handoffAuditFacts(rows, handoff, caseId) {
+function handoffAuditFacts(rows, handoff, caseId, expected = {}) {
+  const claimAt = expected.claimAt ?? OPERATOR_CLOCK;
+  const releaseAt = expected.releaseAt ?? OPERATOR_CLOCK;
   const counts = {
     requestOnly: 0,
     transactionalClaim: 0,
@@ -1727,7 +1906,8 @@ function handoffAuditFacts(rows, handoff, caseId) {
     offCase: 0,
   };
   const handoffId = handoff === null ? null : handoff.handoffId;
-  const atOperatorInstant = (row) => isoOrNull(row.occurredAt) === OPERATOR_CLOCK;
+  const atClaimInstant = (row) => isoOrNull(row.occurredAt) === claimAt;
+  const atReleaseInstant = (row) => isoOrNull(row.occurredAt) === releaseAt;
   for (const row of rows) {
     if (row.kind !== 'handoff_started' && row.kind !== 'handoff_completed') continue;
     const details = row.details !== null && typeof row.details === 'object' ? row.details : {};
@@ -1747,7 +1927,7 @@ function handoffAuditFacts(rows, handoff, caseId) {
       details.note === null &&
       details.handoffId === null &&
       row.actorId === OPERATOR_ACTOR_ID &&
-      atOperatorInstant(row)
+      atReleaseInstant(row)
     ) {
       counts.supplementaryRelease += 1;
       continue;
@@ -1776,7 +1956,7 @@ function handoffAuditFacts(rows, handoff, caseId) {
       details.claimedBy === OPERATOR_ACTOR_ID &&
       details.operatorId === undefined &&
       row.actorId === OPERATOR_ACTOR_ID &&
-      atOperatorInstant(row)
+      atClaimInstant(row)
     ) {
       counts.transactionalClaim += 1;
       continue;
@@ -1788,7 +1968,7 @@ function handoffAuditFacts(rows, handoff, caseId) {
       typeof details.claimVersion === 'number' &&
       typeof details.expectedClaimVersion === 'number' &&
       row.actorId === OPERATOR_ACTOR_ID &&
-      atOperatorInstant(row)
+      atClaimInstant(row)
     ) {
       counts.supplementaryClaim += 1;
       continue;
@@ -1799,7 +1979,7 @@ function handoffAuditFacts(rows, handoff, caseId) {
       details.releasedBy === OPERATOR_ACTOR_ID &&
       details.operatorId === undefined &&
       row.actorId === OPERATOR_ACTOR_ID &&
-      atOperatorInstant(row)
+      atReleaseInstant(row)
     ) {
       counts.transactionalRelease += 1;
       continue;
@@ -1811,7 +1991,7 @@ function handoffAuditFacts(rows, handoff, caseId) {
       details.operatorId === OPERATOR_ACTOR_ID &&
       typeof details.claimVersion === 'number' &&
       row.actorId === OPERATOR_ACTOR_ID &&
-      atOperatorInstant(row)
+      atReleaseInstant(row)
     ) {
       counts.supplementaryRelease += 1;
       continue;
@@ -3233,6 +3413,619 @@ async function explicitFirstJourney(application, ledger) {
       final.operations === 0 &&
       final.proposals === 0,
     handoffFacts(final),
+  );
+}
+
+/**
+ * The operator-progression lane's own exact snapshot of the one case a conversation is bound to.
+ *
+ * Every statement runs inside one repeatable-read transaction, so the facts are of one
+ * instant, and every statement is scoped by this tenant, this C and the case that C is bound to: the
+ * case is read back by its own `(companyId, caseId)` key, its transfer and its audit appends by that
+ * case, and the transcript, turn and continuation rows by this C. No tenant-wide find-first decides
+ * which case this lane is about, and no service DTO decides what that case's own rows are.
+ *
+ * The request's audit identity is not taken from a row's claim to be the request: the product's own
+ * compiled derivation — tenant, case, transfer — is asked for the event id, and exactly one append of
+ * this case may carry it.
+ *
+ * Every identifier leaves this function as a digest. The handoff appends of that case also leave in
+ * read order, as event-id digests, so a later step has to extend that list rather than restate it. The
+ * case id itself is returned only so this driver can name the concrete case to the operator calls it
+ * makes, and it is never printed.
+ *
+ * `expected` carries the instants this lane's claim and release are written at, and means exactly what
+ * it does for `handoffAuditFacts`. A read that fails is `null` rather than an empty snapshot.
+ */
+async function readProgressionFacts(databaseUrl, conversationId, expected = {}) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const { conversationHandoffRequestEventId } = apiRequire('./dist/handoffs/handoff-intake.service.js');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        const conversation = await tx.conversation.findFirst({
+          where: { companyId: COMPANY_ID, conversationId },
+          select: { companyId: true, caseId: true, admissionCounter: true, visibilityCounter: true },
+        });
+        if (conversation === null || conversation.caseId === null) return null;
+        const caseId = conversation.caseId;
+        const [serviceCase, handoffs, audits, members, turns, continuations, operations, proposals] =
+          await Promise.all([
+            tx.serviceCase.findUnique({
+              where: { companyId_caseId: { companyId: COMPANY_ID, caseId } },
+              select: {
+                status: true,
+                ownerKind: true,
+                ownerId: true,
+                claimVersion: true,
+                automationPaused: true,
+              },
+            }),
+            tx.handoffRecord.findMany({
+              where: { companyId: COMPANY_ID, caseId },
+              orderBy: { createdAt: 'asc' },
+              select: {
+                handoffId: true,
+                status: true,
+                reason: true,
+                requestedByKind: true,
+                requestedByActorId: true,
+                automationPaused: true,
+                createdAt: true,
+                acceptedAt: true,
+                completedAt: true,
+              },
+            }),
+            tx.auditEventRecord.findMany({
+              where: { companyId: COMPANY_ID, caseId },
+              orderBy: [{ occurredAt: 'asc' }, { eventId: 'asc' }],
+              select: {
+                eventId: true,
+                caseId: true,
+                kind: true,
+                actorId: true,
+                operationId: true,
+                occurredAt: true,
+                details: true,
+              },
+            }),
+            tx.conversationMessageVisibility.findMany({
+              where: { companyId: COMPANY_ID, conversationId },
+              orderBy: { sequence: 'asc' },
+              select: { sequence: true, messageId: true, role: true, provenance: true },
+            }),
+            tx.conversationTurn.count({ where: { companyId: COMPANY_ID, conversationId } }),
+            tx.conversationContinuation.findMany({
+              where: { companyId: COMPANY_ID, conversationId },
+              orderBy: { queuedAt: 'asc' },
+              select: { state: true },
+            }),
+            tx.operation.count({ where: { companyId: COMPANY_ID, caseId } }),
+            tx.actionProposalRecord.count({ where: { companyId: COMPANY_ID, caseId } }),
+          ]);
+
+        const handoff = handoffs[0] ?? null;
+        const requestAuditId =
+          handoff === null ? null : conversationHandoffRequestEventId(COMPANY_ID, caseId, handoff.handoffId);
+        const requestAppends =
+          requestAuditId === null ? [] : audits.filter((row) => row.eventId === requestAuditId);
+        // Every handoff append of this case in read order (its instant, then its event id), reduced to
+        // digests: a later step has to extend this list, never reorder or replace it.
+        const handoffEvents = audits
+          .filter(
+            (row) =>
+              row.caseId === caseId &&
+              (row.kind === 'handoff_started' || row.kind === 'handoff_completed'),
+          )
+          .map((row) => digest(row.eventId));
+
+        return {
+          caseId,
+          caseDigest: digest(caseId),
+          conversation: {
+            companyMatches: conversation.companyId === COMPANY_ID,
+            admissionCounter: Number(conversation.admissionCounter),
+            visibilityCounter: Number(conversation.visibilityCounter),
+          },
+          case:
+            serviceCase === null
+              ? null
+              : {
+                  status: serviceCase.status,
+                  ownerKind: serviceCase.ownerKind,
+                  operatorOwned:
+                    serviceCase.ownerKind === 'operator' && serviceCase.ownerId === OPERATOR_ACTOR_ID,
+                  ownerIdAbsent: serviceCase.ownerId === null,
+                  claimVersion: serviceCase.claimVersion,
+                  automationPaused: serviceCase.automationPaused,
+                },
+          handoffCount: handoffs.length,
+          handoff:
+            handoff === null
+              ? null
+              : {
+                  handoffDigest: digest(handoff.handoffId),
+                  status: handoff.status,
+                  reason: handoff.reason,
+                  requestedByKind: handoff.requestedByKind,
+                  automationPaused: handoff.automationPaused,
+                  createdAt: isoOrNull(handoff.createdAt),
+                  acceptedAt: isoOrNull(handoff.acceptedAt),
+                  completedAt: isoOrNull(handoff.completedAt),
+                  requestAuditCount: requestAppends.length,
+                  requestAuditMatches:
+                    requestAppends.length === 1 &&
+                    requestAppends[0].kind === 'handoff_started' &&
+                    requestAppends[0].details !== null &&
+                    requestAppends[0].details.handoffRequestOnly === true,
+                },
+          memberShape: members.map(
+            (member) => `${Number(member.sequence)}:${member.role}:${member.provenance}`,
+          ),
+          memberDigest: digest(members.map((member) => member.messageId).join(':')),
+          turns: Number(turns),
+          continuationStates: continuations.map((row) => row.state),
+          operations: Number(operations),
+          proposals: Number(proposals),
+          auditByKind: audits.reduce((counts, row) => {
+            counts[row.kind] = (counts[row.kind] ?? 0) + 1;
+            return counts;
+          }, {}),
+          handoffAudits: handoffAuditFacts(audits, handoff, caseId, expected),
+          handoffEvents,
+        };
+      },
+      { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 20_000 },
+    );
+  } catch {
+    return null;
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * Everything a repeat of one step of this lane has to leave exactly where it was: the case and its
+ * ownership, the one transfer with its three instants, the appends beside it, the transcript, the
+ * counters, the queued continuation and the booking-shaped rows that must stay at zero.
+ *
+ * Two reads of one unchanged state have the same signature, so a replay, a refusal or a read that wrote
+ * nothing is compared as the whole of it and never as one count.
+ */
+const progressionSignature = (facts) =>
+  JSON.stringify({
+    case: facts.case,
+    handoffCount: facts.handoffCount,
+    handoff: facts.handoff,
+    audits: facts.handoffAudits,
+    events: facts.handoffEvents,
+    byKind: facts.auditByKind,
+    members: facts.memberShape,
+    memberDigest: facts.memberDigest,
+    turns: facts.turns,
+    admission: facts.conversation.admissionCounter,
+    visibility: facts.conversation.visibilityCounter,
+    continuations: facts.continuationStates,
+    operations: facts.operations,
+    proposals: facts.proposals,
+  });
+
+/** The same signature, or the bounded absence of the read itself. */
+const progressionDetail = (facts) =>
+  facts === null ? 'the scoped read did not answer' : progressionSignature(facts);
+
+/**
+ * One step's appends are a prefix of the next step's: the same event ids in the same order, extended
+ * only. A step that reissued, reordered or rewrote an append fails this even when the totals match.
+ */
+const progressionExtends = (earlier, later) =>
+  earlier.length <= later.length && earlier.every((eventId, index) => later[index] === eventId);
+
+/**
+ * `--operator-progression`: one requested transfer followed through the same case by operator sessions
+ * that are each a separate, freshly composed process.
+ *
+ * The case is settled the ordinary way first — the trusted admission, the preparation-only foundation,
+ * the lifecycle's issue and activation, the matching proof and its completion — so the case this lane
+ * walks is a genuinely verified one. The customer then asks for a person through the composition's own
+ * handoff port, and one authenticated operator discovers that exact case, claims it at the version its
+ * discovery reported, repeats the discovery and the claim as a fresh process at the accepted current
+ * owner version, releases it from a second restart, and observes it once more from a later one; the
+ * customer's own later request is the contract's typed terminal refusal.
+ *
+ * Every step is at an instant this driver supplied and no two steps share one, so the request, the
+ * acceptance and the completion of the one transfer are three distinct instants and every append is
+ * written at the instant of the step that made it. Between the steps the parent reads the same case back
+ * on its own connection, inside one repeatable-read transaction scoped to this tenant, this C and that
+ * case, and compares the whole of it: an idempotent repeat and a refusal both leave the signature
+ * unchanged, and the two ownership calls move exactly the facts they ought to.
+ *
+ * This is the compiled service ports of one scratch application database with the installed SDK's own
+ * admission. It mounts no operator route, listens on nothing, injects no fault anywhere and claims
+ * nothing about mounted operator HTTP, a transactional outage or a same-case overlap.
+ */
+async function operatorProgressionJourney(application, ledger) {
+  const expectedClocks = { claimAt: PROGRESSION_CLAIM_CLOCK, releaseAt: PROGRESSION_RELEASE_CLOCK };
+  const verified = await verifiedCase(application, ledger, { textChoice: 'handoff' });
+  if (verified === null) return;
+  const { conversationId, challenge } = verified;
+  const read = () => readProgressionFacts(application.url, conversationId, expectedClocks);
+  // The provider's own ledger before anything asks for a person: the whole operator path below may move
+  // neither the one issue nor the one proof.
+  const issuanceBefore = await readProviderIssuanceCounts(ledger.url);
+  const providerBefore = await readProviderLedger(ledger.url, challenge);
+
+  // 1. Nothing has asked for a person yet: the verified case holds no transfer of any kind.
+  const baseline = await read();
+  if (baseline === null || baseline.case === null) {
+    check(
+      'the progression lane read the one case this conversation is bound to',
+      false,
+      'no case row was read for this C',
+    );
+    return;
+  }
+  // The concrete case, from this driver's own scoped readback: every operator call below names it.
+  const caseId = baseline.caseId;
+  check(
+    'the verified case starts with no transfer, automation ownership at version one, its two guarded turns and the slot its completion still holds',
+    baseline.conversation.companyMatches === true &&
+      noHandoffAudits(baseline) &&
+      baseline.handoffEvents.length === 0 &&
+      baseline.handoffCount === 0 &&
+      baseline.case.status === 'open' &&
+      baseline.case.ownerKind === 'automation' &&
+      baseline.case.claimVersion === 1 &&
+      JSON.stringify(baseline.memberShape) ===
+        JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
+      baseline.turns === 1 &&
+      JSON.stringify(baseline.continuationStates) === JSON.stringify(['queued']) &&
+      baseline.conversation.admissionCounter === 1 &&
+      baseline.operations === 0 &&
+      baseline.proposals === 0,
+    progressionDetail(baseline),
+  );
+
+  // 2. The customer's request, through the composition's own handoff port.
+  const request = runHandoff(application.url, ledger.url, PROGRESSION_REQUEST_CLOCK, {
+    conversationId,
+    phase: 'progression-request',
+    textChoice: 'handoff',
+  });
+  check(
+    'an authorized direct request on the verified case queues one transfer at its persisted status',
+    request.ok &&
+      request.handoff?.request?.ok === true &&
+      request.handoff.request.kind === 'handoff' &&
+      request.handoff.request.status === 200 &&
+      request.handoff.request.handoffStatus === 'requested',
+    request.output,
+  );
+
+  const requested = await read();
+  check(
+    'the requested transfer is one row of this case, requested at that step\'s own instant and matched to the product\'s own request-audit identity',
+    requested !== null &&
+      requested.caseDigest === baseline.caseDigest &&
+      requested.handoffCount === 1 &&
+      requested.handoff !== null &&
+      requested.handoff.status === 'requested' &&
+      requested.handoff.reason === 'customer_request' &&
+      requested.handoff.requestedByKind === 'customer' &&
+      requested.handoff.automationPaused === false &&
+      requested.handoff.createdAt === PROGRESSION_REQUEST_CLOCK &&
+      requested.handoff.acceptedAt === null &&
+      requested.handoff.completedAt === null &&
+      requested.handoff.requestAuditCount === 1 &&
+      requested.handoff.requestAuditMatches === true &&
+      requested.handoffEvents.length === 1 &&
+      onlyRequestAudit(requested) &&
+      requested.case?.status === 'awaiting_operator' &&
+      requested.case?.ownerKind === 'automation' &&
+      requested.case?.claimVersion === 1 &&
+      JSON.stringify(requested.memberShape) === JSON.stringify(baseline.memberShape) &&
+      requested.conversation.admissionCounter === baseline.conversation.admissionCounter &&
+      requested.conversation.visibilityCounter === baseline.conversation.visibilityCounter &&
+      requested.turns === 1,
+    progressionDetail(requested),
+  );
+
+  const requestedState = runReadRole('--state', application.url, ledger.url, PROGRESSION_REQUEST_CLOCK, {
+    conversationId,
+    phase: 'progression-requested',
+    textChoice: 'handoff',
+  });
+  check(
+    'the verified customer State reports that requested transfer',
+    requestedState.ok &&
+      requestedState.report?.state?.ok === true &&
+      requestedState.report.state.access === 'verified' &&
+      requestedState.report.state.handoffPresent === true &&
+      requestedState.report.state.handoffStatus === 'requested',
+    requestedState.output,
+  );
+
+  // 3. The same request again, from a fresh process before any operator touched the case: the queue item
+  // it already wrote answers it, and nothing is appended a second time.
+  const requestReplay = runHandoff(application.url, ledger.url, PROGRESSION_REQUEST_REPLAY_CLOCK, {
+    conversationId,
+    phase: 'progression-request-replay',
+    textChoice: 'handoff',
+  });
+  check(
+    'a fresh process repeats the same request and the one queue item answers it',
+    requestReplay.ok &&
+      requestReplay.handoff?.request?.ok === true &&
+      requestReplay.handoff.request.kind === 'handoff' &&
+      requestReplay.handoff.request.status === 200 &&
+      requestReplay.handoff.request.handoffStatus === 'requested',
+    requestReplay.output,
+  );
+  const afterRequestReplay = await read();
+  check(
+    'the repeated request appended no second transfer, no second request audit and no ownership append',
+    afterRequestReplay !== null &&
+      progressionSignature(afterRequestReplay) === progressionSignature(requested) &&
+      afterRequestReplay.handoffCount === 1 &&
+      onlyRequestAudit(afterRequestReplay),
+    progressionDetail(afterRequestReplay),
+  );
+
+  // 4. One separately restarted, authenticated operator discovers that exact case and writes nothing.
+  const discovery = runOperatorStep(application.url, ledger.url, PROGRESSION_DISCOVERY_CLOCK, {
+    stage: 'discover',
+    operatorCaseId: caseId,
+  });
+  check(
+    'a restarted authenticated operator discovers exactly that case, still automation-owned at version one with the transfer requested',
+    discovery.ok &&
+      discovery.operator?.session === 'authenticated' &&
+      discovery.operator.stage === 'discover' &&
+      discovery.operator.caseDigest === baseline.caseDigest &&
+      discovery.operator.containsCase === true &&
+      discovery.operator.ownerKind === 'automation' &&
+      discovery.operator.claimVersion === 1 &&
+      discovery.operator.handoffStatus === 'requested' &&
+      discovery.operator.claim === null &&
+      discovery.operator.read === null &&
+      discovery.operator.release === null,
+    discovery.output,
+  );
+  const afterDiscovery = await read();
+  check(
+    'discovery wrote nothing: the case, the transfer and the appends are exactly as the request left them',
+    afterDiscovery !== null && progressionSignature(afterDiscovery) === progressionSignature(requested),
+    progressionDetail(afterDiscovery),
+  );
+
+  // 5. The claim, at the owner version that same discovery named for that exact case.
+  const claim = runOperatorStep(application.url, ledger.url, PROGRESSION_CLAIM_CLOCK, {
+    stage: 'claim',
+    operatorCaseId: caseId,
+  });
+  check(
+    'the operator claims that case at version two — the version its own discovery reported — and accepts the queued transfer',
+    claim.ok &&
+      claim.operator?.containsCase === true &&
+      claim.operator.claim?.ok === true &&
+      claim.operator.claim.ownerKind === 'operator' &&
+      claim.operator.claim.claimVersion === 2 &&
+      claim.operator.claim.handoffStatus === 'accepted' &&
+      claim.operator.read?.ok === true &&
+      claim.operator.read.status === 'awaiting_operator' &&
+      claim.operator.read.ownerKind === 'operator' &&
+      claim.operator.read.claimVersion === 2 &&
+      claim.operator.read.isYours === true &&
+      claim.operator.read.handoffStatus === 'accepted' &&
+      claim.operator.release === null,
+    claim.output,
+  );
+
+  const claimed = await read();
+  check(
+    'the claim is that one transfer accepted at its own instant, with one transaction-bound and one supplementary append and nothing released',
+    claimed !== null &&
+      claimed.caseDigest === baseline.caseDigest &&
+      claimed.handoffCount === 1 &&
+      claimed.handoff.handoffDigest === requested.handoff.handoffDigest &&
+      claimed.handoff.status === 'accepted' &&
+      claimed.handoff.createdAt === PROGRESSION_REQUEST_CLOCK &&
+      claimed.handoff.acceptedAt === PROGRESSION_CLAIM_CLOCK &&
+      claimed.handoff.completedAt === null &&
+      claimed.handoff.requestAuditCount === 1 &&
+      claimed.handoff.requestAuditMatches === true &&
+      claimed.case.status === 'awaiting_operator' &&
+      claimed.case.ownerKind === 'operator' &&
+      claimed.case.operatorOwned === true &&
+      claimed.case.claimVersion === 2 &&
+      claimed.handoffAudits.requestOnly === 1 &&
+      claimed.handoffAudits.transactionalClaim === 1 &&
+      claimed.handoffAudits.supplementaryClaim === 1 &&
+      claimed.handoffAudits.transactionalRelease === 0 &&
+      claimed.handoffAudits.supplementaryRelease === 0 &&
+      claimed.handoffAudits.unclassified === 0 &&
+      claimed.handoffAudits.unlinked === 0 &&
+      claimed.handoffAudits.offCase === 0 &&
+      claimed.auditByKind['handoff_started'] === 3 &&
+      claimed.auditByKind['handoff_completed'] === undefined &&
+      claimed.handoffEvents.length === 3 &&
+      progressionExtends(requested.handoffEvents, claimed.handoffEvents),
+    progressionDetail(claimed),
+  );
+
+  // 6. A fresh process repeats the discovery and the claim at the accepted current owner version: the
+  // product answers the same ownership state and appends nothing.
+  const claimReplay = runOperatorStep(application.url, ledger.url, PROGRESSION_CLAIM_REPLAY_CLOCK, {
+    stage: 'claim',
+    operatorCaseId: caseId,
+  });
+  check(
+    'a fresh discovery and claim at the accepted current owner version takes nothing again',
+    claimReplay.ok &&
+      claimReplay.operator?.containsCase === true &&
+      claimReplay.operator.claimVersion === 2 &&
+      claimReplay.operator.claim?.ok === true &&
+      claimReplay.operator.claim.ownerKind === 'operator' &&
+      claimReplay.operator.claim.claimVersion === 2 &&
+      claimReplay.operator.claim.handoffStatus === 'accepted' &&
+      claimReplay.operator.read?.ok === true &&
+      claimReplay.operator.read.isYours === true &&
+      claimReplay.operator.read.handoffStatus === 'accepted',
+    claimReplay.output,
+  );
+  const afterClaimReplay = await read();
+  check(
+    'the claim replay appended nothing: the same accepted transfer, the same three started appends and none completed',
+    afterClaimReplay !== null && progressionSignature(afterClaimReplay) === progressionSignature(claimed),
+    progressionDetail(afterClaimReplay),
+  );
+
+  // 7. A second restart observes the case it still owns and returns it: the transfer completes and the
+  // case is automation's again, still awaiting an operator.
+  const release = runOperatorStep(application.url, ledger.url, PROGRESSION_RELEASE_CLOCK, {
+    stage: 'release',
+    operatorCaseId: caseId,
+  });
+  check(
+    'a second restart observes the case it owns at version two and releases it at that version, leaving automation at version three and no transfer of its own',
+    release.ok &&
+      release.operator?.read?.ok === true &&
+      release.operator.read.ownerKind === 'operator' &&
+      release.operator.read.claimVersion === 2 &&
+      release.operator.read.isYours === true &&
+      release.operator.read.handoffStatus === 'accepted' &&
+      release.operator.release?.ok === true &&
+      release.operator.release.ownerKind === 'automation' &&
+      release.operator.release.claimVersion === 3 &&
+      release.operator.release.handoffStatus === null,
+    release.output,
+  );
+
+  const released = await read();
+  check(
+    'the release completed that one transfer — requested, accepted and completed at three distinct supplied instants — beside exactly five appends',
+    released !== null &&
+      released.caseDigest === baseline.caseDigest &&
+      released.handoffCount === 1 &&
+      released.handoff.handoffDigest === requested.handoff.handoffDigest &&
+      released.handoff.status === 'completed' &&
+      released.handoff.reason === 'customer_request' &&
+      released.handoff.requestedByKind === 'customer' &&
+      released.handoff.createdAt === PROGRESSION_REQUEST_CLOCK &&
+      released.handoff.acceptedAt === PROGRESSION_CLAIM_CLOCK &&
+      released.handoff.completedAt === PROGRESSION_RELEASE_CLOCK &&
+      released.handoff.requestAuditCount === 1 &&
+      released.handoff.requestAuditMatches === true &&
+      released.case.status === 'awaiting_operator' &&
+      released.case.ownerKind === 'automation' &&
+      released.case.operatorOwned === false &&
+      released.case.ownerIdAbsent === true &&
+      released.case.claimVersion === 3 &&
+      released.handoffEvents.length === 5 &&
+      progressionExtends(claimed.handoffEvents, released.handoffEvents) &&
+      requestAndOperatorAudits(released),
+    progressionDetail(released),
+  );
+  check(
+    'the same members, the same counters, the same queued continuation and no booking-shaped row stand through both operator calls',
+    released !== null &&
+      JSON.stringify(released.memberShape) === JSON.stringify(requested.memberShape) &&
+      released.memberDigest === requested.memberDigest &&
+      released.conversation.admissionCounter === requested.conversation.admissionCounter &&
+      released.conversation.visibilityCounter === requested.conversation.visibilityCounter &&
+      released.turns === 1 &&
+      JSON.stringify(released.continuationStates) === JSON.stringify(['queued']) &&
+      released.operations === 0 &&
+      released.proposals === 0,
+    progressionDetail(released),
+  );
+
+  // 8. A later, fresh observation of the same case: it is still awaiting an operator, and the transfer it
+  // just completed is no longer a current one this operator may act on.
+  const observation = runOperatorStep(application.url, ledger.url, PROGRESSION_OBSERVE_CLOCK, {
+    stage: 'observe',
+    operatorCaseId: caseId,
+  });
+  check(
+    'a later fresh operator session finds that case awaiting an operator under automation, with no transfer current and nothing for it to accept or release',
+    observation.ok &&
+      observation.operator?.session === 'authenticated' &&
+      observation.operator.stage === 'observe' &&
+      observation.operator.caseDigest === baseline.caseDigest &&
+      observation.operator.read?.ok === true &&
+      observation.operator.read.status === 'awaiting_operator' &&
+      observation.operator.read.ownerKind === 'automation' &&
+      observation.operator.read.claimVersion === 3 &&
+      observation.operator.read.isYours === false &&
+      observation.operator.read.releaseAllowed === false &&
+      observation.operator.read.handoffStatus === null &&
+      observation.operator.claim === null &&
+      observation.operator.release === null,
+    observation.output,
+  );
+
+  const completedState = runReadRole('--state', application.url, ledger.url, PROGRESSION_OBSERVE_CLOCK, {
+    conversationId,
+    phase: 'progression-completed',
+    textChoice: 'handoff',
+  });
+  check(
+    'the verified customer State reports that transfer as completed on the still-open case',
+    completedState.ok &&
+      completedState.report?.state?.ok === true &&
+      completedState.report.state.access === 'verified' &&
+      completedState.report.state.handoffPresent === true &&
+      completedState.report.state.handoffStatus === 'completed',
+    completedState.output,
+  );
+
+  // 9. The customer's own later request is the contract's typed terminal refusal, and it writes nothing.
+  const closed = runHandoff(application.url, ledger.url, PROGRESSION_CLOSED_CLOCK, {
+    conversationId,
+    phase: 'progression-terminal',
+    textChoice: 'handoff',
+  });
+  check(
+    'the customer\'s later request is one typed `409 handoff_closed`',
+    closed.ok &&
+      closed.handoff?.request?.ok === false &&
+      closed.handoff.request.status === 409 &&
+      closed.handoff.request.code === 'handoff_closed',
+    closed.output,
+  );
+  const final = await read();
+  check(
+    'the terminal refusal changed nothing: the same completed transfer, the same five appends and the same transcript',
+    final !== null &&
+      progressionSignature(final) === progressionSignature(released) &&
+      requestAndOperatorAudits(final),
+    progressionDetail(final),
+  );
+
+  // 10. The provider's own ledger, on its own connection: the issue and the proof of this one case, and
+  // nothing the operator path could have added.
+  const issuance = await readProviderIssuanceCounts(ledger.url);
+  const provider = await readProviderLedger(ledger.url, challenge);
+  check(
+    'the provider ledger holds one realized issue from one issue invocation under one key and the one matched proof, at exactly the counts read before the request',
+    issuance.acceptances === 1 &&
+      issuance.keys === 1 &&
+      issuance.invocations === 1 &&
+      provider.invocations === 1 &&
+      provider.results === 1 &&
+      JSON.stringify(provider.outcomes) === JSON.stringify(['matched']) &&
+      JSON.stringify(issuance) === JSON.stringify(issuanceBefore) &&
+      JSON.stringify(provider) === JSON.stringify(providerBefore),
+    JSON.stringify({ issuance, provider, issuanceBefore, providerBefore }),
+  );
+
+  note(
+    'this lane is the compiled service ports of one scratch application database, with the installed SDK\'s own admission: the customer\'s request and State are the composition\'s handoff and read ports, and the operator calls are the compiled `OperatorCaseService` of their own DI context, authenticated with the deployment\'s configured principal',
+    'no fault is injected anywhere in this lane, it mounts no operator route and opens no listener, so it is not mounted operator HTTP and it makes no claim about a transactional outage',
+  );
+  note(
+    'no shared-case overlap is claimed: this lane drives one case one step at a time and never presents a text request and an explicit request together, and it uses no empty, locked, foreign or closed case as a control',
   );
 }
 
@@ -5237,6 +6030,9 @@ async function runMode() {
   if (MODE === '--publication-interruption') return publicationInterruptionJourney(application, ledger);
   // The continuation-queue lane drafts through that same in-process port and needs nothing else.
   if (MODE === '--continuation-queue') return continuationQueueJourney(application, ledger);
+  // The operator-progression lane requests and reads through the customer's own ports and drives the
+  // compiled operator case service from its own children: it drafts nothing, so it needs no assistant.
+  if (MODE === '--operator-progression') return operatorProgressionJourney(application, ledger);
   // Each handoff journey drafts through the real assistant, so its two fixture values are a precondition.
   assistantEndpoint();
   return MODE === '--text-first'
