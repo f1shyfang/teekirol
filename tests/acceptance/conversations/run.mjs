@@ -57,6 +57,20 @@
  * two different keys racing for a row no caller has committed yet, the pretrim, conflict and
  * proof-in-text refusals and a lost final reply stay owed, so the group stays PARTIAL.
  *
+ * The proof lanes. `issue-and-proof` gains two ordinary proof commands, each on a fresh pair. The
+ * first is `fixture-proof-acceptance.mjs --deadline-order`: one settled mismatch, one later sequential
+ * counted slot that stops before the provider, a bodyless `503 verification_pending` just before the
+ * challenge's immutable deadline, no terminal move from the ordinary pass there, and at exactly the
+ * deadline the caller-free cadence settling that same slot as `unknown` with one `expired` verdict,
+ * one withholding, the released turn and the prior mismatch's one provider check intact. It is a
+ * deterministic proof service-port reservation and timeout, never mounted socket-timeout evidence.
+ * The second is `http-fixture-acceptance.mjs --mounted-proof-bounds`: the ordinary attempt ceiling
+ * over one compiled listener, one settled mismatch, the listener closed and replaced, the same exact
+ * submission recovered bodylessly, the last allowed wrong answer locking the challenge and a further
+ * fresh submission refused by the route's declared `409`. No controlled mounted pending-proof or
+ * provider timeout, no clock at a deadline over HTTP, no delayed provider return and no killed proof
+ * transaction are claimed, so the group stays PARTIAL and `proof-race` stays unmapped.
+ *
  * The sequential lane. Each unit's commands run one child at a time, in the listed order, and the
  * next command starts only after the previous child exited, so no two units and no two commands of
  * one unit share a provider ledger or race the same fixture.
@@ -380,9 +394,9 @@ const GROUPS = [
     name: 'issue-and-proof',
     status: 'partial',
     scope:
-      'Two ordinary issuance journeys through the real provider ledger, each on its own migrated application database and its own ledger. The accepted-restart journey: the trusted acceptance seam after the provider committed and before the app activated, an initialized ledger that holds no row answering unknown to the real read-only lookup, ordinary recovery that issues, activates and publishes exactly once, a further process adding nothing, and the immutable tuple compared. The deadline journey: the same admission and preparation, the same interrupted acceptance, and one ordinary process at exactly the intent’s immutable deadline that settles the contacting challenge once — terminal `expired`, one bounded audit, the exact turn released, nothing issued through recovery — followed by a pass after the deadline that finds no candidate at all and changes nothing.',
+      'Two ordinary issuance journeys through the real provider ledger, each on its own migrated application database and its own ledger. The accepted-restart journey: the trusted acceptance seam after the provider committed and before the app activated, an initialized ledger that holds no row answering unknown to the real read-only lookup, ordinary recovery that issues, activates and publishes exactly once, a further process adding nothing, and the immutable tuple compared. The deadline journey: the same admission and preparation, the same interrupted acceptance, and one ordinary process at exactly the intent’s immutable deadline that settles the contacting challenge once — terminal `expired`, one bounded audit, the exact turn released, nothing issued through recovery — followed by a pass after the deadline that finds no candidate at all and changes nothing. Separately, two ordinary proof commands, each on a fresh pair of its own. The first is the proof service port’s sequential deadline order, and it is a deterministic service-port reservation and timeout rather than a mounted socket timeout: one predetermined well-formed mismatch is settled first, with its numbered slot, its own verdict and its one provider check and realized effect read back on the driver’s own connections; a later, sequential valid submission then stops through the existing counted-slot seam before the provider, leaving one pending slot with no check and no grant on the same immutable issue key, verification and correlation; a fresh worker reads the bodyless answer just before the challenge’s exact immutable deadline (`503 verification_pending`) and one ordinary caller-free pass there makes no terminal move; at exactly the deadline that cadence settles the same counted slot as `unknown` with its one `expired` verdict, one withholding and the exact occupied turn released; and a repeated pass and a bodyless retry afterwards answer the supported terminal behaviour with the prior mismatch and its one provider check intact. The second is the mounted attempt ceiling over one compiled listener: one ordinary mismatched submission, its counted slot, verdict and one realized check, the listener closed, proved closed and replaced, the same authorized challenge and exact submission recovering that verdict bodylessly with no new slot or check, then the two later ordered legitimate mismatches whose last locks the challenge — three sequential counted slots, three realized checks one per reservation, the locked State, the released turn and no grant, second issue, held slot or publication beyond the one prompt — and one further fresh submission refused by the route’s declared `409` with nothing added.',
     remaining:
-      'the rest of the group’s matrix stays owed: a definitive provider rejection and its audited withholding, a no-slot and an unknown settlement, pending and matched verdicts, challenge tightening, mismatch and final lock, a stale `H`, a wrong tuple and the refusal to renew, plus the mounted State-versus-SQL comparison across a restart.',
+      'the rest of the group’s matrix stays owed: a definitive provider rejection and its audited withholding, a no-slot settlement, challenge tightening, a stale `H`, a wrong tuple and the refusal to renew. No controlled mounted pending-proof or provider timeout is exercised and no clock reaches a challenge deadline over HTTP, so the deterministic service-port order above is not mounted socket-timeout evidence; no provider return is delayed past its slot, no process is killed inside a proof transaction and no publication or transaction is controlled; and the plan’s concurrent-arrival proof matrix stays unmapped under `proof-race`.',
     commands: [
       {
         label: 'fixture issuance driver (accepted restart and read-only lookup)',
@@ -402,6 +416,26 @@ const GROUPS = [
           CONVERSATIONS_FIXTURE_LEDGER_DSN: 'expiry-ledger',
         },
         consumer: 'offline',
+      },
+      {
+        label: 'fixture proof driver (sequential deadline order, service port)',
+        argv: [PROOF_DRIVER, '--deadline-order'],
+        dsn: {
+          CONVERSATIONS_PROOF_DEADLINE_ORDER_DATABASE_URL: 'order-app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'order-ledger',
+        },
+        consumer: 'offline',
+      },
+      {
+        label: 'mounted proof mode (attempt ceiling, restart and bodyless recovery)',
+        argv: [HTTP_DRIVER, '--mounted-proof-bounds'],
+        dsn: {
+          CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN: 'mounted-proof-bounds-app',
+          CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN: 'mounted-proof-bounds-ledger',
+        },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
       },
     ],
   },

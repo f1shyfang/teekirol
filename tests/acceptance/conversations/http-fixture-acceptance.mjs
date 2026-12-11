@@ -480,11 +480,27 @@ const AI_MISMATCH_PORT = sparePort(AI_PORT);
  *                          `409 turn_pending`, nothing written for the refused `M`); both listeners
  *                          then closed, an ordinary process restarted and each committed identity
  *                          recovered bodylessly and compared. No answer is dropped in this mode.
+ *   --mounted-proof-bounds the ordinary attempt ceiling of one challenge over the compiled listener: one
+ *                          mismatching submission settled first, its counted slot, verdict and one
+ *                          realized provider check read back on this driver's own connections; the
+ *                          listener closed and restarted, after which the same authorized challenge and
+ *                          the exact same submission recover that verdict bodylessly with no new slot
+ *                          and no new check; then the two later ordered legitimate mismatches, the third
+ *                          of which locks the challenge — three sequential counted slots and three
+ *                          realized checks, one per reservation, the locked state, the released turn and
+ *                          no grant, second issue, held slot or publication beyond the one prompt; and a
+ *                          further fresh submission afterwards, refused by the route's declared `409`
+ *                          with nothing added.
  *
  * Each mode writes into a fresh pair of its own, named together, and no one of them is a database of
  * the journeys or of the negative lane.
  */
-const MOUNTED_MODE_FLAGS = ['--mounted-intake', '--mounted-single-turn', '--mounted-first-writer'];
+const MOUNTED_MODE_FLAGS = [
+  '--mounted-intake',
+  '--mounted-single-turn',
+  '--mounted-first-writer',
+  '--mounted-proof-bounds',
+];
 const MODE = (() => {
   const argv = process.argv.slice(2);
   if (argv.length === 0) return null;
@@ -768,6 +784,10 @@ const FIRST_WRITER_PAIR = namedPair(
   'CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN',
   'CONVERSATIONS_HTTP_FIRST_WRITER_LEDGER_DSN',
 );
+const PROOF_BOUNDS_PAIR = namedPair(
+  'CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN',
+  'CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN',
+);
 
 /** The pair each mounted mode writes into, and the two variables that name it. */
 const MODE_PAIRS = {
@@ -786,6 +806,13 @@ const MODE_PAIRS = {
       'CONVERSATIONS_HTTP_FIRST_WRITER_LEDGER_DSN',
     ],
   },
+  '--mounted-proof-bounds': {
+    pair: PROOF_BOUNDS_PAIR,
+    variables: [
+      'CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN',
+      'CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN',
+    ],
+  },
 };
 
 /** The selected mode's pair, or null when no mode was named. */
@@ -801,6 +828,7 @@ for (const [flag, candidate] of [
   ['CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', INTAKE_PAIR],
   ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', TURN_PAIR],
   ['CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN', FIRST_WRITER_PAIR],
+  ['CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN', PROOF_BOUNDS_PAIR],
 ]) {
   if (candidate === null) continue;
   const claimed = [
@@ -4134,6 +4162,25 @@ const FIRST_WRITER_SECOND_START_KEY = 'cccc0003-0003-4003-8003-000000000003';
 const FIRST_WRITER_RACE_A = 'cccc0004-0004-4004-8004-000000000004';
 const FIRST_WRITER_RACE_B = 'cccc0005-0005-4005-8005-000000000005';
 
+/**
+ * The mounted proof-bounds lane's own fixed inputs: one start key, one first message and four
+ * submissions.
+ *
+ * The four are the attempt ceiling of one challenge and one past it: the first is the mismatch settled
+ * before the restart, the second and third are the later ordered legitimate wrong answers the ceiling
+ * allows, and the fourth is presented only after the challenge is locked. Every value is a literal of
+ * this lane, so nothing is retried or proved from another lane's rows.
+ */
+const BOUNDS_START_KEY = 'dddd0001-0001-4001-8001-000000000001';
+const BOUNDS_MESSAGE = 'dddd0002-0002-4002-8002-000000000002';
+const BOUNDS_SUBMISSIONS = Object.freeze([
+  'dddd0003-0003-4003-8003-000000000003',
+  'dddd0004-0004-4004-8004-000000000004',
+  'dddd0005-0005-4005-8005-000000000005',
+  'dddd0006-0006-4006-8006-000000000006',
+]);
+const BOUNDS_TEXT = 'Hello, I would like to confirm the details of my appointment.';
+
 /** One stored instant as this driver compares it, and null when the row holds none. */
 function instantOf(value) {
   if (value === null || value === undefined) return null;
@@ -4410,6 +4457,205 @@ async function readMountedState(conversationId) {
       cases: Number(cases[0]?.count ?? 0),
       conversations: Number(tenant[0]?.count ?? 0),
     };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * One mounted proof lane's numbered slots, its verdicts and their provider attribution.
+ *
+ * This is the same independent observation every lane here uses — plain SELECTs on this driver's own
+ * connections, one read-only snapshot for the application's rows and one count per correlation on the
+ * provider's separate ledger — narrowed to what a proof bound has to state: the challenge's immutable
+ * issue key and verification identity, every numbered slot with its own opaque reservation identity
+ * and submission reference, the one verdict beside it, the occupied turn and the challenge's own
+ * prompt and reply counts. The provider's correlation of a check *is* the reservation it was counted
+ * for, so a slot that was never checked is a zero rather than an inference, and each realized outcome
+ * is tied to the reservation and issue key it belongs to.
+ *
+ * Identities are reduced to digests this driver computes, so a status, a count, an enum member and a
+ * digest are all that can be printed.
+ */
+async function readMountedProofBounds(conversationId) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    const intents = await client.$queryRawUnsafe(
+      `SELECT "verificationId"::text AS verification_id, "issueKey"::text AS issue_key, state::text AS state
+         FROM "ConversationIssuanceIntent"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+      COMPANY_ID,
+      conversationId,
+    );
+    if (intents.length !== 1) return null;
+    const verificationId = intents[0].verification_id;
+    const readAll = (db) =>
+      Promise.all([
+        db.$queryRawUnsafe(
+          `SELECT count(*)::int AS count FROM "ConversationProofScope"
+            WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+          COMPANY_ID,
+          conversationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT "reservationId"::text AS reservation_id, "attemptNumber"::int AS attempt_number,
+                  "submissionRef"::text AS submission_ref, outcome::text AS outcome
+             FROM "VerificationAttemptReservation"
+            WHERE "companyId" = $1::uuid AND "verificationId" = $2::uuid
+            ORDER BY "attemptNumber" ASC`,
+          COMPANY_ID,
+          verificationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT "reservationId"::text AS reservation_id, "attemptNumber"::int AS attempt_number,
+                  "submissionRef"::text AS submission_ref, result::text AS result
+             FROM "ConversationProofVerdict"
+            WHERE "companyId" = $1::uuid AND "verificationId" = $2::uuid
+            ORDER BY "attemptNumber" ASC`,
+          COMPANY_ID,
+          verificationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT count(*)::int AS count FROM "ConversationTurn"
+            WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+          COMPANY_ID,
+          conversationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT count(*)::int AS count FROM "ConversationProofCompletion"
+            WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+          COMPANY_ID,
+          conversationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT count(*)::int AS count FROM "ConversationContinuation"
+            WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+          COMPANY_ID,
+          conversationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT provenance::text AS provenance, count(*)::int AS count
+             FROM "ConversationMessageVisibility"
+            WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+            GROUP BY 1 ORDER BY 1`,
+          COMPANY_ID,
+          conversationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT a.kind::text AS kind, count(*)::int AS count
+             FROM "AuditEventRecord" a
+             JOIN "Conversation" c
+               ON c."companyId" = a."companyId" AND c."caseId" = a."caseId"
+            WHERE c."companyId" = $1::uuid AND c."conversationId" = $2::uuid
+            GROUP BY 1 ORDER BY 1`,
+          COMPANY_ID,
+          conversationId,
+        ),
+        db.$queryRawUnsafe(
+          `SELECT count(*)::int AS count FROM "InboundDelivery"
+            WHERE "companyId" = $1::uuid AND "heldVerificationId" = $2::uuid`,
+          COMPANY_ID,
+          verificationId,
+        ),
+      ]);
+    const [scopes, slots, verdicts, turns, completions, continuations, transcript, audits, held] =
+      await client.$transaction(readAll, { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 20_000 });
+
+    const ledger = new PrismaClient({ datasourceUrl: pair().ledger.url });
+    try {
+      const totals = await ledger.$queryRawUnsafe(
+        `SELECT
+           (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation
+             WHERE company_id = $1::uuid AND verification_id = $2::uuid) AS invocations,
+           (SELECT count(DISTINCT correlation)::int FROM conversations_fixture.proof_check_invocation
+             WHERE company_id = $1::uuid AND verification_id = $2::uuid) AS correlations,
+           (SELECT count(*)::int FROM conversations_fixture.proof_check_result
+             WHERE company_id = $1::uuid AND verification_id = $2::uuid) AS results,
+           (SELECT count(*)::int FROM conversations_fixture.issuance_invocation
+             WHERE company_id = $1::uuid) AS issuance_invocations,
+           (SELECT count(*)::int FROM conversations_fixture.issuance_acceptance
+             WHERE company_id = $1::uuid) AS issuance_acceptances,
+           (SELECT count(DISTINCT issue_key)::int FROM conversations_fixture.issuance_acceptance
+             WHERE company_id = $1::uuid) AS issuance_keys`,
+        COMPANY_ID,
+        verificationId,
+      );
+      const realized = await ledger.$queryRawUnsafe(
+        `SELECT outcome FROM conversations_fixture.proof_check_result
+          WHERE company_id = $1::uuid AND verification_id = $2::uuid`,
+        COMPANY_ID,
+        verificationId,
+      );
+      const attribution = [];
+      for (const slot of slots) {
+        const entries = await ledger.$queryRawUnsafe(
+          `SELECT issue_key::text AS issue_key, count(*)::int AS count
+             FROM conversations_fixture.proof_check_invocation
+            WHERE company_id = $1::uuid AND correlation = $2::uuid
+            GROUP BY 1`,
+          COMPANY_ID,
+          slot.reservation_id,
+        );
+        const results = await ledger.$queryRawUnsafe(
+          `SELECT issue_key::text AS issue_key, outcome
+             FROM conversations_fixture.proof_check_result
+            WHERE company_id = $1::uuid AND correlation = $2::uuid`,
+          COMPANY_ID,
+          slot.reservation_id,
+        );
+        attribution.push({
+          attemptNumber: Number(slot.attempt_number),
+          correlationDigest: digest(slot.reservation_id),
+          invocations: entries.reduce((total, row) => total + Number(row.count ?? 0), 0),
+          results: results.length,
+          outcomes: results.map((row) => row.outcome).sort(),
+          issueKeyDigests: [...new Set([...entries, ...results].map((row) => digest(row.issue_key)))].sort(),
+        });
+      }
+      const total = totals[0] ?? {};
+      const auditCount = (kind) => Number(audits.find((row) => row.kind === kind)?.count ?? 0);
+      const provenanceCount = (provenance) =>
+        Number(transcript.find((row) => row.provenance === provenance)?.count ?? 0);
+      return {
+        issueKeyDigest: digest(intents[0].issue_key),
+        intentState: intents[0].state,
+        proofScopes: Number(scopes[0]?.count ?? 0),
+        slots: slots.map((slot) => ({
+          attemptNumber: Number(slot.attempt_number),
+          correlationDigest: digest(slot.reservation_id),
+          submissionDigest: digest(slot.submission_ref ?? ''),
+          outcome: slot.outcome,
+        })),
+        verdicts: verdicts.map((verdict) => ({
+          attemptNumber: Number(verdict.attempt_number),
+          correlationDigest: digest(verdict.reservation_id),
+          submissionDigest: digest(verdict.submission_ref ?? ''),
+          result: verdict.result,
+        })),
+        turns: Number(turns[0]?.count ?? 0),
+        completions: Number(completions[0]?.count ?? 0),
+        continuations: Number(continuations[0]?.count ?? 0),
+        heldLinks: Number(held[0]?.count ?? 0),
+        prompts: provenanceCount('issued_prompt'),
+        replies: provenanceCount('model_reply'),
+        identities: auditCount('identity_verified'),
+        withheld: auditCount('verification_withheld'),
+        provider: {
+          invocations: Number(total.invocations ?? 0),
+          correlations: Number(total.correlations ?? 0),
+          results: Number(total.results ?? 0),
+          outcomes: realized.map((row) => row.outcome).sort(),
+          issuanceInvocations: Number(total.issuance_invocations ?? 0),
+          issuanceAcceptances: Number(total.issuance_acceptances ?? 0),
+          issuanceKeys: Number(total.issuance_keys ?? 0),
+          attribution,
+        },
+      };
+    } finally {
+      await ledger.$disconnect().catch(() => undefined);
+    }
   } catch {
     return null;
   } finally {
@@ -5617,6 +5863,314 @@ async function runMountedSingleTurnLane({ sdk }) {
 }
 
 /**
+ * `--mounted-proof-bounds`: one challenge's ordinary attempt ceiling over one compiled listener.
+ *
+ * What this lane exercises, in order: one fixed conversation of this fixture's own principal, its
+ * first message admitted and its challenge read from the State the compiled listener answers; one
+ * ordinary mismatching submission, whose counted slot, own verdict and one realized provider check are
+ * read back on this driver's own connections before anything is restarted; the listener closed, proved
+ * closed and replaced by a fresh compiled process, after which the same authorized challenge and the
+ * exact same submission recover that settled verdict bodylessly, adding no slot, no check and no
+ * verdict; then the two later ordered legitimate wrong answers, the third of which locks the ceiling —
+ * three sequential counted slots and three realized checks, one keyed per reservation and submission,
+ * the locked State, the released turn, one withholding and no grant, second issue or publication beyond
+ * the one prompt; and one further fresh submission afterwards, refused by the route's own declared
+ * `409` with nothing added.
+ *
+ * Every request is an ordinary authorized one of the installed SDK and every answer is held against
+ * the response its own operation declares in the installed artifact. Nothing here drops a response,
+ * kills a process, stops a clock, races two requests or controls a provider deadline: the lock this
+ * lane reaches is the ordinary third wrong answer, and what it leaves unproven is said in its own
+ * report.
+ */
+async function runMountedProofBoundsLane({ sdk }) {
+  const prefix = 'mounted proof bounds';
+  await prepareMountedLane({ prefix, lanePair: SELECTED_PAIR });
+
+  const live = [];
+  const closeLive = async () => {
+    for (const listener of live) {
+      await stopProcess(listener.state);
+      untrackApplication(listener.state);
+    }
+  };
+
+  try {
+    const first = await startMountedListener({ prefix: `${prefix} first` });
+    live.push(first);
+
+    const lane = createObservingFetch();
+    const client = laneClient({ sdk, origin: APP_ORIGIN, lane });
+    const startAnswer = await client.startConversation({ idempotencyKey: BOUNDS_START_KEY });
+    const conversationId = startAnswer.conversationId;
+    check(
+      `${prefix}: the SDK start names a canonical conversation`,
+      typeof conversationId === 'string' && UUID.test(conversationId),
+    );
+    if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+
+    const admitted = await client.sendMessage({
+      conversationId,
+      clientMessageId: BOUNDS_MESSAGE,
+      text: BOUNDS_TEXT,
+    });
+    check(
+      `${prefix}: the first message of the case is admitted`,
+      admitted.status === 'accepted' && admitted.clientMessageId === BOUNDS_MESSAGE,
+    );
+
+    const challenge = await waitFor(`${prefix}: the held challenge`, async () => {
+      const state = await client.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    check(`${prefix}: the case exposes its own challenge`, UUID.test(challenge.challengeId));
+    check(
+      `${prefix}: the unproved case grants no access`,
+      (await client.getConversation({ conversationId })).access !== 'verified',
+    );
+
+    const initial = await readMountedProofBounds(conversationId);
+    check(
+      `${prefix}: before a proof there is no scope, verdict or slot, one occupied turn, and the provider holds one acceptance and nothing else`,
+      initial !== null
+        && initial.proofScopes === 0
+        && initial.slots.length === 0
+        && initial.verdicts.length === 0
+        && initial.turns === 1
+        && initial.prompts === 1
+        && initial.provider.invocations === 0
+        && initial.provider.results === 0
+        && initial.provider.issuanceAcceptances === 1
+        && initial.provider.issuanceKeys === 1,
+      initial === null
+        ? 'observation_unavailable'
+        : `slots=${initial.slots.length} checks=${initial.provider.invocations}`,
+    );
+    if (initial === null) return null;
+
+    const submit = (submissionId, target = client) =>
+      target.submitVerification({
+        conversationId,
+        challengeId: challenge.challengeId,
+        submissionId,
+        code: WRONG_CODE,
+      });
+    const retry = (submissionId) =>
+      client.retryVerification({
+        conversationId,
+        challengeId: challenge.challengeId,
+        submissionId,
+      });
+
+    // ---- the one ordinary mismatch, settled before anything is restarted.
+    const settledOne = await submit(BOUNDS_SUBMISSIONS[0]);
+    check(
+      `${prefix}: one ordinary mismatching submission is a typed verdict and grants nothing`,
+      settledOne.outcome === 'mismatched',
+      `outcome=${settledOne.outcome}`,
+    );
+
+    const beforeRestart = await readMountedProofBounds(conversationId);
+    check(
+      `${prefix}: that submission is one numbered slot and its own verdict, and the provider holds exactly one check and one realized mismatch keyed by that reservation`,
+      beforeRestart !== null
+        && JSON.stringify(beforeRestart.slots.map((slot) => slot.outcome)) === JSON.stringify(['mismatched'])
+        && beforeRestart.slots[0].attemptNumber === 1
+        && beforeRestart.slots[0].submissionDigest === digest(BOUNDS_SUBMISSIONS[0])
+        && beforeRestart.verdicts.length === 1
+        && beforeRestart.verdicts[0].result === 'mismatched'
+        && beforeRestart.verdicts[0].correlationDigest === beforeRestart.slots[0].correlationDigest
+        && beforeRestart.turns === 1
+        && beforeRestart.provider.invocations === 1
+        && beforeRestart.provider.results === 1
+        && beforeRestart.provider.correlations === 1
+        && JSON.stringify(beforeRestart.provider.outcomes) === JSON.stringify(['mismatched'])
+        && beforeRestart.provider.attribution.length === 1
+        && beforeRestart.provider.attribution[0].correlationDigest === beforeRestart.slots[0].correlationDigest
+        && beforeRestart.provider.attribution[0].invocations === 1
+        && beforeRestart.provider.attribution[0].results === 1
+        && JSON.stringify(beforeRestart.provider.attribution[0].outcomes) === JSON.stringify(['mismatched'])
+        && beforeRestart.provider.attribution[0].issueKeyDigests[0] === beforeRestart.issueKeyDigest,
+      JSON.stringify(beforeRestart),
+    );
+    if (beforeRestart === null || beforeRestart.slots.length !== 1) return null;
+
+    // ---- the compiled listener closed, proved closed and replaced by a fresh process.
+    await closeMountedListener(`${prefix} first`, first);
+    live.length = 0;
+    const restarted = await startMountedListener({ prefix: `${prefix} restarted` });
+    live.push(restarted);
+
+    const afterRestart = await readMountedProofBounds(conversationId);
+    check(
+      `${prefix}: the restart left every committed fact of that submission exactly as it was`,
+      afterRestart !== null && JSON.stringify(afterRestart) === JSON.stringify(beforeRestart),
+      afterRestart === null ? 'observation_unavailable' : 'state_moved',
+    );
+
+    const recovered = await retry(BOUNDS_SUBMISSIONS[0]);
+    check(
+      `${prefix}: the exact bodyless proof retry recovers the same settled verdict from the same challenge and submission`,
+      recovered.outcome === 'mismatched',
+      `outcome=${recovered.outcome}`,
+    );
+    const retryRecords = lane.records.filter((record) => record.operation === 'verify_retry');
+    check(
+      `${prefix}: that recovery is one bodyless request with its own request id`,
+      retryRecords.length === 1
+        && retryRecords[0].bodyless === true
+        && (retryRecords[0].requestId ?? '') !== '',
+      `retries=${retryRecords.length}`,
+    );
+
+    const afterRecovery = await readMountedProofBounds(conversationId);
+    check(
+      `${prefix}: the recovered verdict is the one already persisted, and the retry added no slot, verdict or provider check`,
+      afterRecovery !== null && JSON.stringify(afterRecovery) === JSON.stringify(beforeRestart),
+      afterRecovery === null ? 'observation_unavailable' : 'state_moved',
+    );
+
+    // ---- the rest of the ceiling, sequentially: two more wrong answers, the last of which locks.
+    const secondVerdict = await submit(BOUNDS_SUBMISSIONS[1]);
+    const lockedVerdict = await submit(BOUNDS_SUBMISSIONS[2]);
+    check(
+      `${prefix}: the two later ordered wrong answers are the remaining mismatches, the last of which locks the ceiling`,
+      secondVerdict.outcome === 'mismatched' && lockedVerdict.outcome === 'locked',
+      `${secondVerdict.outcome},${lockedVerdict.outcome}`,
+    );
+
+    const locked = await client.getConversation({ conversationId });
+    check(
+      `${prefix}: the locked case exposes no challenge and grants nothing`,
+      locked.challenge === null
+        && locked.access !== 'verified'
+        && ['locked', 'expired', 'unavailable'].includes(locked.verificationState),
+      `access=${locked.access} state=${locked.verificationState}`,
+    );
+
+    const final = await readMountedProofBounds(conversationId);
+    check(
+      `${prefix}: the challenge holds three sequential counted slots and three realized checks, one keyed per reservation and submission, the turn released, and no grant, second issue or publication beyond its one prompt`,
+      final !== null
+        && JSON.stringify(final.slots.map((slot) => slot.outcome))
+          === JSON.stringify(['mismatched', 'mismatched', 'locked'])
+        && JSON.stringify(final.verdicts.map((verdict) => verdict.result))
+          === JSON.stringify(['mismatched', 'mismatched', 'locked'])
+        && final.slots.every(
+          (slot, index) =>
+            slot.attemptNumber === index + 1 && slot.submissionDigest === digest(BOUNDS_SUBMISSIONS[index]),
+        )
+        && final.verdicts.every(
+          (verdict, index) => verdict.correlationDigest === final.slots[index].correlationDigest,
+        )
+        && new Set(final.slots.map((slot) => slot.correlationDigest)).size === 3
+        && final.proofScopes === 1
+        && final.turns === 0
+        && final.completions === 0
+        && final.continuations === 0
+        && final.identities === 0
+        && final.withheld === 1
+        && final.prompts === 1
+        && final.replies === 0
+        && final.provider.invocations === 3
+        && final.provider.results === 3
+        && final.provider.correlations === 3
+        && JSON.stringify(final.provider.outcomes) === JSON.stringify(['mismatched', 'mismatched', 'mismatched'])
+        && final.provider.attribution.length === 3
+        && final.provider.attribution.every(
+          (entry, index) =>
+            entry.correlationDigest === final.slots[index].correlationDigest
+            && entry.invocations === 1
+            && entry.results === 1
+            && JSON.stringify(entry.outcomes) === JSON.stringify(['mismatched'])
+            && entry.issueKeyDigests[0] === final.issueKeyDigest,
+        )
+        && final.issueKeyDigest === initial.issueKeyDigest
+        && final.provider.issuanceAcceptances === 1
+        && final.provider.issuanceKeys === 1
+        && ['unavailable', 'expired'].includes(final.intentState),
+      JSON.stringify(final),
+    );
+    if (final === null) return null;
+
+    // ---- one further fresh ordinary submission, after the terminal lock: the route's declared 409.
+    const refusalLane = createObservingFetch({
+      expectedResponses: { ...DEFAULT_EXPECTED, verify: { status: 409, code: 'verification_unavailable' } },
+    });
+    const refusalClient = laneClient({ sdk, origin: APP_ORIGIN, lane: refusalLane });
+    let refusal = null;
+    try {
+      await submit(BOUNDS_SUBMISSIONS[3], refusalClient);
+    } catch (error) {
+      refusal = error;
+    }
+    check(
+      `${prefix}: a further fresh submission after the terminal lock is refused as verification_unavailable`,
+      refusal !== null && refusal.status === 409 && refusal.code === 'verification_unavailable',
+      `${refusal?.status ?? 0}:${refusal?.code ?? 'no_failure'}`,
+    );
+    check(
+      `${prefix}: that refusal is one attributed verify answer carrying its own request id`,
+      refusalLane.records.length === 1
+        && refusalLane.records[0].operation === 'verify'
+        && typeof refusal?.requestId === 'string'
+        && UUID.test(refusal.requestId),
+      refusalLane.records.map((record) => `${record.method}:${record.operation}:${record.status}`).join(','),
+    );
+    checkSdkLaneContract(`${prefix} refusal`, refusalLane.records);
+
+    const afterRefusal = await readMountedProofBounds(conversationId);
+    check(
+      `${prefix}: the refused submission added no slot, verdict, provider check, prompt, grant or issue`,
+      afterRefusal !== null && JSON.stringify(afterRefusal) === JSON.stringify(final),
+      afterRefusal === null ? 'observation_unavailable' : 'state_moved',
+    );
+
+    // Every ordinary answer of this lane — the start, the send, the reads, the three submissions and
+    // the bodyless recovery — is held against the response its own operation declares.
+    checkSdkLaneContract(`${prefix} SDK walk`, lane.records);
+    const booking = checkNoBookingWrite(prefix, 'the proof lane realized no booking write');
+
+    const summary = {
+      label: 'conversations-mounted-proof-bounds',
+      conversation: digest(conversationId),
+      statuses: { start: 201, send: 202, first: 200, retry: 200, second: 200, third: 200, refused: 409 },
+      counts: {
+        slots: final.slots.length,
+        checks: final.provider.invocations,
+        results: final.provider.results,
+        correlations: final.provider.correlations,
+        turns: final.turns,
+        withheld: final.withheld,
+        prompts: final.prompts,
+        replies: final.replies,
+        issuances: final.provider.issuanceAcceptances,
+      },
+      provider: final.provider,
+      effects: { bookingLedger: booking.observed },
+      unproven: 'a provider timeout or a process killed inside the proof transaction',
+    };
+    const path = writeMountedObservationFile('mounted-proof-bounds-observation.json', summary);
+    console.log(
+      path === null
+        ? `observation mounted-proof-bounds slots=${summary.counts.slots} checks=${summary.counts.checks}`
+        : `observation mounted-proof-bounds written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+    );
+    reportMountedLaneRemaining(
+      prefix,
+      'the ordinary attempt ceiling is all this lane reaches. No provider timeout or pending proof is '
+        + 'controlled here, no clock is moved to a challenge deadline, no process is killed inside the '
+        + 'proof transaction, no provider return is delayed past its slot and no publication, '
+        + 'transaction or second issue is controlled. A definitive provider rejection, recovery outside '
+        + 'the approved ordinary support and any concurrent arrival stay unrun.',
+    );
+    return summary;
+  } finally {
+    await closeLive();
+  }
+}
+
+/**
  * `--mounted-first-writer`: the first contention of new rows, on two real compiled listeners.
  *
  * What this lane exercises, in order: a fresh pair on which the conversation the first race contends
@@ -6167,6 +6721,10 @@ async function runMountedMode({ sdk }) {
       extra: [['second compiled listener', SECOND_APP_PORT]],
     });
     return runMountedFirstWriterLane({ sdk });
+  }
+  if (MODE === '--mounted-proof-bounds') {
+    await requireFreePorts({ includeRefusal: false });
+    return runMountedProofBoundsLane({ sdk });
   }
   await requireFreePorts({ includeRefusal: false });
   return runMountedSingleTurnLane({ sdk });

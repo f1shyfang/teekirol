@@ -85,6 +85,15 @@
  *   export CONVERSATIONS_PROOF_HISTORICAL_DATABASE_URL=postgresql://.../teekirol_proof_historical
  *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --historical
  *
+ * The sequential deadline-order half: one ordinary mismatch settled first, then a later valid
+ * submission whose counted slot nobody answers, read just before and at the challenge's immutable
+ * deadline. This is a deterministic proof service-port reservation and timeout — the compiled guarded
+ * service, its own reserved slot and the intent's own deadline — and not a mounted socket timeout: no
+ * listener is opened, nothing is dropped and no wall clock or network instant decides anything.
+ *
+ *   export CONVERSATIONS_PROOF_DEADLINE_ORDER_DATABASE_URL=postgresql://.../teekirol_proof_order
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --deadline-order
+ *
  * Ordinary child roles, each runnable on its own against a prepared fixture:
  *
  *   DATABASE_URL=... WORKER_FIXTURE_LEDGER_DSN=... node <this file> --tuple
@@ -643,7 +652,10 @@ const isoOrNull = (value) => (value === null || value === undefined ? null : new
  * typed verdict each one settled with, the completion's and the continuation's states, whether the
  * challenge's link and its held link stand, the challenge's own terminal instant, and the counts of the
  * two audit events. Every one of those is a count, an enum member, an attempt number or a deterministic
- * instant, so the whole readback is safe to print.
+ * instant, so the whole readback is safe to print. The numbered slots and verdicts also carry their own
+ * opaque reservation identity and submission reference, and the intent carries its immutable issue key,
+ * so one slot's provider attribution can be stated against the exact reservation and issue it belongs
+ * to; and the occupied turn of the challenge's own message is counted, so a release is one number.
  */
 async function readProofState(databaseUrl, challenge) {
   const { PrismaClient } = apiRequire('@teekirol/db');
@@ -685,6 +697,9 @@ async function readProofState(databaseUrl, challenge) {
           : {
               state: intent.state,
               generation: intent.generation,
+              issueKey: intent.issueKey,
+              verificationId: intent.verificationId,
+              expiresAt: isoOrNull(intent.expiresAt),
               activatedAt: isoOrNull(intent.activatedAt),
               promptedAt: isoOrNull(intent.promptedAt),
               terminalAt: isoOrNull(intent.terminalAt),
@@ -701,6 +716,31 @@ async function readProofState(databaseUrl, challenge) {
             },
       slots: scoped.slots.map((slot) => slot.outcome),
       verdicts: scoped.verdicts.map((verdict) => verdict.result),
+      /**
+       * The same numbered slots and verdicts, each with the opaque reservation identity and the
+       * submission reference it was counted for: every value is a deterministic server derivation,
+       * never a proof, an answer or a row.
+       */
+      slotsFacts: scoped.slots.map((slot) => ({
+        attemptNumber: slot.attemptNumber,
+        reservationId: slot.reservationId,
+        submissionRef: slot.submissionRef ?? null,
+        outcome: slot.outcome,
+      })),
+      verdictFacts: scoped.verdicts.map((verdict) => ({
+        attemptNumber: verdict.attemptNumber,
+        reservationId: verdict.reservationId,
+        submissionRef: verdict.submissionRef,
+        result: verdict.result,
+        settledAt: isoOrNull(verdict.settledAt),
+      })),
+      /** The exact occupied turn of the challenge's admitted message, or none once it is released. */
+      occupiedTurns:
+        scoped.verification === null
+          ? 0
+          : await prisma.conversationTurn.count({
+              where: { companyId: COMPANY_ID, conversationId: challenge.conversationId },
+            }),
       completions: scoped.completions.map((completion) => completion.state),
       continuations: scoped.continuations.map((continuation) => continuation.state),
       identityVerifiedEvents: await prisma.auditEventRecord.count({
@@ -759,13 +799,19 @@ async function readProofState(databaseUrl, challenge) {
  * answered from a persisted verdict and never called the provider again is visible as two unchanged
  * numbers. Several application fixtures may share one isolated provider ledger, so only this exact
  * tenant's and challenge's rows are counted.
+ *
+ * When the caller names the numbered slots' own reservation identities, each one is also counted on
+ * its own as `attribution`, in the order given: the provider's correlation of a check *is* the
+ * reservation it was counted for, so this is the fact that one slot was checked once and another was
+ * never checked at all, under the same immutable issue key. Nothing but counts, the typed outcome and
+ * that key leaves here.
  */
-async function readProofLedger(ledgerDsn, challenge) {
+async function readProofLedger(ledgerDsn, challenge, reservations = []) {
   const { PrismaClient } = apiRequire('@teekirol/db');
   const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
   try {
     if (challenge === null || !CANONICAL_UUID.test(challenge.verificationId ?? '')) {
-      return { invocations: 0, results: 0, outcomes: [] };
+      return { invocations: 0, results: 0, outcomes: [], attribution: [] };
     }
     const invocations = await prisma.$queryRaw`
       SELECT count(*)::int AS count FROM conversations_fixture.proof_check_invocation
@@ -773,10 +819,31 @@ async function readProofLedger(ledgerDsn, challenge) {
     const results = await prisma.$queryRaw`
       SELECT outcome FROM conversations_fixture.proof_check_result
       WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid`;
+    const attribution = [];
+    for (const [index, reservation] of reservations.entries()) {
+      if (!CANONICAL_UUID.test(reservation ?? '')) continue;
+      const entries = await prisma.$queryRaw`
+        SELECT issue_key::text AS issue_key, count(*)::int AS count
+        FROM conversations_fixture.proof_check_invocation
+        WHERE company_id = ${COMPANY_ID}::uuid AND correlation = ${reservation}::uuid
+        GROUP BY 1`;
+      const realized = await prisma.$queryRaw`
+        SELECT issue_key::text AS issue_key, outcome
+        FROM conversations_fixture.proof_check_result
+        WHERE company_id = ${COMPANY_ID}::uuid AND correlation = ${reservation}::uuid`;
+      attribution.push({
+        attemptNumber: index + 1,
+        invocations: entries.reduce((total, row) => total + Number(row.count ?? 0), 0),
+        results: realized.length,
+        outcomes: realized.map((row) => row.outcome).sort(),
+        issueKeys: [...new Set([...entries, ...realized].map((row) => row.issue_key))].sort(),
+      });
+    }
     return {
       invocations: invocations[0]?.count ?? 0,
       results: results.length,
       outcomes: results.map((row) => row.outcome).sort(),
+      attribution,
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
@@ -1295,6 +1362,237 @@ async function runHistoricalHalf(databaseUrl, ledgerDsn, challenge) {
 }
 
 /**
+ * The sequential deadline order: one settled mismatch, then one counted slot nobody answers.
+ *
+ * This is a deterministic proof service-port reservation and timeout, and it is not a mounted socket
+ * timeout: the compiled guarded service, its own numbered slot and the challenge's immutable deadline
+ * decide everything, no listener is opened, no answer is dropped and no wall clock is read.
+ *
+ * The challenge is started exactly as the ordinary half starts it. One predetermined valid, well-formed
+ * mismatching submission is settled first — through the existing mismatch path — so its typed verdict,
+ * its numbered slot and its one provider check and realized effect are durable before anything else.
+ * A later, sequential valid submission then stops through the existing counted-slot seam before the
+ * provider is called, so that slot exists and no check does, on the same immutable issue key,
+ * verification and correlation. No submission is concurrent, no provider return is late and no new
+ * seam is used. A fresh worker reads the bodyless retry just before the exact deadline (503
+ * `verification_pending`) and one ordinary caller-free pass there makes no terminal move. At exactly
+ * the deadline the same cadence settles that counted slot as `unknown`, writes its one `expired` verdict
+ * and one withholding, releases the exact occupied turn and leaves the earlier mismatch and its one
+ * provider check intact. A repeated pass and a bodyless retry afterwards change nothing further.
+ */
+async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
+  if (challenge === null) return;
+  if (typeof challenge.expiresAt !== 'string') {
+    check('the active challenge carries its own deadline', false, 'the tuple carried no deadline');
+    return;
+  }
+  const { challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
+  const mismatchRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MISMATCH);
+  const countedRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MATCH);
+  const reservations = (state) => (state === null ? [] : state.slotsFacts.map((slot) => slot.reservationId));
+
+  const mismatched = runProofRole('--submit', databaseUrl, ledgerDsn, MISMATCH_CLOCK, {
+    mismatch: true,
+    submissionId: SUBMISSION_MISMATCH,
+  });
+  check(
+    'deadline order: one predetermined well-formed mismatch is a typed verdict and grants nothing',
+    mismatched.report?.ok === true &&
+      mismatched.report.status === 200 &&
+      mismatched.report.outcome === 'mismatched',
+    mismatched.output,
+  );
+  if (mismatched.report?.outcome !== 'mismatched') return;
+
+  const afterMismatch = await readProofState(databaseUrl, challenge);
+  const afterMismatchLedger = await readProofLedger(ledgerDsn, challenge, reservations(afterMismatch));
+  const issueKey = afterMismatch.intent?.issueKey ?? null;
+  const mismatchSlot = afterMismatch.slotsFacts[0] ?? null;
+  check(
+    'deadline order: that mismatch is one numbered slot and its own mismatched verdict, checked exactly once by the provider under this issue key',
+    afterMismatch.slotsFacts.length === 1 &&
+      mismatchSlot?.attemptNumber === 1 &&
+      mismatchSlot?.outcome === 'mismatched' &&
+      mismatchSlot?.submissionRef === mismatchRef &&
+      afterMismatch.verdictFacts.length === 1 &&
+      afterMismatch.verdictFacts[0].result === 'mismatched' &&
+      afterMismatch.verdictFacts[0].reservationId === mismatchSlot.reservationId &&
+      afterMismatchLedger.invocations === 1 &&
+      afterMismatchLedger.results === 1 &&
+      JSON.stringify(afterMismatchLedger.outcomes) === JSON.stringify(['mismatched']) &&
+      afterMismatchLedger.attribution.length === 1 &&
+      afterMismatchLedger.attribution[0].attemptNumber === 1 &&
+      afterMismatchLedger.attribution[0].invocations === 1 &&
+      afterMismatchLedger.attribution[0].results === 1 &&
+      JSON.stringify(afterMismatchLedger.attribution[0].outcomes) === JSON.stringify(['mismatched']) &&
+      JSON.stringify(afterMismatchLedger.attribution[0].issueKeys) === JSON.stringify([issueKey]),
+    JSON.stringify({ state: afterMismatch, ledger: afterMismatchLedger }),
+  );
+  if (mismatchSlot === null || issueKey === null) return;
+
+  // The later, sequential valid submission: the same counted slot the pending half counts, taken by a
+  // process that stops before the provider and therefore leaves the one slot unresolved and unchecked.
+  const counted = runProofRole('--submit', databaseUrl, ledgerDsn, MATCH_CLOCK, {
+    seam: '--crash-slot',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'deadline order: the later valid submission stopped once its own counted slot was durable and before the provider was called',
+    counted.ok && counted.stopped,
+    counted.output,
+  );
+  if (!counted.stopped) return;
+
+  const stopped = await readProofState(databaseUrl, challenge);
+  const stoppedLedger = await readProofLedger(ledgerDsn, challenge, reservations(stopped));
+  const pendingSlot = stopped.slotsFacts[1] ?? null;
+  check(
+    'deadline order: one second numbered slot is unresolved for the exact later submission, the provider holds no check for it, and the mismatch slot and its one check are unchanged',
+    stopped.slotsFacts.length === 2 &&
+      pendingSlot?.attemptNumber === 2 &&
+      pendingSlot?.outcome === 'pending' &&
+      pendingSlot?.submissionRef === countedRef &&
+      pendingSlot?.reservationId !== mismatchSlot.reservationId &&
+      JSON.stringify(stopped.slotsFacts[0]) === JSON.stringify(mismatchSlot) &&
+      stopped.intent?.issueKey === issueKey &&
+      stopped.intent?.verificationId === afterMismatch.intent?.verificationId &&
+      stoppedLedger.invocations === 1 &&
+      stoppedLedger.results === 1 &&
+      stoppedLedger.attribution.length === 2 &&
+      stoppedLedger.attribution[1].attemptNumber === 2 &&
+      stoppedLedger.attribution[1].invocations === 0 &&
+      stoppedLedger.attribution[1].results === 0 &&
+      stoppedLedger.attribution[1].outcomes.length === 0 &&
+      JSON.stringify(stoppedLedger.attribution[0]) === JSON.stringify(afterMismatchLedger.attribution[0]),
+    JSON.stringify({ state: stopped, ledger: stoppedLedger }),
+  );
+  if (pendingSlot === null) return;
+
+  // Strictly before the challenge's own immutable deadline: one new worker reads the pending answer and
+  // one ordinary caller-free pass runs, which is the cadence a deployment takes whether or not the
+  // customer retries.
+  const justBefore = new Date(Date.parse(challenge.expiresAt) - 1_000).toISOString();
+  const earlyRetry = runProofRole('--retry', databaseUrl, ledgerDsn, justBefore, {
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'deadline order: the bodyless retry just before the deadline answers `503 verification_pending` and settles nothing',
+    earlyRetry.report?.ok === false &&
+      earlyRetry.report.status === 503 &&
+      earlyRetry.report.code === 'temporarily_unavailable' &&
+      earlyRetry.report.reason === 'verification_pending',
+    earlyRetry.output,
+  );
+
+  const earlyPass = runProofRole('--repair', databaseUrl, ledgerDsn, justBefore);
+  check(
+    'deadline order: one ordinary caller-free pass just before the deadline retires nothing',
+    earlyPass.ok &&
+      earlyPass.report?.status === 'maintenance' &&
+      earlyPass.report.proofExpiry?.scanned === 0 &&
+      earlyPass.report.proofExpiry?.expired === 0,
+    earlyPass.output,
+  );
+
+  const waiting = await readProofState(databaseUrl, challenge);
+  const waitingLedger = await readProofLedger(ledgerDsn, challenge, reservations(waiting));
+  check(
+    'deadline order: nothing moved before the deadline — the same two slots and their reservations, one verdict, one pending slot, one occupied turn, no added check and no grant',
+    JSON.stringify(waiting.slotsFacts) === JSON.stringify(stopped.slotsFacts) &&
+      JSON.stringify(waiting.verdictFacts) === JSON.stringify(stopped.verdictFacts) &&
+      waiting.intent?.state === 'active' &&
+      waiting.intent?.issueKey === issueKey &&
+      waiting.intent?.verificationId === stopped.intent?.verificationId &&
+      waiting.occupiedTurns === 1 &&
+      waiting.withheldEvents === 0 &&
+      waiting.identityVerifiedEvents === 0 &&
+      waiting.completions.length === 0 &&
+      waiting.continuations.length === 0 &&
+      waiting.linkedChannels === 0 &&
+      JSON.stringify(waitingLedger) === JSON.stringify(stoppedLedger),
+    JSON.stringify({ state: waiting, ledger: waitingLedger }),
+  );
+
+  // At exactly the immutable deadline the ordinary cadence settles that same counted slot.
+  const deadlinePass = runProofRole('--repair', databaseUrl, ledgerDsn, challenge.expiresAt);
+  check(
+    'deadline order: the ordinary caller-free pass at exactly the deadline retires the one counted slot with no credential and no provider',
+    deadlinePass.ok &&
+      deadlinePass.report?.status === 'maintenance' &&
+      deadlinePass.report.proofExpiry?.scanned === 1 &&
+      deadlinePass.report.proofExpiry?.expired === 1 &&
+      deadlinePass.report.proofExpiry?.paused === 0,
+    deadlinePass.output,
+  );
+
+  const expired = await readProofState(databaseUrl, challenge);
+  const expiredLedger = await readProofLedger(ledgerDsn, challenge, reservations(expired));
+  check(
+    'deadline order: that settlement wrote one unknown slot and one expired verdict for the same reservation, one withholding, the exact occupied turn released, and no check or grant',
+    JSON.stringify(expired.slotsFacts.map((slot) => slot.outcome)) === JSON.stringify(['mismatched', 'unknown']) &&
+      expired.slotsFacts[1].reservationId === pendingSlot.reservationId &&
+      expired.slotsFacts[1].submissionRef === countedRef &&
+      JSON.stringify(expired.verdictFacts.map((verdict) => verdict.result)) ===
+        JSON.stringify(['mismatched', 'expired']) &&
+      expired.verdictFacts[1].reservationId === pendingSlot.reservationId &&
+      expired.withheldEvents === 1 &&
+      expired.occupiedTurns === 0 &&
+      expired.heldLinks === 0 &&
+      expired.identityVerifiedEvents === 0 &&
+      expired.completions.length === 0 &&
+      expired.continuations.length === 0 &&
+      expired.linkedChannels === 0 &&
+      expired.intent?.state === 'expired' &&
+      expired.intent?.issueKey === issueKey &&
+      expiredLedger.invocations === 1 &&
+      expiredLedger.results === 1 &&
+      JSON.stringify(expiredLedger.attribution[0]) === JSON.stringify(afterMismatchLedger.attribution[0]) &&
+      expiredLedger.attribution[1].invocations === 0 &&
+      expiredLedger.attribution[1].results === 0,
+    JSON.stringify({ state: expired, ledger: expiredLedger }),
+  );
+
+  // After the deadline: the same cadence finds nothing waiting, and the supported public refusal is the
+  // only answer a bodyless retry earns.
+  const repeatedPass = runProofRole('--repair', databaseUrl, ledgerDsn, challenge.expiresAt);
+  check(
+    'deadline order: a repeated ordinary pass at the same deadline scans and retires nothing',
+    repeatedPass.ok &&
+      repeatedPass.report?.status === 'maintenance' &&
+      repeatedPass.report.proofExpiry?.scanned === 0 &&
+      repeatedPass.report.proofExpiry?.expired === 0,
+    repeatedPass.output,
+  );
+
+  const lateRetry = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple: { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias },
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'deadline order: the bodyless retry after the deadline answers the approved public `409 verification_unavailable`',
+    lateRetry.report?.ok === false &&
+      lateRetry.report.status === 409 &&
+      lateRetry.report.code === 'verification_unavailable',
+    lateRetry.output,
+  );
+
+  const settled = await readProofState(databaseUrl, challenge);
+  const settledLedger = await readProofLedger(ledgerDsn, challenge, reservations(settled));
+  check(
+    'deadline order: the prior mismatch and its one provider check stay exactly as they were and the repeated cadence and retry added nothing',
+    JSON.stringify(settled) === JSON.stringify(expired) &&
+      JSON.stringify(settledLedger) === JSON.stringify(expiredLedger) &&
+      JSON.stringify(settled.slotsFacts[0]) === JSON.stringify(mismatchSlot) &&
+      settled.slotsFacts[0].outcome === 'mismatched' &&
+      settled.verdictFacts[0].result === 'mismatched' &&
+      settledLedger.attribution[0].invocations === 1 &&
+      settledLedger.attribution[0].results === 1 &&
+      JSON.stringify(settledLedger.attribution[0].outcomes) === JSON.stringify(['mismatched']),
+    JSON.stringify({ state: settled, ledger: settledLedger }),
+  );
+}
+
+/**
  * The deadline half: the challenge is retired at its own immutable deadline, and proof is refused.
  *
  * Both refusals are pinned to the approved public answer — `409 verification_unavailable` — so a
@@ -1371,7 +1669,9 @@ async function main() {
       ? 'pending'
       : argv.includes('--historical')
         ? 'historical'
-        : 'ordinary';
+        : argv.includes('--deadline-order')
+          ? 'deadline-order'
+          : 'ordinary';
   const application = checkedDsn(
     half === 'expiry'
       ? 'CONVERSATIONS_PROOF_EXPIRY_DATABASE_URL'
@@ -1379,7 +1679,9 @@ async function main() {
         ? 'CONVERSATIONS_PROOF_PENDING_DATABASE_URL'
         : half === 'historical'
           ? 'CONVERSATIONS_PROOF_HISTORICAL_DATABASE_URL'
-          : 'DATABASE_URL',
+          : half === 'deadline-order'
+            ? 'CONVERSATIONS_PROOF_DEADLINE_ORDER_DATABASE_URL'
+            : 'DATABASE_URL',
   );
   const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
   distinctStores(application, ledger);
@@ -1407,6 +1709,7 @@ async function main() {
   if (half === 'expiry') await runDeadlineHalf(application.url, ledger.url, challenge);
   else if (half === 'pending') await runPendingHalf(application.url, ledger.url, challenge);
   else if (half === 'historical') await runHistoricalHalf(application.url, ledger.url, challenge);
+  else if (half === 'deadline-order') await runDeadlineOrderHalf(application.url, ledger.url, challenge);
   else await runOrdinaryOrder(application.url, ledger.url, challenge);
 }
 
