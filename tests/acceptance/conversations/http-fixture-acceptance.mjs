@@ -95,8 +95,10 @@
  *   9. A read-only observation of the database this run wrote, so a coordinator has independent
  *      counts (transcript roles and provenance, the case's adviser request, the released turn). When a
  *      private retained root is named, the fixture provider's own booking ledger is pointed at a file
- *      in that root and its absence is reported as the truthful record that this run realized no
- *      booking write.
+ *      in that root, and a read that answers `ENOENT` there is reported as the truthful record that
+ *      this run realized no booking write. With no root named, or an inspection that failed for any
+ *      other reason, the ledger is reported unmeasured and the absence claim is skipped rather than
+ *      passed.
  *  10. The opt-in ordinary negative lane, when the operator names its own two fresh databases. An
  *      ordinary customer is locked out: one fresh message is admitted, the challenge it issued is
  *      answered with the three documented wrong answers the default profile allows (200 `mismatched`
@@ -200,6 +202,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -4925,20 +4928,15 @@ async function runMountedIntakeLane({ sdk }) {
         : `acceptances=${ledger.issuanceAcceptances} results=${ledger.matchedResults}`,
     );
     check(
-      `${prefix}: the provider's invocation rows are counted independently of its realized effects`,
+      `${prefix}: the provider entered each of its two checks exactly once for this tenant`,
       ledger !== null
-        && ledger.issuanceInvocations >= 1
-        && ledger.proofInvocations >= 1
+        && ledger.issuanceInvocations === 1
+        && ledger.proofInvocations === 1
         && ledger.proofCorrelations === 1,
       ledger === null ? 'unavailable' : `issuance=${ledger.issuanceInvocations} proof=${ledger.proofInvocations}`,
     );
 
-    const booking = readBookingLedger();
-    check(
-      `${prefix}: the ordinary lane realized no booking write`,
-      booking.present === false,
-      booking.present ? `digest=${booking.digest}` : '',
-    );
+    const booking = checkNoBookingWrite(prefix, 'the ordinary lane realized no booking write');
 
     const summary = {
       label: 'conversations-mounted-intake',
@@ -4955,7 +4953,7 @@ async function runMountedIntakeLane({ sdk }) {
         conversations: settled.conversations,
       },
       provider: ledger,
-      effects: { bookingLedger: booking.named ? (booking.present ? 'present' : 'absent') : 'not_named' },
+      effects: { bookingLedger: booking.observed },
       listeners: { first: APP_PORT, second: SECOND_APP_PORT },
     };
     const path = writeMountedObservationFile('mounted-intake-observation.json', summary);
@@ -4985,11 +4983,15 @@ async function runMountedIntakeLane({ sdk }) {
  * `M` of the same principal and the exact winner replay delivered together, of which exactly one is an
  * ordinary accepted receipt and the other the contract's typed `409 turn_pending`, recorded as one
  * owned intake refusal, leaving no receipt, turn or replay fingerprint for the refused `M`; one valid
- * proof whose committed `200` is dropped, with the persisted verdict, completion, refusal record and
- * slot read back before the restart; a fresh compiled listener against the same fixture authority and
- * the exact bodyless proof retry issued twice; exactly one finalized reply, one completed continuation
+ * proof whose committed `200` is dropped, with the provider's own ledger read immediately after that
+ * `200` (one proof entry and one matching result, against the zero baseline read before any proof was
+ * sent) and the persisted verdict, completion, refusal record and slot read back before the restart;
+ * a fresh compiled listener against the same fixture authority and the exact bodyless proof retry
+ * issued twice, followed by a second ledger read that still finds exactly that one entry and that one
+ * result, so a deduplicated extra entry fails; exactly one finalized reply, one completed continuation
  * and the one turn released; and finally the previously refused `M` presented with explicit ordinary
- * text, admitted exactly once, with its own ordinary publication and no further provider effect.
+ * text, admitted exactly once, with the committed receipt the answer names, its publication, and no
+ * further provider effect.
  *
  * The only controlled seam here is a dropped committed response. That proves a committed answer is
  * recoverable; it says nothing about a process killed inside the proof transaction, which this lane
@@ -5157,6 +5159,31 @@ async function runMountedSingleTurnLane({ sdk }) {
       `status=${droppedProof?.status ?? 'none'}`,
     );
 
+    // ---- the provider's own ledger, read immediately after that real `200` and before anything is
+    // closed or restarted. The baseline above was read before a proof was sent at all, so this read
+    // attributes exactly one proof entry to the proof itself rather than to any later recovery, and
+    // its one realized `matched` result to that same entry.
+    const ledgerAfterVerified = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the verified 200 entered the provider exactly once and realized one matching result`,
+      ledgerBeforeProof !== null
+        && ledgerAfterVerified !== null
+        && ledgerBeforeProof.proofInvocations === 0
+        && ledgerBeforeProof.results === 0
+        && ledgerAfterVerified.proofInvocations === 1
+        && ledgerAfterVerified.proofInvocations === ledgerBeforeProof.proofInvocations + 1
+        && ledgerAfterVerified.results === 1
+        && ledgerAfterVerified.matchedResults === 1
+        && ledgerAfterVerified.proofCorrelations === 1
+        && ledgerAfterVerified.issuanceAcceptances === 1
+        && ledgerAfterVerified.issuanceKeys === 1,
+      ledgerAfterVerified === null
+        ? 'unavailable'
+        : `before=${ledgerBeforeProof?.proofInvocations ?? 'unavailable'}`
+          + ` proof=${ledgerAfterVerified.proofInvocations}`
+          + ` matched=${ledgerAfterVerified.matchedResults}`,
+    );
+
     const afterProof = await readMountedState(conversationId);
     check(
       `${prefix}: the committed proof is one registered scope, one verified verdict and one completion`,
@@ -5200,6 +5227,28 @@ async function runMountedSingleTurnLane({ sdk }) {
       `retries=${retryRecords.length}`,
     );
 
+    // ---- the provider's own ledger again, immediately after both retries. A recovery that re-entered
+    // the provider would show up here even when deduplication kept one realized effect, which is why
+    // the entry count is required to be exactly one rather than merely no larger than the result count.
+    const ledgerAfterRetries = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the two bodyless retries entered the provider not at all and changed no realized fact`,
+      ledgerAfterVerified !== null
+        && ledgerAfterRetries !== null
+        && ledgerAfterRetries.proofInvocations === 1
+        && ledgerAfterRetries.proofInvocations === ledgerAfterVerified.proofInvocations
+        && ledgerAfterRetries.results === ledgerAfterVerified.results
+        && ledgerAfterRetries.matchedResults === ledgerAfterVerified.matchedResults
+        && ledgerAfterRetries.proofCorrelations === ledgerAfterVerified.proofCorrelations
+        && ledgerAfterRetries.issuanceInvocations === ledgerAfterVerified.issuanceInvocations
+        && ledgerAfterRetries.issuanceAcceptances === ledgerAfterVerified.issuanceAcceptances
+        && ledgerAfterRetries.issuanceKeys === ledgerAfterVerified.issuanceKeys,
+      ledgerAfterRetries === null
+        ? 'unavailable'
+        : `proof=${ledgerAfterRetries.proofInvocations} results=${ledgerAfterRetries.results}`
+          + ` correlations=${ledgerAfterRetries.proofCorrelations}`,
+    );
+
     // ---- exactly one finalized reply, one completed continuation and the one turn released.
     const finalized = await waitFor(`${prefix}: the finalized held reply`, async () => {
       const page = await client.listMessages({ conversationId, limit: 100 });
@@ -5224,6 +5273,10 @@ async function runMountedSingleTurnLane({ sdk }) {
         ? 'observation_unavailable'
         : `scopes=${settled.proofScopes} completions=${settled.completions.length}`,
     );
+    // Nothing below can be stated without that baseline: its ordered members are the prefix and its
+    // verdict, completion and reply counts are the counts every later read is compared against, so an
+    // unavailable baseline ends this lane's evidence here instead of being used as if it were a value.
+    if (settled === null) return null;
     check(
       `${prefix}: exactly one final reply was published and the one turn released`,
       settled !== null
@@ -5239,47 +5292,114 @@ async function runMountedSingleTurnLane({ sdk }) {
       (settled?.audits.find((row) => row.kind === 'identity_verified')?.count ?? 0) === 1,
     );
 
-    // The provider's own counts after the proof settled: what the fresh message below must not move.
-    const ledgerAfterProof = await readProviderLedgerCounts();
-
     // ---- the previously refused M, presented again with explicit ordinary input.
+    //
+    // The `202` is the admission and nothing more: the worker is free to publish and release that
+    // turn in the commit that follows it, so no check below requires the caller to still observe the
+    // slot. `settled` is the baseline every comparison here is made against — the first turn's one
+    // inbound member, its one guarded reply and its ordered committed members — so neither the
+    // receipt identities nor the publication counts depend on how fast the worker ran.
+    const settledReplies = transcriptCount(settled, 'assistant', 'model_reply');
+    const settledInbound = transcriptCount(settled, 'customer', 'receipt_linked_inbound');
     const loserAccepted = await loserClient.sendMessage({
       conversationId,
       clientMessageId: TURN_LOSER,
       text: M1_TEXT,
     });
+    /**
+     * The second publication, as one read holds it.
+     *
+     * The settled members must still be that read's ordered prefix, the member immediately after them
+     * must be the fresh receipt's own inbound message id, and the committed counts must be exactly one
+     * inbound and one model reply beyond the settled baseline. Members and counts come from the same
+     * `RepeatableRead` snapshot (`readMountedState`), so a read that holds all of this has tied the
+     * second publication to this admission inside that read, rather than only in a later one.
+     */
+    const publishesSecondTurn = (state) =>
+      state !== null
+        && state.members.length > settled.members.length
+        && JSON.stringify(state.members.slice(0, settled.members.length)) === JSON.stringify(settled.members)
+        && state.members[settled.members.length] === loserAccepted.messageId
+        && transcriptCount(state, 'customer', 'receipt_linked_inbound') === settledInbound + 1
+        && transcriptCount(state, 'assistant', 'model_reply') === settledReplies + 1;
     check(
       `${prefix}: the previously refused message is admitted exactly once with its own receipt`,
-      loserAccepted.status === 'accepted'
+      loserLane.records.at(-1)?.status === 202
+        && loserAccepted.status === 'accepted'
+        && loserAccepted.conversationId === conversationId
         && loserAccepted.clientMessageId === TURN_LOSER
         && UUID.test(loserAccepted.messageId ?? '')
+        && Number.isFinite(Date.parse(loserAccepted.acceptedAt ?? ''))
         && loserAccepted.messageId !== winner.messageId,
+      `status=${loserLane.records.at(-1)?.status ?? 'none'}`,
     );
     const afterFresh = await readMountedState(conversationId);
+    const freshReceipt = receiptFor(afterFresh, TURN_LOSER);
+    const winnerReceipt = receiptFor(afterFresh, TURN_WINNER);
     check(
-      `${prefix}: that admission advanced the committed counter by exactly one`,
+      `${prefix}: that 202 committed exactly one receipt, whose identity is the answer's own`,
       afterFresh !== null
         && afterFresh.admissions === held.admissions + 1
         && afterFresh.receipts.length === held.receipts.length + 1
-        && afterFresh.turns.length === 1
-        && afterFresh.turn?.clientMessageId === TURN_LOSER,
-      afterFresh === null ? 'observation_unavailable' : `admissions=${afterFresh.admissions}`,
+        && freshReceipt?.state === 'accepted'
+        && freshReceipt?.messageId === loserAccepted.messageId
+        && freshReceipt?.acceptedAt === instantOf(loserAccepted.acceptedAt)
+        && (freshReceipt?.witness ?? '') !== ''
+        && (freshReceipt?.checkpointId ?? '') !== '',
+      afterFresh === null
+        ? 'observation_unavailable'
+        : `admissions=${afterFresh.admissions} receipts=${afterFresh.receipts.length}`
+          + ` fresh=${freshReceipt === null ? 'none' : 'named'}`,
+    );
+    check(
+      `${prefix}: the winner's receipt is still the one its own 202 named`,
+      winnerReceipt?.messageId === winner.messageId
+        && winnerReceipt?.acceptedAt === instantOf(winner.acceptedAt),
+      winnerReceipt === null ? 'no_receipt' : `message=${winnerReceipt.messageId === winner.messageId}`,
+    );
+    check(
+      `${prefix}: the fresh message holds the one slot, or released it with its publication committed`,
+      afterFresh !== null
+        && (afterFresh.turns.length === 1
+          ? afterFresh.turn?.clientMessageId === TURN_LOSER
+          : afterFresh.turns.length === 0 && publishesSecondTurn(afterFresh)),
+      afterFresh === null
+        ? 'observation_unavailable'
+        : `turns=${afterFresh.turns.length}`
+          + ` replies=${transcriptCount(afterFresh, 'assistant', 'model_reply')}`
+          + ` members=${afterFresh.members.length}`,
+    );
+    check(
+      `${prefix}: the fresh admission settled no second proof and rewrote no committed verdict`,
+      afterFresh !== null
+        && settled !== null
+        && afterFresh.proofScopes === 1
+        && afterFresh.verdicts.length === settled.verdicts.length
+        && afterFresh.verdicts[0]?.settledAt === settled.verdicts[0]?.settledAt
+        && afterFresh.completions.length === settled.completions.length
+        && afterFresh.continuations.length === settled.continuations.length,
+      afterFresh === null ? 'observation_unavailable' : `scopes=${afterFresh.proofScopes}`,
     );
     const secondPublication = await waitFor(`${prefix}: the fresh message's own reply`, async () => {
       const page = await client.listMessages({ conversationId, limit: 100 });
       return page.messages.filter((message) => message.role !== 'customer').length >= 3 ? page : null;
     });
+    const publishedCustomers = secondPublication.messages.filter((message) => message.role === 'customer');
     check(
-      `${prefix}: the fresh message is published ordinarily and the turn is released again`,
-      secondPublication.messages.filter((message) => message.role === 'customer').length === 2,
-      `messages=${secondPublication.messages.length}`,
+      `${prefix}: the fresh message is published ordinarily under the message id its receipt holds`,
+      settled !== null
+        && publishedCustomers.length === settledInbound + 1
+        && publishedCustomers[0]?.messageId === winner.messageId
+        && publishedCustomers.at(-1)?.messageId === loserAccepted.messageId,
+      `customers=${publishedCustomers.length}`,
     );
     const final = await readMountedState(conversationId);
     check(
       `${prefix}: the fresh turn published one more reply and released its slot`,
       final !== null
+        && settled !== null
         && final.proofScopes === 1
-        && transcriptCount(final, 'assistant', 'model_reply') === 2
+        && transcriptCount(final, 'assistant', 'model_reply') === settledReplies + 1
         && final.turns.length === 0
         && final.verdicts.length === 1
         && final.completions.length === 1,
@@ -5287,47 +5407,40 @@ async function runMountedSingleTurnLane({ sdk }) {
         ? 'observation_unavailable'
         : `replies=${transcriptCount(final, 'assistant', 'model_reply')} turns=${final.turns.length}`,
     );
+    check(
+      `${prefix}: the first turn's committed members stay the ordered prefix of the whole transcript`,
+      final !== null && publishesSecondTurn(final),
+      final === null
+        ? 'observation_unavailable'
+        : `members=${final.members.length}`
+          + ` inbound=${transcriptCount(final, 'customer', 'receipt_linked_inbound')}`,
+    );
 
-    // ---- the provider's own ledger, counted separately from what the application committed.
+    // ---- the provider's own ledger, counted separately from what the application committed, and
+    // compared with the read taken immediately after both retries: the fresh admission is later than
+    // that read, so any entry it caused would show up here as a difference.
     const ledgerAfter = await readProviderLedgerCounts();
     check(
       `${prefix}: the case realized one acceptance and one matched proof, and the fresh message added none`,
       ledgerBeforeProof !== null
-        && ledgerAfterProof !== null
+        && ledgerAfterRetries !== null
         && ledgerAfter !== null
         && ledgerAfter.issuanceAcceptances === 1
         && ledgerAfter.issuanceKeys === 1
         && ledgerAfter.results === 1
         && ledgerAfter.matchedResults === 1
         && ledgerAfter.proofCorrelations === 1
-        && ledgerAfter.results === ledgerAfterProof.results
-        && ledgerAfter.matchedResults === ledgerAfterProof.matchedResults
-        && ledgerAfter.proofInvocations === ledgerAfterProof.proofInvocations
-        && ledgerAfter.proofCorrelations === ledgerAfterProof.proofCorrelations
-        && ledgerAfter.issuanceAcceptances === ledgerAfterProof.issuanceAcceptances
-        && ledgerAfter.issuanceInvocations === ledgerAfterProof.issuanceInvocations,
+        && ledgerAfter.results === ledgerAfterRetries.results
+        && ledgerAfter.matchedResults === ledgerAfterRetries.matchedResults
+        && ledgerAfter.proofInvocations === ledgerAfterRetries.proofInvocations
+        && ledgerAfter.proofCorrelations === ledgerAfterRetries.proofCorrelations
+        && ledgerAfter.issuanceAcceptances === ledgerAfterRetries.issuanceAcceptances
+        && ledgerAfter.issuanceInvocations === ledgerAfterRetries.issuanceInvocations,
       ledgerAfter === null
         ? 'unavailable'
         : `results=${ledgerAfter.results} proof=${ledgerAfter.proofInvocations}`,
     );
-    check(
-      `${prefix}: the proof itself is the case's one provider check, entered after nothing was entered`,
-      ledgerBeforeProof !== null
-        && ledgerAfterProof !== null
-        && ledgerBeforeProof.results === 0
-        && ledgerBeforeProof.proofInvocations === 0
-        && ledgerAfterProof.results === 1
-        && ledgerAfterProof.proofInvocations >= 1,
-      ledgerAfterProof === null
-        ? 'unavailable'
-        : `before=${ledgerBeforeProof?.proofInvocations ?? 'unavailable'} after=${ledgerAfterProof.proofInvocations}`,
-    );
-    const booking = readBookingLedger();
-    check(
-      `${prefix}: the ordinary lane realized no booking write`,
-      booking.present === false,
-      booking.present ? `digest=${booking.digest}` : '',
-    );
+    const booking = checkNoBookingWrite(prefix, 'the ordinary lane realized no booking write');
 
     const summary = {
       label: 'conversations-mounted-single-turn',
@@ -5344,7 +5457,7 @@ async function runMountedSingleTurnLane({ sdk }) {
         identities: (final?.audits.find((row) => row.kind === 'identity_verified')?.count ?? 0),
       },
       provider: ledgerAfter,
-      effects: { bookingLedger: booking.named ? (booking.present ? 'present' : 'absent') : 'not_named' },
+      effects: { bookingLedger: booking.observed },
       unproven: 'a process killed inside the proof transaction (this lane only drops a committed answer)',
     };
     const path = writeMountedObservationFile('mounted-single-turn-observation.json', summary);
@@ -5394,24 +5507,69 @@ function writeObservationFile(observation) {
 }
 
 /**
- * What the fixture provider's own booking ledger holds, as a bounded observation.
+ * What the fixture provider's own booking ledger holds, as a bounded observation, or that it was not
+ * observed at all.
  *
  * This file is the composed application's, not this driver's: it is written only when a booking
  * operation is realized, and this run never creates, seeds or empties it. With a private retained
  * root named, the fixture provider writes it there — outside the transient credential scratch — so a
  * coordinator can read the same effects after both journeys. What comes back is a bounded fact
- * (named, present, one digest), never the ledger's content.
+ * (whether a root was named, one state, one byte count), never the ledger's content: presence alone
+ * settles this claim, so the entry is inspected with `lstat` and its bytes are never read.
+ *
+ * The states are the finding. `absent` is earned by the entry's own inspection answering `ENOENT`
+ * under a named root that is still there, and by nothing else. `lstat` also keeps a dangling entry
+ * observable, so a broken link is `present` rather than credited as the absence claimed here. A root
+ * nobody named is `unmeasured`, and so is a root or an entry this driver could not inspect for any
+ * other reason, because a directory this driver could not read is not a file that is not there and
+ * neither is evidence that the fixture realized no booking write.
  */
 function readBookingLedger() {
-  if (RETAINED_ROOT === null) return { named: false, present: false };
-  const path = join(RETAINED_ROOT, BOOKING_FIXTURE_NAME);
-  if (!existsSync(path)) return { named: true, present: false };
+  if (RETAINED_ROOT === null) return { named: false, observed: 'unmeasured', reason: 'no_private_root' };
   try {
-    const text = readFileSync(path, 'utf8');
-    return { named: true, present: true, bytes: Buffer.byteLength(text, 'utf8'), digest: digest(text) };
-  } catch {
-    return { named: true, present: true, unreadable: true };
+    // The root first: only a root that is still there makes a missing entry mean an absence.
+    if (!lstatSync(RETAINED_ROOT).isDirectory()) {
+      return { named: true, observed: 'unmeasured', reason: 'private_root_unobservable' };
+    }
+  } catch (error) {
+    return { named: true, observed: 'unmeasured', reason: inspectionReason(error) };
   }
+  try {
+    return {
+      named: true,
+      observed: 'present',
+      bytes: lstatSync(join(RETAINED_ROOT, BOOKING_FIXTURE_NAME)).size,
+    };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { named: true, observed: 'absent' };
+    return { named: true, observed: 'unmeasured', reason: inspectionReason(error) };
+  }
+}
+
+/** A bounded reason for one failed inspection: a filesystem code when it is one, never a message. */
+function inspectionReason(error) {
+  return typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/u.test(error.code)
+    ? error.code
+    : 'inspection_error';
+}
+
+/**
+ * The one booking claim this run may make: absence, a realized write, or nothing at all.
+ *
+ * Absence is a passing check only when the named private path was really observed without the file;
+ * a present ledger fails the claim; an unmeasured ledger is reported and skipped rather than scored,
+ * so a run that named no root cannot earn a pass for a file it never looked at.
+ */
+function checkNoBookingWrite(prefix, claim) {
+  const ledger = readBookingLedger();
+  if (ledger.observed === 'present') {
+    check(`${prefix}: ${claim}`, false, `ledger_present bytes=${ledger.bytes}`);
+  } else if (ledger.observed === 'absent') {
+    check(`${prefix}: ${claim}`, true);
+  } else {
+    console.log(`SKIP  ${prefix}: ${claim} (booking ledger unmeasured: ${safeDetail(ledger.reason)})`);
+  }
+  return ledger;
 }
 
 async function main() {
@@ -5577,12 +5735,7 @@ async function main() {
 
     // The fixture provider's own booking ledger, read and never written here: an absent file is the
     // truthful record that this normal fixture realized no booking write.
-    const bookingLedger = readBookingLedger();
-    check(
-      'the normal fixture realized no booking write',
-      bookingLedger.present === false,
-      `digest=${bookingLedger.digest ?? 'none'}`,
-    );
+    const bookingLedger = checkNoBookingWrite('the normal fixture', 'realized no booking write');
 
     const path = writeObservationFile({
       label: 'conversations-http-fixture',
@@ -5610,7 +5763,7 @@ async function main() {
         guardrailsRevision: observation.guardrailsRevision,
       },
       effects: {
-        bookingLedger: bookingLedger.named ? (bookingLedger.present ? 'present' : 'absent') : 'not_named',
+        bookingLedger: bookingLedger.observed,
       },
     });
     console.log(
