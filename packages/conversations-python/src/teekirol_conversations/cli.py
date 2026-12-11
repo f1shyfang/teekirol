@@ -43,7 +43,6 @@ import asyncio
 import errno
 import os
 import re
-import stat
 import sys
 import time
 import uuid
@@ -62,8 +61,11 @@ from typing import (
 import httpx
 
 from teekirol_conversations._terminal import (
+    LIMIT_MESSAGE,
     RESTORE_FAILED_MESSAGE,
     UNAVAILABLE_MESSAGE,
+    InputUnavailable,
+    LineReader,
     ProtectedTerminal,
     TerminalUnavailable,
 )
@@ -103,12 +105,11 @@ BACKOFF_MAX_SECONDS: Final = 2.0
 #: A short uppercase token is the only operating-system detail a diagnostic names.
 _SYSTEM_CODE: Final = re.compile(r"\A[A-Z0-9_]{1,32}\Z")
 
-#: Longest single read from standard input.
-_INPUT_CHUNK: Final = 4_096
-
 #: Longest admitted input line, in bytes, before the exact UTF-16 bound applies.
 #: It is four bytes per admitted UTF-16 unit, so no line the documented limits
 #: accept can ever reach it, and it keeps a stream without a newline bounded.
+#: The private reader applies it; the fixed diagnostics it reports come from the
+#: same module the shipped example uses.
 _MAX_LINE_BYTES: Final = 4 * MAX_MESSAGE_TEXT_UTF16_UNITS
 
 #: The two accepted spellings of the one free argument.
@@ -117,12 +118,6 @@ _HELP: Final = ("--help", "-h")
 #: The two modes, each of which consumes exactly one path.
 _MODES: Final = ("--state", "--resume")
 
-_INPUT_LIMIT_MESSAGE: Final = (
-    "stopped: the supplied input exceeds the documented limit"
-)
-_INPUT_READ_MESSAGE: Final = "stopped: standard input cannot be read"
-_INPUT_WATCH_MESSAGE: Final = "stopped: standard input cannot be watched"
-_INPUT_OBSERVE_MESSAGE: Final = "stopped: standard input cannot be observed"
 #: The two protected-input diagnostics are shared with the shipped example, so
 #: neither can drift into revealing input, a descriptor or a system message.
 _PROTECTED_MESSAGE: Final = UNAVAILABLE_MESSAGE
@@ -277,51 +272,34 @@ def _require_variable(environ: Mapping[str, str], name: str) -> str:
 class _LineReader:
     """Protected line input over one file descriptor.
 
-    Reads are driven by the event loop on the descriptor itself: there is no
-    worker thread and no blocking read, so a deadline, an interrupt or a
-    cancellation always unwinds ``asyncio.run`` immediately.
+    The descriptor mechanics are the private
+    :class:`teekirol_conversations._terminal.LineReader`, which the shipped
+    example uses too: reads are driven by the event loop on the descriptor
+    itself, so there is no worker thread and no blocking read, and a deadline, an
+    interrupt or a cancellation always unwinds ``asyncio.run`` immediately. That
+    shared reader fails closed, keeps the descriptor's previous blocking setting,
+    removes its readiness watcher on every path and buffers complete lines that
+    arrive ahead of the prompt asking for them.
 
-    Every setup step fails closed. A descriptor that cannot be inspected, that
-    cannot be switched to nonblocking, or that cannot be watched by this event
-    loop ends the invocation with exit 1 instead of a potentially blocking read,
-    so a pipe or a terminal can never outlive the budget. The descriptor's
-    previous blocking setting is saved and restored rather than assumed.
-
-    Complete lines that arrive ahead of the prompt asking for them stay buffered,
-    so a queued fresh line is never lost between two prompts. The current line is
-    bounded before it is decoded. Interactive proof input has echo disabled, its
-    exact settings are kept until restoration succeeds, and the code is handed
-    back only once that restoration is confirmed.
-
-    That protection lives in the private :mod:`teekirol_conversations._terminal`
-    module, which the shipped example uses too. Teardown can still repair the
-    terminal after a failed or interrupted prompt, and a code that was read but
-    not released stays discarded.
+    This class adds the two things the console owns: the closed mapping from one
+    fixed input diagnostic to exit 1, and the protected proof window. Interactive
+    proof input has echo disabled, its exact settings are kept until restoration
+    succeeds, and the code is handed back only once that restoration is
+    confirmed. That protection lives in the same private module. Teardown can
+    still repair the terminal after a failed or interrupted prompt, and a code
+    that was read but not released stays discarded.
     """
 
-    __slots__ = (
-        "_blocking",
-        "_buffer",
-        "_closed",
-        "_direct",
-        "_eof",
-        "_fd",
-        "_stderr",
-        "_terminal",
-    )
+    __slots__ = ("_closed", "_fd", "_reader", "_terminal")
 
     def __init__(self, fd: int, stderr: _Stream) -> None:
         self._fd = fd
-        self._stderr = stderr
-        self._buffer = bytearray()
-        self._eof = False
         self._closed = False
-        self._blocking: bool | None = None
         self._terminal = ProtectedTerminal(fd)
         try:
-            self._direct = stat.S_ISREG(os.fstat(fd).st_mode)
-        except OSError:
-            raise _Exit(EXIT_FAILURE, None, _INPUT_OBSERVE_MESSAGE) from None
+            self._reader = LineReader(fd, stderr, _MAX_LINE_BYTES)
+        except InputUnavailable as failure:
+            raise _Exit(EXIT_FAILURE, None, failure.reason) from None
 
     def close(self) -> None:
         """Restore the descriptor and any terminal settings, once.
@@ -341,13 +319,7 @@ class _LineReader:
             # One bounded repair that failed is not a new failure to report.
             pass
         finally:
-            previous = self._blocking
-            self._blocking = None
-            if previous is not None:
-                try:
-                    os.set_blocking(self._fd, previous)
-                except OSError:
-                    pass
+            self._reader.close()
 
     async def read_text(self) -> str | None:
         """One fresh message text line, or ``None`` when none was supplied."""
@@ -398,85 +370,11 @@ class _LineReader:
             raise _Exit(EXIT_FAILURE, None, _RESTORE_MESSAGE)
         return accepted
 
-    # ------------------------------------------------------------------ private
-
     async def _read_line(self, prompt: str) -> str | None:
-        self._stderr.write(prompt)
-        self._stderr.flush()
-        while True:
-            newline = self._buffer.find(b"\n")
-            if newline >= 0:
-                if newline > _MAX_LINE_BYTES:
-                    raise _Exit(EXIT_FAILURE, None, _INPUT_LIMIT_MESSAGE)
-                line = bytes(self._buffer[:newline])
-                del self._buffer[: newline + 1]
-                return self._decode(line)
-            if len(self._buffer) > _MAX_LINE_BYTES:
-                raise _Exit(EXIT_FAILURE, None, _INPUT_LIMIT_MESSAGE)
-            if self._eof:
-                if not self._buffer:
-                    return None
-                line = bytes(self._buffer)
-                self._buffer.clear()
-                return self._decode(line)
-            chunk = await self._read_chunk()
-            if chunk:
-                self._buffer.extend(chunk)
-            else:
-                self._eof = True
-
-    def _decode(self, line: bytes) -> str:
-        if line.endswith(b"\r"):
-            line = line[:-1]
         try:
-            return line.decode("utf-8")
-        except UnicodeDecodeError:
-            raise _Exit(
-                EXIT_FAILURE, None, "stopped: the supplied input is not valid UTF-8"
-            ) from None
-
-    async def _read_chunk(self) -> bytes:
-        if self._direct:
-            # A regular-file redirect never blocks, so it needs no reader.
-            return self._read_once()
-        if self._blocking is None:
-            try:
-                previous = os.get_blocking(self._fd)
-                os.set_blocking(self._fd, False)
-            except (OSError, ValueError):
-                raise _Exit(EXIT_FAILURE, None, _INPUT_WATCH_MESSAGE) from None
-            self._blocking = previous
-        loop = asyncio.get_running_loop()
-        ready: asyncio.Future[bytes] = loop.create_future()
-
-        def on_readable() -> None:
-            if ready.done():
-                return
-            try:
-                chunk = os.read(self._fd, _INPUT_CHUNK)
-            except BlockingIOError:
-                return
-            except OSError:
-                ready.set_exception(_Exit(EXIT_FAILURE, None, _INPUT_READ_MESSAGE))
-                return
-            ready.set_result(chunk)
-
-        try:
-            loop.add_reader(self._fd, on_readable)
-        except (NotImplementedError, OSError, ValueError):
-            raise _Exit(EXIT_FAILURE, None, _INPUT_WATCH_MESSAGE) from None
-        try:
-            return await ready
-        finally:
-            loop.remove_reader(self._fd)
-
-    def _read_once(self) -> bytes:
-        try:
-            return os.read(self._fd, _INPUT_CHUNK)
-        except BlockingIOError:
-            return b""
-        except OSError:
-            raise _Exit(EXIT_FAILURE, None, _INPUT_READ_MESSAGE) from None
+            return await self._reader.read_line(prompt)
+        except InputUnavailable as failure:
+            raise _Exit(EXIT_FAILURE, None, failure.reason) from None
 
 
 def _accept(line: str | None, limit: int) -> str | None:
@@ -484,7 +382,7 @@ def _accept(line: str | None, limit: int) -> str | None:
     if line is None:
         return None
     if utf16_units(line) > limit:
-        raise _Exit(EXIT_FAILURE, None, _INPUT_LIMIT_MESSAGE)
+        raise _Exit(EXIT_FAILURE, None, LIMIT_MESSAGE)
     return None if is_blank(line) else line
 
 

@@ -135,7 +135,10 @@ each await: a `commit_unknown` failure means the write may have been committed a
 the documented idempotent recovery above is the only safe next step. The runnable
 [`examples/support_conversation.py`](examples/support_conversation.py) shows the
 whole journey, including the two recovery helpers and how the example reports an
-ambiguous step instead of retrying it.
+ambiguous step instead of retrying it. Its two interactive prompts share one
+nonblocking reader, so a line typed ahead is kept for the next prompt and one
+`SIGINT` at either prompt restores the terminal and exits `1` with one fixed
+sentence instead of a traceback; piped input keeps its ordinary read.
 
 ## Install from a verified offline wheelhouse
 

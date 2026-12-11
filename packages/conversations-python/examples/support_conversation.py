@@ -28,6 +28,14 @@ the example exits 1 rather than reading a proof code in clear text or submitting
 one it could not protect, and a terminal that cannot be restored is reported with
 a fixed diagnostic instead of a traceback.
 
+At an interactive terminal both prompts read through one nonblocking reader that
+the running event loop watches, so neither prompt blocks the loop and a line typed
+ahead is kept for the next prompt. One interrupt at either prompt therefore ends
+that read, restores the terminal in the same protected window and exits 1 with one
+fixed sentence instead of a traceback; a code read but not confirmed restored is
+discarded and never submitted. Piped input keeps the plain ``sys.stdin`` read it
+always had.
+
 Every identifier belongs to the caller and is retained *before* the await that may
 consume it, so an interrupted step is recoverable in the documented way:
 
@@ -61,10 +69,13 @@ from teekirol_conversations import (
 from teekirol_conversations._terminal import (
     RESTORE_FAILED_MESSAGE,
     UNAVAILABLE_MESSAGE,
+    InputUnavailable,
+    LineReader,
     ProtectedTerminal,
     TerminalUnavailable,
 )
 from teekirol_conversations.validation import (
+    MAX_MESSAGE_TEXT_UTF16_UNITS,
     MAX_VERIFICATION_CODE_UTF16_UNITS,
     require_bounded_text,
 )
@@ -73,6 +84,15 @@ from teekirol_conversations.validation import (
 #: of times with a fixed delay instead of failing on the first read.
 POLL_ATTEMPTS = 6
 POLL_DELAY_SECONDS = 0.5
+
+#: The one bounded sentence a single interrupt prints. It names no input, no
+#: descriptor and no operating-system message, and it is not a traceback.
+INTERRUPTED_MESSAGE = "stopped: interrupted"
+
+#: Longest admitted interactive line, in bytes, before the SDK's own bound applies.
+#: It is four bytes per admitted UTF-16 unit, so no line the documented limits
+#: accept can ever reach it, and it keeps a stream without a newline bounded.
+_MAX_INPUT_BYTES = 4 * MAX_MESSAGE_TEXT_UTF16_UNITS
 
 
 async def retry_saved_message(
@@ -106,20 +126,45 @@ def _interactive() -> bool:
 
 
 def _standard_descriptor() -> int:
-    """The one descriptor the proof prompt is read from."""
+    """The one descriptor both prompts are read from."""
     try:
         return sys.stdin.fileno()
     except (AttributeError, ValueError, OSError):
         raise SystemExit(UNAVAILABLE_MESSAGE) from None
 
 
-def read_line(prompt: str) -> str | None:
-    """Read one line from standard input, keeping any queued later lines."""
-    print(prompt, end="", file=sys.stderr, flush=True)
-    line = sys.stdin.readline()
-    if not line:
+def open_reader() -> LineReader | None:
+    """The one interactive reader both prompts share, or ``None`` for piped input.
+
+    A pipe keeps the plain ``sys.stdin`` read the example always had. At an
+    interactive terminal both prompts read through one reader that watches the
+    descriptor on the running event loop instead of blocking inside ``readline``,
+    so one interrupt, a cancellation or an end of input reaches the prompt at
+    once, and its buffer keeps a line typed ahead for the next prompt. To read,
+    the descriptor is switched to nonblocking and its original setting is
+    restored when the reader is closed; one that cannot be watched ends the
+    example with a fixed exit 1 rather than a read that could outlive it.
+    """
+    if not _interactive():
         return None
-    return line.rstrip("\n")
+    try:
+        return LineReader(_standard_descriptor(), sys.stderr, _MAX_INPUT_BYTES)
+    except InputUnavailable as failure:
+        raise SystemExit(failure.reason) from None
+
+
+async def read_line(prompt: str, reader: LineReader | None) -> str | None:
+    """Read one line from standard input, keeping any queued later lines."""
+    if reader is None:
+        print(prompt, end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        return line.rstrip("\n")
+    try:
+        return await reader.read_line(prompt)
+    except InputUnavailable as failure:
+        raise SystemExit(failure.reason) from None
 
 
 def accept_proof(line: str | None) -> str | None:
@@ -137,7 +182,7 @@ def accept_proof(line: str | None) -> str | None:
     return require_bounded_text(line, "code", MAX_VERIFICATION_CODE_UTF16_UNITS)
 
 
-def read_proof() -> str | None:
+async def read_proof(reader: LineReader | None) -> str | None:
     """Read one proof line with echo off at a terminal, and never echo it.
 
     Piped input is never echoed, so it needs no terminal control. At an
@@ -148,21 +193,25 @@ def read_proof() -> str | None:
     only after that confirmation: a terminal that cannot be repaired is a fixed
     exit 1, never a traceback and never a submission. Only end of input keeps a
     ``None`` outcome that a terminal fault cannot replace; a line the SDK refuses
-    fails locally the way the submission call would. The nested ``finally`` runs
-    on every path, including a setup call that failed after changing the
-    attributes and an interrupted read, so teardown repairs the terminal without
-    ever releasing input.
+    fails locally the way the submission call would. The read itself is the
+    shared reader's own awaited line, so no blocking call sits in this window: one
+    interrupt or cancellation reaches this ``finally`` at once. The nested
+    ``finally`` runs on every path, including a setup call that failed after
+    changing the attributes, an interrupted read and a cancelled task, so
+    teardown repairs the terminal without ever releasing input.
     """
     prompt = "verification code (not echoed): "
-    if not _interactive():
-        return read_line(prompt)
+    if reader is None:
+        # Piped input is never echoed, so it needs no terminal control and no
+        # hidden window: the line is read exactly as it always was.
+        return await read_line(prompt, None)
     protection = ProtectedTerminal(_standard_descriptor())
     accepted: str | None = None
     restored = False
     try:
         try:
             protection.hide()
-            accepted = accept_proof(read_line(prompt))
+            accepted = accept_proof(await read_line(prompt, reader))
         finally:
             restored = protection.restore()
             if not restored:
@@ -238,6 +287,22 @@ def _paused(step: str, keep: str, recovery: str) -> SystemExit:
 
 
 async def main() -> int:
+    """Run one journey, owning the one interactive reader it opened.
+
+    The reader is opened and closed inside this coroutine, so a caller that
+    cancels ``main`` directly still restores the descriptor: the cancellation
+    unwinds this ``finally`` in the running loop before it leaves ``asyncio``.
+    """
+    reader = open_reader()
+    try:
+        return await _run_journey(reader)
+    finally:
+        if reader is not None:
+            reader.close()
+
+
+async def _run_journey(reader: LineReader | None) -> int:
+    """Run one journey; ``reader`` is the one interactive reader, or ``None``."""
     base_url = os.environ.get("TEEKIROL_URL", "")
     token = os.environ.get("TEEKIROL_TOKEN", "")
     subject = os.environ.get("TEEKIROL_SUBJECT", "")
@@ -263,7 +328,7 @@ async def main() -> int:
         conversation_id = started.conversation_id
         print(f"conversation {conversation_id}")
 
-        text = read_line("message text: ")
+        text = await read_line("message text: ", reader)
         if text is None:
             print("fresh message text is required", file=sys.stderr)
             return 2
@@ -289,7 +354,7 @@ async def main() -> int:
         if state.verification_state == "answerable" and state.challenge is not None:
             challenge_id = state.challenge.challenge_id
             submission_id = str(uuid.uuid4())
-            code = read_proof()
+            code = await read_proof(reader)
             if code is None:
                 print("fresh proof input is required", file=sys.stderr)
                 return 2
@@ -331,4 +396,13 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         raise SystemExit(1)
-    raise SystemExit(asyncio.run(main()))
+    try:
+        exit_code = asyncio.run(main())
+    except KeyboardInterrupt:
+        # The first SIGINT cancels ``main`` and only then surfaces here, so that
+        # cancellation has already run the prompt's restoration and ``main``'s
+        # close of the reader. One fixed sentence and exit 1 are the whole
+        # outcome: no traceback, no further input and no submission.
+        print(INTERRUPTED_MESSAGE, file=sys.stderr)
+        exit_code = 1
+    raise SystemExit(exit_code)
