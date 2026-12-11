@@ -117,22 +117,21 @@ test("the environment resolves all six required paths", () => {
 test("an explicit flag wins over the environment variable for every input", () => {
   const directory = scratchDirectory();
   try {
+    // One run supplies all six flags and sets all six variables to relative
+    // values, which are refused outright: a resolution that reaches the commit
+    // id can only have read the flag of every input, so one spawn settles them.
+    const environment = {};
     for (const input of INPUTS) {
-      const environment = {};
-      for (const other of INPUTS) {
-        // Relative values would be refused outright, so a resolution that reaches
-        // the commit id can only have read the flag for this input.
-        environment[other.env] = `relative-${other.key}`;
-      }
-      const { code, output } = run(environment, flagArguments(directory, null));
-      assert.notEqual(code, 0);
-      assert.match(output, SHA_MESSAGE, `${input.flag} did not win over ${input.env}`);
-      assert.doesNotMatch(
-        output,
-        /must be an absolute path/,
-        `${input.flag} lost to ${input.env}: ${output.slice(-400)}`,
-      );
+      environment[input.env] = `relative-${input.key}`;
     }
+    const { code, output } = run(environment, flagArguments(directory, null));
+    assert.notEqual(code, 0);
+    assert.match(output, SHA_MESSAGE, "an explicit flag did not win over its variable");
+    assert.doesNotMatch(
+      output,
+      /must be an absolute path/,
+      `an explicit flag lost to its variable: ${output.slice(-400)}`,
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

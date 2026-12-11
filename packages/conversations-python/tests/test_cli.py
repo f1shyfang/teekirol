@@ -2276,9 +2276,11 @@ UNAVAILABLE_DIAGNOSTIC = (
 PROOF_PROMPT = "verification code (not echoed): "
 
 #: A proof the SDK accepts and Python's own ``str.strip`` would call blank:
-#: U+001C and U+001F are whitespace to Python and not to ECMAScript, so only the
-#: SDK's rule can classify this line, and it is submitted verbatim.
-SDK_ONLY_PROOF = "\x1c\x1f"
+#: U+0085 NEL is whitespace to Python and not to ECMAScript, so only the SDK's
+#: rule can classify this line, and it is submitted verbatim. It is used here
+#: instead of an ASCII control unit because a real POSIX line discipline can
+#: intercept those before the process ever reads them.
+SDK_ONLY_PROOF = "\u0085"
 
 
 #: The two shipped executables that read one protected proof: the installed
@@ -2562,7 +2564,10 @@ def test_the_installed_terminal_never_reads_after_a_setup_failure(
         proof_calls = fixture.count("POST", VERIFICATION_PATH)
         events = terminal_events(log_path)
     assert code == 1, stderr
-    assert stderr.strip() == UNAVAILABLE_DIAGNOSTIC
+    # This fresh start already printed the message prompt, which ends without a
+    # newline, so the fixed diagnostic follows it on that same line and ends with
+    # its own single newline: nothing else reached standard error.
+    assert stderr == f"message text: {UNAVAILABLE_DIAGNOSTIC}\n", stderr
     assert PROOF_PROMPT not in stderr
     assert "Traceback" not in stderr
     assert proof_calls == 0

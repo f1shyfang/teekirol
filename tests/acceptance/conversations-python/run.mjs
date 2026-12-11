@@ -87,7 +87,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ACCEPTANCE_DIR = path.dirname(SCRIPT_PATH);
@@ -1320,7 +1320,20 @@ function verifyFloor(reference) {
       rehashed === wheelHash,
       `the direct wheel now hashes to ${rehashed}, not the built ${wheelHash}`,
     );
-    const uri = pathToFileURL(realpathSync(wheel)).href;
+    // Only ``pathlib.Path.as_uri`` defines the canonical spelling the builder
+    // wrote: Node's ``pathToFileURL`` leaves punctuation such as parentheses
+    // unescaped, so the already locked build interpreter prints the URI of this
+    // exact absolute wheel instead of the harness rebuilding it.
+    const uri = run(
+      reference.python,
+      [
+        "-I",
+        "-c",
+        "import pathlib, sys; print(pathlib.Path(sys.argv[1]).as_uri())",
+        realpathSync(wheel),
+      ],
+      { exit: 0 },
+    ).stdout.trim();
     const parsed = directWheelLock(wheelLock, {
       name: manifest.name,
       uri,
