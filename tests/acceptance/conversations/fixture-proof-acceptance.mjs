@@ -1680,7 +1680,7 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
     JSON.stringify({ state: expired, ledger: expiredLedger }),
   );
 
-  // After the deadline: the same cadence finds nothing waiting, and the supported public refusal is the
+  // At the same cutoff after the retirement sweep, no work remains and the public refusal is the
   // only answer a bodyless retry earns.
   const repeatedPass = runProofRole('--repair', databaseUrl, ledgerDsn, challenge.expiresAt);
   check(
@@ -1697,7 +1697,7 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
     submissionId: SUBMISSION_MATCH,
   });
   check(
-    'deadline order: the bodyless retry after the deadline answers the approved public `409 verification_unavailable`',
+    'deadline order: the bodyless retry at the same cutoff after retirement answers the approved public `409 verification_unavailable`',
     lateRetry.report?.ok === false &&
       lateRetry.report.status === 409 &&
       lateRetry.report.code === 'verification_unavailable',

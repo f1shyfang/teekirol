@@ -675,7 +675,7 @@ const WIRE_BOUND = CONTRACT.maxRequestBytes;
 
 /** The shared loopback rule the compiled process itself applies, used before opening anything. */
 const { checkLoopbackDatabaseUrlFor } = apiRequire('./dist/conversations/database-url.js');
-const { DEFAULT_GUARD_SETTINGS } = apiRequire('@teekirol/guardrails');
+const { DEFAULT_GUARD_SETTINGS, challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
 const { HANDOFF_REQUESTED_REPLY } = apiRequire('./dist/conversations/handoff-copy.js');
 const { PrismaClient } = apiRequire('@teekirol/db');
 
@@ -4477,17 +4477,26 @@ async function readMountedState(conversationId) {
  * `apiSubmissionId` is the caller's own public `S` — routing metadata the caller already holds, so it
  * is compared against the `S` this run presented — while the slot's `submissionRef` is the opaque
  * tenant- and challenge-scoped binding the server derived, which the verdict repeats and which is
- * therefore compared with the verdict's reference and never with the presented `S`. The provider's
- * correlation of a check *is* the reservation it was counted for, so a slot that was never checked is
- * a zero rather than an inference, and each realized outcome is tied to the reservation and issue key
- * it belongs to. Every one of those per-slot counts is narrowed to this tenant and to this exact
- * verification as well as to its correlation, so a row another challenge wrote on the same shared
- * ledger can never be read as this slot's.
+ * therefore compared with the verdict's reference and never with the presented `S`. Beside those
+ * observations the snapshot carries one expectation per ordinal: the reference this driver derives
+ * itself, from the persisted intent's own verification identity, this tenant and the caller-intended
+ * public submission, reduced to the same digest. A slot or a verdict is held against that expectation
+ * independently, so no stored submission id or reference supplies the expectation it is checked
+ * against — the caller names what it meant to send and this function reads only what stands. The
+ * provider's correlation of a check *is* the reservation it was counted for, so a slot that was
+ * never checked is a zero rather than an inference, and each realized outcome is tied to the
+ * reservation and issue key it belongs to. Every one of those per-slot counts is narrowed to this
+ * tenant and to this exact verification as well as to its correlation, so a row another challenge
+ * wrote on the same shared ledger can never be read as this slot's.
  *
  * Identities are reduced to digests this driver computes, so a status, a count, an enum member and a
  * digest are all that can be printed.
+ *
+ * `intendedSubmissions` is required and is the ordered array of public submissions this caller meant
+ * to present. It is an input, not a readback: the expectation for ordinal `n` comes from its `n`th
+ * member alone.
  */
-async function readMountedProofBounds(conversationId) {
+async function readMountedProofBounds(conversationId, intendedSubmissions) {
   const client = new PrismaClient({ datasourceUrl: pair().application.url });
   try {
     const intents = await client.$queryRawUnsafe(
@@ -4499,6 +4508,10 @@ async function readMountedProofBounds(conversationId) {
     );
     if (intents.length !== 1) return null;
     const verificationId = intents[0].verification_id;
+    // The reference each ordinal is held against, derived from the intent and the intended `S`.
+    const expectedSubmissionRefDigests = intendedSubmissions.map((submissionId) =>
+      digest(challengeSubmissionRequestId(COMPANY_ID, verificationId, submissionId)),
+    );
     const readAll = (db) =>
       Promise.all([
         db.$queryRawUnsafe(
@@ -4631,6 +4644,7 @@ async function readMountedProofBounds(conversationId) {
         Number(transcript.find((row) => row.provenance === provenance)?.count ?? 0);
       return {
         issueKeyDigest: digest(intents[0].issue_key),
+        expectedSubmissionRefDigests,
         intentState: intents[0].state,
         proofScopes: Number(scopes[0]?.count ?? 0),
         slots: slots.map((slot) => ({
@@ -5943,7 +5957,7 @@ async function runMountedProofBoundsLane({ sdk }) {
       (await client.getConversation({ conversationId })).access !== 'verified',
     );
 
-    const initial = await readMountedProofBounds(conversationId);
+    const initial = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
     check(
       `${prefix}: before a proof there is no scope, verdict or slot, one occupied turn, and the provider holds one acceptance and nothing else`,
       initial !== null
@@ -5984,7 +5998,7 @@ async function runMountedProofBoundsLane({ sdk }) {
       `outcome=${settledOne.outcome}`,
     );
 
-    const beforeRestart = await readMountedProofBounds(conversationId);
+    const beforeRestart = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
     check(
       `${prefix}: that submission is one numbered slot and its own verdict, and the provider holds exactly one check and one realized mismatch keyed by that reservation`,
       beforeRestart !== null
@@ -5992,9 +6006,11 @@ async function runMountedProofBoundsLane({ sdk }) {
         && beforeRestart.slots[0].attemptNumber === 1
         && beforeRestart.slots[0].apiSubmissionDigest === digest(BOUNDS_SUBMISSIONS[0])
         && beforeRestart.verdicts.length === 1
+        && beforeRestart.verdicts[0].attemptNumber === 1
         && beforeRestart.verdicts[0].result === 'mismatched'
         && beforeRestart.verdicts[0].correlationDigest === beforeRestart.slots[0].correlationDigest
-        && beforeRestart.verdicts[0].submissionRefDigest === beforeRestart.slots[0].submissionRefDigest
+        && beforeRestart.slots[0].submissionRefDigest === beforeRestart.expectedSubmissionRefDigests[0]
+        && beforeRestart.verdicts[0].submissionRefDigest === beforeRestart.expectedSubmissionRefDigests[0]
         && beforeRestart.turns === 1
         && beforeRestart.provider.invocations === 1
         && beforeRestart.provider.results === 1
@@ -6005,6 +6021,7 @@ async function runMountedProofBoundsLane({ sdk }) {
         && beforeRestart.provider.attribution[0].invocations === 1
         && beforeRestart.provider.attribution[0].results === 1
         && JSON.stringify(beforeRestart.provider.attribution[0].outcomes) === JSON.stringify(['mismatched'])
+        && beforeRestart.provider.attribution[0].issueKeyDigests.length === 1
         && beforeRestart.provider.attribution[0].issueKeyDigests[0] === beforeRestart.issueKeyDigest,
       JSON.stringify(beforeRestart),
     );
@@ -6016,7 +6033,7 @@ async function runMountedProofBoundsLane({ sdk }) {
     const restarted = await startMountedListener({ prefix: `${prefix} restarted` });
     live.push(restarted);
 
-    const afterRestart = await readMountedProofBounds(conversationId);
+    const afterRestart = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
     check(
       `${prefix}: the restart left every committed fact of that submission exactly as it was`,
       afterRestart !== null && JSON.stringify(afterRestart) === JSON.stringify(beforeRestart),
@@ -6026,7 +6043,7 @@ async function runMountedProofBoundsLane({ sdk }) {
     const recovered = await retry(BOUNDS_SUBMISSIONS[0]);
     check(
       `${prefix}: the exact bodyless proof retry recovers the same settled verdict from the same challenge and submission`,
-      recovered.outcome === 'mismatched',
+      recovered.outcome === settledOne.outcome,
       `outcome=${recovered.outcome}`,
     );
     const retryRecords = lane.records.filter((record) => record.operation === 'verify_retry');
@@ -6038,7 +6055,7 @@ async function runMountedProofBoundsLane({ sdk }) {
       `retries=${retryRecords.length}`,
     );
 
-    const afterRecovery = await readMountedProofBounds(conversationId);
+    const afterRecovery = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
     check(
       `${prefix}: the recovered verdict is the one already persisted, and the retry added no slot, verdict or provider check`,
       afterRecovery !== null && JSON.stringify(afterRecovery) === JSON.stringify(beforeRestart),
@@ -6063,7 +6080,7 @@ async function runMountedProofBoundsLane({ sdk }) {
       `access=${locked.access} state=${locked.verificationState}`,
     );
 
-    const final = await readMountedProofBounds(conversationId);
+    const final = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
     check(
       `${prefix}: the challenge holds three sequential counted slots, each recording the mismatch it realized and the public submission it was counted for, the three verdicts beside them, the last of which locks, the turn released, the intent terminated as the product terminates a lock reached before its deadline, and no grant, second issue or publication beyond its one prompt`,
       final !== null
@@ -6074,12 +6091,14 @@ async function runMountedProofBoundsLane({ sdk }) {
         && final.slots.every(
           (slot, index) =>
             slot.attemptNumber === index + 1
-            && slot.apiSubmissionDigest === digest(BOUNDS_SUBMISSIONS[index]),
+            && slot.apiSubmissionDigest === digest(BOUNDS_SUBMISSIONS[index])
+            && slot.submissionRefDigest === final.expectedSubmissionRefDigests[index],
         )
         && final.verdicts.every(
           (verdict, index) =>
-            verdict.correlationDigest === final.slots[index].correlationDigest
-            && verdict.submissionRefDigest === final.slots[index].submissionRefDigest,
+            verdict.attemptNumber === index + 1
+            && verdict.correlationDigest === final.slots[index].correlationDigest
+            && verdict.submissionRefDigest === final.expectedSubmissionRefDigests[index],
         )
         && new Set(final.slots.map((slot) => slot.correlationDigest)).size === 3
         && final.proofScopes === 1
@@ -6101,6 +6120,7 @@ async function runMountedProofBoundsLane({ sdk }) {
             && entry.invocations === 1
             && entry.results === 1
             && JSON.stringify(entry.outcomes) === JSON.stringify(['mismatched'])
+            && entry.issueKeyDigests.length === 1
             && entry.issueKeyDigests[0] === final.issueKeyDigest,
         )
         && final.issueKeyDigest === initial.issueKeyDigest
@@ -6137,7 +6157,7 @@ async function runMountedProofBoundsLane({ sdk }) {
     );
     checkSdkLaneContract(`${prefix} refusal`, refusalLane.records);
 
-    const afterRefusal = await readMountedProofBounds(conversationId);
+    const afterRefusal = await readMountedProofBounds(conversationId, BOUNDS_SUBMISSIONS);
     check(
       `${prefix}: the refused submission added no slot, verdict, provider check, prompt, grant or issue`,
       afterRefusal !== null && JSON.stringify(afterRefusal) === JSON.stringify(final),
