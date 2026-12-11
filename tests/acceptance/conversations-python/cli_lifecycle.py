@@ -24,6 +24,12 @@ The wheel's example is the lane's other scenario: the resource the *installed di
 protected input on standard input. It keeps no journal, so what is observed there is the effect, not
 a resumable phase.
 
+The ``node-quickstart`` scenario is the same fixture seen from the other side: this process runs no
+caller at all. It binds the same relay with no drop, announces that it is ready, and judges the
+ordinary *Node* quickstart's own walk — started by the parent through the checked-in
+``offline-consumer.sh --cli`` on a packed tarball — exactly as it judges the Python one. The installed
+artifact stays the only contract either side reads, and the parent's after-reads are the same.
+
 Nothing here opens an external endpoint, reads a credential from a file, starts a live service or
 prints a value it was given. Requests and answers are judged with the reviewed oracle of the phase 6
 contract group, loaded with the artifact this installation ships; the text, the code, the bearer, the
@@ -70,7 +76,13 @@ IDENTIFIER_KEYS: Final[tuple[str, ...]] = ("c", "m", "h", "s")
 JOURNAL_LIMIT: Final[int] = 1_024
 
 #: The one scenario of an invocation, the answer it drops, and the phase that drop leaves behind.
-SCENARIOS: Final[tuple[str, ...]] = ("lost-start", "lost-send", "lost-proof", "example")
+SCENARIOS: Final[tuple[str, ...]] = (
+    "lost-start",
+    "lost-send",
+    "lost-proof",
+    "example",
+    "node-quickstart",
+)
 DROP_TARGETS: Final[dict[str, tuple[str, int]]] = {
     "lost-start": ("startConversation", 201),
     "lost-send": ("sendMessage", 202),
@@ -105,6 +117,11 @@ MAX_REPORTED_ISSUES: Final[int] = 8
 HEAD_LIMIT: Final[int] = 64 * 1024
 ANSWER_BOUND_SECONDS: Final[float] = 120.0
 CONSOLE_BOUND_SECONDS: Final[float] = 180.0
+#: The bound on the one scenario whose caller this process does not run: the helper's own install,
+#: compile and quickstart happen beside the relay, and this waits for the page it is told to expect.
+NODE_PAGE_BOUND_SECONDS: Final[float] = 660.0
+#: The fewest messages one verified page of this fixture reports: the inbound and the guarded reply.
+VERIFIED_PAGE_MESSAGES: Final[int] = 2
 
 
 class CliError(RuntimeError):
@@ -213,6 +230,9 @@ class Relay:
         self.response_issues: list[str] = []
         self.dropped: dict[str, object] | None = None
         self.drop_count = 0
+        #: Set once a complete verified page answer has been handed back to the caller. Only the
+        #: scenario whose caller is not this process uses it, as the end of the walk it observes.
+        self.page_seen = asyncio.Event()
 
     @property
     def origin(self) -> str:
@@ -321,6 +341,14 @@ class Relay:
             return True
         writer.write(answer_head + answer_body)
         await writer.drain()
+        if (
+            operation == "listMessages"
+            and status == 200
+            and int(record["messages"] or 0) >= VERIFIED_PAGE_MESSAGES
+        ):
+            # The page is fully written to its caller before this is announced: what a parent starts
+            # on this signal is the end of the walk, never a connection that could be closed mid-answer.
+            self.page_seen.set()
         connection = (grouped.get("connection") or [""])[0].lower()
         return connection == "close"
 
@@ -548,12 +576,62 @@ class Case:
         try:
             if self._scenario == "example":
                 result = await self._run_example(self._resolve_example())
+            elif self._scenario == "node-quickstart":
+                result = await self._observe_node_quickstart()
             else:
                 result = await self._run_journaled(self._resolve_console())
         finally:
             await relay.close()
         self._judge()
         return result
+
+    async def _observe_node_quickstart(self) -> dict[str, object]:
+        """The ordinary Node quickstart, relayed with no drop and judged as a fixture observer.
+
+        Nothing is invoked here: the caller is the checked-in offline helper, which the parent runs on
+        the packed tarball it was given, and which installs that package and runs the quickstart its
+        own installation exposes. What this process does is exactly what it does for every other
+        scenario — forward each request unchanged, read every complete answer, judge it with the
+        installed contract's oracle, and hand it back — with no answer dropped at all. The walk ends
+        where the quickstart's own documented end is: the verified page it read.
+        """
+
+        relay = self._relay
+        assert relay is not None
+        self._channel.emit({"type": "ready", "port": relay.bound})
+        try:
+            await asyncio.wait_for(relay.page_seen.wait(), timeout=NODE_PAGE_BOUND_SECONDS)
+        except asyncio.TimeoutError:
+            self._channel.check(
+                "the ordinary Node quickstart read its verified page through the relay",
+                False,
+                "timeout",
+            )
+            return {"conversationId": None}
+        starts = relay.answers("startConversation")
+        pages = [record for record in relay.answers("listMessages") if record.get("status") == 200]
+        self._channel.check(
+            "the ordinary Node quickstart read its verified page through the relay",
+            len(pages) == 1 and int(pages[0].get("messages") or 0) >= VERIFIED_PAGE_MESSAGES,
+            f"pages={len(pages)}",
+        )
+        self._channel.check(
+            "the quickstart started exactly one conversation through the relay",
+            len(starts) == 1 and is_uuid(starts[0].get("conversationId")),
+            f"starts={len(starts)}",
+        )
+        self._channel.check(
+            "the quickstart admitted one message and submitted one proof",
+            relay.carrying_a_body("sendMessage") == 1
+            and relay.carrying_a_body("submitVerification") == 1,
+            f"sends={relay.carrying_a_body('sendMessage')}",
+        )
+        self._channel.check(
+            "no answer was dropped in this scenario",
+            relay.drop_count == 0 and relay.dropped is None,
+            f"drops={relay.drop_count}",
+        )
+        return {"conversationId": starts[-1].get("conversationId") if starts else None}
 
     async def _run_journaled(self, console: Path) -> dict[str, object]:
         relay = self._relay

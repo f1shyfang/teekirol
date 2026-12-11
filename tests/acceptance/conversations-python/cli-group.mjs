@@ -24,11 +24,13 @@
  *    group on 16482/16481 without any of them binding another's listener.
  *
  * One invocation is one scenario, chosen explicitly. The closed set is `lost-start`, `lost-send`,
- * `lost-proof` and `example`; there is no default and no matrix. A lost start, a lost first send and
- * a lost completed proof each need their own fresh application database, provider ledger, compiled
- * process and assistant, because each of them really commits work that must not be shared. The
- * example scenario runs the resource the installed wheel ships, at the path its own installation puts
- * it, with the same protected input on standard input.
+ * `lost-proof`, `example` and `node-quickstart`; there is no default and no matrix. A lost start, a
+ * lost first send and a lost completed proof each need their own fresh application database, provider
+ * ledger, compiled process and assistant, because each of them really commits work that must not be
+ * shared. The example scenario runs the resource the installed wheel ships, at the path its own
+ * installation puts it, with the same protected input on standard input. The `node-quickstart`
+ * scenario runs the checked-in offline helper on a packed tarball the operator names, on the same
+ * fixture and with the same after-reads, so the ordinary Node quickstart is evidence of this group.
  *
  * The operator's setup, per scenario, is the driver's own documented one — two fresh loopback
  * databases, one migrated application database and one empty provider ledger with
@@ -59,9 +61,14 @@
  * The compiled tree is this worktree's own `apps/api/dist`, which is why a `--compiled-api` is
  * refused here instead of being read as the tree that ran.
  *
- * Not covered here, and reported as pending rather than attempted: the Node quickstart's own CLI lane
- * through `tests/acceptance/conversations/offline-consumer.sh --cli`, whose evidence is separate from
- * this one and which needs its own pre-packed tarball, and the item 20 aggregate command.
+ * The one scenario whose caller is not the console script is `node-quickstart`: the driver runs the
+ * checked-in `tests/acceptance/conversations/offline-consumer.sh --cli` on the packed tarball the
+ * operator names in `CONVERSATIONS_CLI_NODE_TARBALL`, with `CONVERSATIONS_CLI_TSC` as its pinned
+ * standalone compiler, while this lane's own relay — with no drop — is the fixture it reaches. That
+ * reuses the scenario, the lifecycle and the after-reads above unchanged, so the ordinary Python and
+ * Node quickstarts are compared on one fixture; it does not add a second runner.
+ *
+ * Not covered here, and reported as pending rather than attempted: the item 20 aggregate command.
  */
 
 import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
@@ -76,6 +83,8 @@ const ADAPTER_RELATIVE = `${CLI_RELATIVE}/cli_lifecycle.py`;
 /** The driver's seam module and the driver itself. */
 const LANE_MODULE_RELATIVE = `${CLI_RELATIVE}/mounted-cli.mjs`;
 const DRIVER_RELATIVE = 'tests/acceptance/conversations/http-fixture-acceptance.mjs';
+/** The packed-tarball consumer helper the `node-quickstart` scenario runs unchanged. */
+const OFFLINE_HELPER_RELATIVE = 'tests/acceptance/conversations/offline-consumer.sh';
 const COMPILED_API_RELATIVE = 'apps/api/dist';
 /** The compiled entries the driver starts and provisions with, all inside a build tree. */
 const COMPILED_ENTRIES = [
@@ -89,10 +98,13 @@ const DEFAULT_APP_PORT = '16502';
 const DEFAULT_AI_PORT = '16501';
 const DEFAULT_RELAY_PORT = '16511';
 
-/** What the group leaves to a later batch instead of pretending to have run it. */
-export const CLI_PENDING = [
-  'the Node quickstart CLI lane through offline-consumer.sh --cli (a separate, independently packed input)',
-];
+/**
+ * What the group leaves to a later batch instead of pretending to have run it.
+ *
+ * Empty: every scenario of this lane is one the group actually runs, the packed Node quickstart's own
+ * `--cli` stage included.
+ */
+export const CLI_PENDING = [];
 
 /** One literal loopback DSN, read from the environment only. */
 function environmentDsn(assert, name) {
@@ -124,6 +136,15 @@ function environmentPort(assert, name, fallback) {
   const port = Number(raw);
   assert(port > 1024 && port <= 65_535, `${name} is not a port a process may bind`);
   return port;
+}
+
+/** One absolute input file of the `node-quickstart` scenario, read from the environment only. */
+function environmentFile(assert, name) {
+  const raw = process.env[name]?.trim() ?? '';
+  assert(raw !== '', `${name} must name the absolute file this scenario runs (it is never a flag)`);
+  assert(path.isAbsolute(raw), `${name} must be an absolute path`);
+  assert(existsSync(raw), `${name} does not exist: ${raw}`);
+  return raw;
 }
 
 /**
@@ -237,6 +258,38 @@ export function resolveCliOptions(options, host) {
     new Set([resolved.appPort, resolved.aiPort, resolved.relayPort]).size === 3,
     'the application, assistant and caller relay ports must differ',
   );
+  //: The one scenario whose caller is the packed Node quickstart names two inputs of its own: the
+  //: tarball the offline helper installs and the standalone compiler it compiles with. Both are
+  //: absolute, both are outside the checkout, and no other scenario may carry them.
+  const namedTarball = process.env.CONVERSATIONS_CLI_NODE_TARBALL?.trim() ?? '';
+  const namedTsc = process.env.CONVERSATIONS_CLI_TSC?.trim() ?? '';
+  if (resolved.scenario === 'node-quickstart') {
+    resolved.nodeTarball = environmentFile(assert, 'CONVERSATIONS_CLI_NODE_TARBALL');
+    assert(
+      resolved.nodeTarball.endsWith('.tgz'),
+      'CONVERSATIONS_CLI_NODE_TARBALL must be the .tgz npm pack produced',
+    );
+    outsideCheckout('node-tarball', resolved.nodeTarball);
+    resolved.tsc = environmentFile(assert, 'CONVERSATIONS_CLI_TSC');
+    assert(
+      !realpathSync(resolved.tsc).startsWith(`${resolved.repo}${path.sep}`),
+      'CONVERSATIONS_CLI_TSC must be a standalone compiler outside the checkout',
+    );
+    assert(
+      existsSync(path.join(resolved.repo, OFFLINE_HELPER_RELATIVE)),
+      `the offline consumer helper is missing: ${OFFLINE_HELPER_RELATIVE}`,
+    );
+    const nodeMajor = Number(process.version.replace(/^v/u, '').split('.')[0]);
+    assert(
+      nodeMajor >= 22,
+      `the node-quickstart helper needs Node 22 or newer; this group runs ${process.version}`,
+    );
+  } else {
+    assert(
+      namedTarball === '' && namedTsc === '',
+      'CONVERSATIONS_CLI_NODE_TARBALL and CONVERSATIONS_CLI_TSC are inputs of the node-quickstart scenario only',
+    );
+  }
   return resolved;
   //: The driver starts this worktree's own compiled tree (`apps/api/dist`), so that is the tree this
   //: group checks and runs. A caller-supplied build directory is refused rather than silently
@@ -310,6 +363,14 @@ export function cliGroup(options, host) {
         CONVERSATIONS_HTTP_SDK_PYTHON: options.sdkPython,
         CONVERSATIONS_HTTP_CLI_LANE: ADAPTER_RELATIVE,
         CONVERSATIONS_HTTP_CLI_SCENARIO: options.scenario,
+        //: The `node-quickstart` scenario's own two inputs travel as environment of its lane only, so
+        //: no scenario that does not run the helper can receive a tarball or a compiler.
+        ...(options.scenario === 'node-quickstart'
+          ? {
+              CONVERSATIONS_HTTP_CLI_NODE_TARBALL: options.nodeTarball,
+              CONVERSATIONS_HTTP_CLI_TSC: options.tsc,
+            }
+          : {}),
         CONVERSATIONS_HTTP_CLI_RELAY_PORT: String(options.relayPort),
         CONVERSATIONS_HTTP_APP_PORT: String(options.appPort),
         CONVERSATIONS_HTTP_AI_PORT: String(options.aiPort),
@@ -343,6 +404,10 @@ export function cliGroup(options, host) {
       aiPort: options.aiPort,
       relayPort: options.relayPort,
       databases: 2,
+      //: The `node-quickstart` scenario's caller is named here too, so the report says which tarball
+      //: and which compiler that one ordinary Node run was driven with. Nothing else reads them.
+      nodeTarball: options.nodeTarball ?? null,
+      tsc: options.tsc ?? null,
     },
     source: host.sourceSummary(),
     cli: outcome ?? null,

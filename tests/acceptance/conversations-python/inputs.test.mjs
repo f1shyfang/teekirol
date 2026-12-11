@@ -348,7 +348,9 @@ test("the cli group requires exactly one explicit scenario", () => {
     const unknown = run({}, cliArguments(directory, { scenario: "lost-everything" }), "cli");
     assert.notEqual(unknown.code, 0);
     assert.ok(
-      unknown.output.includes("--scenario must be exactly one of lost-start, lost-send, lost-proof, example"),
+      unknown.output.includes(
+        "--scenario must be exactly one of lost-start, lost-send, lost-proof, example, node-quickstart",
+      ),
       `an unknown scenario was not refused as written: ${unknown.output.slice(-400)}`,
     );
 

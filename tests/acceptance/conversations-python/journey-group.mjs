@@ -251,11 +251,15 @@ function summarize(stdout) {
   const lines = String(stdout ?? "").split("\n");
   const passed = lines.filter((line) => line.startsWith("PASS  "));
   const failed = lines.filter((line) => line.startsWith("FAIL  "));
+  const preStop = lines.filter((line) =>
+    /^python lane  the turn was occupied when sampled count=1 accepted=true msg_eq=true adm_eq=true rcpt_principal_eq=true conv_principal_eq=true company_eq=true start_key_eq=true$/u.test(line),
+  );
   return {
     passed: passed.length,
     failed: failed.length,
     pythonChecks: passed.filter((line) => line.startsWith("PASS  python:")).length,
     firstFailure: failed[0]?.slice(0, 200) ?? null,
+    preStop,
   };
 }
 
@@ -303,6 +307,7 @@ export function journeyGroup(options, host) {
       `the mounted Python journey exited ${record.exit}: ${summary.firstFailure ?? "no failing check"}`,
     );
     assert(summary.failed === 0, `the mounted Python journey failed a check: ${summary.firstFailure}`);
+    assert(summary.preStop.length === 1, "the mounted Python journey did not retain one scoped occupied sample");
     assert(
       summary.pythonChecks > 0,
       "the mounted Python journey printed no pass line from its own lane",

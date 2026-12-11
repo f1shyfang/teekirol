@@ -53,7 +53,9 @@ The eight rows below are the whole journey, in order:
     committed visibility order,
  5. a second turn whose guarded reply is the adviser request, and the explicit
     handoff replayed twice,
- 6. an ordinary second subject of the same credential, for whom nothing exists.
+ 6. an ordinary second subject of the same credential, for whom nothing exists,
+ 7. three raw page queries the client refuses locally, asked of the mounted route with
+    raw HTTPX requests, so the wire grammar's own ``400`` answers are read from the wire.
 
 Anything that fails ends the process with a nonzero status and one bounded failure
 line; a parent that stops answering is a failure too, because a blocked child would
@@ -106,6 +108,19 @@ MAX_WALK_STEPS: Final[int] = 24
 
 #: How many issues one lane may report; the rest are dropped so a line stays bounded.
 MAX_REPORTED_ISSUES: Final[int] = 8
+
+#: The three raw page queries the wire grammar itself refuses, and the code each owes.
+#:
+#: They are the right-hand sides of a page query and nothing else: one escape whose two digits are
+#: not hexadecimal, one escape whose UTF-8 sequence is invalid, and one syntactically valid value
+#: outside the cursor's alphabet. No client can send them — it refuses first — so they are asked of
+#: the mounted route directly. The label is the bounded name a report may carry; a suffix, a target
+#: and anything the server answers with are never printed.
+RAW_PAGE_REFUSALS: Final[tuple[tuple[str, str, str], ...]] = (
+    ("bad_escape", "limit=%G1", "invalid_request"),
+    ("invalid_utf8", "cursor=%C3", "invalid_request"),
+    ("non_token_cursor", "cursor=A%20B", "invalid_cursor"),
+)
 
 
 class JourneyError(RuntimeError):
@@ -971,6 +986,62 @@ class Journey:
                 "request_ids",
             )
 
+    # -------------------------------------------------------------------- step 7
+
+    async def raw_page_refusals(self, conversation_id: str) -> None:
+        """The page queries no client can send, asked of the mounted route directly.
+
+        The installed client refuses a query its own grammar cannot read before a transport is
+        touched, so what it can never show is what the mounted route answers for one. These three
+        are sent as raw HTTPX requests to the same literal loopback origin, with the same synthetic
+        subject and credential this case already holds, and HTTPX keeps every escape exactly as it
+        is written here. Each answer is read in full and judged by the same accepted contract the
+        rest of this journey reads, so a status, a required header, a media type, a cache directive,
+        a closed failure code or a body shape outside the declaration is an issue this step reports.
+        Nothing of the answer is printed: only a bounded label, the status and the declared code.
+        """
+
+        origin = f"{self.base_url}{BASE_PATH}/{conversation_id}/messages?"
+        headers = {
+            "accept": "application/json",
+            "authorization": f"Bearer {self.token}",
+            "x-teekirol-subject": self.subject,
+        }
+        issues: list[str] = []
+        async with httpx.AsyncClient(
+            timeout=self.request_timeout,
+            trust_env=False,
+            follow_redirects=False,
+            headers=headers,
+        ) as raw:
+            for label, suffix, code in RAW_PAGE_REFUSALS:
+                answer = await raw.get(origin + suffix)
+                await answer.aread()
+                try:
+                    body: object = json.loads(answer.content.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    body = None
+                error = body.get("error") if isinstance(body, dict) else None
+                read = error.get("code") if isinstance(error, dict) else None
+                self.check(
+                    f"the mounted route refuses the {label} page query as {code}",
+                    answer.status_code == 400 and read == code,
+                    f"{label}:{answer.status_code}:{code if read == code else 'unexpected_code'}",
+                )
+                issues.extend(
+                    self.contract.check_response(
+                        "listMessages",
+                        answer.status_code,
+                        _header_values(answer.headers.multi_items()),
+                        answer.content,
+                    )
+                )
+        self.check(
+            "all three raw refusals are the declared answer of the accepted contract",
+            not issues,
+            ",".join(issues[:3]),
+        )
+
     # ------------------------------------------------------------------ reporting
 
     def report_transport(self) -> None:
@@ -1024,6 +1095,7 @@ class Journey:
         await self.walk(self.conversation_id, transcript)
         await self.second_turn(self.conversation_id, transcript)
         await self.second_subject(self.conversation_id)
+        await self.raw_page_refusals(self.conversation_id)
         self.report_transport()
         return {"conversationId": self.conversation_id}
 

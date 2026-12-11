@@ -192,8 +192,12 @@
  *                                      Naming it together with the Python journey switch is refused:
  *                                      one installed lane runs at a time.
  *   CONVERSATIONS_HTTP_CLI_SCENARIO    the one scenario of that lane —
- *                                      `lost-start`, `lost-send`, `lost-proof` or `example` — with no
- *                                      default and no matrix.
+ *                                      `lost-start`, `lost-send`, `lost-proof`, `example` or
+ *                                      `node-quickstart` — with no default and no matrix.
+ *   CONVERSATIONS_HTTP_CLI_NODE_TARBALL  the absolute `.tgz` the offline helper installs; required
+ *                                      with, and only with, the `node-quickstart` scenario.
+ *   CONVERSATIONS_HTTP_CLI_TSC         the absolute standalone compiler that helper compiles with;
+ *                                      likewise named by the `node-quickstart` scenario alone.
  *   CONVERSATIONS_HTTP_CLI_RELAY_PORT  the caller relay's literal loopback port, which must differ
  *                                      from both ports above and must be free before this run binds
  *                                      anything.
@@ -3631,6 +3635,8 @@ async function main() {
       interpreter: CLI_LANE.interpreter,
       scenario: CLI_LANE.scenario,
       relayPort: CLI_LANE.relayPort,
+      nodeTarball: CLI_LANE.nodeTarball,
+      tsc: CLI_LANE.tsc,
       check,
       fatal,
       digest,

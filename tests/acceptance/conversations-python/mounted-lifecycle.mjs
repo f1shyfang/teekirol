@@ -429,6 +429,28 @@ async function answerObservation(message, observe, check) {
   return null;
 }
 
+/**
+ * The bounded safe summary of one pre-stop sample, built from the result already in memory.
+ *
+ * It carries a count and the equality flags of this parent's own scoped statement and nothing else:
+ * no message id, no admission instant, no conversation, no credential and no key. That is the whole
+ * of what an operator needs to read the sample the stop was decided on, and all of it is a fact this
+ * parent read itself, so the line can never become a copy of a row.
+ */
+function occupiedSampleLine(data) {
+  const flag = (value) => (value === true ? 'true' : 'false');
+  return [
+    `count=${Number(data?.count ?? 0)}`,
+    `accepted=${flag(data?.acceptedState)}`,
+    `msg_eq=${flag(data?.messageIdMatches)}`,
+    `adm_eq=${flag(data?.acceptedAtMatches)}`,
+    `rcpt_principal_eq=${flag(data?.receiptPrincipalMatches)}`,
+    `conv_principal_eq=${flag(data?.conversationPrincipalMatches)}`,
+    `company_eq=${flag(data?.conversationCompanyMatches)}`,
+    `start_key_eq=${flag(data?.startKeyMatches)}`,
+  ].join(' ');
+}
+
 /** Whether one pre-stop observation settled every fact the caller already held. */
 function heldTurnSettled(data) {
   return data !== null
@@ -542,7 +564,11 @@ async function drivePythonJourney({ interpreter, adapter, config, firstApplicati
           reply(message.id, { ok: false });
           continue;
         }
+        // The sample is stated where it was taken, from the result this parent already computed:
+        // after the actual stop, the turn was occupied when sampled, with this count and these flags.
+        const sample = lifecycle.safeDetail(occupiedSampleLine(data));
         await lifecycle.stopProcess(application);
+        console.log(`python lane  the turn was occupied when sampled ${sample}`);
         lifecycle.untrackApplication(application);
         application = await lifecycle.startApplication({ label: 'python-restarted', env });
         const health = await lifecycle.httpJson(`${lifecycle.appOrigin}/health`);

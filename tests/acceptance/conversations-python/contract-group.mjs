@@ -14,6 +14,7 @@
  * other's file.
  */
 
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,6 +31,8 @@ const TESTS_RELATIVE = "packages/conversations-python/tests";
 //: decoder from. `--compiled-api` may point at any absolute build output.
 const COMPILED_API_RELATIVE = "apps/api/dist";
 const COMPILED_DECODER_RELATIVE = "conversations/http/body.js";
+//: The source the compiled decoder is emitted from, read only to state its own export.
+const SOURCE_DECODER_RELATIVE = "apps/api/src/conversations/http/body.ts";
 
 //: The alphabet an issued cursor is written in: base64url without padding. The
 //: contract fixes no cap of its own, only that the value is opaque and decoded once,
@@ -251,7 +254,7 @@ function installedArtifacts(options, host) {
 }
 
 /** The compiled server decoder this checkout built, linked and pinned to its source. */
-function loadCompiledDecoder(compiledApi, vectors, host) {
+function loadCompiledDecoder(compiledApi, repo, vectors, host) {
   const { assert } = host;
   const decoderPath = path.join(compiledApi, COMPILED_DECODER_RELATIVE);
   const decoder = createRequire(decoderPath)(decoderPath);
@@ -259,7 +262,11 @@ function loadCompiledDecoder(compiledApi, vectors, host) {
   const decode = decoder.decodeQueryComponent;
   assert(typeof parse === "function", "the compiled module exports no page parser");
   assert(typeof decode === "function", "the compiled module exports no strict component decoder");
-  const source = readFileSync(decoderPath, "utf8");
+  //: The bytes of the module that was just loaded, recorded so the linkage below names the one
+  //: artifact this group read and a rebuilt decoder can never be mistaken for it.
+  const moduleBytes = readFileSync(decoderPath);
+  const moduleSha256 = createHash("sha256").update(moduleBytes).digest("hex");
+  const source = moduleBytes.toString("utf8");
   const start = source.indexOf("function parseConversationPageQuery");
   assert(start >= 0, "the compiled module defines no page parser");
   const next = source.indexOf("\nfunction ", start + 1);
@@ -267,6 +274,38 @@ function loadCompiledDecoder(compiledApi, vectors, host) {
   assert(
     linked.includes(parse.toString()),
     "the exported page parser is not the definition the compiled module carries",
+  );
+  //: The page parser has to read its parameter *name* and its parameter *value* through the strict
+  //: helper, and through nothing else: a name compared against an undeclared spelling, or a value
+  //: taken from a repaired escape, would both accept a target that only looks right. Both call
+  //: sites are stated here, in the compiled body and then independently in the source export.
+  const compiledCalls = linked.match(/decodeQueryComponent\(/gu) ?? [];
+  assert(
+    compiledCalls.length === 2,
+    `the compiled page parser calls the component decoder ${compiledCalls.length} time(s), expected its name and its value`,
+  );
+  assert(
+    /decodeQueryComponent\(\s*part\.slice\(0, equals\)\s*\)/u.test(linked) &&
+      /decodeQueryComponent\(\s*part\.slice\(equals \+ 1\)\s*\)/u.test(linked),
+    "the compiled page parser does not decode its parameter name and value from the halves it split",
+  );
+  const sourceText = readFileSync(path.join(repo, SOURCE_DECODER_RELATIVE), "utf8");
+  assert(
+    sourceText.includes("export function decodeQueryComponent"),
+    "the decoder source exports no strict component decoder",
+  );
+  const sourceStart = sourceText.indexOf("export function parseConversationPageQuery");
+  assert(sourceStart >= 0, "the decoder source exports no page parser");
+  const sourceNext = sourceText.indexOf("\nexport function ", sourceStart + 1);
+  const sourceLinked = sourceText.slice(
+    sourceStart,
+    sourceNext === -1 ? sourceText.length : sourceNext,
+  );
+  assert(
+    (sourceLinked.match(/decodeQueryComponent\(/gu) ?? []).length === 2 &&
+      sourceLinked.includes("decodeQueryComponent(part.slice(0, equals))") &&
+      sourceLinked.includes("decodeQueryComponent(part.slice(equals + 1))"),
+    "the source page parser does not decode its parameter name and value with the strict helper",
   );
   const controls = [];
   for (const pair of vectors.decode) {
@@ -288,10 +327,28 @@ function loadCompiledDecoder(compiledApi, vectors, host) {
       `the compiled decoder accepts the fixed refusal control ${escaped}`,
     );
   }
+  //: The three raw page queries the mounted route refuses, answered here by the compiled parser
+  //: itself: two malformed escapes and one value outside the cursor's alphabet. The status and the
+  //: declared code are recorded as the parser really answers them, and a case it decides differently
+  //: is a failure rather than a pending observation.
+  const rawStatuses = [
+    ["bad_escape", "limit=%G1", 400, "invalid_request"],
+    ["invalid_utf8", "cursor=%C3", 400, "invalid_request"],
+    ["non_token_cursor", "cursor=A%20B", 400, "invalid_cursor"],
+  ].map(([label, suffix, status, code]) => {
+    const answered = parse(`${vectors.messagePath}?${suffix}`);
+    assert(
+      answered?.ok === false && answered.status === status && answered.code === code,
+      `the compiled parser answers the ${label} page query with ${JSON.stringify(answered)}`,
+    );
+    return `${label}:${answered.status}:${answered.code}`;
+  });
   return {
     decoder: COMPILED_DECODER_RELATIVE,
+    sha256: moduleSha256,
     controls: controls.length,
     refusals: vectors.rejections.length,
+    rawStatuses,
     parse,
     decode,
   };
@@ -663,7 +720,12 @@ export function contractGroup(options, host) {
   const vectors = check("contract:vectors", () => contractVectors(state.source.commit, host));
   const installed = check("contract:installed-artifacts", () => installedArtifacts(options, host));
   const decoder = check("contract:compiled-decoder", () =>
-    loadCompiledDecoder(options.compiledApi, need(vectors, "the fixed vectors"), host),
+    loadCompiledDecoder(
+      options.compiledApi,
+      options.repo,
+      need(vectors, "the fixed vectors"),
+      host,
+    ),
   );
   //: The captures hold the fixture's bearer and subject, so this scope keeps them
   //: and the report receives only their case names and targets.
@@ -711,7 +773,13 @@ export function contractGroup(options, host) {
       : null,
     installed: installed ?? null,
     decoder: decoder
-      ? { module: decoder.decoder, controls: decoder.controls, refusals: decoder.refusals }
+      ? {
+          module: decoder.decoder,
+          sha256: decoder.sha256,
+          controls: decoder.controls,
+          refusals: decoder.refusals,
+          rawStatuses: decoder.rawStatuses,
+        }
       : null,
     captures: summary
       ? {

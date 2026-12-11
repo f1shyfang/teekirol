@@ -11,6 +11,9 @@
  *  * the fixed adapter it may ever run, the installed interpreter that runs it, the one scenario of
  *    the invocation and the caller relay's own literal loopback port;
  *  * the private JSON-lines pipe the child and this parent speak, and the bound on each wait;
+ *  * the one helper this parent runs itself, when the scenario's caller is not the console script:
+ *    the checked-in `offline-consumer.sh --cli`, on the packed tarball the operator named, so the
+ *    ordinary *Node* quickstart is driven on the same fixture with the same readings;
  *  * the read-only scoped observations the child cannot take for itself, as SQL of this module's own,
  *    on read-only transactions proved to be read-only: one ordinary one-turn case, its proof, and the
  *    provider-owned ledger behind it.
@@ -29,13 +32,19 @@
  * case wrote afterwards, and prints only counts, booleans and digests.
  */
 
-import { spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, sep } from 'node:path';
 
 /** The one adapter this lane may ever execute, named unchanged by the driver's opt-in switch. */
 export const CLI_LANE_RELATIVE = 'tests/acceptance/conversations-python/cli_lifecycle.py';
+
+/** The checked-in packed-tarball consumer helper the Node quickstart scenario runs unchanged. */
+const OFFLINE_HELPER_RELATIVE = 'tests/acceptance/conversations/offline-consumer.sh';
+
+/** The bound on one helper run: a full offline install, a strict compile and the quickstart. */
+const HELPER_TIMEOUT_MS = 600_000;
 
 /** The closed set of scenarios: exactly one is chosen by the invocation, never a default. */
 export const CLI_SCENARIOS = Object.freeze([
@@ -43,6 +52,7 @@ export const CLI_SCENARIOS = Object.freeze([
   'lost-send',
   'lost-proof',
   'example',
+  'node-quickstart',
 ]);
 
 /** The nil UUID: the "no conversation of this run yet" scope of the lane's own before-read. */
@@ -82,15 +92,22 @@ const CHILD_PATH = process.env.PATH ?? '/usr/bin:/bin';
  * carries this oracle's own YAML reader, and the invocation must name exactly one scenario and the
  * literal loopback port of its caller relay. Without the switch nothing of this module exists and the
  * driver's own walk is unchanged. The two installed lanes are one at a time: naming both is refused
- * rather than resolved to whichever was read first.
+ * rather than resolved to whichever was read first. The `node-quickstart` scenario names two further
+ * inputs of its own — the absolute `.tgz` the helper installs and the standalone compiler it compiles
+ * with — and no other scenario may carry them.
  */
 export function cliLaneSelection({ repositoryRoot, environment, fatal }) {
   const named = environment.CONVERSATIONS_HTTP_CLI_LANE?.trim() ?? '';
   const scenario = environment.CONVERSATIONS_HTTP_CLI_SCENARIO?.trim() ?? '';
   const relayPort = environment.CONVERSATIONS_HTTP_CLI_RELAY_PORT?.trim() ?? '';
   if (named === '') {
-    if (scenario !== '' || relayPort !== '') {
-      fatal('CONVERSATIONS_HTTP_CLI_SCENARIO and CONVERSATIONS_HTTP_CLI_RELAY_PORT are inputs of the CLI lane only.');
+    if (
+      scenario !== ''
+      || relayPort !== ''
+      || (environment.CONVERSATIONS_HTTP_CLI_NODE_TARBALL?.trim() ?? '') !== ''
+      || (environment.CONVERSATIONS_HTTP_CLI_TSC?.trim() ?? '') !== ''
+    ) {
+      fatal('CONVERSATIONS_HTTP_CLI_SCENARIO, CONVERSATIONS_HTTP_CLI_RELAY_PORT, CONVERSATIONS_HTTP_CLI_NODE_TARBALL and CONVERSATIONS_HTTP_CLI_TSC are inputs of the CLI lane only.');
     }
     return null;
   }
@@ -112,7 +129,25 @@ export function cliLaneSelection({ repositoryRoot, environment, fatal }) {
   }
   const port = Number(relayPort);
   if (!(port > 1024 && port <= 65_535)) fatal('CONVERSATIONS_HTTP_CLI_RELAY_PORT must be a port a process may bind.');
-  return { adapter, interpreter, scenario, relayPort: port };
+  //: The Node quickstart is the one scenario whose caller is not the installed Python console script:
+  //: the parent runs the checked-in offline helper on a packed tarball the operator already produced.
+  //: Its two inputs are named here and only for it, so no other scenario can be handed a tarball or a
+  //: compiler it would silently ignore.
+  const nodeTarball = environment.CONVERSATIONS_HTTP_CLI_NODE_TARBALL?.trim() ?? '';
+  const tsc = environment.CONVERSATIONS_HTTP_CLI_TSC?.trim() ?? '';
+  if (scenario !== 'node-quickstart') {
+    if (nodeTarball !== '' || tsc !== '') {
+      fatal('CONVERSATIONS_HTTP_CLI_NODE_TARBALL and CONVERSATIONS_HTTP_CLI_TSC are inputs of the node-quickstart scenario only.');
+    }
+    return { adapter, interpreter, scenario, relayPort: port };
+  }
+  if (!isAbsolute(nodeTarball) || !nodeTarball.endsWith('.tgz') || !existsSync(nodeTarball)) {
+    fatal('CONVERSATIONS_HTTP_CLI_NODE_TARBALL must name the absolute .tgz npm pack produced.');
+  }
+  if (!isAbsolute(tsc) || !existsSync(tsc)) {
+    fatal('CONVERSATIONS_HTTP_CLI_TSC must name the absolute standalone compiler the helper compiles with.');
+  }
+  return { adapter, interpreter, scenario, relayPort: port, nodeTarball, tsc };
 }
 
 /**
@@ -334,8 +369,12 @@ function createLineReader(stream, label) {
  * argument. Its stdout is the private control channel and its stderr is kept as a bounded tail that
  * is never printed; what an operator sees are the checks it reports and the checks this parent makes
  * from its own read-only observations. A child that stops answering is killed inside a bound.
+ *
+ * `onReady`, when the scenario has a caller of this parent's own, is what runs once the child has
+ * bound its relay: the helper is started on this fixture's origin and this loop resumes on the lines
+ * the child wrote meanwhile. Nothing else calls it.
  */
-async function driveCliCase({ interpreter, adapter, config, lifecycle, check, digest }) {
+async function driveCliCase({ interpreter, adapter, config, lifecycle, check, digest, onReady }) {
   const child = spawn(interpreter, ['-I', adapter], {
     env: { PATH: CHILD_PATH, PYTHONDONTWRITEBYTECODE: '1', TMPDIR: tmpdir() },
     cwd: tmpdir(),
@@ -363,6 +402,7 @@ async function driveCliCase({ interpreter, adapter, config, lifecycle, check, di
   const lines = createLineReader(child.stdout, 'the CLI lane');
   let done = null;
   let failed = null;
+  let helper = null;
   try {
     child.stdin.write(`${JSON.stringify(config)}\n`);
     for (;;) {
@@ -398,6 +438,16 @@ async function driveCliCase({ interpreter, adapter, config, lifecycle, check, di
         failed = String(message.reason ?? 'failure').slice(0, 80);
         continue;
       }
+      if (message.type === 'ready') {
+        //: The one scenario whose caller this parent runs itself: the child has bound its relay and
+        //: holds the fixture open, so the named helper is started here, on this fixture's own origin.
+        if (onReady === undefined) {
+          check('the lane spoke a request this driver knows', false, 'ready');
+          break;
+        }
+        helper = onReady(message);
+        continue;
+      }
       if (message.type === 'done') {
         done = message;
         continue;
@@ -425,7 +475,7 @@ async function driveCliCase({ interpreter, adapter, config, lifecycle, check, di
   const conversationId =
     typeof done?.conversationId === 'string' && UUID.test(done.conversationId) ? done.conversationId : null;
   check('the lane names the conversation it really started', conversationId !== null, 'conversation');
-  return { conversationId, stdout: digest(state.stdout), stderr: digest(state.stderr) };
+  return { conversationId, helper, stdout: digest(state.stdout), stderr: digest(state.stderr) };
 }
 
 /**
@@ -437,6 +487,12 @@ async function driveCliCase({ interpreter, adapter, config, lifecycle, check, di
  * one scenario of the installed console script, or the packaged example, is driven at a caller
  * boundary this parent does not enter, and this parent takes the read-only observations that case
  * cannot take for itself.
+ *
+ * The `node-quickstart` scenario keeps the same fixture and the same after-reads, and changes only
+ * who calls it: the checked-in offline helper runs the *packaged Node quickstart* of the named
+ * tarball against this lane's own relay, which forwards every request unchanged, drops nothing and
+ * judges every answer with the installed contract's oracle. This lane's observations are the same
+ * ones, so the two ordinary quickstarts are compared on one fixture rather than on two.
  */
 export async function runMountedCliLane(host) {
   const { lifecycle, artifacts, fixture, observation } = host;
@@ -452,6 +508,13 @@ export async function runMountedCliLane(host) {
   const relayOrigin = new URL(`http://${appOrigin.hostname}:${host.relayPort}`);
   if ([appOrigin.port, aiOrigin.port].map(Number).includes(host.relayPort)) {
     fatal('CONVERSATIONS_HTTP_CLI_RELAY_PORT must differ from the application and assistant ports.');
+  }
+  if (
+    host.scenario === 'node-quickstart'
+    && (typeof host.nodeTarball !== 'string' || host.nodeTarball === ''
+      || typeof host.tsc !== 'string' || host.tsc === '')
+  ) {
+    fatal('the node-quickstart scenario needs the named tarball and the pinned compiler of its lane.');
   }
   for (const [label, origin] of [
     ['application', appOrigin],
@@ -574,14 +637,112 @@ export async function runMountedCliLane(host) {
     //: its own installation and refuses them unless they are the accepted pin and this value.
     contractSha256: pythonArtifact.digest,
   };
+
+  /**
+   * Run the checked-in offline helper's own `--cli` stage once, on this fixture.
+   *
+   * The helper is the packed-tarball consumer walk that already exists; this lane does not restate it
+   * and does not touch the package or the quickstart it installs. It is given a private environment of
+   * this run only — the relay origin, the bearer and the subject it must have — and the protected
+   * synthetic input as a private 0600 file, never as an argument or a terminal. The compiled Node and
+   * the standalone compiler are named explicitly on its PATH, so what runs is this run's Node and the
+   * compiler the group resolved, and nothing an operator's shell happens to hold.
+   */
+  function runNodeQuickstartHelper() {
+    const directory = mkdtempSync(join(tmpdir(), 'conversations-node-quickstart-'));
+    const protectedInput = join(directory, 'input.txt');
+    writeFileSync(protectedInput, `${fixture.firstText}\n${fixture.code}\n`, {
+      mode: 0o600,
+      flag: 'wx',
+    });
+    chmodSync(protectedInput, 0o600);
+    check(
+      'the helper input is one private 0600 file outside the checkout',
+      (statSync(protectedInput).mode & 0o777) === 0o600
+        && realpathSync(directory) !== artifacts.repositoryRoot
+        && !realpathSync(directory).startsWith(`${artifacts.repositoryRoot}${sep}`),
+      'input',
+    );
+    const toolPath = [dirname(process.execPath), dirname(host.tsc), '/usr/bin', '/bin'].join(delimiter);
+    let helperOutcome = null;
+    try {
+      const record = spawnSync(
+        '/bin/bash',
+        [join(artifacts.repositoryRoot, OFFLINE_HELPER_RELATIVE), host.nodeTarball, '--cli', protectedInput],
+        {
+          cwd: directory,
+          env: {
+            PATH: toolPath,
+            TSC: host.tsc,
+            TEEKIROL_URL: relayOrigin.origin,
+            TEEKIROL_TOKEN: fixture.bearer,
+            TEEKIROL_SUBJECT: fixture.subject,
+            HOME: directory,
+            TMPDIR: directory,
+            LANG: 'C.UTF-8',
+            LC_ALL: 'C.UTF-8',
+          },
+          encoding: 'utf8',
+          timeout: HELPER_TIMEOUT_MS,
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      );
+      const lines = String(record.stdout ?? '').split('\n');
+      const okLines = lines.filter((line) => line.startsWith('  ok  ')).length;
+      const passed = lines.some((line) => line.trim() === 'offline consumer passed');
+      const summary = lines.find((line) => line.startsWith('cli: ')) ?? '';
+      const stateRun = summary.startsWith('cli: state exit 0');
+      const resumed = summary.startsWith('cli: state exit 75') && summary.includes('resume exit 0');
+      const stage = /^FAIL \[([a-z]+)\]/mu.exec(String(record.stderr ?? ''))?.[1] ?? 'none';
+      check(
+        'the existing offline helper completed every stage it ran on the named tarball',
+        record.status === 0 && passed,
+        `exit=${record.status ?? record.signal ?? 'signal'} stage=${stage}`,
+      );
+      check(
+        'the helper ran the packaged quickstart in its own real Node state run',
+        stateRun || resumed,
+        stateRun ? 'state' : resumed ? 'resume' : 'state',
+      );
+      check(
+        'the helper kept its own journal and invocation-output privacy readings in that run',
+        lines.some((line) => line.includes('the attempt journal is 0600 and holds only origin, phase and opaque identifiers'))
+          && lines.some((line) => line.includes('no invocation output or journal entry carried the message text')),
+        `ok=${okLines}`,
+      );
+      console.log(
+        `cli lane  quickstart helper checks=${okLines} state=${stateRun ? 'complete' : resumed ? 'resumed' : 'unknown'}`,
+      );
+      helperOutcome = { checks: okLines, stateRun, resumed };
+    } finally {
+      // The helper's own synthetic input is this run's to remove: it is unlinked after the
+      // subprocess returns, whatever the record holds, so no copy of the text outlives the stage.
+      rmSync(protectedInput, { force: true });
+    }
+    check(
+      'the helper input is unlinked with its subprocess and leaves no copy outside the checkout',
+      !existsSync(protectedInput),
+      'input',
+    );
+    return helperOutcome;
+  }
+
   const outcome = await driveCliCase({
     interpreter: host.interpreter,
     adapter: host.adapter,
     config,
     lifecycle,
     check,
+    onReady: host.scenario === 'node-quickstart' ? runNodeQuickstartHelper : undefined,
     digest,
   });
+  if (host.scenario === 'node-quickstart') {
+    check(
+      'the named helper ran while the relay held this fixture open',
+      outcome.helper !== null && outcome.helper.checks > 0,
+      outcome.helper === null ? 'helper' : `checks=${outcome.helper.checks}`,
+    );
+  }
 
   // ---- the ordinary asynchronous settlement behind the console script's own exit.
   // The case is complete at the caller boundary — the resumed invocation read its verified page — but
