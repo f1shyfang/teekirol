@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "teekirol-conversations"
+version = "0.1.0"
+description = "Async Python client for the Teekirol Conversations preview HTTP API."
+readme = "README.md"
+requires-python = ">=3.12"
+keywords = ["teekirol", "conversations", "sdk", "httpx"]
+classifiers = [
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Typing :: Typed",
+]
+# Exactly one direct runtime requirement. Test, fixture and type-check tooling is
+# pinned in locks/dev.in and never becomes Requires-Dist.
+dependencies = ["httpx>=0.28.1,<0.29"]
+
+[project.scripts]
+teekirol-conversations-quickstart = "teekirol_conversations.cli:main"
+
+[tool.hatch.build]
+# Explicit artifact paths. The authoritative OpenAPI artifact is not tracked inside
+# this package: tools/build_dist.py copies it from packages/conversations/openapi/v1.yaml
+# into src/teekirol_conversations/openapi/v1.yaml in an external stage, so the packaged
+# resource exists exactly once per artifact.
+include = [
+  "src/teekirol_conversations/__init__.py",
+  "src/teekirol_conversations/_contract.py",
+  "src/teekirol_conversations/py.typed",
+  "src/teekirol_conversations/openapi/v1.yaml",
+  "README.md",
+  "examples/support_conversation.py",
+  "pyproject.toml",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/teekirol_conversations"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# README and the async example ship inside the wheel as package data as well as in
+# the metadata long description and the sdist.
+"README.md" = "teekirol_conversations/README.md"
+"examples/support_conversation.py" = "teekirol_conversations/examples/support_conversation.py"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src/teekirol_conversations",
+  "/examples/support_conversation.py",
+  "/README.md",
+  "/pyproject.toml",
+]
