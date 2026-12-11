@@ -1,6 +1,7 @@
 import type {
   ApiProofCompletion,
   ConciergeTransactionScope,
+  ConversationChallengeIssuanceState,
   ConversationChallengeState,
   IntakeConversation,
 } from '@teekirol/db';
@@ -79,6 +80,7 @@ export type CaseReadRefusal =
   | 'link_absent'
   | 'link_mismatch'
   | 'verification_absent'
+  | 'verification_unissued'
   | 'verification_mismatch'
   | 'verification_pending'
   | 'verification_lapsed'
@@ -164,13 +166,29 @@ export function isTerminalChallengeProof(
 }
 
 /**
+ * The terminal state the issuance intent reached, or null while it may still carry a challenge.
+ *
+ * An intent that expired or was withheld by its issuance stage stopped before it could be answered, so
+ * it may legitimately have activated no verification record at all. It is terminal all the same.
+ */
+function terminalIssuanceState(
+  state: ConversationChallengeIssuanceState,
+): TerminalChallengeProofState | null {
+  if (state === 'expired') return 'expired';
+  if (state === 'unavailable') return 'locked';
+  return null;
+}
+
+/**
  * Classify one conversation's challenge from its own committed rows.
  *
  * The order is fixed by what may still move: work in flight is `checking` before any terminal read of
  * the intent, so a success owed its audit or a slot the provider may still answer is never called over;
- * the terminal stage the intent or its record reached comes next; and only a challenge that is still
- * live, activated and published can be `answerable`, judged against the canonical deadline sampled
- * after the caller took its locks.
+ * the terminal stage the intent or its record reached comes next, which is asked of a succeeded record
+ * too — a success whose intent is over or whose canonical deadline has passed can no longer carry this
+ * turn, so it is reported as the terminal state it actually reached rather than as still being decided;
+ * and only a challenge that is still live, activated and published can be `answerable`, judged against
+ * the canonical deadline sampled after the caller took its locks.
  */
 export function challengeProofState(facts: {
   readonly challenge: ConversationChallengeState | null;
@@ -184,7 +202,15 @@ export function challengeProofState(facts: {
   }
   if (completionState === 'outstanding') return 'checking';
   if (challenge.pendingReservationId !== null) return 'checking';
-  if (challenge.verificationStatus === 'succeeded') return 'checking';
+  if (challenge.verificationStatus === 'succeeded') {
+    // A success is only work in flight while it can still authorize the next turn. One whose own
+    // issuance ended, or whose canonical deadline — the earliest of the intent's, the record's and the
+    // proof scope's — has passed, is over whatever its record's status still says.
+    const over = terminalIssuanceState(challenge.issuanceState);
+    if (over !== null) return over;
+    if (at.getTime() >= challenge.expiresAt.getTime()) return 'expired';
+    return 'checking';
+  }
   if (challenge.issuanceState === 'expired' || challenge.verificationStatus === 'expired') {
     return 'expired';
   }
@@ -210,16 +236,18 @@ export function challengeProofState(facts: {
  * Whether a refusal is about the challenge's own proof rather than about authority that was lost.
  *
  * The distinction is the one the State projection already draws: a link that a completed verification
- * has not written yet, a record that has not completed, lapsed or can no longer be applied are the
- * ordinary course of a challenge. Every other refusal — a case that is gone, unproven or no longer
- * readable, a resource the directory no longer names, an owner or an address that is somebody else's —
- * is authority this read has lost, and says nothing about the challenge.
+ * has not written yet, a record that has not completed, lapsed or can no longer be applied, and an own
+ * issuance that ended before it ever activated a record are the ordinary course of a challenge. Every
+ * other refusal — a case that is gone, unproven or no longer readable, a resource the directory no
+ * longer names, an owner or an address that is somebody else's — is authority this read has lost, and
+ * says nothing about the challenge.
  */
 export function isChallengeProofRefusal(reason: CaseReadRefusal): boolean {
   return (
     reason === 'link_absent' ||
     reason === 'link_mismatch' ||
     reason === 'verification_pending' ||
+    reason === 'verification_unissued' ||
     reason === 'verification_lapsed' ||
     reason === 'verification_unusable'
   );
@@ -366,8 +394,18 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
   if (challenge.caseId !== caseId) return refuse('verification_absent');
 
   const verification = facts.verification;
+  if (verification === null) {
+    // Nothing was activated under this exact challenge. That is the challenge's own terminal proof when
+    // its own intent already ended — an intent that expired or was withheld never wrote a record — and
+    // otherwise the ordinary "not activated yet" answer. A record of another company, case or
+    // verification is judged by the check below and stays ordinary lost authority.
+    return refuse(
+      terminalIssuanceState(challenge.issuanceState) === null
+        ? 'verification_absent'
+        : 'verification_unissued',
+    );
+  }
   if (
-    verification === null ||
     verification.companyId !== facts.companyId ||
     verification.caseId !== caseId ||
     verification.verificationId !== challenge.verificationId

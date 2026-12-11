@@ -104,6 +104,8 @@ interface World {
   readonly verificationExpiresAt?: Date;
   /** The stored verification's own status, as the record the challenge activated carries it. */
   readonly verificationStatus?: 'pending' | 'succeeded' | 'expired' | 'failed';
+  /** Whether this tenant has no record at all under the challenge's own verification id. */
+  readonly verificationAbsent?: boolean;
   /** The conversation's own challenge, or the ordinary active one. */
   readonly challenge?: Partial<ChallengeFacts>;
   /** Whether the trusted directory answers at all. */
@@ -236,21 +238,24 @@ function harness(world: World = {}): {
       readCompletion: async () => ({ state: 'completed' as const }),
     },
     verifications: {
-      findById: async () => ({
-        contractVersion: '1.0',
-        verificationId: VERIFICATION,
-        companyId: COMPANY,
-        caseId,
-        subjectActorId: SUBJECT,
-        workflow: 'update_booking',
-        scope: { resourceType: 'booking', resourceId: BOOKING, actions: ['booking.update'] },
-        level: 'challenge',
-        status: verificationStatus,
-        attempts: { used: 1, limit: 5 },
-        startedAt: new Date(NOW.getTime() - 5 * MINUTE).toISOString(),
-        expiresAt: verificationExpiresAt.toISOString(),
-        secretsRecorded: false,
-      }),
+      findById: async () =>
+        caseId === null || world.verificationAbsent === true
+          ? null
+          : {
+              contractVersion: '1.0',
+              verificationId: VERIFICATION,
+              companyId: COMPANY,
+              caseId,
+              subjectActorId: SUBJECT,
+              workflow: 'update_booking',
+              scope: { resourceType: 'booking', resourceId: BOOKING, actions: ['booking.update'] },
+              level: 'challenge',
+              status: verificationStatus,
+              attempts: { used: 1, limit: 5 },
+              startedAt: new Date(NOW.getTime() - 5 * MINUTE).toISOString(),
+              expiresAt: verificationExpiresAt.toISOString(),
+              secretsRecorded: false,
+            },
     },
     guard: {},
   };
@@ -425,10 +430,11 @@ test('a first message has no case to prove and requests the directory at all', a
 });
 
 test('a fresh message on a challenge that is over is refused verification_unavailable', async () => {
-  // The three ways a challenge is over, each with its own persisted rows: one whose window closed,
-  // one whose last check failed, and one its issuance stage withheld. Each is a proof refusal on a
-  // terminal challenge, so the operation's contract answers `409 verification_unavailable` — and it
-  // does so after one owned refusal, with no receipt, no spent message id and no occupied slot.
+  // The ways a challenge is over, each with its own persisted rows: one whose window closed, one whose
+  // last check failed, one its issuance stage withheld, a success whose own deadline has passed and a
+  // success whose issuance ended. Each is a proof refusal on a terminal challenge, so the operation's
+  // contract answers `409 verification_unavailable` — and it does so after one owned refusal, with no
+  // receipt, no spent message id and no occupied slot.
   const variants = [
     {
       label: 'expired challenge',
@@ -454,6 +460,37 @@ test('a fresh message on a challenge that is over is refused verification_unavai
       world: {
         verificationStatus: 'pending' as const,
         challenge: { issuanceState: 'unavailable' as const, verificationStatus: 'pending' as const },
+      },
+      guard: 'challenge_not_pending',
+      reason: 'challenge_settled',
+    },
+    {
+      // A success whose canonical deadline — here the record's own window inside it — has passed can no
+      // longer authorize this turn: it is over, however its record's status still reads.
+      label: 'a success past its deadline',
+      world: {
+        verificationStatus: 'succeeded' as const,
+        verificationExpiresAt: new Date(NOW.getTime() - MINUTE),
+        challenge: {
+          verificationStatus: 'succeeded' as const,
+          expiresAt: new Date(NOW.getTime() - MINUTE),
+        },
+      },
+      guard: 'challenge_expired',
+      reason: 'challenge_expired',
+    },
+    {
+      // A success whose exact issuance is terminal is withheld rather than expired, whatever its record
+      // says: no fresh proof can be requested on it either.
+      label: 'a success whose issuance ended',
+      world: {
+        verificationStatus: 'succeeded' as const,
+        verificationExpiresAt: new Date(NOW.getTime() - MINUTE),
+        challenge: {
+          issuanceState: 'unavailable' as const,
+          verificationStatus: 'succeeded' as const,
+          expiresAt: new Date(NOW.getTime() - MINUTE),
+        },
       },
       guard: 'challenge_not_pending',
       reason: 'challenge_settled',
@@ -495,6 +532,60 @@ test('a challenge still being decided keeps the ordinary 403 and creates nothing
   assert.deepEqual(calls.refusals, ['verification_required']);
   assert.equal(calls.admitted, 0);
   assert.equal(calls.reserved, 0);
+});
+
+test('an exact own issuance that ended unactivated is terminal, and no record stays ordinary', async () => {
+  // An intent that expired or was withheld before activation never wrote a verification record, so the
+  // challenge's own terminal stage is all there is to judge — and it is a terminal proof refusal, not
+  // lost authority. A challenge whose own intent may still carry it keeps the ordinary 403.
+  const ended = harness({
+    verificationAbsent: true,
+    challenge: { issuanceState: 'unavailable' as const, verificationStatus: 'pending' as const },
+  });
+
+  const terminal = await ended.send.send(request());
+
+  assert.equal(terminal.ok, false);
+  if (!terminal.ok) {
+    assert.equal(terminal.code, 'verification_unavailable');
+    assert.equal(terminal.status, 409);
+    assert.equal(terminal.reason, 'challenge_settled');
+  }
+  assert.deepEqual(ended.calls.refusals, ['challenge_not_pending']);
+  assert.equal(ended.calls.admitted, 0);
+  assert.equal(ended.calls.reserved, 0);
+  // No record to describe and no record to bind: the directory is not asked at all.
+  assert.equal(ended.calls.directory, 0);
+
+  // An intent that expired before activation is over too.
+  const expiredIssuance = harness({
+    verificationAbsent: true,
+    challenge: { issuanceState: 'expired' as const, verificationStatus: 'pending' as const },
+  });
+
+  const expired = await expiredIssuance.send.send(request());
+
+  assert.equal(expired.ok, false);
+  if (!expired.ok) {
+    assert.equal(expired.code, 'verification_unavailable');
+    assert.equal(expired.reason, 'challenge_expired');
+  }
+  assert.deepEqual(expiredIssuance.calls.refusals, ['challenge_expired']);
+
+  const carried = harness({
+    verificationAbsent: true,
+    challenge: { issuanceState: 'active' as const, verificationStatus: 'pending' as const },
+  });
+
+  const ordinary = await carried.send.send(request());
+
+  assert.equal(ordinary.ok, false);
+  if (ordinary.ok) return;
+  assert.equal(ordinary.code, 'verification_required');
+  assert.equal(ordinary.status, 403);
+  assert.deepEqual(carried.calls.refusals, ['verification_required']);
+  assert.equal(carried.calls.admitted, 0);
+  assert.equal(carried.calls.reserved, 0);
 });
 
 test('terminal challenge rows never turn lost case authority into a 409', async () => {
