@@ -97,6 +97,30 @@
  *    invocation or effect. This is a service-port interruption on a local model port: it is not a
  *    mounted HTTP lane and it makes no claim about a stop inside a database transaction.
  *
+ * One further opt-in mode drives the continuation queue itself, on its own fresh pair:
+ *
+ *  * `--continuation-queue` — the ordinary admission, then one child that starts 32 further conversations
+ *    through the real start and guarded send services and offers one message on each, so the tenant holds
+ *    33 genuinely distinct admissions on the same owned synthetic subject and credential; the existing
+ *    preparation-only and full issuance roles then drain all 33 turns into 33 active scoped issuance
+ *    tuples with a prompt each, in their own bounded pages and at the same fixed instants; one child at
+ *    the match instant offers the configured code and completes 32 of them and a second child completes
+ *    the last one an instant later — the last being named by its own predetermined start key, never by an
+ *    identifier the database generated. That leaves 32 continuations queued at the earlier instant and one
+ *    queued later, every one of them written by the ordinary completer. Two model-free passes at one
+ *    later instant each take the compiled page of 16 due rows and pause them (schedule version and
+ *    attempt count to one, due instant plus fifteen seconds), and two independently composed contexts at
+ *    that same instant then run the compiled queue pass with this file's own in-process model port: one
+ *    of them publishes the one remaining due turn — the guarded reply, its transcript stamp and the
+ *    released hold — and exactly one draft is made between the two passes. A fresh process at that
+ *    instant finds nothing due and changes nothing, and one more model-free pass at the next due instant
+ *    pauses one older page again, to version two and the doubled wait. Between those passes the parent
+ *    reads the application's own queue, completion, proof and audit rows and the provider's own ledger on
+ *    its own connections: the exact scheduled fields of every row, the deterministic `identity_verified`
+ *    event id of every completion, the one visible reply and its reply-to, the released turn, and the
+ *    provider's one issue and one match per verification, each correlated with the reservation it was
+ *    counted for. Every identifier is compared as a digest and none is printed.
+ *
  * Usage (a reviewer provisions and migrates the scratch application database and applies
  * `fixture-issuance-ledger.sql` to the existing ledger):
  *
@@ -115,6 +139,11 @@
  * no other variable: the two DSNs, the offline provisioner's directory and `pnpm build`'s artifacts.
  *
  *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --publication-interruption
+ *
+ * The continuation-queue lane asks for the same three things once more, again on a fresh pair and no
+ * other variable: the two DSNs, the offline provisioner's directory, and the compiled artifacts.
+ *
+ *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --continuation-queue
  *
  * Exit `0` means every check passed, `1` means one did not, `2` means a precondition is missing.
  */
@@ -247,6 +276,37 @@ const PUBLICATION_DISPATCH_CLOCK = at(210);
 const PUBLICATION_DISPATCH_WAIT_MS = 120_000;
 const PUBLICATION_DISPATCH_TIMEOUT = 'the dispatched child did not leave inside its bounded wait';
 
+/**
+ * The continuation-queue lane's own numbers and instants.
+ *
+ * `QUEUE_BATCH_SIZE` further conversations are started and admitted through the ordinary services, so the
+ * tenant holds `33` genuinely distinct admissions. The last of them is the fixture this lane publishes:
+ * it is named by its own predetermined start key and its own predetermined message identity, never by an
+ * identifier the database generated, so "the last one" means the same row in every read of this run.
+ *
+ * `QUEUE_LAST_CLOCK` is one second after the match instant, so the 32 earlier completions queue their
+ * continuations strictly before the last one and the queue's own order is decided by the instant the
+ * completer wrote, not by this driver.
+ *
+ * `QUEUE_PASS_PAGE` is the page one compiled queue pass takes: the service's own default scan limit. A
+ * pass pauses at most that many rows, which is why two model-free passes cover the 32 older rows and the
+ * later row is the only one left for the publishing pass.
+ *
+ * The two wait instants are the published schedule of the compiled pause: `15s` for the first counted
+ * pause and `30s` for the second, so `+135` and `+165` are the instants the rows themselves name.
+ */
+const QUEUE_BATCH_SIZE = 32;
+const QUEUE_LAST_INDEX = QUEUE_BATCH_SIZE;
+const QUEUE_LAST_CLOCK = at(91);
+const QUEUE_TICK_CLOCK = at(120);
+const QUEUE_RESUME_CLOCK = at(135);
+const QUEUE_NEXT_DUE_CLOCK = at(165);
+const QUEUE_PASS_PAGE = 16;
+/** One preparation or lifecycle child drains at most two compiled pages; 33 turns are two children. */
+const QUEUE_DRAIN_LIMIT = 4;
+/** The most independently composed contexts one publishing child may hold, and it holds two. */
+const QUEUE_TICK_CONTEXTS = 2;
+
 /** The handoff journeys' own instants, all after the proof settled: nothing here reads a wall clock. */
 const UNAVAILABLE_CLOCK = at(210);
 const REQUESTED_CLOCK = at(240);
@@ -373,6 +433,35 @@ const memberText = (label, index) =>
   `Synthetic membership ${label} turn ${String(index).padStart(3, '0')}: one stored fixture reply of this conversation.`;
 
 /**
+ * One predetermined canonical lowercase UUIDv4 of the continuation-queue lane, derived from its label.
+ *
+ * The shape is the one `memberMessageId` builds — the digest of a fixture label, cut into the UUID fields
+ * with the version and variant nibbles fixed — so an identifier this lane hands to a product service is
+ * the same kind of value the product itself accepts, and every run derives the same value from the same
+ * literal. Nothing here is random and nothing is read back from the database.
+ */
+function queueFixtureId(label) {
+  const hex = createHash('sha256')
+    .update(`teekirol/synthetic/conversations/continuation-queue/${label}`)
+    .digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+/** K of one batched conversation: the start key its own start is idempotent on. */
+const queueStartKey = (index) => queueFixtureId(`start-key/${index}`);
+/** M of one batched conversation: the one client message identity this lane admits. */
+const queueMessageId = (index) => queueFixtureId(`client-message/${index}`);
+/**
+ * The public submission identity one challenge is proved under.
+ *
+ * It is derived from the challenge's own public alias `H`, so it is fixed before the request is made, it
+ * is unique per challenge, and the parent derives the same value the child used without either of them
+ * reading a verdict back. A shared identity would be scoped too, but one submission per challenge keeps
+ * the provider's own correlation one-to-one.
+ */
+const queueSubmissionId = (challengeAlias) => queueFixtureId(`submission/${challengeAlias}`);
+
+/**
  * The already running synthetic assistant, from the owner's two fixture values.
  *
  * Nothing is started, waited for or probed here: a missing value is a precondition, and the port and its
@@ -432,11 +521,27 @@ const argv = process.argv.slice(2);
  * A run names at most one, and every mode composes the same ordinary processes this file already
  * spawns; nothing here is a child role.
  */
-const MODE = ['--assistant', '--text-first', '--explicit-first', '--membership', '--publication-interruption']
-  .find((flag) => argv.includes(flag)) ?? null;
+const MODE = [
+  '--assistant',
+  '--text-first',
+  '--explicit-first',
+  '--membership',
+  '--publication-interruption',
+  '--continuation-queue',
+].find((flag) => argv.includes(flag)) ?? null;
 
 /** The roles this file also serves as its own children. Each one is one ordinary process. */
-const ROLE = ['--state', '--page', '--seed', '--maintain', '--handoff', '--operator'].find((flag) => argv.includes(flag)) ?? null;
+const ROLE = [
+  '--state',
+  '--page',
+  '--seed',
+  '--maintain',
+  '--handoff',
+  '--operator',
+  '--admit-batch',
+  '--prove',
+  '--tick',
+].find((flag) => argv.includes(flag)) ?? null;
 const isChild = ROLE !== null;
 
 /**
@@ -1092,6 +1197,291 @@ async function runOperatorChild() {
   }
 }
 
+/**
+ * `--admit-batch`: `WORKER_BATCH_SIZE` ordinary starts and guarded sends of the same owned subject.
+ *
+ * Nothing is seeded: each conversation is the composition's own atomic start, and each message is the
+ * ordinary guarded send, so every admission this child makes is the one a partner deployment would make —
+ * the credential, the subject alias, the start binding, the content gate's checkpoint and decision, the
+ * receipt and the occupied turn are all the product's. The child reports counts and member digests only.
+ */
+async function runBatchAdmitChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  applyTextChoice();
+  const rawCount = process.env.WORKER_BATCH_SIZE?.trim() ?? '';
+  const count = rawCount === '' ? QUEUE_BATCH_SIZE : Number(rawCount);
+  if (!Number.isInteger(count) || count < 1 || count > QUEUE_BATCH_SIZE) {
+    fatal(`WORKER_BATCH_SIZE must be one whole number of conversations, 1-${QUEUE_BATCH_SIZE}.`);
+  }
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-queue-admit-'));
+
+  try {
+    const composed = await composeReadFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      fixtureDir,
+      heldReply: null,
+    });
+    try {
+      const { foundation } = composed;
+      if (typeof foundation?.start?.start !== 'function' || typeof foundation?.send?.send !== 'function') {
+        throw new Error('the start and guarded send services did not resolve from DI');
+      }
+      const report = {
+        role: ROLE,
+        clock,
+        requested: count,
+        started: 0,
+        created: 0,
+        replayed: 0,
+        accepted: 0,
+        refusals: {},
+        conversationDigests: [],
+        receiptDigests: [],
+      };
+      for (let index = 1; index <= count; index += 1) {
+        const started = await foundation.start.start({
+          authorization: AUTHORIZATION,
+          subject: SUBJECT,
+          idempotencyKey: queueStartKey(index),
+        });
+        if (started.ok !== true) {
+          const key = `start:${typeof started.code === 'string' ? started.code : 'unknown_failure'}`;
+          report.refusals[key] = (report.refusals[key] ?? 0) + 1;
+          continue;
+        }
+        report.started += 1;
+        if (started.disposition === 'created') report.created += 1;
+        else report.replayed += 1;
+        const sent = await foundation.send.send({
+          authorization: AUTHORIZATION,
+          subject: SUBJECT,
+          conversationId: started.conversationId,
+          clientMessageId: queueMessageId(index),
+          text: CUSTOMER_TEXT,
+        });
+        if (sent.ok !== true) {
+          const key = `send:${typeof sent.code === 'string' ? sent.code : 'unknown_failure'}`;
+          report.refusals[key] = (report.refusals[key] ?? 0) + 1;
+          continue;
+        }
+        report.accepted += 1;
+        report.conversationDigests.push(digest(started.conversationId));
+        report.receiptDigests.push(digest(sent.receipt.messageId));
+      }
+      console.log(`READ_BATCH ${JSON.stringify(report)}`);
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * `--prove`: the ordinary submit and completion of the active scoped issuance tuples, in one process.
+ *
+ * The tuples are read from the immutable intents the lifecycle already committed and activated — one per
+ * admission, each with its public `H` and its own deadline — and never from a row this child writes. One
+ * of the two scopes is selected: `others` proves every active tuple but the last batched conversation,
+ * which is named by its own predetermined start key; `last` proves exactly that one. Each submission is
+ * offered the composition's own configured synthetic code under its own derived public submission
+ * identity, its verified answer is awaited, and only then is the completion called for the same tuple.
+ * No proof is ever offered twice and nothing is retried here.
+ */
+async function runProveChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
+  const scopeName = process.env.WORKER_PROVE_SCOPE?.trim() || 'others';
+  if (scopeName !== 'others' && scopeName !== 'last') fatal('WORKER_PROVE_SCOPE must name `others` or `last`.');
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-queue-prove-'));
+
+  try {
+    const composed = await composeReadFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      fixtureDir,
+      heldReply: null,
+    });
+    try {
+      const proof = composed.foundation?.proof ?? null;
+      const store = composed.composition?.store ?? null;
+      if (proof === null || typeof proof.submit !== 'function' || typeof proof.complete !== 'function') {
+        throw new Error('the guarded proof service did not resolve from DI');
+      }
+      if (store === null || store.prisma === undefined) throw new Error('the composition exposed no store');
+
+      const intents = await store.prisma.conversationIssuanceIntent.findMany({
+        where: { companyId: COMPANY_ID, state: 'active' },
+        orderBy: [{ challengeAlias: 'asc' }],
+      });
+      const lastConversation = await store.prisma.conversation.findFirst({
+        where: { companyId: COMPANY_ID, startKey: queueStartKey(QUEUE_LAST_INDEX) },
+      });
+      const lastConversationId = lastConversation === null ? null : lastConversation.conversationId;
+      const selected = intents.filter((intent) =>
+        scopeName === 'last'
+          ? intent.conversationId === lastConversationId
+          : intent.conversationId !== lastConversationId,
+      );
+      const code = composed.config.verification.code;
+      const report = {
+        role: ROLE,
+        phase,
+        scope: scopeName,
+        clock,
+        activeTuples: intents.length,
+        lastNamed: lastConversationId !== null,
+        selected: selected.length,
+        verified: 0,
+        completed: 0,
+        refusals: {},
+        aliasDigests: [],
+      };
+      for (const intent of selected) {
+        const request = {
+          authorization: AUTHORIZATION,
+          subject: SUBJECT,
+          conversationId: intent.conversationId,
+          challengeAlias: intent.challengeAlias,
+          submissionId: queueSubmissionId(intent.challengeAlias),
+        };
+        const submitted = await proof.submit({ ...request, proof: code });
+        if (submitted.ok !== true) {
+          const key = `submit:${typeof submitted.code === 'string' ? submitted.code : 'unknown_failure'}`;
+          report.refusals[key] = (report.refusals[key] ?? 0) + 1;
+          continue;
+        }
+        if (submitted.outcome !== 'verified') {
+          const key = `verdict:${submitted.outcome}`;
+          report.refusals[key] = (report.refusals[key] ?? 0) + 1;
+          continue;
+        }
+        report.verified += 1;
+        const completed = await proof.complete(request);
+        if (completed.ok !== true) {
+          const key = `complete:${typeof completed.code === 'string' ? completed.code : 'unknown_failure'}`;
+          report.refusals[key] = (report.refusals[key] ?? 0) + 1;
+          continue;
+        }
+        if (completed.kind !== 'completed' || completed.continuationQueued !== true) {
+          const key = `completion:${typeof completed.kind === 'string' ? completed.kind : 'unknown_kind'}`;
+          report.refusals[key] = (report.refusals[key] ?? 0) + 1;
+          continue;
+        }
+        report.completed += 1;
+        report.aliasDigests.push(digest(intent.challengeAlias));
+      }
+      console.log(`READ_PROVE ${JSON.stringify(report)}`);
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * `--tick`: one call of the compiled continuation-queue service port, in `WORKER_TICK_CONTEXTS` contexts.
+ *
+ * With `WORKER_TICK_MODEL=none` the composition has no held-reply option at all, so the pass can decide
+ * and schedule but never drafts: that is the model-free pass. With `model` every context shares this one
+ * process's own in-process port, which records each dispatch — the field names it was handed, the channel,
+ * digest-only identities, whether the text was the admitted one — and answers with this file's fixed
+ * reply. The contexts are composed independently and their passes are started together with `Promise.all`;
+ * nothing imposes a database interleaving between them, so whatever the two passes did is what happened.
+ */
+async function runQueueTickChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
+  const tickModel = process.env.WORKER_TICK_MODEL?.trim() || 'none';
+  if (tickModel !== 'none' && tickModel !== 'model') {
+    fatal('WORKER_TICK_MODEL must name `none` or `model`.');
+  }
+  const rawContexts = process.env.WORKER_TICK_CONTEXTS?.trim() ?? '';
+  const contexts = rawContexts === '' ? 1 : Number(rawContexts);
+  if (!Number.isInteger(contexts) || contexts < 1 || contexts > QUEUE_TICK_CONTEXTS) {
+    fatal(`WORKER_TICK_CONTEXTS must be one whole number of contexts, 1-${QUEUE_TICK_CONTEXTS}.`);
+  }
+  applyTextChoice();
+
+  /** Every dispatch of this process, from every context, counted once. No text is kept. */
+  const model = { calls: 0, views: [] };
+  const port = {
+    async draft(view) {
+      model.calls += 1;
+      model.views.push({
+        fieldNames: Object.keys(view).sort(),
+        channel: view.channel,
+        conversationIdDigest: digest(view.conversationId),
+        messageIdDigest: digest(view.messageId),
+        requestedAt: view.requestedAt,
+        textLength: view.text.length,
+        textMatchesCustomer: view.text === CUSTOMER_TEXT,
+        summaryPresent: view.requestSummary !== null,
+      });
+      return { kind: 'reply', text: MODEL_REPLY_TEXT };
+    },
+  };
+
+  const composed = [];
+  const fixtureDirs = [];
+  try {
+    for (let index = 0; index < contexts; index += 1) {
+      const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-queue-tick-'));
+      fixtureDirs.push(fixtureDir);
+      composed.push(
+        await composeReadFoundation({
+          databaseUrl: application.url,
+          ledgerDsn: ledger.url,
+          clock,
+          fixtureDir,
+          heldReply: tickModel === 'model' ? { model: port } : null,
+        }),
+      );
+    }
+    const services = composed.map((entry) => entry.foundation?.proof ?? null);
+    if (services.some((service) => service === null || typeof service.tick !== 'function')) {
+      throw new Error('the continuation queue service did not resolve from DI');
+    }
+    const passes = await Promise.all(services.map((service) => service.tick()));
+    console.log(
+      `READ_TICK ${JSON.stringify({
+        role: ROLE,
+        phase,
+        clock,
+        tickModel,
+        contexts,
+        passes,
+        modelCalls: model.calls,
+        views: model.views,
+      })}`,
+    );
+  } finally {
+    for (const entry of composed) {
+      await entry.app.close().catch(() => undefined);
+      await entry.composition.stop().catch(() => undefined);
+    }
+    for (const dir of fixtureDirs) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ------------------------------------------------------------------ parent: child processes
 
 /** A bounded, redacted excerpt of a child's output, for a failure line only. */
@@ -1248,6 +1638,32 @@ function runHandoff(databaseUrl, ledgerDsn, clock, extra = {}) {
 /** One ordinary operator session, in a process of its own: this is the restart. */
 function runOperator(databaseUrl, ledgerDsn, clock) {
   return runReadRole('--operator', databaseUrl, ledgerDsn, clock, {});
+}
+
+/** One continuation-queue role of this file, in a process of its own, with this lane's explicit inputs. */
+function runQueueChild(role, databaseUrl, ledgerDsn, clock, extra = {}) {
+  const run = runNode(
+    SELF,
+    [role],
+    childEnv({
+      DATABASE_URL: databaseUrl,
+      WORKER_FIXTURE_LEDGER_DSN: ledgerDsn,
+      WORKER_CLOCK: clock,
+      WORKER_PHASE: extra.phase ?? null,
+      WORKER_TEXT_CHOICE: extra.textChoice ?? null,
+      WORKER_BATCH_SIZE: extra.batchSize === undefined || extra.batchSize === null ? null : `${extra.batchSize}`,
+      WORKER_PROVE_SCOPE: extra.proveScope ?? null,
+      WORKER_TICK_MODEL: extra.tickModel ?? null,
+      WORKER_TICK_CONTEXTS:
+        extra.tickContexts === undefined || extra.tickContexts === null ? null : `${extra.tickContexts}`,
+    }),
+  );
+  const prefix = role === '--admit-batch' ? 'READ_BATCH ' : role === '--prove' ? 'READ_PROVE ' : 'READ_TICK ';
+  return {
+    ok: run.status === 0,
+    report: run.json(prefix),
+    output: boundedOutput(run.output, run.status),
+  };
 }
 
 // ------------------------------------------------------------------- parent: independent readback
@@ -1750,6 +2166,395 @@ async function readMembership(databaseUrl, conversationId) {
         provenance: member.provenance,
         createdAt: isoOrNull(member.createdAt),
       })),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The continuation queue's own rows, read on this driver's own connection and reduced to bounded facts.
+ *
+ * The parent never composes the application for this: what it compares is what the compiled services
+ * committed — one accepted receipt per conversation, the active scoped issuance tuple, its prompt, the
+ * held turn and the held link, the proof scope, the counted slot and its verdict, the completion, the
+ * deterministic `identity_verified` audit the completion appended, and the continuation with its exact
+ * scheduled fields. A conversation is named by the fixture that created it (`smoke`, `batch-1` …) from its
+ * start key, and every identity inside a fact is a digest, so nothing here prints a row identifier, a
+ * text, an address or a proof.
+ *
+ * The expected `identity_verified` event id of each completion is derived here with the compiled
+ * product's own helper, from exactly the three facts that granted it, and nothing else is accepted in its
+ * place.
+ *
+ * The expected opaque submission identity of each grant is derived here too, with the compiled helper
+ * the slot store and the completer both use, from the row's own scoped verification and the public `S`
+ * this run derives for that verification's own challenge alias. The stored reference is opaque, so it is
+ * compared as a digest with that derivation, with the slot's own reference digest of the same label and
+ * reservation, and with the verdict's; the slot's exact public `S` is compared as a digest against the
+ * same intended value, and never reported.
+ */
+const byLabel = (a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
+const byVerificationDigest = (a, b) =>
+  a.verificationDigest < b.verificationDigest ? -1 : a.verificationDigest > b.verificationDigest ? 1 : 0;
+
+async function readQueueFacts(databaseUrl) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const { challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
+  const { identityVerifiedEventId } = apiRequire('./dist/conversations/proof-service.js');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const conversations = await prisma.conversation.findMany({ where: { companyId: COMPANY_ID } });
+    const receipts = await prisma.conversationReceipt.findMany({ where: { companyId: COMPANY_ID } });
+    const continuations = await prisma.conversationContinuation.findMany({ where: { companyId: COMPANY_ID } });
+    const completions = await prisma.conversationProofCompletion.findMany({ where: { companyId: COMPANY_ID } });
+    const intents = await prisma.conversationIssuanceIntent.findMany({ where: { companyId: COMPANY_ID } });
+    const scopes = await prisma.conversationProofScope.findMany({ where: { companyId: COMPANY_ID } });
+    const reservations = await prisma.verificationAttemptReservation.findMany({
+      where: { companyId: COMPANY_ID },
+    });
+    const verdicts = await prisma.conversationProofVerdict.findMany({ where: { companyId: COMPANY_ID } });
+    const turns = await prisma.conversationTurn.findMany({ where: { companyId: COMPANY_ID } });
+    const deliveries = await prisma.inboundDelivery.findMany({ where: { companyId: COMPANY_ID } });
+    const members = await prisma.conversationMessageVisibility.findMany({
+      where: { companyId: COMPANY_ID },
+      orderBy: [{ conversationId: 'asc' }, { sequence: 'asc' }],
+    });
+    const messages = await prisma.caseMessage.findMany({
+      where: { companyId: COMPANY_ID, messageId: { in: members.map((member) => member.messageId) } },
+      select: {
+        messageId: true,
+        direction: true,
+        text: true,
+        inReplyToMessageId: true,
+        createdAt: true,
+        caseId: true,
+      },
+    });
+    const events = await prisma.auditEventRecord.findMany({
+      where: { companyId: COMPANY_ID, kind: 'identity_verified' },
+      orderBy: [{ occurredAt: 'asc' }, { eventId: 'asc' }],
+      select: { eventId: true, caseId: true, occurredAt: true },
+    });
+    const caseCount = await prisma.serviceCase.count({ where: { companyId: COMPANY_ID } });
+    const handoffs = await prisma.handoffRecord.count({ where: { companyId: COMPANY_ID } });
+    const operations = await prisma.operation.count({ where: { companyId: COMPANY_ID } });
+    const proposals = await prisma.actionProposalRecord.count({ where: { companyId: COMPANY_ID } });
+    const quoteBindings = await prisma.guardQuoteBinding.count({ where: { companyId: COMPANY_ID } });
+    const quarantines = await prisma.caseOriginQuarantine.count({ where: { companyId: COMPANY_ID } });
+
+    const batchLabels = new Map();
+    for (let index = 1; index <= QUEUE_BATCH_SIZE; index += 1) {
+      batchLabels.set(queueStartKey(index), `batch-${index}`);
+    }
+    const labelByConversation = new Map(
+      conversations.map((conversation) => [
+        conversation.conversationId,
+        batchLabels.get(conversation.startKey) ?? 'smoke',
+      ]),
+    );
+    const label = (conversationId) => labelByConversation.get(conversationId) ?? 'unknown';
+    const labelByVerification = new Map(
+      intents.map((intent) => [intent.verificationId, label(intent.conversationId)]),
+    );
+    const messageById = new Map(messages.map((message) => [message.messageId, message]));
+    /**
+     * The intended public `S` of each verification, and the two opaque identities the product derives
+     * from it: the public `S` itself as a digest, and the scoped submission reference the slot store and
+     * the completer both write, computed by the compiled helper from that verification and that `S`
+     * alone. Nothing is read back from a row to build it.
+     */
+    const intendedSubmission = new Map(
+      intents.map((intent) => {
+        const publicS = queueSubmissionId(intent.challengeAlias);
+        return [
+          intent.verificationId,
+          {
+            publicDigest: digest(publicS),
+            opaqueDigest: digest(challengeSubmissionRequestId(COMPANY_ID, intent.verificationId, publicS)),
+          },
+        ];
+      }),
+    );
+
+    const continuationFacts = continuations
+      .map((row) => ({
+        label: label(row.conversationId),
+        conversationId: row.conversationId,
+        clientMessageId: row.clientMessageId,
+        challengeAlias: row.challengeAlias,
+        caseDigest: digest(row.caseId),
+        ownerDigest: digest(row.clientMessageId),
+        aliasDigest: digest(row.challengeAlias),
+        state: row.state,
+        queuedAt: isoOrNull(row.queuedAt),
+        dueAt: isoOrNull(row.dueAt),
+        attemptCount: row.attemptCount,
+        scheduleVersion: row.scheduleVersion,
+        completedAt: isoOrNull(row.completedAt),
+        retiredAt: isoOrNull(row.retiredAt),
+      }))
+      .sort(byLabel);
+    const completionFacts = completions
+      .map((row) => ({
+        label: label(row.conversationId),
+        verificationDigest: digest(row.verificationId),
+        submissionDigest: digest(row.submissionRef),
+        expectedSubmissionDigest: intendedSubmission.get(row.verificationId)?.opaqueDigest ?? null,
+        publicSubmissionDigest: intendedSubmission.get(row.verificationId)?.publicDigest ?? null,
+        attemptNumber: row.attemptNumber,
+        state: row.state,
+        grantedAt: isoOrNull(row.grantedAt),
+        completedAt: isoOrNull(row.completedAt),
+        caseDigest: digest(row.caseId),
+        eventDigest: digest(identityVerifiedEventId(COMPANY_ID, row.verificationId, row.submissionRef)),
+      }))
+      .sort(byLabel);
+    const intentFacts = intents
+      .map((row) => ({
+        label: label(row.conversationId),
+        verificationDigest: digest(row.verificationId),
+        aliasDigest: digest(row.challengeAlias),
+        issueKeyDigest: digest(row.issueKey),
+        state: row.state,
+        generation: row.generation,
+        activatedAt: isoOrNull(row.activatedAt),
+        promptedAt: isoOrNull(row.promptedAt),
+        terminalAt: isoOrNull(row.terminalAt),
+      }))
+      .sort(byLabel);
+    const scopeFacts = scopes
+      .map((row) => ({
+        label: label(row.conversationId),
+        verificationDigest: digest(row.verificationId),
+        aliasDigest: digest(row.challengeAlias),
+        issueKeyDigest: digest(row.issueKey),
+        attemptLimit: row.attemptLimit,
+        expiresAt: isoOrNull(row.expiresAt),
+        recordedAt: isoOrNull(row.recordedAt),
+      }))
+      .sort(byLabel);
+    const slotFacts = reservations
+      .map((row) => ({
+        label: labelByVerification.get(row.verificationId) ?? 'unknown',
+        verificationDigest: digest(row.verificationId),
+        outcome: row.outcome,
+        attemptNumber: row.attemptNumber,
+        bound: row.apiSubmissionId !== null,
+        submissionDigest: digest(row.submissionRef),
+        apiSubmissionDigest: row.apiSubmissionId === null ? null : digest(row.apiSubmissionId),
+        publicSubmissionDigest: intendedSubmission.get(row.verificationId)?.publicDigest ?? null,
+        reservationDigest: digest(row.reservationId),
+        reservedAt: isoOrNull(row.reservedAt),
+      }))
+      .sort((a, b) => byLabel(a, b) || a.attemptNumber - b.attemptNumber);
+    const verdictFacts = verdicts
+      .map((row) => ({
+        label: labelByVerification.get(row.verificationId) ?? 'unknown',
+        verificationDigest: digest(row.verificationId),
+        submissionDigest: digest(row.submissionRef),
+        result: row.result,
+        attemptNumber: row.attemptNumber,
+      }))
+      .sort((a, b) => byLabel(a, b) || a.attemptNumber - b.attemptNumber);
+    const turnFacts = turns
+      .map((row) => ({
+        label: label(row.conversationId),
+        ownerDigest: digest(row.clientMessageId),
+        state: row.state,
+        reservedAt: isoOrNull(row.reservedAt),
+      }))
+      .sort(byLabel);
+    const heldByLabel = {};
+    for (const delivery of deliveries) {
+      if (delivery.heldVerificationId === null) continue;
+      const key = labelByVerification.get(delivery.heldVerificationId) ?? 'unknown';
+      heldByLabel[key] = (heldByLabel[key] ?? 0) + 1;
+    }
+    const heldTotal = Object.values(heldByLabel).reduce((sum, count) => sum + count, 0);
+    const receiptFacts = conversations
+      .map((conversation) => {
+        const rows = receipts.filter((row) => row.conversationId === conversation.conversationId);
+        const first = rows[0] ?? null;
+        return {
+          label: label(conversation.conversationId),
+          total: rows.length,
+          accepted: rows.filter((row) => row.state === 'accepted').length,
+          callerDigest: first === null ? null : digest(first.clientMessageId),
+          serverMessageDigest: first === null || first.messageId === null ? null : digest(first.messageId),
+          acceptedAt: first === null ? null : isoOrNull(first.acceptedAt),
+          admissionOrdinal: first === null || first.admissionOrdinal === null ? null : Number(first.admissionOrdinal),
+        };
+      })
+      .sort(byLabel);
+    const memberFacts = conversations
+      .map((conversation) => {
+        const rows = members.filter((member) => member.conversationId === conversation.conversationId);
+        const reply = rows.find((member) => member.provenance === 'model_reply') ?? null;
+        const replyMessage = reply === null ? null : messageById.get(reply.messageId) ?? null;
+        return {
+          label: label(conversation.conversationId),
+          conversationId: conversation.conversationId,
+          shape: rows.map((member) => `${Number(member.sequence)}:${member.role}:${member.provenance}`),
+          memberDigests: rows.map((member) => digest(member.messageId)),
+          idDigest: digest(rows.map((member) => member.messageId).join(':')),
+          createdAtDigest: digest(rows.map((member) => isoOrNull(member.createdAt)).join(':')),
+          customerDigest: rows[0] === undefined ? null : digest(rows[0].messageId),
+          customerCount: rows.filter((member) => member.role === 'customer').length,
+          replyCount: rows.filter((member) => member.provenance === 'model_reply').length,
+          replyDigest: reply === null ? null : digest(reply.messageId),
+          reply:
+            replyMessage === null
+              ? null
+              : {
+                  direction: replyMessage.direction,
+                  createdAt: isoOrNull(replyMessage.createdAt),
+                  inReplyToDigest:
+                    replyMessage.inReplyToMessageId === null ? null : digest(replyMessage.inReplyToMessageId),
+                  textIsExpected: replyMessage.text === MODEL_REPLY_TEXT,
+                  caseDigest: digest(replyMessage.caseId),
+                },
+        };
+      })
+      .sort(byLabel);
+    const conversationFacts = conversations
+      .map((conversation) => ({
+        label: label(conversation.conversationId),
+        conversationId: conversation.conversationId,
+        casePresent: conversation.caseId !== null,
+        caseDigest: conversation.caseId === null ? null : digest(conversation.caseId),
+        admissionCounter: Number(conversation.admissionCounter),
+        visibilityCounter: Number(conversation.visibilityCounter),
+        retired: conversation.retiredAt !== null,
+      }))
+      .sort(byLabel);
+    const eventFacts = events.map((row) => ({
+      eventDigest: digest(row.eventId),
+      caseDigest: digest(row.caseId),
+      occurredAt: isoOrNull(row.occurredAt),
+    }));
+    const found = new Set(conversationFacts.map((conversation) => conversation.label));
+    const missingBatch = [];
+    for (let index = 1; index <= QUEUE_BATCH_SIZE; index += 1) {
+      if (!found.has(`batch-${index}`)) missingBatch.push(`batch-${index}`);
+    }
+
+    return {
+      conversationCount: conversations.length,
+      smokeCount: conversationFacts.filter((conversation) => conversation.label === 'smoke').length,
+      missingBatch,
+      receipts: { total: receipts.length, distinctPairs: new Set(receipts.map((row) => `${row.conversationId}:${row.clientMessageId}`)).size, perConversation: receiptFacts },
+      continuations: continuationFacts,
+      completions: completionFacts,
+      intents: intentFacts,
+      scopes: scopeFacts,
+      slots: slotFacts,
+      verdicts: verdictFacts,
+      turns: turnFacts,
+      heldByLabel,
+      heldTotal,
+      members: memberFacts,
+      conversations: conversationFacts,
+      identityEvents: eventFacts,
+      cases: caseCount,
+      handoffs,
+      operations,
+      proposals,
+      quoteBindings,
+      quarantines,
+      detail: JSON.stringify({
+        conversations: conversations.length,
+        acceptedReceipts: receiptFacts.reduce((sum, row) => sum + row.accepted, 0),
+        continuations: continuationFacts.length,
+        completions: completionFacts.length,
+        intents: intentFacts.length,
+        scopes: scopeFacts.length,
+        slots: slotFacts.length,
+        verdicts: verdictFacts.length,
+        turns: turnFacts.length,
+        heldLinks: heldTotal,
+        identityEvents: eventFacts.length,
+        replies: memberFacts.reduce((sum, row) => sum + row.replyCount, 0),
+        cases: caseCount,
+      }),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The provider's own ledger across every verification of this tenant, on this driver's own connection.
+ *
+ * One row per actual issue entry, one realized acceptance per scoped `(tenant, issue key)`, one entry per
+ * actual check and one realized result per correlation. The report keeps the totals and, per verification,
+ * the issue key, the acceptance instant, the entry counts and — for the proof half — the realized verdict
+ * and the correlation it was realized under. That correlation is the counted reservation's own server
+ * identity, so the parent compares it with the reservation row it read independently: one match, for the
+ * one slot, under the one submission. Nothing here prints a key, an instant's owner or a proof.
+ */
+async function readQueueLedger(ledgerDsn) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
+  try {
+    const totals = await prisma.$queryRaw`
+      SELECT
+        (SELECT count(*)::int FROM conversations_fixture.issuance_invocation
+          WHERE company_id = ${COMPANY_ID}::uuid) AS issue_entries,
+        (SELECT count(*)::int FROM conversations_fixture.issuance_acceptance
+          WHERE company_id = ${COMPANY_ID}::uuid) AS issue_acceptances,
+        (SELECT count(DISTINCT issue_key)::int FROM conversations_fixture.issuance_acceptance
+          WHERE company_id = ${COMPANY_ID}::uuid) AS issue_keys,
+        (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation
+          WHERE company_id = ${COMPANY_ID}::uuid) AS check_entries,
+        (SELECT count(*)::int FROM conversations_fixture.proof_check_result
+          WHERE company_id = ${COMPANY_ID}::uuid) AS check_results`;
+    const issues = await prisma.$queryRaw`
+      SELECT verification_id, issue_key, accepted_at, expires_at
+        FROM conversations_fixture.issuance_acceptance
+       WHERE company_id = ${COMPANY_ID}::uuid
+       ORDER BY accepted_at ASC, verification_id ASC`;
+    const issueEntries = await prisma.$queryRaw`
+      SELECT verification_id, count(*)::int AS entries
+        FROM conversations_fixture.issuance_invocation
+       WHERE company_id = ${COMPANY_ID}::uuid
+       GROUP BY verification_id`;
+    const checks = await prisma.$queryRaw`
+      SELECT r.verification_id, r.correlation, r.outcome, r.observed_at,
+             (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation i
+               WHERE i.company_id = r.company_id AND i.verification_id = r.verification_id) AS entries
+        FROM conversations_fixture.proof_check_result r
+       WHERE r.company_id = ${COMPANY_ID}::uuid
+       ORDER BY r.observed_at ASC, r.verification_id ASC`;
+    const entriesByVerification = new Map(
+      issueEntries.map((row) => [`${row.verification_id}`, Number(row.entries)]),
+    );
+    return {
+      totals: {
+        issueEntries: Number(totals[0]?.issue_entries ?? 0),
+        issueAcceptances: Number(totals[0]?.issue_acceptances ?? 0),
+        issueKeys: Number(totals[0]?.issue_keys ?? 0),
+        checkEntries: Number(totals[0]?.check_entries ?? 0),
+        checkResults: Number(totals[0]?.check_results ?? 0),
+      },
+      issues: issues
+        .map((row) => ({
+          verificationDigest: digest(row.verification_id),
+          issueKeyDigest: digest(row.issue_key),
+          acceptedAt: isoOrNull(row.accepted_at),
+          expiresAt: isoOrNull(row.expires_at),
+          entries: entriesByVerification.get(`${row.verification_id}`) ?? 0,
+        }))
+        .sort(byVerificationDigest),
+      checks: checks
+        .map((row) => ({
+          verificationDigest: digest(row.verification_id),
+          correlationDigest: digest(row.correlation),
+          outcome: row.outcome,
+          observedAt: isoOrNull(row.observed_at),
+          entries: Number(row.entries),
+        }))
+        .sort(byVerificationDigest),
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
@@ -3353,6 +4158,701 @@ async function publicationInterruptionJourney(application, ledger) {
   );
 }
 
+/**
+ * `--continuation-queue`: 33 real admissions, 33 ordinary proofs, and the compiled queue pass itself.
+ *
+ * The queue this lane reads and moves is the product's own: nothing here inserts, updates or deletes a
+ * row, and no SQL of any kind is issued — every write on the application side is a compiled service call
+ * and every read on the parent side is a plain SELECT on its own connection. The setup is therefore only
+ * an *ordering* of ordinary operations: 33 conversations started and admitted through the real start and
+ * guarded send services, drained by the existing preparation-only and full issuance roles at their own
+ * fixed instants, and proved by two ordinary children — 32 of them at the match instant and the
+ * last-created fixture one second later at its own. What the tests then assert is that the resulting
+ * queue, its schedule, its one publication and the provider's ledger match that ordering exactly.
+ *
+ * The two model-free passes and the publishing pass are separate clean processes. The publishing child
+ * composes two independent contexts on the same pair at the same injected instant and starts both passes
+ * with `Promise.all`: nothing here imposes an interleaving, arranges a lock order, or claims that the two
+ * passes overlapped, serialized or collided. What is claimed is only what the rows say afterwards — one
+ * reply, one draft, one finished continuation, one visible member and 32 rows exactly where their own
+ * scheduled instants left them.
+ */
+async function continuationQueueJourney(application, ledger) {
+  // The compiled product's own deterministic event helper is what every read of this lane is judged by.
+  if (!existsSync(join(API_DIR, 'dist/conversations/proof-service.js'))) {
+    fatal('conversations/proof-service.js is missing. Run `pnpm build` first.');
+  }
+
+  /**
+   * The queue's own total order, exactly as the compiled scan states it: the due instant, then C, M and H.
+   * Two passes at one instant therefore read the same page in the same order, which is what makes an
+   * expected page comparable with the rows that actually moved.
+   */
+  const dueOrder = (rows) => [...rows].sort(compareDue);
+  function compareDue(left, right) {
+    const keys = [
+      [left.dueAt ?? '', right.dueAt ?? ''],
+      [left.conversationId, right.conversationId],
+      [left.clientMessageId, right.clientMessageId],
+      [left.challengeAlias, right.challengeAlias],
+    ];
+    for (const [a, b] of keys) {
+      if (a === b) continue;
+      return a < b ? -1 : 1;
+    }
+    return 0;
+  }
+  /** Every row's scheduling tuple, by fixture label: the only thing a queue pass may move. */
+  const schedules = (facts) =>
+    JSON.stringify(
+      facts.continuations.map((row) => [
+        row.label,
+        row.state,
+        row.dueAt,
+        row.attemptCount,
+        row.scheduleVersion,
+        row.completedAt,
+      ]),
+    );
+  /** Every identity a pass must leave exactly as it found it. */
+  const identities = (facts) =>
+    JSON.stringify({
+      receipts: facts.receipts,
+      conversations: facts.conversations,
+      intents: facts.intents,
+      scopes: facts.scopes,
+      slots: facts.slots,
+      verdicts: facts.verdicts,
+      completions: facts.completions,
+      continuations: facts.continuations.map((row) => [
+        row.label,
+        row.ownerDigest,
+        row.aliasDigest,
+        row.caseDigest,
+        row.queuedAt,
+      ]),
+      members: facts.members.map((row) => [row.label, row.shape, row.idDigest, row.replyDigest, row.reply]),
+      events: facts.identityEvents,
+      held: Object.entries(facts.heldByLabel).sort(),
+      turns: facts.turns,
+      effects: [facts.handoffs, facts.operations, facts.proposals, facts.quoteBindings, facts.quarantines],
+    });
+  /** The rows a pass moved, by label, with the schedule each of them carries now. */
+  const moved = (before, after) => {
+    const tuple = (row) =>
+      JSON.stringify([row.state, row.dueAt, row.attemptCount, row.scheduleVersion, row.completedAt]);
+    const previous = new Map(before.continuations.map((row) => [row.label, tuple(row)]));
+    return after.continuations
+      .filter((row) => previous.get(row.label) !== tuple(row))
+      .map((row) => ({
+        label: row.label,
+        state: row.state,
+        dueAt: row.dueAt,
+        attemptCount: row.attemptCount,
+        scheduleVersion: row.scheduleVersion,
+        completedAt: row.completedAt,
+      }));
+  };
+  const labelsOf = (rows) => JSON.stringify(rows.map((row) => row.label).sort());
+  const replyTotal = (facts) => facts.members.reduce((sum, row) => sum + row.replyCount, 0);
+
+  // 1. The one trusted admission: the smoke provisions this pair's principal, kid and proof scope and
+  // admits its first turn. Everything below is that same owned synthetic subject and credential.
+  const admission = runAdmission(application.url);
+  check('the trusted smoke admitted one conversation with the proof scope', admission.ok, admission.output);
+  if (!admission.ok) return;
+  if (admission.conversationId === null) {
+    check('the admitted conversation is named', false, 'the smoke printed no synthetic C');
+    return;
+  }
+  console.log(`synthetic C digest=${digest(admission.conversationId)}`);
+
+  // 2. The 32 further conversations: 32 predetermined start keys, one guarded send each, one instant.
+  const batch = runQueueChild('--admit-batch', application.url, ledger.url, ADMISSION_CLOCK, {
+    phase: 'queue-admit-batch',
+  });
+  check(
+    '32 further ordinary starts were created and 32 ordinary guarded sends were accepted, with no replay and no refusal',
+    batch.ok === true &&
+      batch.report?.requested === QUEUE_BATCH_SIZE &&
+      batch.report.started === QUEUE_BATCH_SIZE &&
+      batch.report.created === QUEUE_BATCH_SIZE &&
+      batch.report.replayed === 0 &&
+      batch.report.accepted === QUEUE_BATCH_SIZE &&
+      batch.report.conversationDigests.length === QUEUE_BATCH_SIZE &&
+      batch.report.receiptDigests.length === QUEUE_BATCH_SIZE &&
+      new Set(batch.report.conversationDigests).size === QUEUE_BATCH_SIZE &&
+      Object.keys(batch.report.refusals ?? {}).length === 0,
+    batch.output,
+  );
+  if (batch.ok !== true) return;
+
+  // 3. 33 genuinely distinct admissions, read on this driver's own connection.
+  const admitted = await readQueueFacts(application.url);
+  check(
+    'the tenant holds exactly 33 distinct conversations with one accepted receipt each, named by their own start keys',
+    admitted.conversationCount === 33 &&
+      admitted.smokeCount === 1 &&
+      admitted.missingBatch.length === 0 &&
+      admitted.receipts.total === 33 &&
+      admitted.receipts.distinctPairs === 33 &&
+      admitted.receipts.perConversation.length === 33 &&
+      admitted.receipts.perConversation.every((row) => row.accepted === 1 && row.total === 1) &&
+      admitted.receipts.perConversation.every((row) => row.admissionOrdinal === 1) &&
+      admitted.cases === 0,
+    admitted.detail,
+  );
+  if (admitted.conversationCount !== 33) return;
+
+  // 4. The existing issuance roles, at their own fixed instants, in their own bounded pages.
+  const preparePasses = [];
+  let preparedTotal = 0;
+  for (let pass = 0; pass < QUEUE_DRAIN_LIMIT; pass += 1) {
+    const run = runIssuanceRole('--prepare', application.url, ledger.url, PREPARE_CLOCK);
+    const prepared = run.ok ? run.report?.work?.prepared ?? 0 : 0;
+    preparePasses.push({ ok: run.ok, prepared, output: run.output });
+    if (!run.ok) break;
+    preparedTotal += prepared;
+    if (prepared === 0) break;
+  }
+  const prepareSettled =
+    preparePasses.every((pass) => pass.ok) &&
+    preparePasses.length >= 2 &&
+    preparePasses[preparePasses.length - 1].prepared === 0;
+  check(
+    'the preparation-only passes drained every admitted turn into one prepared intent each, and then found nothing left',
+    prepareSettled && preparedTotal === 33,
+    `${JSON.stringify(preparePasses.map((pass) => pass.prepared))} | ${
+      preparePasses.find((pass) => !pass.ok)?.output ?? ''
+    }`,
+  );
+  if (!prepareSettled || preparedTotal !== 33) return;
+
+  const issuePasses = [];
+  let activatedTotal = 0;
+  let promptedTotal = 0;
+  for (let pass = 0; pass < QUEUE_DRAIN_LIMIT; pass += 1) {
+    const run = runIssuanceRole('--issue', application.url, ledger.url, ISSUE_CLOCK);
+    const activated = run.ok ? run.report?.issuance?.activated ?? 0 : 0;
+    const prompted = run.ok ? run.report?.issuance?.prompted ?? 0 : 0;
+    issuePasses.push({ ok: run.ok, activated, prompted, output: run.output });
+    if (!run.ok) break;
+    activatedTotal += activated;
+    promptedTotal += prompted;
+    if (activated === 0) break;
+  }
+  const issueSettled =
+    issuePasses.every((pass) => pass.ok) &&
+    issuePasses.length >= 2 &&
+    issuePasses[issuePasses.length - 1].activated === 0;
+  check(
+    'the full lifecycle passes issued, activated and prompted exactly the 33 prepared intents, and then found nothing left',
+    issueSettled && activatedTotal === 33 && promptedTotal === 33,
+    `${JSON.stringify(issuePasses.map((pass) => [pass.activated, pass.prompted]))} | ${
+      issuePasses.find((pass) => !pass.ok)?.output ?? ''
+    }`,
+  );
+  if (!issueSettled || activatedTotal !== 33) return;
+
+  // 5. Before any proof: the scoped tuple each lifecycle committed, its prompt, its receipt and its held
+  // turn. The scope row and the counted slot are written by the submit itself, so they are read after it.
+  const beforeProof = await readQueueFacts(application.url);
+  const issuedShape = JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']);
+  check(
+    'before any proof the 33 cases hold one active scoped issuance tuple with its issued prompt, its accepted receipt and its held turn, and nothing of the proof path',
+    beforeProof.conversationCount === 33 &&
+      beforeProof.intents.length === 33 &&
+      beforeProof.intents.every(
+        (row) =>
+          row.state === 'active' &&
+          row.activatedAt === ISSUE_CLOCK &&
+          row.promptedAt === ISSUE_CLOCK &&
+          row.terminalAt === null,
+      ) &&
+      beforeProof.receipts.perConversation.every((row) => row.accepted === 1) &&
+      beforeProof.members.length === 33 &&
+      beforeProof.members.every((row) => JSON.stringify(row.shape) === issuedShape && row.replyCount === 0) &&
+      beforeProof.turns.length === 33 &&
+      beforeProof.heldTotal === 33 &&
+      beforeProof.scopes.length === 0 &&
+      beforeProof.slots.length === 0 &&
+      beforeProof.verdicts.length === 0 &&
+      beforeProof.completions.length === 0 &&
+      beforeProof.continuations.length === 0 &&
+      beforeProof.identityEvents.length === 0 &&
+      beforeProof.cases === 33,
+    beforeProof.detail,
+  );
+  note(
+    'the proof scope and the counted slot are written by the submit, so before it they do not exist: the pre-proof facts are the active scoped tuple, its prompt, its receipt and its held turn',
+  );
+  if (beforeProof.intents.length !== 33) return;
+
+  // 6. The ordinary proofs: 32 at the match instant, and the last-created fixture one instant later.
+  const provedOthers = runQueueChild('--prove', application.url, ledger.url, MATCH_CLOCK, {
+    phase: 'queue-prove-others',
+    proveScope: 'others',
+  });
+  check(
+    'one child offered the configured code to the 32 ordinary issued challenges and completed each grant',
+    provedOthers.ok === true &&
+      provedOthers.report?.activeTuples === 33 &&
+      provedOthers.report.lastNamed === true &&
+      provedOthers.report.selected === 32 &&
+      provedOthers.report.verified === 32 &&
+      provedOthers.report.completed === 32 &&
+      provedOthers.report.aliasDigests.length === 32 &&
+      new Set(provedOthers.report.aliasDigests).size === 32 &&
+      Object.keys(provedOthers.report.refusals ?? {}).length === 0,
+    provedOthers.output,
+  );
+  if (provedOthers.ok !== true) return;
+
+  const provedLast = runQueueChild('--prove', application.url, ledger.url, QUEUE_LAST_CLOCK, {
+    phase: 'queue-prove-last',
+    proveScope: 'last',
+  });
+  check(
+    'a separate child at the next instant proved and completed the last-created fixture, named by its own start key',
+    provedLast.ok === true &&
+      provedLast.report?.selected === 1 &&
+      provedLast.report.verified === 1 &&
+      provedLast.report.completed === 1 &&
+      Object.keys(provedLast.report.refusals ?? {}).length === 0,
+    provedLast.output,
+  );
+  if (provedLast.ok !== true) return;
+
+  // 7. What the proofs committed, and the queue the ordinary completer wrote: 32 older rows and one later.
+  const queued = await readQueueFacts(application.url);
+  const targetLabel = `batch-${QUEUE_LAST_INDEX}`;
+  const target = queued.continuations.find((row) => row.label === targetLabel) ?? null;
+  const targetMember = queued.members.find((row) => row.label === targetLabel) ?? null;
+  const olderRows = queued.continuations.filter((row) => row.label !== targetLabel);
+  check(
+    'each of the 33 cases settled exactly one verified proof: one scope of its own active tuple, one counted slot bound to its submission, one verified verdict',
+    queued.scopes.length === 33 &&
+      queued.slots.length === 33 &&
+      queued.slots.every((slot) => slot.outcome === 'matched' && slot.bound === true && slot.attemptNumber === 1) &&
+      queued.verdicts.length === 33 &&
+      queued.verdicts.every((row) => row.result === 'verified' && row.attemptNumber === 1) &&
+      queued.scopes.every((scope) => {
+        const intent = queued.intents.find((row) => row.label === scope.label);
+        return (
+          intent !== undefined &&
+          intent.state === 'active' &&
+          intent.verificationDigest === scope.verificationDigest &&
+          intent.aliasDigest === scope.aliasDigest &&
+          intent.issueKeyDigest === scope.issueKeyDigest
+        );
+      }),
+    queued.detail,
+  );
+  check(
+    'each completion is completed exactly once, and its one deterministic identity audit names its own case at the grant instant',
+    queued.completions.length === 33 &&
+      queued.completions.every(
+        (row) => row.state === 'completed' && row.attemptNumber === 1 && typeof row.completedAt === 'string',
+      ) &&
+      queued.identityEvents.length === 33 &&
+      new Set(queued.identityEvents.map((event) => event.eventDigest)).size === 33 &&
+      queued.identityEvents.every((event) => {
+        const completion = queued.completions.find((row) => row.eventDigest === event.eventDigest);
+        return (
+          completion !== undefined &&
+          completion.caseDigest === event.caseDigest &&
+          completion.grantedAt === event.occurredAt
+        );
+      }),
+    JSON.stringify({ completions: queued.completions.length, events: queued.identityEvents.length }),
+  );
+  check(
+    'each grant stored the opaque submission reference this run derives from that challenge\'s own alias, and the slot and verdict it was counted for carry that same reference with the slot naming that public S',
+    queued.completions.every((completion) => {
+      const slot =
+        queued.slots.find(
+          (row) => row.label === completion.label && row.attemptNumber === completion.attemptNumber,
+        ) ?? null;
+      const verdict =
+        queued.verdicts.find(
+          (row) => row.label === completion.label && row.attemptNumber === completion.attemptNumber,
+        ) ?? null;
+      return (
+        completion.expectedSubmissionDigest !== null &&
+        completion.publicSubmissionDigest !== null &&
+        completion.submissionDigest === completion.expectedSubmissionDigest &&
+        slot !== null &&
+        slot.submissionDigest === completion.submissionDigest &&
+        slot.apiSubmissionDigest === completion.publicSubmissionDigest &&
+        slot.publicSubmissionDigest === completion.publicSubmissionDigest &&
+        verdict !== null &&
+        verdict.submissionDigest === completion.submissionDigest
+      );
+    }),
+    JSON.stringify({ completions: queued.completions.length }),
+  );
+  check(
+    'the 33 continuations are the completer\'s own: queued, never attempted, 32 at the match instant and the last one later, still held, and no reply or handoff anywhere',
+    queued.continuations.length === 33 &&
+      queued.continuations.every(
+        (row) =>
+          row.state === 'queued' &&
+          row.attemptCount === 0 &&
+          row.scheduleVersion === 0 &&
+          row.completedAt === null &&
+          row.retiredAt === null,
+      ) &&
+      target !== null &&
+      target.dueAt === QUEUE_LAST_CLOCK &&
+      olderRows.length === 32 &&
+      olderRows.every((row) => row.dueAt === MATCH_CLOCK) &&
+      queued.turns.length === 33 &&
+      queued.heldTotal === 33 &&
+      queued.members.every((row) => row.replyCount === 0 && JSON.stringify(row.shape) === issuedShape) &&
+      replyTotal(queued) === 0 &&
+      queued.handoffs === 0 &&
+      queued.operations === 0 &&
+      queued.proposals === 0 &&
+      queued.quoteBindings === 0 &&
+      queued.quarantines === 0,
+    queued.detail,
+  );
+  if (target === null || targetMember === null) return;
+
+  // 8. The provider's own ledger, on its own connection: one issue and one match per verification, each
+  // correlated with the exact reservation it was counted for.
+  const ledgerBefore = await readQueueLedger(ledger.url);
+  const correlatedExactly = ledgerBefore.checks.every((entry) => {
+    const slot = queued.slots.find((row) => row.verificationDigest === entry.verificationDigest);
+    return slot !== undefined && slot.reservationDigest === entry.correlationDigest;
+  });
+  check(
+    'the provider realized exactly one issue and one match per verification, under the reservation each was counted for',
+    ledgerBefore.totals.issueAcceptances === 33 &&
+      ledgerBefore.totals.issueKeys === 33 &&
+      ledgerBefore.totals.issueEntries >= 33 &&
+      ledgerBefore.totals.checkResults === 33 &&
+      ledgerBefore.totals.checkEntries === 33 &&
+      ledgerBefore.issues.length === 33 &&
+      ledgerBefore.issues.every((entry) => entry.acceptedAt === ISSUE_CLOCK && entry.entries >= 1) &&
+      ledgerBefore.checks.length === 33 &&
+      ledgerBefore.checks.every((entry) => entry.outcome === 'matched' && entry.entries === 1) &&
+      ledgerBefore.checks.filter((entry) => entry.observedAt === MATCH_CLOCK).length === 32 &&
+      ledgerBefore.checks.filter((entry) => entry.observedAt === QUEUE_LAST_CLOCK).length === 1 &&
+      new Set(ledgerBefore.issues.map((entry) => entry.issueKeyDigest)).size === 33 &&
+      JSON.stringify(ledgerBefore.issues.map((entry) => entry.verificationDigest).sort()) ===
+        JSON.stringify(ledgerBefore.checks.map((entry) => entry.verificationDigest).sort()) &&
+      correlatedExactly,
+    JSON.stringify(ledgerBefore.totals),
+  );
+
+  // 9. The expected due pages, computed from the persisted rows themselves: the two model-free passes take
+  // them in the queue's own order, and the later row is what is left for the publishing pass.
+  const firstPage = dueOrder(olderRows).slice(0, QUEUE_PASS_PAGE);
+  const secondPage = dueOrder(olderRows).slice(QUEUE_PASS_PAGE);
+  check(
+    'the queue names two ordered pages of 16 older continuations, and the later row is still due at its own instant',
+    firstPage.length === QUEUE_PASS_PAGE &&
+      secondPage.length === QUEUE_PASS_PAGE &&
+      firstPage.every((row) => row.dueAt === MATCH_CLOCK) &&
+      secondPage.every((row) => row.dueAt === MATCH_CLOCK) &&
+      new Set(firstPage.map((row) => row.label)).size === QUEUE_PASS_PAGE &&
+      new Set(secondPage.map((row) => row.label)).size === QUEUE_PASS_PAGE &&
+      [...firstPage, ...secondPage].length === 32 &&
+      target.dueAt !== null,
+    JSON.stringify({ older: olderRows.length, page: QUEUE_PASS_PAGE }),
+  );
+
+  const passOne = runQueueChild('--tick', application.url, ledger.url, QUEUE_TICK_CLOCK, {
+    phase: 'queue-tick-1',
+    tickModel: 'none',
+  });
+  check(
+    'the first model-free pass scanned one compiled page of 16 due rows and paused each of them, drafting nothing',
+    passOne.ok === true &&
+      passOne.report?.tickModel === 'none' &&
+      passOne.report.contexts === 1 &&
+      passOne.report.passes?.length === 1 &&
+      passOne.report.passes[0].scanned === QUEUE_PASS_PAGE &&
+      passOne.report.passes[0].paused === QUEUE_PASS_PAGE &&
+      passOne.report.passes[0].replied === 0 &&
+      passOne.report.passes[0].withheld === 0 &&
+      passOne.report.modelCalls === 0,
+    passOne.output,
+  );
+  if (passOne.ok !== true) return;
+
+  const afterOne = await readQueueFacts(application.url);
+  const movedOne = moved(queued, afterOne);
+  check(
+    'exactly the expected ordered due page moved: scheduleVersion 0 to 1, attemptCount 0 to 1 and due +135 on each, and nothing else',
+    movedOne.length === QUEUE_PASS_PAGE &&
+      labelsOf(movedOne) === labelsOf(firstPage) &&
+      movedOne.every(
+        (row) =>
+          row.state === 'queued' &&
+          row.dueAt === QUEUE_RESUME_CLOCK &&
+          row.attemptCount === 1 &&
+          row.scheduleVersion === 1 &&
+          row.completedAt === null,
+      ),
+    JSON.stringify({ moved: movedOne.length, expected: firstPage.length }),
+  );
+  check(
+    'that pass published nothing, released nothing and changed no identity',
+    afterOne.members.every((row) => row.replyCount === 0) &&
+      afterOne.turns.length === 33 &&
+      afterOne.heldTotal === 33 &&
+      replyTotal(afterOne) === 0 &&
+      identities(afterOne) === identities(queued),
+    afterOne.detail,
+  );
+
+  const passTwo = runQueueChild('--tick', application.url, ledger.url, QUEUE_TICK_CLOCK, {
+    phase: 'queue-tick-2',
+    tickModel: 'none',
+  });
+  check(
+    'the second model-free pass at the same instant took the next page of 16 and paused each of them too',
+    passTwo.ok === true &&
+      passTwo.report?.contexts === 1 &&
+      passTwo.report.passes?.length === 1 &&
+      passTwo.report.passes[0].scanned === QUEUE_PASS_PAGE &&
+      passTwo.report.passes[0].paused === QUEUE_PASS_PAGE &&
+      passTwo.report.passes[0].replied === 0 &&
+      passTwo.report.modelCalls === 0,
+    passTwo.output,
+  );
+  if (passTwo.ok !== true) return;
+
+  const afterTwo = await readQueueFacts(application.url);
+  const movedTwo = moved(afterOne, afterTwo);
+  const targetAfterTwo = afterTwo.continuations.find((row) => row.label === targetLabel) ?? null;
+  check(
+    'exactly the second expected page moved, the later eligible row was left untouched for its own pass, and nothing was published or released',
+    movedTwo.length === QUEUE_PASS_PAGE &&
+      labelsOf(movedTwo) === labelsOf(secondPage) &&
+      movedTwo.every(
+        (row) =>
+          row.state === 'queued' &&
+          row.dueAt === QUEUE_RESUME_CLOCK &&
+          row.attemptCount === 1 &&
+          row.scheduleVersion === 1,
+      ) &&
+      targetAfterTwo !== null &&
+      targetAfterTwo.state === 'queued' &&
+      targetAfterTwo.dueAt === QUEUE_LAST_CLOCK &&
+      targetAfterTwo.attemptCount === 0 &&
+      targetAfterTwo.scheduleVersion === 0 &&
+      replyTotal(afterTwo) === 0 &&
+      afterTwo.turns.length === 33 &&
+      afterTwo.heldTotal === 33 &&
+      identities(afterTwo) === identities(queued),
+    afterTwo.detail,
+  );
+
+  // 10. The publishing pass: two independently composed contexts, started together, sharing one local
+  // model port so that a second draft would be counted as a second call.
+  const publishing = runQueueChild('--tick', application.url, ledger.url, QUEUE_TICK_CLOCK, {
+    phase: 'queue-tick-publish',
+    tickModel: 'model',
+    tickContexts: QUEUE_TICK_CONTEXTS,
+  });
+  const passes = publishing.report?.passes ?? [];
+  const repliedTotal = passes.reduce((sum, pass) => sum + (pass?.replied ?? 0), 0);
+  const withheldTotal = passes.reduce((sum, pass) => sum + (pass?.withheld ?? 0), 0);
+  check(
+    'two independently composed contexts ran the compiled queue pass together at one instant: one reply between their summaries and exactly one draft, for the eligible remaining row',
+    publishing.ok === true &&
+      publishing.report?.tickModel === 'model' &&
+      publishing.report.contexts === QUEUE_TICK_CONTEXTS &&
+      passes.length === QUEUE_TICK_CONTEXTS &&
+      repliedTotal === 1 &&
+      withheldTotal === 0 &&
+      publishing.report.modelCalls === 1 &&
+      publishing.report.views?.length === 1 &&
+      publishing.report.views[0].conversationIdDigest === digest(target.conversationId) &&
+      publishing.report.views[0].messageIdDigest === targetMember.customerDigest &&
+      publishing.report.views[0].channel === 'web_chat' &&
+      publishing.report.views[0].textMatchesCustomer === true &&
+      publishing.report.views[0].requestedAt === QUEUE_TICK_CLOCK &&
+      JSON.stringify(publishing.report.views[0].fieldNames) ===
+        JSON.stringify(['caseId', 'channel', 'conversationId', 'messageId', 'requestSummary', 'requestedAt', 'text']),
+    publishing.output,
+  );
+  check(
+    'the other context either scanned nothing or found its one candidate gone or paused, and it published nothing at all',
+    passes.filter((pass) => (pass?.replied ?? 0) === 0).every(
+      (pass) => (pass?.withheld ?? 0) === 0 && (pass?.scanned ?? 0) <= 1,
+    ) && (passes[0]?.scanned ?? 0) <= 1 && (passes[1]?.scanned ?? 0) <= 1,
+    JSON.stringify(passes),
+  );
+
+  // 11. The one publication, and everything it must and must not have left behind.
+  const published = await readQueueFacts(application.url);
+  const publishedTarget = published.continuations.find((row) => row.label === targetLabel) ?? null;
+  const publishedMember = published.members.find((row) => row.label === targetLabel) ?? null;
+  check(
+    'that continuation finished with the terminal schedule the queue itself writes: due cleared, one instant stamped, no attempt counted and no retirement',
+    publishedTarget !== null &&
+      publishedTarget.state === 'completed' &&
+      publishedTarget.completedAt === QUEUE_TICK_CLOCK &&
+      publishedTarget.dueAt === null &&
+      publishedTarget.attemptCount === 0 &&
+      publishedTarget.scheduleVersion === 0 &&
+      publishedTarget.retiredAt === null,
+    JSON.stringify({ state: publishedTarget?.state ?? null }),
+  );
+  check(
+    'exactly one visible model reply answers the held receipt message of that case, and the turn and link it held are released',
+    publishedMember !== null &&
+      JSON.stringify(publishedMember.shape) ===
+        JSON.stringify([
+          '1:customer:receipt_linked_inbound',
+          '2:assistant:issued_prompt',
+          '3:assistant:model_reply',
+        ]) &&
+      publishedMember.replyCount === 1 &&
+      publishedMember.reply?.textIsExpected === true &&
+      publishedMember.reply.direction === 'outbound' &&
+      publishedMember.reply.createdAt === QUEUE_TICK_CLOCK &&
+      publishedMember.reply.inReplyToDigest === publishedMember.customerDigest &&
+      publishedTarget !== null &&
+      publishedMember.reply.caseDigest === publishedTarget.caseDigest &&
+      published.turns.filter((row) => row.label === targetLabel).length === 0 &&
+      (published.heldByLabel[targetLabel] ?? 0) === 0 &&
+      (published.conversations.find((row) => row.label === targetLabel)?.visibilityCounter ?? 0) === 3,
+    published.detail,
+  );
+  check(
+    'the 32 older continuations are exactly where their passes left them, and no proof, scope, slot, verdict, completion or audit moved',
+    JSON.stringify(published.continuations.filter((row) => row.label !== targetLabel)) ===
+      JSON.stringify(afterTwo.continuations.filter((row) => row.label !== targetLabel)) &&
+      published.continuations
+        .filter((row) => row.label !== targetLabel)
+        .every((row) => row.state === 'queued' && row.completedAt === null && row.retiredAt === null) &&
+      JSON.stringify(published.completions) === JSON.stringify(queued.completions) &&
+      JSON.stringify(published.identityEvents) === JSON.stringify(queued.identityEvents) &&
+      JSON.stringify(published.scopes) === JSON.stringify(queued.scopes) &&
+      JSON.stringify(published.slots) === JSON.stringify(queued.slots) &&
+      JSON.stringify(published.verdicts) === JSON.stringify(queued.verdicts) &&
+      JSON.stringify(published.intents) === JSON.stringify(queued.intents) &&
+      published.turns.filter((row) => row.label !== targetLabel).length === 32 &&
+      published.heldTotal === 32 &&
+      replyTotal(published) === 1 &&
+      published.handoffs === 0 &&
+      published.operations === 0 &&
+      published.proposals === 0 &&
+      published.quoteBindings === 0 &&
+      published.quarantines === 0,
+    published.detail,
+  );
+
+  // The compiled attached read of that one conversation, held against this driver's own read of the same
+  // committed membership. This is a compiled port on the same composition, not a mounted route.
+  const page = runReadRole('--page', application.url, ledger.url, QUEUE_TICK_CLOCK, {
+    conversationId: target.conversationId,
+    heldModel: 'model',
+    phase: 'queue-published-page',
+  });
+  const committed = await readMembership(application.url, target.conversationId);
+  check(
+    'the compiled attached read serves that conversation\'s three turns as one page, member for member against this driver\'s own read',
+    page.ok === true &&
+      page.report?.page?.ok === true &&
+      page.report.page.count === 3 &&
+      page.report.page.replyTextMatches === 1 &&
+      page.report.page.customerTextMatches === 1 &&
+      pageMatchesSlice(page.report.page, committed.members),
+    page.output,
+  );
+
+  // 12. A new process at the same instant: nothing due, nothing drafted, nothing changed.
+  const repeatedPass = runQueueChild('--tick', application.url, ledger.url, QUEUE_TICK_CLOCK, {
+    phase: 'queue-tick-repeat',
+    tickModel: 'model',
+  });
+  check(
+    'a new process at the same instant finds no due work, drafts nothing and publishes nothing',
+    repeatedPass.ok === true &&
+      repeatedPass.report?.passes?.length === 1 &&
+      repeatedPass.report.passes[0].scanned === 0 &&
+      repeatedPass.report.passes[0].paused === 0 &&
+      repeatedPass.report.passes[0].replied === 0 &&
+      repeatedPass.report.passes[0].withheld === 0 &&
+      repeatedPass.report.modelCalls === 0,
+    repeatedPass.output,
+  );
+  const afterRepeat = await readQueueFacts(application.url);
+  check(
+    'that pass changed no row: the same schedules, the same identities, one reply and no duplicate visible output',
+    schedules(afterRepeat) === schedules(published) &&
+      identities(afterRepeat) === identities(published) &&
+      replyTotal(afterRepeat) === 1,
+    afterRepeat.detail,
+  );
+
+  // 13. One more model-free pass at the next instant the rows themselves name.
+  const resumePass = runQueueChild('--tick', application.url, ledger.url, QUEUE_RESUME_CLOCK, {
+    phase: 'queue-tick-resume',
+    tickModel: 'none',
+  });
+  check(
+    'one model-free pass at the next bounded instant reached one older page again and paused each to the doubled wait, drafting nothing',
+    resumePass.ok === true &&
+      resumePass.report?.passes?.length === 1 &&
+      resumePass.report.passes[0].scanned === QUEUE_PASS_PAGE &&
+      resumePass.report.passes[0].paused === QUEUE_PASS_PAGE &&
+      resumePass.report.passes[0].replied === 0 &&
+      resumePass.report.modelCalls === 0,
+    resumePass.output,
+  );
+  if (resumePass.ok !== true) return;
+
+  const afterResume = await readQueueFacts(application.url);
+  const resumeExpected = dueOrder(afterRepeat.continuations.filter((row) => row.label !== targetLabel)).slice(
+    0,
+    QUEUE_PASS_PAGE,
+  );
+  const movedResume = moved(afterRepeat, afterResume);
+  check(
+    'exactly that ordered page moved to scheduleVersion 2, attemptCount 2 and due +165, while the target stayed complete and every other row stood still',
+    movedResume.length === QUEUE_PASS_PAGE &&
+      labelsOf(movedResume) === labelsOf(resumeExpected) &&
+      movedResume.every(
+        (row) =>
+          row.state === 'queued' &&
+          row.dueAt === QUEUE_NEXT_DUE_CLOCK &&
+          row.attemptCount === 2 &&
+          row.scheduleVersion === 2 &&
+          row.completedAt === null,
+      ) &&
+      (afterResume.continuations.find((row) => row.label === targetLabel)?.state ?? null) === 'completed' &&
+      replyTotal(afterResume) === 1 &&
+      afterResume.members.find((row) => row.label === targetLabel)?.replyDigest === publishedMember?.replyDigest &&
+      afterResume.handoffs === 0 &&
+      afterResume.operations === 0 &&
+      afterResume.proposals === 0,
+    JSON.stringify({ moved: movedResume.length, expected: resumeExpected.length }),
+  );
+
+  // 14. The provider's own ledger, once more: no queue pass issued, checked, or realized anything.
+  const ledgerAfter = await readQueueLedger(ledger.url);
+  check(
+    'the provider ledger is exactly where the proofs left it: one issue and one match per verification, untouched by every queue pass',
+    JSON.stringify(ledgerAfter) === JSON.stringify(ledgerBefore),
+    JSON.stringify(ledgerAfter.totals),
+  );
+
+  note(
+    'this lane is the compiled conversations composition driven as a service port on one scratch application database and the fixture provider\'s own ledger: it mounts no route, listens on nothing and makes no HTTP claim',
+    'the two publishing contexts were started together with Promise.all and nothing here imposed an interleaving between them, so no overlap, serialization, lock order or compare-and-set collision is claimed: only the rows left behind are compared',
+  );
+  note(
+    'the queue\'s own schedule is the compiled one: a first counted pause waits 15s and a second 30s, and the pages are the service\'s own scan limit of 16, so the rows at +135 and +165 are the instants the rows themselves name',
+  );
+}
+
 const ROLE_RUNNERS = {
   '--state': runStateChild,
   '--page': runPageChild,
@@ -3360,6 +4860,9 @@ const ROLE_RUNNERS = {
   '--maintain': runMaintenanceChild,
   '--handoff': runHandoffChild,
   '--operator': runOperatorChild,
+  '--admit-batch': runBatchAdmitChild,
+  '--prove': runProveChild,
+  '--tick': runQueueTickChild,
 };
 
 /** The chosen mode's journey, on a pair checked exactly as the read journey checks its own. */
@@ -3376,6 +4879,8 @@ async function runMode() {
   // The publication-interruption lane drafts through this file's own in-process model port, so it needs
   // no assistant either: the only values it reads are the two DSNs and the offline provisioner.
   if (MODE === '--publication-interruption') return publicationInterruptionJourney(application, ledger);
+  // The continuation-queue lane drafts through that same in-process port and needs nothing else.
+  if (MODE === '--continuation-queue') return continuationQueueJourney(application, ledger);
   // Each handoff journey drafts through the real assistant, so its two fixture values are a precondition.
   assistantEndpoint();
   return MODE === '--text-first'
