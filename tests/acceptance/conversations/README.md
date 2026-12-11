@@ -19,6 +19,7 @@ pnpm test:conversations                              # the full gate: all thirte
 pnpm test:conversations --group retention            # one named group
 pnpm test:conversations --subset bootstrap           # one documented ordinary subset
 pnpm test:conversations --list                       # groups, subsets and their exact variables
+TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalone compiler, explicit
 ```
 
 ## What each group is worth here
@@ -74,6 +75,7 @@ export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EMPTY_LEDGER_DSN=postgresql://..
 export CONVERSATIONS_HTTP_PYTHON=/abs/path/to/python        # http-fixture units only
 export CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR=/abs/consumer  # optional: reuse an installed SDK
 export CONVERSATIONS_ACCEPTANCE_CLI_INPUT=/abs/protected    # optional: 0600 stdin for the CLI stage
+export TSC=/abs/path/to/tsc                                 # standalone compiler the helper must use
 
 # optional, non-secret HTTP controls, forwarded unchanged to the driver
 export CONVERSATIONS_HTTP_APP_PORT=16472
@@ -96,6 +98,15 @@ refuse a stale fixture; this file proves the slot arithmetic only. Without
 `CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR` the external SDK is packed and installed once by the
 checked-in offline helper, which needs `npm` and a standalone `tsc` (`TSC=/abs/path/to/tsc`) that
 resolves outside this checkout.
+
+`run.mjs` passes that compiler to the helper explicitly, as `TSC`, because `pnpm` prepends the
+workspace `node_modules/.bin` to `PATH` and the `tsc` found there is this checkout's own compiler,
+which the helper refuses by design. The operator's `TSC` wins when it is set and is handed over
+unchanged — the helper still rejects one that resolves inside the checkout; otherwise `run.mjs`
+passes the first `tsc` on `PATH` that resolves outside it. If neither exists, nothing is passed and
+the helper reports the missing precondition itself. The offline isolation, the empty npm cache and
+the closed registry are untouched: no workspace tooling is ever substituted for the standalone
+compiler.
 
 ### Egress
 

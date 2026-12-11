@@ -506,6 +506,34 @@ function outsideRepository(absolute) {
   return !`${absolute}${sep}`.startsWith(`${realpathSync(ROOT)}${sep}`);
 }
 
+/**
+ * The standalone TypeScript compiler handed to the offline helper as `TSC`.
+ *
+ * `pnpm` — and so the root `test:conversations` script — prepends this workspace's
+ * `node_modules/.bin` to `PATH`, where a bare `tsc` is the checkout's own compiler, which the
+ * helper refuses by design. The runner therefore passes the compiler explicitly instead of leaving
+ * the helper to that poisoned lookup: the operator's `TSC` when it is set, otherwise the first
+ * `tsc` on `PATH` that resolves outside this checkout. Nothing is invented — when no compiler
+ * outside the checkout exists, none is passed and the helper reports the missing precondition
+ * itself, exactly as it documents. The helper keeps its own exclusion of workspace tooling.
+ */
+function standaloneTsc() {
+  const named = process.env.TSC?.trim() ?? '';
+  if (named !== '') return named;
+  for (const entry of (process.env.PATH ?? '').split(delimiter)) {
+    if (entry === '') continue;
+    const candidate = join(entry, 'tsc');
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      const real = realpathSync(candidate);
+      if (outsideRepository(real)) return real;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function packTarball() {
   const npm = onPath('npm');
   if (npm === null) return { ok: false, issue: 'npm was not found on PATH: packing the SDK needs `npm pack`.' };
@@ -548,6 +576,8 @@ function runOfflineHelper(cliInput) {
   const argv = [OFFLINE_CONSUMER, '--keep-consumer-dir', pack.path];
   if (cliInput !== null) argv.push('--cli', cliInput);
   const env = baseEnv();
+  const tsc = standaloneTsc();
+  if (tsc !== null) env.TSC = tsc;
   for (const name of ['TEEKIROL_URL', 'TEEKIROL_TOKEN', 'TEEKIROL_SUBJECT']) {
     const value = process.env[name];
     if (typeof value === 'string' && value !== '') env[name] = value;
@@ -818,6 +848,10 @@ function listUnits() {
       'CONVERSATIONS_ACCEPTANCE_CLI_INPUT and the optional lines above are the operator\'s to set;\n' +
       'without the first, the external SDK is packed and installed by the checked-in offline helper\n' +
       'once per run, and that offline install depends on host-enforced egress isolation.\n' +
+      'TSC names the standalone TypeScript compiler the offline helper compiles the consumer with:\n' +
+      'set it to an absolute compiler outside this checkout, or the runner passes the first tsc on\n' +
+      'PATH that resolves outside. The pass is explicit because pnpm prepends this workspace\'s\n' +
+      'node_modules/.bin, whose tsc the helper refuses by design.\n' +
       'Only FULL is a group pass: PARTIAL, PAUSED and MISSING keep the full gate nonzero.\n',
   );
 }
@@ -990,7 +1024,7 @@ const verdict =
       : selected.status === 'subset'
         ? 'SUBSET PASSED — an ordinary local lane, not a mandatory group pass; the full gate stays nonzero'
         : selected.status === 'partial'
-          ? 'PARTIAL GROUP — its declared subset passed; the group and the full gate stay nonzero'
+          ? 'PARTIAL GROUP — its declared subset passed, so this named selection exits 0; the named group is incomplete and the full gate exits nonzero'
           : 'NOT PASSING';
 
 process.stdout.write(
