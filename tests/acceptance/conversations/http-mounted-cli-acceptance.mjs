@@ -9,8 +9,9 @@
  * commits is never contacted; here the peer is the normal compiled application and nothing is
  * scripted or read in-process.
  *
- * The one selectable mode is named explicitly on the command line — `--mounted-cli` — so this file
- * never runs implicitly and a later lane can be added beside it rather than instead of it. One run
+ * Each selectable mode is named explicitly on the command line — `--mounted-cli` for the recovery
+ * lanes below, `--mounted-cli-terminal` for the ordinary terminal repeat — so this file never runs
+ * implicitly and a mode is added beside the others rather than instead of them. The recovery mode
  * proves, in order:
  *
  *   1. **Preconditions it refuses to guess.** The compiled listener and provisioner exist; the
@@ -72,6 +73,37 @@
  *      created lazily, so what is read instead is the challenge's own issuance intent — one activated
  *      and prompted intent for the fresh message id, naming exactly the journal's `H`, and none for
  *      the retired id.
+ *   9. **The ordinary terminal repeat, with nothing lost, held or throttled.** The second mode,
+ *      `--mounted-cli-terminal`, walks one `--state` journey on its own fresh application and provider
+ *      pair through the same installed executable, the same compiled listener and provisioner, the
+ *      same deterministic assistant and the same bounded capture — and injects nothing. No answer is
+ *      discarded, no request is held, no budget row is written and no backend status is replaced. The
+ *      conversation commits, the receipt is accepted, the one proof settles `verified` and the
+ *      verified page ends that invocation with exit `0`; its bounded output is the conversation, that
+ *      receipt, the verified verdict and the page count. The private journal is `0600` and holds
+ *      exactly `origin`, `phase`, `k`, `c` and `m`, names the read phase and has retired `H` and `S`.
+ *      The ledger it starts on holds nothing at all, so its provider counts are deltas of its own; the
+ *      start carried that `K` as its idempotency key, every later call named that `C` in its path, and
+ *      each of the four ordinary exchanges was delivered with its own success and none held.
+ *      The application's own rows show the same case carrying that receipt, exactly one `verified`
+ *      verdict whose counted slot is `matched`, one `completed` completion and continuation with one
+ *      published reply, no occupied turn, handoff, proposal or operation. The transcript is that
+ *      receipt's linked inbound — the one customer member, and the message that receipt itself names —
+ *      the one prompt its challenge issued and the one reply the continuation published: two assistant
+ *      members, of which exactly one is a model reply. A `CaseMessage` join, independent of that
+ *      ordering, shows that reply answering that receipt's own admitted message in that same case. The
+ *      page the invocation itself read is corroborated rather than assumed: it is the settled transcript
+ *      or exactly one member fewer, because the reply is the listener's own asynchronous work and may
+ *      have committed between that read and the bounded wait for it. The same read-phase journal is then
+ *      resumed twice by fresh processes with stdin closed: each reads only State and the page for that
+ *      exact `C`, both zero-byte and answered `200`, exits `0` on the same conversation and the same
+ *      page count, and leaves the journal's own bytes, the application's rows and the provider's
+ *      totals exactly as they were. The other lanes' rows are never touched by it, and it seeds no
+ *      budget, no journal and no fixture state of its own. Its one bounded observation file is kept
+ *      when a private `CONVERSATIONS_HTTP_FIXTURE_ROOT` is named, and holds digests, counts and
+ *      booleans only; it is written, and its count console printed, only once every check of the run
+ *      has held — the listener's and the assistant's own complete close and the scan of both streams of
+ *      each included.
  *
  * Observations are deliberately scoped: a request count is what this observer saw the listener
  * answer (one exact app exchange each), a durable count is one exact row the application wrote, and
@@ -120,10 +152,17 @@
  *   export CONVERSATIONS_HTTP_PYTHON=/abs/python             # uvicorn, fastapi and PyYAML
  *   export CONVERSATIONS_OFFLINE_CONSUMER_DIR=/abs/consumer  # `bash offline-consumer.sh` prints one
  *   node tests/acceptance/conversations/http-mounted-cli-acceptance.mjs --mounted-cli
+ *   node tests/acceptance/conversations/http-mounted-cli-acceptance.mjs --mounted-cli-terminal
+ *
+ * Either mode needs its own freshly migrated application database and its own provider ledger with
+ * that ledger's DDL applied, so the pair above is one mode's, not both at once.
  *
  * Optional, non-secret controls: `CONVERSATIONS_CLI_APP_PORT` (16492), `CONVERSATIONS_CLI_AI_PORT`
  * (16491) and `CONVERSATIONS_CLI_OBSERVER_PORT` (16493). The run refuses a port that already answers
  * rather than sharing a listener, and the observer port is never the application's.
+ * `CONVERSATIONS_HTTP_FIXTURE_ROOT` is the terminal repeat's optional private `0700` directory: it is
+ * read and never created or emptied, and the one observation file below is written into it only after
+ * every check of that run held, the listener's and the assistant's own close among them.
  *
  * Exit `0` means every assertion passed, `1` means one failed, and `2` means a precondition is
  * missing. No text, code, credential, DSN, key or proof value is printed: reports carry static stages,
@@ -131,7 +170,7 @@
  * nor a value the run's journal holds is ever one of them.
  */
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -141,6 +180,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -184,6 +224,15 @@ function check(name, ok, detail = '') {
   results.push(ok === true);
   if (ok !== true) failed += 1;
   console.log(`${ok === true ? 'PASS' : 'FAIL'}  ${name}${ok === true || detail === '' ? '' : ` (${detail})`}`);
+}
+
+/**
+ * A bounded, non-reversible label for one identifier: the only form of an id or a case this file ever
+ * prints. An independent SQL read can recompute the same label from the row it matched, so a printed
+ * digest is checkable without any value the run holds being restated in a report.
+ */
+function digest(value) {
+  return createHash('sha256').update(String(value)).digest('hex').slice(0, 12);
 }
 
 /**
@@ -231,19 +280,36 @@ function fatal(message) {
 
 // ---------------------------------------------------------------------------------- run material
 
-/** The one selectable mode of this file, named on the command line. */
-const MODE = '--mounted-cli';
+/**
+ * The two selectable modes of this file, named on the command line.
+ *
+ * `--mounted-cli` is the recovery mode: three lanes whose ordinary answers are deliberately lost,
+ * throttled or held. `--mounted-cli-terminal` is the ordinary terminal repeat: one journey with no
+ * injected failure at all and the two read-phase resumes that follow it. They are separate modes on
+ * purpose, so a mode is added beside the others and neither is ever inferred from the environment.
+ */
+const RECOVERY_MODE = '--mounted-cli';
+const TERMINAL_MODE = '--mounted-cli-terminal';
 const argv = process.argv.slice(2);
-if (argv.length !== 1 || argv[0] !== MODE) {
-  console.error(`mounted cli acceptance: pass exactly one mode: ${MODE}`);
+if (argv.length !== 1 || (argv[0] !== RECOVERY_MODE && argv[0] !== TERMINAL_MODE)) {
+  console.error(`mounted cli acceptance: pass exactly one mode: ${RECOVERY_MODE} or ${TERMINAL_MODE}`);
   process.exit(2);
 }
+const TERMINAL = argv[0] === TERMINAL_MODE;
 
 const HOST = '127.0.0.1';
 const HEALTH_TIMEOUT_MS = 2_000;
 const READY_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MS = 20_000;
 const INVOCATION_BOUND_MS = 120_000;
+/**
+ * The bounded wait for the reply the verified turn publishes.
+ *
+ * The held turn's final reply is the listener's own asynchronous work, so the terminal lane waits for
+ * it through a scoped read of the application's rows instead of assuming when it happened. Nothing is
+ * written by that wait and a read that fails only ends its own attempt.
+ */
+const REPLY_BOUND_MS = 120_000;
 /** The bounded tail of one stream this run keeps for its own fixed output assertions. */
 const CAPTURE_LIMIT = DEFAULT_TAIL_CHARS;
 /**
@@ -261,6 +327,15 @@ const ENTITY_LIMIT = 64 * 1024;
 /** The journal is a few hundred bytes of identifiers; the quickstart writes nothing else. */
 const JOURNAL_MAX_BYTES = 1_024;
 const JOURNAL_KEYS = ['origin', 'phase', 'k', 'c', 'm', 'h', 's'];
+/**
+ * The exact field set of a journal in the read phase, sorted.
+ *
+ * `H` and `S` belong to the proof phase alone: the quickstart retires that pair the instant the verdict
+ * settles, so a settled journal holds the origin, the phase and the three identities and nothing else.
+ * The terminal repeat has no paused `proof` read to compare against, so this exact set is what it can
+ * honestly assert about the file the one ordinary journey left.
+ */
+const READ_JOURNAL_KEYS = JSON.stringify(['origin', 'phase', 'k', 'c', 'm'].sort());
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 /**
@@ -360,13 +435,36 @@ function checkedDsn(variable) {
 }
 
 /**
+ * The optional private root the terminal repeat leaves its one bounded observation in, or `null`.
+ *
+ * Only the terminal repeat retains an artifact, so the recovery mode resolves nothing here and its
+ * behaviour — including every precondition it refuses on — is exactly what it was. A named root is
+ * read, never created or emptied: this file writes one file into it and nothing else, and a root that
+ * does not exist or is not private is a precondition, named by its variable and never by its value.
+ */
+function retainedRoot() {
+  if (!TERMINAL) return null;
+  const configured = process.env.CONVERSATIONS_HTTP_FIXTURE_ROOT?.trim() ?? '';
+  if (configured === '') return null;
+  let root;
+  try {
+    root = realpathSync(configured);
+  } catch {
+    fatal('CONVERSATIONS_HTTP_FIXTURE_ROOT must be an existing directory.');
+  }
+  if (!statSync(root).isDirectory()) fatal('CONVERSATIONS_HTTP_FIXTURE_ROOT must be an existing directory.');
+  if ((statSync(root).mode & 0o077) !== 0) fatal('CONVERSATIONS_HTTP_FIXTURE_ROOT must be private (0700 or stricter).');
+  return root;
+}
+
+/**
  * The configured inputs, resolved once before anything is started.
  *
  * These are decided at the top of the file, so a missing precondition is reported as exactly that —
  * one bounded sentence and the documented exit code — and never as an exception from a run that had
  * already begun. Nothing is spawned, created or written before this block succeeds.
  */
-const { APPLICATION, LEDGER, PYTHON, INSTALLATION } = (() => {
+const { APPLICATION, LEDGER, PYTHON, INSTALLATION, RETAINED_ROOT } = (() => {
   try {
     const application = checkedDsn('DATABASE_URL');
     const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
@@ -395,6 +493,7 @@ const { APPLICATION, LEDGER, PYTHON, INSTALLATION } = (() => {
       LEDGER: ledger,
       PYTHON: python,
       INSTALLATION: { entry: declared, command: present[0] },
+      RETAINED_ROOT: retainedRoot(),
     };
   } catch (error) {
     if (!(error instanceof Precondition)) throw error;
@@ -402,6 +501,23 @@ const { APPLICATION, LEDGER, PYTHON, INSTALLATION } = (() => {
     process.exit(2);
   }
 })();
+
+/**
+ * Write the terminal repeat's one bounded observation when a private root was named, never creating it.
+ *
+ * The file is `0600` inside a root this run never made, holds digests instead of identifiers, and is
+ * written only after every check of the run has held: the lane's own, then the listener's and the
+ * assistant's complete close and the scan of both streams of each. A run that stopped anywhere, or that
+ * left any later check failing, wrote no sample at all, so an earlier run's file is never mistaken for
+ * this one's evidence.
+ */
+function writeTerminalObservation(observation) {
+  if (RETAINED_ROOT === null) return null;
+  const path = join(RETAINED_ROOT, 'mounted-cli-terminal-observation.json');
+  writeFileSync(path, `${JSON.stringify(observation, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return path;
+}
 
 /** One bounded health read of one loopback origin. */
 async function health(origin) {
@@ -1174,6 +1290,16 @@ function readJournal(lane) {
   return journal;
 }
 
+/**
+ * The journal's own bytes, read once.
+ *
+ * A read-phase resume has nothing to write, so the only honest evidence for that is the file it left:
+ * this returns the bytes to compare, never to print, and a comparison reports a length and a boolean.
+ */
+function readJournalBytes(lane) {
+  return readFileSync(lane.journal);
+}
+
 // ------------------------------------------------------------------------------- the database oracle
 
 /**
@@ -1256,6 +1382,153 @@ async function readApplicationFacts(conversationId, clientMessageId) {
       conversations: Number(conversations[0]?.count ?? 0),
     };
   });
+}
+
+/**
+ * The application's own settled record of one verified turn, read narrowly.
+ *
+ * The terminal lane never sees a paused journal, so it cannot compare the retired `H` and `S` against
+ * a saved phase. What it reads instead is the binding those identifiers produced: one challenge scope
+ * for this exact `(C, M)`, one completion and one continuation that name that same scope, the
+ * conversation's own case and that message id, and — joined on the same rows — the one reply the
+ * completed continuation published. Two statements on this driver's connection, each scoped by this
+ * tenant, this conversation and this message id; the case is compared inside the statement, never
+ * carried between reads.
+ *
+ * Counts, enum members, booleans and the transcript's own committed order leave this function, plus
+ * the case id, which is only ever digested. No text, address, credential, key or proof value is
+ * selected, and nothing read here is printed as a value.
+ */
+async function readSettledFacts(conversationId, clientMessageId) {
+  return await withClient(APPLICATION.url, async (client) => {
+    const counts = await client.$queryRawUnsafe(
+      `WITH bound AS (
+         SELECT "caseId" FROM "Conversation"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+       )
+       SELECT (SELECT count(*)::int FROM bound) AS conversations,
+              (SELECT count(*)::int FROM bound WHERE "caseId" IS NOT NULL) AS "boundCases",
+              (SELECT "caseId"::text FROM bound) AS "caseId",
+              (SELECT count(*)::int FROM "ConversationReceipt" r
+                WHERE r."conversationId" = $2::uuid AND r."clientMessageId" = $3::uuid
+                  AND r."state" = 'accepted' AND r."messageId" IS NOT NULL) AS "acceptedReceipts",
+              (SELECT count(*)::int FROM "ConversationProofCompletion"
+                WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid) AS "completions",
+              (SELECT count(*)::int FROM "ConversationContinuation"
+                WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid) AS "continuations",
+              (SELECT count(*)::int FROM "ConversationTurn"
+                WHERE "conversationId" = $2::uuid) AS "turns",
+              (SELECT count(*)::int FROM "HandoffRecord" h
+                WHERE h."companyId" = $1::uuid AND h."caseId" = (SELECT "caseId" FROM bound)) AS "handoffs",
+              (SELECT count(*)::int FROM "ActionProposalRecord" p
+                WHERE p."companyId" = $1::uuid AND p."caseId" = (SELECT "caseId" FROM bound)) AS "proposals",
+              (SELECT count(*)::int FROM "Operation" o
+                WHERE o."companyId" = $1::uuid AND o."caseId" = (SELECT "caseId" FROM bound)) AS "operations"`,
+      COMPANY_ID,
+      conversationId,
+      clientMessageId,
+    );
+    const settled = await client.$queryRawUnsafe(
+      `WITH bound AS (
+         SELECT "caseId" FROM "Conversation"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+       ),
+       scope AS (
+         SELECT "verificationId", "challengeAlias" FROM "ConversationProofScope"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid AND "clientMessageId" = $3::uuid
+       )
+       SELECT (SELECT count(*)::int FROM scope) AS "scopes",
+              (SELECT count(*)::int FROM "ConversationProofCompletion" p
+                WHERE p."companyId" = $1::uuid AND p."conversationId" = $2::uuid
+                  AND p."clientMessageId" = $3::uuid
+                  AND p."caseId" = (SELECT "caseId" FROM bound)
+                  AND p."state" = 'completed' AND p."completedAt" IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM scope
+                               WHERE scope."verificationId" = p."verificationId"
+                                 AND scope."challengeAlias" = p."challengeAlias")) AS "settledCompletions",
+              (SELECT count(*)::int FROM "ConversationContinuation" k
+                JOIN "ConversationProofCompletion" p
+                  ON p."companyId" = k."companyId" AND p."conversationId" = k."conversationId"
+                 AND p."clientMessageId" = k."clientMessageId" AND p."challengeAlias" = k."challengeAlias"
+                WHERE k."companyId" = $1::uuid AND k."conversationId" = $2::uuid
+                  AND k."clientMessageId" = $3::uuid
+                  AND k."caseId" = (SELECT "caseId" FROM bound)
+                  AND k."state" = 'completed' AND k."completedAt" IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM scope
+                               WHERE scope."verificationId" = p."verificationId"
+                                 AND scope."challengeAlias" = p."challengeAlias")) AS "settledContinuations",
+              (SELECT count(*)::int
+                 FROM "ConversationMessageVisibility" v
+                 JOIN "CaseMessage" reply
+                   ON reply."companyId" = v."companyId" AND reply."messageId" = v."messageId"
+                WHERE v."companyId" = $1::uuid AND v."conversationId" = $2::uuid
+                  AND v."role" = 'assistant' AND v."provenance" = 'model_reply'
+                  AND reply."caseId" = (SELECT "caseId" FROM bound)
+                  AND reply."inReplyToMessageId" = (
+                    SELECT r."messageId" FROM "ConversationReceipt" r
+                     WHERE r."conversationId" = $2::uuid AND r."clientMessageId" = $3::uuid
+                       AND r."messageId" IS NOT NULL)) AS "boundReplies"`,
+      COMPANY_ID,
+      conversationId,
+      clientMessageId,
+    );
+    const members = await client.$queryRawUnsafe(
+      `SELECT v."sequence"::text AS sequence, v."role"::text AS role, v."provenance"::text AS provenance,
+              (v."messageId" = receipt."messageId") AS "isReceipt"
+         FROM "ConversationMessageVisibility" v
+         LEFT JOIN "ConversationReceipt" receipt
+           ON receipt."conversationId" = v."conversationId" AND receipt."clientMessageId" = $3::uuid
+        WHERE v."companyId" = $1::uuid AND v."conversationId" = $2::uuid
+        ORDER BY v."sequence"`,
+      COMPANY_ID,
+      conversationId,
+      clientMessageId,
+    );
+    const row = counts[0] ?? {};
+    const settledRow = settled[0] ?? {};
+    return {
+      conversations: Number(row.conversations ?? 0),
+      boundCases: Number(row.boundCases ?? 0),
+      caseId: row.caseId,
+      acceptedReceipts: Number(row.acceptedReceipts ?? 0),
+      completions: Number(row.completions ?? 0),
+      continuations: Number(row.continuations ?? 0),
+      turns: Number(row.turns ?? 0),
+      handoffs: Number(row.handoffs ?? 0),
+      proposals: Number(row.proposals ?? 0),
+      operations: Number(row.operations ?? 0),
+      scopes: Number(settledRow.scopes ?? 0),
+      settledCompletions: Number(settledRow.settledCompletions ?? 0),
+      settledContinuations: Number(settledRow.settledContinuations ?? 0),
+      /** The one reply a `CaseMessage` join proves answers this receipt's own admitted message. */
+      boundReplies: Number(settledRow.boundReplies ?? 0),
+      members: members.length,
+      /** The committed order itself, as role and provenance only — never a sequence or a message id. */
+      memberOrder: members.map((member) => `${member.role}:${member.provenance}`),
+      customerMembers: members.filter((member) => member.role === 'customer').length,
+      assistantMembers: members.filter((member) => member.role === 'assistant').length,
+      replyMembers: members.filter((member) => member.role === 'assistant' && member.provenance === 'model_reply').length,
+      /** The one customer member, which must be the receipt's own admitted message and nothing else. */
+      receiptMembers: members.filter((member) => member.role === 'customer' && member.isReceipt === true).length,
+    };
+  });
+}
+
+/**
+ * One bounded read-only poll for the reply the verified turn published.
+ *
+ * The held turn's final reply is the listener's own asynchronous work, so the terminal lane waits for
+ * the completion and its one reply instead of assuming the instant they were written. The wait writes
+ * nothing and a read that fails ends only its own attempt.
+ */
+async function waitForSettledReply(conversationId, clientMessageId) {
+  const deadline = Date.now() + REPLY_BOUND_MS;
+  for (;;) {
+    const facts = await readSettledFacts(conversationId, clientMessageId).catch(() => null);
+    if (facts !== null && facts.settledContinuations === 1 && facts.replyMembers === 1) return facts;
+    if (Date.now() >= deadline) return null;
+    await sleep(500);
+  }
 }
 
 /**
@@ -2131,6 +2404,347 @@ async function runHeldTransferLane(observer, providerBefore) {
   return { journal: afterFresh, facts: freshFacts, provider, requests: records().length };
 }
 
+/**
+ * The terminal repeat: one ordinary journey, then two read-phase resumes that write nothing.
+ *
+ * Nothing is injected here. Every answer this lane's one `--state` invocation receives is the
+ * listener's own ordinary one — not one request is held, dropped, throttled or re-statused, and the
+ * harness seeds no artificial budget row and no fixture state is seeded. The invocation commits the
+ * conversation, admits one message, settles one `verified` verdict and reads the verified page,
+ * which ends it with exit `0`:
+ * its bounded output is the conversation, that receipt, the verdict and the page count, and the
+ * journal it leaves names the read phase with `H` and `S` already retired.
+ *
+ * The reply that turn publishes is the listener's own asynchronous work, so this lane waits for the
+ * settled continuation and its one reply through a scoped read of the application's rows instead of
+ * assuming the instant it was written. That wait is why the page count the invocation itself reported
+ * is allowed to be two — the admitted inbound and the prompt its challenge published — or three: the
+ * reply may have committed between that page read and the wait. The two are never conflated. The
+ * reported count is corroborated against the transcript as it then stands: it is either that number
+ * of members or exactly one fewer, and the member that arrived in between is the one reply the wait
+ * proved. Each later resume reads its page after the reply settled, so its count is the transcript's
+ * own with nothing to allow for.
+ *
+ * Both resumes are fresh processes on that read-phase journal with stdin closed: each reads State and
+ * the page for the journal's own `C` and nothing else, both with no entity and both answered `200`,
+ * and ends with exit `0` on the same conversation and the same page count. What the journal's bytes,
+ * the receipt and proof facts, the transcript and the provider's totals were before the first resume
+ * is the baseline compared after each of them.
+ *
+ * The journey's own exchanges are read back one at a time, because no loss is the claim: the start
+ * carries the journal's `K` as its idempotency key and every later call names that one `C` in its path,
+ * each of the four was delivered with its own ordinary success — `201`, `202`, `200` and the verified
+ * page's `200` — none was held or refused, and the provider ledger it all started on held nothing at
+ * all, so the deltas this lane reports are facts about its one issue and its one proof.
+ *
+ * What it returns is that bounded observation and nothing else: no file is written and no count is
+ * printed here, because this lane is not the end of the run. The listener and the assistant are still
+ * running at this point, so the caller writes and reports only once every check of the run has held.
+ */
+async function runTerminalLane(observer) {
+  const from = observer.records.length;
+  const lane = journey('terminal');
+  const providerBefore = await readProviderCounts();
+  // Every provider count this lane reports is a delta from this one reading, so the ledger read here
+  // has to be empty: on its own fresh pair, an entry count and an effect count of zero are what make
+  // the deltas facts about this lane's two ordinary calls rather than about anything before it.
+  phase(
+    'the lane began on a provider ledger that held no entry and no realised effect at all',
+    providerBefore.issuanceInvocations === 0
+      && providerBefore.issuanceAcceptances === 0
+      && providerBefore.proofInvocations === 0
+      && providerBefore.proofResults === 0,
+    `issuance=${providerBefore.issuanceInvocations}/${providerBefore.issuanceAcceptances}`
+      + ` proof=${providerBefore.proofInvocations}/${providerBefore.proofResults}`,
+  );
+
+  // ---- the one ordinary invocation: the whole journey in one process, with no loss at all.
+  const sole = await runQuickstart(lane, 'state', lane.textThenCode);
+  const journeyRecords = observer.records.slice(from);
+  const settled = readJournal(lane);
+  phase(
+    'the ordinary journey kept a read-phase journal of exactly its five documented fields',
+    JSON.stringify(Object.keys(settled).sort()) === READ_JOURNAL_KEYS
+      && settled.phase === 'read'
+      && UUID_V4.test(String(settled.k))
+      && UUID_V4.test(String(settled.c))
+      && UUID_V4.test(String(settled.m)),
+  );
+
+  const received = await readApplicationFacts(settled.c, settled.m);
+  const settledFacts = await waitForSettledReply(settled.c, settled.m);
+  phase(
+    'the verified turn published its one reply inside the bound that waited for it',
+    settledFacts !== null
+      && settledFacts.settledCompletions === 1
+      && settledFacts.settledContinuations === 1
+      && settledFacts.replyMembers === 1,
+    `continuations=${settledFacts?.settledContinuations ?? 'none'}`
+      + ` replies=${settledFacts?.replyMembers ?? 'none'}`,
+  );
+
+  const observed = lines(sole.stdout);
+  const page = Number(/^messages (\d+)$/u.exec(observed[3] ?? '')?.[1] ?? 0);
+  phase(
+    'the journey ended at exit 0 on its conversation, its accepted receipt, the verdict and the page',
+    sole.code === 0
+      && sole.signal === null
+      && observed.length === 4
+      && observed[0] === `conversation ${settled.c}`
+      && observed[1] === `receipt ${received.receipt?.messageId} accepted`
+      && UUID_V4.test(String(received.receipt?.messageId))
+      && observed[2] === 'verification verified'
+      && (page === 2 || page === 3),
+    `code=${sole.code ?? 'none'} lines=${observed.length} page=${page}`,
+  );
+  // The page this invocation read is a fact about the instant it read it, so it is corroborated
+  // against the transcript rather than assumed equal to it: one member — the reply — may have
+  // committed after that read and before this lane waited, and nothing else could have.
+  phase(
+    'the page it read is the transcript it had then, one reply short of the settled one at most',
+    page === settledFacts.members || page === settledFacts.members - 1,
+    `page=${page} members=${settledFacts.members}`,
+  );
+
+  // ---- the journey's own exchanges, one at a time: nothing of it was held, refused or answered short.
+  const exchange = (operation) => journeyRecords.filter((record) => record.operation === operation);
+  const [start] = exchange('start');
+  const [send] = exchange('send');
+  const [proof] = exchange('verification');
+  const [pageRead] = exchange('page');
+  phase(
+    'the journey exchanged one delivered successful start, send, proof and page, and nothing else',
+    journeyRecords.map((record) => record.operation).filter((operation) => operation !== 'state').join('|')
+      === 'start|send|verification|page'
+      && journeyRecords.every((record) => record.refused === false && record.held === false)
+      && start?.delivered === true && start?.backendStatus === 201
+      && send?.delivered === true && send?.backendStatus === 202
+      && proof?.delivered === true && proof?.backendStatus === 200
+      && pageRead?.delivered === true && pageRead?.backendStatus === 200,
+    `operations=${journeyRecords.map((record) => record.operation).join('|')}`
+      + ` status=${journeyRecords.map((record) => record.backendStatus ?? 'none').join(',')}`,
+  );
+  // The journal's `K` is the start identity the listener itself saw, and every later exchange named the
+  // one conversation of this journey in its path: only the start carries an idempotency key at all, so
+  // the two facts are separate assertions and neither stands in for the other.
+  phase(
+    'the journal carries the true start identity and every later call named that one conversation',
+    start?.idempotencyKey === settled.k
+      && start?.path === BASE_PATH
+      && send?.idempotencyKey === ''
+      && proof?.idempotencyKey === ''
+      && send?.path === `${BASE_PATH}/${settled.c}/messages`
+      && proof?.path === `${BASE_PATH}/${settled.c}/verification`
+      && journeyRecords
+        .filter((record) => record.operation === 'state' || record.operation === 'page')
+        .every((record) => record.idempotencyKey === '' && record.path.startsWith(`${BASE_PATH}/${settled.c}`)),
+    `start_matches_journal=${start?.idempotencyKey === settled.k}`
+      + ` send=${send?.idempotencyKey === ''} proof=${proof?.idempotencyKey === ''}`,
+  );
+  check(
+    'the transcript is the receipt-linked inbound, its one issued prompt and its one model reply, in order',
+    settledFacts.members === 3
+      && settledFacts.memberOrder.join('|')
+        === 'customer:receipt_linked_inbound|assistant:issued_prompt|assistant:model_reply'
+      && settledFacts.customerMembers === 1
+      && settledFacts.assistantMembers === 2
+      && settledFacts.replyMembers === 1,
+    `members=${settledFacts.members} order=${settledFacts.memberOrder.length}`
+      + ` assistants=${settledFacts.assistantMembers} replies=${settledFacts.replyMembers}`,
+  );
+  check(
+    'the transcript\'s one customer member is that receipt\'s own admitted message',
+    settledFacts.customerMembers === 1 && settledFacts.receiptMembers === 1,
+    `receipts=${settledFacts.receiptMembers} customers=${settledFacts.customerMembers}`,
+  );
+  check(
+    "the reply the completed continuation published answers that receipt's own message in its case",
+    settledFacts.boundReplies === 1,
+    `bound=${settledFacts.boundReplies}`,
+  );
+  check(
+    'the turn left one completed completion and continuation, no occupied turn, handoff, proposal or operation',
+    settledFacts.conversations === 1
+      && settledFacts.boundCases === 1
+      && settledFacts.acceptedReceipts === 1
+      && settledFacts.scopes === 1
+      && settledFacts.completions === 1
+      && settledFacts.settledCompletions === 1
+      && settledFacts.continuations === 1
+      && settledFacts.settledContinuations === 1
+      && settledFacts.turns === 0
+      && settledFacts.handoffs === 0
+      && settledFacts.proposals === 0
+      && settledFacts.operations === 0,
+    `completions=${settledFacts.settledCompletions}/${settledFacts.completions}`
+      + ` continuations=${settledFacts.settledContinuations}/${settledFacts.continuations}`
+      + ` turns=${settledFacts.turns}`
+      + ` handoffs=${settledFacts.handoffs} proposals=${settledFacts.proposals}`,
+  );
+  check(
+    'the application holds one accepted receipt of the first order and one admitted inbound',
+    received.receipts === 1
+      && received.admittedReceipts === 1
+      && received.receipt?.state === 'accepted'
+      && received.receipt?.ordinal === 1
+      && received.receipt?.hasMessageId === true
+      && received.admittedInbound === 1,
+    `receipts=${received.admittedReceipts} state=${received.receipt?.state ?? 'none'}`,
+  );
+  check(
+    'one challenge scope settled the one verified verdict on one counted slot, which is matched',
+    received.scopes === 1
+      && UUID_V4.test(String(received.challenge))
+      && received.verdicts.length === 1
+      && received.verdicts[0] === 'verified'
+      && received.submissions.length === 1
+      && UUID_V4.test(String(received.submissions[0]))
+      && received.slotOutcomes.length === 1
+      && received.slotOutcomes[0] === 'matched',
+    `scopes=${received.scopes} verdicts=${received.verdicts.length} slots=${received.submissions.length}`,
+  );
+
+  // ---- the baseline every resume is compared against: the journal's own bytes and the durable rows.
+  const baseline = {
+    settled: settledFacts,
+    facts: received,
+    provider: await readProviderCounts(),
+    bytes: readJournalBytes(lane),
+  };
+  const resumes = [];
+  for (const pass of [1, 2]) {
+    const fromResume = observer.records.length;
+    const resumed = await runQuickstart(lane, 'resume', null);
+    const requests = observer.records.slice(fromResume);
+    const shown = lines(resumed.stdout);
+    const stateReads = requests.filter((record) => record.operation === 'state');
+    const pageReads = requests.filter((record) => record.operation === 'page');
+    phase(
+      `read resume ${pass} ended at exit 0 on the same conversation and the settled page count`,
+      resumed.code === 0
+        && resumed.signal === null
+        && shown.length === 2
+        && shown[0] === `conversation ${settled.c}`
+        && shown[1] === `messages ${baseline.settled.members}`,
+      `code=${resumed.code ?? 'none'} lines=${shown.length}`,
+    );
+    phase(
+      `read resume ${pass} sent only the scoped State and page reads, bodyless and answered 200`,
+      requests.length === 2
+        && requests.map((record) => record.operation).join('|') === 'state|page'
+        && stateReads.length === 1
+        && pageReads.length === 1
+        && stateReads[0].path === `${BASE_PATH}/${settled.c}`
+        && pageReads[0].path === `${BASE_PATH}/${settled.c}/messages`
+        && /^\?limit=\d+$/u.test(pageReads[0].query)
+        && requests.every(
+          (record) => record.bodyBytes === 0
+            && record.idempotencyKey === ''
+            && record.refused === false
+            && record.held === false
+            && record.forwarded === true
+            && record.delivered === true
+            && record.backendStatus === 200,
+        ),
+      `requests=${requests.length} operations=${requests.map((record) => record.operation).join('|')}`
+        + ` status=${requests.map((record) => record.backendStatus ?? 'none').join(',')}`
+        + ` bytes=${requests.map((record) => record.bodyBytes).join(',')}`,
+    );
+
+    const after = {
+      settled: await readSettledFacts(settled.c, settled.m),
+      facts: await readApplicationFacts(settled.c, settled.m),
+      provider: await readProviderCounts(),
+      bytes: readJournalBytes(lane),
+    };
+    const moved = providerDelta(baseline.provider, after.provider);
+    phase(
+      `read resume ${pass} left the journal's own bytes, the rows and the provider exactly as they were`,
+      after.bytes.equals(baseline.bytes)
+        && JSON.stringify(after.settled) === JSON.stringify(baseline.settled)
+        && JSON.stringify(after.facts) === JSON.stringify(baseline.facts)
+        && moved.issuanceInvocations === 0
+        && moved.issuanceAcceptances === 0
+        && moved.proofInvocations === 0
+        && moved.proofResults === 0,
+      `bytes=${after.bytes.length} same_bytes=${after.bytes.equals(baseline.bytes)}`
+        + ` moved=${moved.issuanceInvocations},${moved.issuanceAcceptances}`
+        + `,${moved.proofInvocations},${moved.proofResults}`,
+    );
+    resumes.push(baseline.settled.members);
+  }
+
+  const final = readJournal(lane);
+  check(
+    'both resumes left the one read-phase journal this journey wrote, byte for byte',
+    JSON.stringify(final) === JSON.stringify(settled),
+    'state_moved',
+  );
+
+  // ---- the counters of this lane: one ordinary issue and one ordinary proof, nothing repeated.
+  const records = observer.records.slice(from);
+  const provider = providerDelta(providerBefore, await readProviderCounts());
+  checkLaneCounts('terminal repeat', records, provider);
+  const byOperation = (operation) => records.filter((record) => record.operation === operation).length;
+  check(
+    'the whole lane entered the listener once each for start, send and proof, and only read beyond them',
+    byOperation('start') === 1
+      && byOperation('send') === 1
+      && byOperation('verification') === 1
+      && byOperation('send_retry') === 0
+      && byOperation('verify_retry') === 0
+      && byOperation('handoff') === 0
+      && byOperation('other') === 0
+      && byOperation('page') === 3
+      && byOperation('state') >= 3
+      && byOperation('state') + byOperation('page') + 3 === records.length,
+    `start=${byOperation('start')} send=${byOperation('send')} proof=${byOperation('verification')}`
+      + ` state=${byOperation('state')} page=${byOperation('page')} total=${records.length}`,
+  );
+
+  const observation = {
+    mode: 'terminal',
+    journal: {
+      phase: settled.phase,
+      keys: Object.keys(settled).sort().join(','),
+      bytes: baseline.bytes.length,
+    },
+    conversation: digest(settled.c),
+    clientMessage: digest(settled.m),
+    case: digest(settledFacts.caseId),
+    receipt: digest(received.receipt.messageId),
+    challenge: digest(received.challenge),
+    submission: digest(received.submissions[0]),
+    transcript: {
+      members: settledFacts.members,
+      order: settledFacts.memberOrder,
+      customer: settledFacts.customerMembers,
+      assistants: settledFacts.assistantMembers,
+      replies: settledFacts.replyMembers,
+      boundReplies: settledFacts.boundReplies,
+    },
+    proof: {
+      verdict: received.verdicts[0],
+      slot: received.slotOutcomes[0],
+      completions: settledFacts.settledCompletions,
+      continuations: settledFacts.settledContinuations,
+    },
+    pages: { journey: page, resumes },
+    requests: {
+      total: records.length,
+      journey: records.length - resumes.length * 2,
+      resumes: resumes.length * 2,
+    },
+    provider,
+    stable: { bytes: true, rows: true, provider: true },
+  };
+  // The observation itself is returned, not kept and not reported here: it describes a finished run,
+  // and this lane is not the end of one — the listener and the assistant are still running and their
+  // captured streams have not been scanned yet. What is written and what is counted are decided by the
+  // caller, once every check of the run has held.
+  return { observation };
+}
+
 // ------------------------------------------------------------------------------------------ main
 
 async function main() {
@@ -2197,42 +2811,53 @@ async function main() {
   );
 
   const observer = await createObserver();
+  // The terminal repeat's one bounded observation, held here until every check of the run has held.
+  let terminal = null;
   try {
-    // Each lane stands on its own evidence: when anything of the first did not hold, the run stops
-    // there, so a failed journey is never followed by the next lane's budget row.
-    const lossBaseline = failed;
-    const loss = await runResponseLossLane(observer, await readProviderCounts());
-    laneBoundary('response loss', lossBaseline);
-    const limitBaseline = failed;
-    const limit = await runRateLimitLane(observer, await readProviderCounts());
-    laneBoundary('rate limit', limitBaseline);
-    // The held-transfer lane goes last: its one hold is bounded by the quickstart's own budget, and it
-    // reads and writes nothing of the earlier lanes' evidence.
-    const heldBaseline = failed;
-    const held = await runHeldTransferLane(observer, await readProviderCounts());
-    laneBoundary('held transfer', heldBaseline);
-    const facts = await readApplicationFacts(loss.journal.c, loss.journal.m);
-    check(
-      'this run wrote exactly the three conversations its three lanes started',
-      facts.conversations === 3,
-      `conversations=${facts.conversations}`,
-    );
-    console.log(
-      `observation  requests=${loss.requests + limit.requests + held.requests}`
-        + ` conversations=${facts.conversations}`
-        + ` provider.loss=${loss.provider.issuanceInvocations}/${loss.provider.issuanceAcceptances}`
-        + `,${loss.provider.proofInvocations}/${loss.provider.proofResults}`
-        + ` provider.limit=${limit.provider.issuanceInvocations}/${limit.provider.issuanceAcceptances}`
-        + `,${limit.provider.proofInvocations}/${limit.provider.proofResults}`
-        + ` provider.held=${held.provider.issuanceInvocations}/${held.provider.issuanceAcceptances}`
-        + `,${held.provider.proofInvocations}/${held.provider.proofResults}`
-        + ` ceiling=${limit.ceiling}`,
-    );
+    if (TERMINAL) {
+      // The terminal repeat is one journey and the two read resumes behind it: nothing of this mode
+      // seeds a budget row, writes a second journal or reads another lane's evidence. Its observation is
+      // carried out of the lane unclaimed, because what it describes is only true of a finished run.
+      const terminalBaseline = failed;
+      terminal = await runTerminalLane(observer);
+      laneBoundary('terminal repeat', terminalBaseline);
+    } else {
+      // Each lane stands on its own evidence: when anything of the first did not hold, the run stops
+      // there, so a failed journey is never followed by the next lane's budget row.
+      const lossBaseline = failed;
+      const loss = await runResponseLossLane(observer, await readProviderCounts());
+      laneBoundary('response loss', lossBaseline);
+      const limitBaseline = failed;
+      const limit = await runRateLimitLane(observer, await readProviderCounts());
+      laneBoundary('rate limit', limitBaseline);
+      // The held-transfer lane goes last: its one hold is bounded by the quickstart's own budget, and it
+      // reads and writes nothing of the earlier lanes' evidence.
+      const heldBaseline = failed;
+      const held = await runHeldTransferLane(observer, await readProviderCounts());
+      laneBoundary('held transfer', heldBaseline);
+      const facts = await readApplicationFacts(loss.journal.c, loss.journal.m);
+      check(
+        'this run wrote exactly the three conversations its three lanes started',
+        facts.conversations === 3,
+        `conversations=${facts.conversations}`,
+      );
+      console.log(
+        `observation  requests=${loss.requests + limit.requests + held.requests}`
+          + ` conversations=${facts.conversations}`
+          + ` provider.loss=${loss.provider.issuanceInvocations}/${loss.provider.issuanceAcceptances}`
+          + `,${loss.provider.proofInvocations}/${loss.provider.proofResults}`
+          + ` provider.limit=${limit.provider.issuanceInvocations}/${limit.provider.issuanceAcceptances}`
+          + `,${limit.provider.proofInvocations}/${limit.provider.proofResults}`
+          + ` provider.held=${held.provider.issuanceInvocations}/${held.provider.issuanceAcceptances}`
+          + `,${held.provider.proofInvocations}/${held.provider.proofResults}`
+          + ` ceiling=${limit.ceiling}`,
+      );
+    }
 
     // The log claim is made about a finished run: the listener and the assistant are stopped first and
     // both streams of each drained, so what either writes while shutting down is scanned by the same
     // per-stream capture. Only then is the absence of every fixture value asserted, and only on the
-    // journey whose three lanes held. A failure reports the two stream counts, nothing that was in them.
+    // journey whose every lane held. A failure reports the two stream counts, nothing that was in them.
     const flagOnShutdown = await stopCapturedChild(flagOn);
     const assistantShutdown = await stopCapturedChild(assistant);
     // The claim below is about the streams of the processes this stage stopped, so their own shutdowns
@@ -2254,6 +2879,27 @@ async function main() {
         + ` stdout=${started.logs.filter((state) => state.capture.matched('stdout')).length}`
         + ` stderr=${started.logs.filter((state) => state.capture.matched('stderr')).length}`,
     );
+
+    // The terminal repeat's observation and its count console are claims about this finished run, so
+    // neither is made before it is one: the listener and the assistant have closed completely, both
+    // streams of each were drained and scanned, and every check of the run held. A run that did not hold
+    // says exactly that and retains no sample, so an earlier run's file can never pass for this one's.
+    if (TERMINAL) {
+      if (failed === 0) {
+        const { observation } = terminal;
+        const path = writeTerminalObservation(observation);
+        console.log(
+          `observation  requests=${observation.requests.total}`
+            + ` conversation=${observation.conversation} transcript=${observation.transcript.members}`
+            + ` pages=${observation.pages.journey},${observation.pages.resumes.join(',')}`
+            + ` provider=${observation.provider.issuanceInvocations}/${observation.provider.issuanceAcceptances}`
+            + `,${observation.provider.proofInvocations}/${observation.provider.proofResults}`
+            + ` retained=${path === null ? 'none' : 'yes'}`,
+        );
+      } else {
+        console.log('observation  withheld stage=failed');
+      }
+    }
   } finally {
     await observer.close();
   }
@@ -2268,13 +2914,17 @@ try {
   } else if (error instanceof PhaseFailure) {
     // The failure itself was already reported as the assertion that did not hold. Nothing after it is
     // run and nothing is claimed about it, so the run says exactly where it stopped and why: the name
-    // is a literal of this file, never a value read from a child.
+    // is a literal of this file, never a value read from a child. A terminal repeat that stopped here
+    // never reaches its one observation, so it says that in the same fixed words a failed last check
+    // does, and retains no sample.
     console.log(`mounted cli acceptance: stopped at ${error.message}`);
+    if (TERMINAL) console.log('observation  withheld stage=failed');
   } else {
     failed += 1;
     // Whatever went wrong, its own text is not this file's evidence and is never printed: the run
     // reports one static stage and leaves the rest where it was raised.
     console.log('FAIL  the journey stopped on an unexpected state (stage=unexpected)');
+    if (TERMINAL) console.log('observation  withheld stage=failed');
   }
 } finally {
   // Outer cleanup is defensive and claims nothing: each remaining child is stopped inside its own two

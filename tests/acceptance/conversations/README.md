@@ -562,6 +562,47 @@ stage that does not hold ends the run there, so a failed first lane never reache
 budget row, the held-transfer lane runs last on nothing but its own journey, and a refused startup is
 reported as its one fixed stage rather than as raw child output.
 
+### The terminal repeat, and the two read resumes behind it
+
+`http-mounted-cli-acceptance.mjs --mounted-cli-terminal` is the second mode of that same driver and a
+separate command of `offline-consumer`, with its own slots
+(`CONVERSATIONS_ACCEPTANCE_OFFLINE_CONSUMER_TERMINAL_CLI_APP_DSN` and `…_LEDGER_DSN`) and the same three
+ports. It injects nothing: one `--state` invocation walks the ordinary journey in a single process —
+the conversation commits, one receipt is accepted, the one proof settles `verified` and the verified
+page ends the invocation with exit `0` on the conversation, that receipt, the verdict and the page
+count. The journal it leaves is a private `0600` file of exactly `origin`, `phase`, `k`, `c` and `m`: it
+names the read phase, and both proof values are already retired.
+
+The journey's own exchanges are then read one at a time, because no loss is the claim. The provider
+ledger the run begins on is asserted empty, so each provider count below is a delta of this lane's own;
+the start carried the journal's `K` as its idempotency key and every later call named that one `C` in its
+path; and the start, the send, the proof and the verified page were each delivered with its own ordinary
+success — `201`, `202`, `200` and the page's `200` — none of them held and none refused.
+
+The application's rows are read on their own connection: the same case carries that receipt, exactly one
+`verified` verdict settled on one `matched` slot, one `completed` completion and continuation with one
+published reply and no occupied turn, handoff, proposal or operation. The transcript is that
+receipt's linked inbound — the one customer member, and the message the receipt itself names — the one
+prompt its challenge issued and the one reply the continuation published: two assistant members, of
+which exactly one is a model reply. A `CaseMessage` join, independent of that ordering, shows that reply
+answering the receipt's own admitted message in that same case. The reply is the listener's own
+asynchronous work, so the run waits for it boundedly and corroborates the page count the invocation
+itself read instead of assuming it: it is the settled transcript or exactly one member fewer, and the
+member that arrived in between is the reply that wait proved. The two are never conflated.
+
+That read-phase journal is then resumed twice by fresh processes with stdin closed. Each reads only
+State and the page for the journal's own `C` and nothing else, both with no request entity and both
+answered `200`, and ends with exit `0` on the same conversation and the settled page count. What the
+journal's own bytes, the receipt and proof facts, the transcript and the provider's totals were before
+the first resume is the baseline compared after each: all of them are unchanged, and that lane's
+provider counts are one entry and one realised effect for its one ordinary issue and for its one
+ordinary proof. A private `CONVERSATIONS_HTTP_FIXTURE_ROOT`, when the operator names one, receives
+`mounted-cli-terminal-observation.json` — digests, counts and booleans only. Neither that file nor the
+`observation` count line is written or printed until the whole run has held: every check of the lane,
+then the listener's and the assistant's own complete close and the scan of both streams of each for the
+text, the code, the token and the subject. A run that left any check failing reports exactly that and
+retains no sample, so an earlier run's file is never mistaken for this one's evidence.
+
 ### How those lanes read a child's output
 
 Every child of the mounted lane — each quickstart process from its first chunk until both of its
