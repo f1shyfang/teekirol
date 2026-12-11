@@ -42,8 +42,10 @@ arrive on standard input and are never logged or stored: piped input is never
 echoed, and at an interactive terminal only the proof prompt has echo disabled,
 which is restored when that read ends, fails or is cancelled. If standard input
 cannot be watched, or the terminal offers no POSIX primitive to hide the proof,
-the invocation exits `1` instead of reading in clear text. Use an active virtual
-environment or the absolute script path when both SDKs are installed.
+the invocation exits `1` instead of reading in clear text; if that restoration
+cannot be confirmed after a valid protected read, the proof is discarded and the
+invocation exits `1` too. Use an active virtual environment or the absolute
+script path when both SDKs are installed.
 
 ### Exit codes
 
