@@ -1036,9 +1036,14 @@ export class PipeTransport implements Transport {
         return;
       }
       // Preflight the UTF-8 size before the frame buffer exists, then reserve
-      // the whole frame against the outstanding budget.
+      // the whole frame against the outstanding budget. That reservation stays
+      // whole while the writer hands the stream one slice, and those slice
+      // bytes are counted again in Node's own buffer, so the budget must keep
+      // real room above the whole frame: a frame with no room even for one
+      // byte closes the transport. The writer trims each slice to the credit
+      // that is left, which keeps a maximum-size frame writable.
       const size = Buffer.byteLength(text, 'utf8') + 1;
-      if (this.reservedBytes + this.stdout.writableLength + size > MAX_OUTPUT_BYTES) {
+      if (this.reservedBytes + this.stdout.writableLength + size >= MAX_OUTPUT_BYTES) {
         reject(new Error('output budget exceeded'));
         this.fail('TRANSPORT_FAILURE');
         return;
@@ -1076,7 +1081,16 @@ export class PipeTransport implements Transport {
       this.finishFrame();
       return;
     }
-    const end = Math.min(frame.offset + WRITE_SLICE_BYTES, frame.bytes.length);
+    // The whole frame stays reserved while each slice also lands in Node's
+    // own buffer, so the slice is trimmed to the credit the budget has left.
+    // A frame with no room for even one byte closes instead of overflowing.
+    const credit = MAX_OUTPUT_BYTES - this.reservedBytes - this.stdout.writableLength;
+    const length = Math.min(WRITE_SLICE_BYTES, frame.bytes.length - frame.offset, credit);
+    if (length <= 0) {
+      this.fail('TRANSPORT_FAILURE');
+      return;
+    }
+    const end = frame.offset + length;
     const slice: SliceState = {
       from: frame.offset,
       end,

@@ -113,6 +113,8 @@ function manualClock() {
 /**
  * A writable whose callback and `drain` the test fires by hand, in either order,
  * plus a `synchronous` mode that runs both while `write` is still returning.
+ * `trackBuffer` makes `writableLength` behave like Node's own buffer: a chunk
+ * counts until its callback flushes it.
  */
 class ControlledOutput extends EventEmitter {
   constructor(options = {}) {
@@ -120,6 +122,7 @@ class ControlledOutput extends EventEmitter {
     this.accepted = options.accepted ?? true;
     this.synchronous = options.synchronous ?? false;
     this.writableLength = options.writableLength ?? 0;
+    this.trackBuffer = options.trackBuffer ?? false;
     this.writes = [];
     this.trace = [];
     this.reentered = 0;
@@ -142,9 +145,11 @@ class ControlledOutput extends EventEmitter {
   write(chunk, callback) {
     if (this.inWrite) this.reentered += 1;
     const entry = { chunk: Buffer.from(chunk), completed: false };
+    if (this.trackBuffer) this.writableLength += entry.chunk.length;
     entry.complete = () => {
       if (entry.completed) return;
       entry.completed = true;
+      if (this.trackBuffer) this.writableLength -= entry.chunk.length;
       this.trace.push('callback');
       if (typeof callback === 'function') callback();
     };
@@ -400,6 +405,66 @@ test('reserves the whole frame and writes it one bounded slice at a time', async
   assert.equal(total, expected);
   assert.equal(harness.transport.snapshot().reservedBytes, 0);
   assert.equal(harness.stdout.reentered, 0);
+});
+
+test('trims slices to the credit above the whole frame and closes a frame with no room', async () => {
+  const max = transportSource.MAX_OUTPUT_BYTES;
+  const harness = createHarness({ synchronous: false, trackBuffer: true });
+  await harness.transport.start();
+  harness.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+
+  const message = result(1, { tools: [], pad: 'x'.repeat(9000) });
+  const size = Buffer.byteLength(JSON.stringify(message)) + 1;
+  // The budget still holds the whole frame plus 1000 bytes of Node's buffer,
+  // so a full 4096-byte slice would carry the retained total past the limit.
+  harness.stdout.writableLength = max - size - 1000;
+  const write = settleWrite(harness.transport.send(message));
+  await flush();
+
+  assert.equal(write.state, 'pending');
+  let slices = 0;
+  while (write.state === 'pending') {
+    const chunk = harness.stdout.frames.at(-1);
+    const outstanding = harness.transport.snapshot().outstandingBytes;
+    assert.ok(chunk.length <= transportSource.WRITE_SLICE_BYTES, 'no write exceeds a slice');
+    assert.ok(chunk.length <= 1000, 'the slice fits the credit left above the frame');
+    assert.ok(outstanding <= max, `outstanding ${outstanding} stays inside the budget`);
+    assert.equal(harness.transport.snapshot().reservedBytes, size, 'the frame stays reserved');
+    slices += 1;
+    harness.stdout.writes.at(-1).complete();
+    await flush();
+  }
+
+  assert.equal(write.state, 'resolved');
+  assert.equal(
+    slices,
+    Math.ceil(size / 1000),
+    'the frame is written one credit-wide slice at a time',
+  );
+  const total = harness.stdout.frames.reduce((sum, chunk) => sum + chunk.length, 0);
+  assert.equal(total, size, 'the frame keeps every protocol byte');
+  assert.equal(harness.stdout.reentered, 0);
+  assert.equal(harness.transport.snapshot().reservedBytes, 0);
+  assert.ok(harness.transport.snapshot().outstandingBytes <= max);
+
+  const refused = async (writableLength, label) => {
+    const closed = createHarness({ synchronous: false, trackBuffer: true });
+    await closed.transport.start();
+    closed.stdin.push(encode(request(1, 'tools/list', envelope())));
+    await flush();
+    closed.stdout.writableLength = writableLength;
+    const rejected = settleWrite(closed.transport.send(message));
+    await flush();
+    assert.equal(rejected.state, 'rejected', label);
+    assert.equal(closed.stdout.writes.length, 0, `${label}: no oversized write starts`);
+    assert.ok(closed.transport.snapshot().outstandingBytes <= max, label);
+    assert.equal(closed.transport.isClosed, true, label);
+    assert.deepEqual(closed.diagnostics, ['TRANSPORT_FAILURE'], label);
+  };
+
+  await refused(max - size, 'an exact fit leaves no room for the first byte');
+  await refused(max, 'a frame above the budget is refused');
 });
 
 test('waits for the callback and a required drain in both orders', async () => {
