@@ -132,6 +132,29 @@
  *    provider's one issue and one match per verification, each correlated with the reservation it was
  *    counted for. Every identifier is compared as a digest and none is printed.
  *
+ * Two further opt-in modes are the retention group's own service-port observations, each on a fresh pair
+ * of its own and neither mounting, listening on or contacting anything:
+ *
+ *  * `--retention-bound` — `130` pre-case admissions whose one recovery deadline is exactly the same
+ *    instant: the trusted admission's baseline turn and `129` further ordinary starts and guarded sends at
+ *    the anchor, so no case, no issuance and no provider row exists at all. One ordinary
+ *    `foundation.retention.tick()` child at the 24-hour deadline spends exactly the pass's own bound of
+ *    `128` candidates — four pages of thirty-two — a fresh child spends the two the bound did not reach,
+ *    and a third fresh child finds no candidate and writes nothing. The bound is held against the rows,
+ *    one child at a time: each admission keeps its caller and server message identity, its decision, its
+ *    admission order and its two instants across every phase, its start row never moves, and the
+ *    provider's own ledger is the same empty count before and after.
+ *  * `--retention-held` — one owned conversation created at the anchor by the ordinary start service
+ *    alone, whose first guarded send is admitted five minutes before the thirty-day deadline, so that
+ *    admission's window and the conversation's retirement deadline are both genuinely ahead of it. The
+ *    ordinary lifecycle issues its challenge, the ordinary proof children verify it and complete its
+ *    grant, a page of size one issues a real cursor and that cursor continues one member a minute before
+ *    the deadline. At the documented cutoff the unchanged cursor is refused the contract's own `404`
+ *    while the retirement column is still null, one ordinary maintenance pass at that same instant stamps
+ *    the retirement, spends the admission, releases the one occupied turn and retires the queued
+ *    continuation, and a fresh child retrying the very same cursor is refused `404` again with nothing
+ *    processed, no reply drafted and no provider record added.
+ *
  * Usage (a reviewer provisions and migrates the scratch application database and applies
  * `fixture-issuance-ledger.sql` to the existing ledger):
  *
@@ -161,6 +184,12 @@
  * composition's own ports — the customer's handoff and State, and the compiled operator case service.
  *
  *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --operator-progression
+ *
+ * The two retention lanes ask for those same three things, each on its own fresh pair and no other
+ * variable, and neither reads the assistant's two values.
+ *
+ *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --retention-bound
+ *   node tests/acceptance/conversations/fixture-read-acceptance.mjs --retention-held
  *
  * Exit `0` means every check passed, `1` means one did not, `2` means a precondition is missing.
  */
@@ -398,6 +427,43 @@ const MEMBERSHIP_REPLY_CLOCK = at(580);
 const MEMBERSHIP_REPLAY_CLOCK = at(590);
 const MEMBERSHIP_FINAL_CLOCKS = [at(600), at(610), at(620), at(630), at(640), at(650), at(660)];
 
+/**
+ * The retention lanes' own numbers, deadlines and instants.
+ *
+ * A conversation created at the anchor carries both deadlines as exact functions of that instant: its
+ * one admission's replay window closes twenty-four hours later, and the conversation itself is due for
+ * retirement thirty days later — the two deadlines the compiled retention pass walks, computed here
+ * rather than read back from a row so a check can name the instant it expected.
+ *
+ * `RETENTION_TICK_BOUND` is that pass's own default bound per deadline per tick: `DEFAULT_PASSES` of
+ * four pages of `DEFAULT_SCAN_LIMIT` thirty-two candidates, so one tick reads at most one hundred and
+ * twenty-eight candidates of one deadline. `RETENTION_BOUND_BATCH` is one further ordinary conversation
+ * beyond that bound, so a run of the bound lane is one hundred and thirty due admissions and the first
+ * tick can only reach the bound.
+ *
+ * `beforeCutoff` names an instant a whole number of minutes before the retirement deadline: the held
+ * lane's first message, its lifecycle, its matching proof, its first page and that page's one
+ * continuation all sit inside the last five minutes. Every cursor this file encodes lives fifteen
+ * minutes from its first page (`TRANSCRIPT_CURSOR_TTL_SECONDS`, the compiled value the read journey's
+ * own expiry instant already encodes), so a page issued three minutes before the deadline is still
+ * valid after it and a refusal there can only be the deadline.
+ */
+const RETENTION_DISPOSAL_CLOCK = new Date(Date.parse(ADMISSION_CLOCK) + 24 * 60 * 60 * 1000).toISOString();
+const RETENTION_CUTOFF = new Date(Date.parse(ADMISSION_CLOCK) + 30 * 24 * 60 * 60 * 1000).toISOString();
+const beforeCutoff = (minutes) => new Date(Date.parse(RETENTION_CUTOFF) - minutes * 60 * 1000).toISOString();
+/** The compiled pass's own bound per deadline per tick: four pages of thirty-two candidates. */
+const RETENTION_TICK_BOUND = 4 * 32;
+/** The further ordinary conversations the bound lane adds to the one the admission already holds. */
+const RETENTION_BOUND_BATCH = 129;
+/** The most conversations one `--admit-batch` child admits: the retention lane's matrix is the largest. */
+const BATCH_MAX = RETENTION_BOUND_BATCH;
+/** The held lane's own five instants, each inside the last five minutes before the retirement deadline. */
+const HELD_ADMIT_CLOCK = beforeCutoff(5);
+const HELD_ISSUE_CLOCK = beforeCutoff(4);
+const HELD_MATCH_CLOCK = beforeCutoff(3);
+const HELD_PAGE_CLOCK = beforeCutoff(2);
+const HELD_CONTINUE_CLOCK = beforeCutoff(1);
+
 /** Two fixed submission identities: the mismatching one is not part of this run. */
 const SUBMISSION_MATCH = '44444444-4444-4444-8444-444444444444';
 
@@ -587,6 +653,8 @@ const MODE = [
   '--membership',
   '--publication-interruption',
   '--continuation-queue',
+  '--retention-bound',
+  '--retention-held',
 ].find((flag) => argv.includes(flag)) ?? null;
 
 /** The roles this file also serves as its own children. Each one is one ordinary process. */
@@ -600,6 +668,7 @@ const ROLE = [
   '--admit-batch',
   '--prove',
   '--tick',
+  '--retention-tick',
 ].find((flag) => argv.includes(flag)) ?? null;
 const isChild = ROLE !== null;
 
@@ -1391,6 +1460,13 @@ async function runOperatorChild() {
  * ordinary guarded send, so every admission this child makes is the one a partner deployment would make —
  * the credential, the subject alias, the start binding, the content gate's checkpoint and decision, the
  * receipt and the occupied turn are all the product's. The child reports counts and member digests only.
+ *
+ * Two optional controls let one child serve a bounded matrix of its own. `WORKER_BATCH_OFFSET` moves the
+ * predetermined index window, so two runs of the child can name disjoint conversations without either of
+ * them reading an identifier the database generated. `WORKER_BATCH_SEND=start-only` stops after each
+ * start and offers no message, which is how a lane creates one named owned conversation at its anchor and
+ * admits its first message later: the same start key then replays that conversation and the guarded send
+ * is its first `M`.
  */
 async function runBatchAdmitChild() {
   apiRequire('reflect-metadata');
@@ -1401,8 +1477,17 @@ async function runBatchAdmitChild() {
   applyTextChoice();
   const rawCount = process.env.WORKER_BATCH_SIZE?.trim() ?? '';
   const count = rawCount === '' ? QUEUE_BATCH_SIZE : Number(rawCount);
-  if (!Number.isInteger(count) || count < 1 || count > QUEUE_BATCH_SIZE) {
-    fatal(`WORKER_BATCH_SIZE must be one whole number of conversations, 1-${QUEUE_BATCH_SIZE}.`);
+  if (!Number.isInteger(count) || count < 1 || count > BATCH_MAX) {
+    fatal(`WORKER_BATCH_SIZE must be one whole number of conversations, 1-${BATCH_MAX}.`);
+  }
+  const rawOffset = process.env.WORKER_BATCH_OFFSET?.trim() ?? '';
+  const offset = rawOffset === '' ? 0 : Number(rawOffset);
+  if (!Number.isInteger(offset) || offset < 0 || offset > BATCH_MAX) {
+    fatal(`WORKER_BATCH_OFFSET must be one whole number of conversations, 0-${BATCH_MAX}.`);
+  }
+  const sendPhase = process.env.WORKER_BATCH_SEND?.trim() || 'start-and-send';
+  if (sendPhase !== 'start-and-send' && sendPhase !== 'start-only') {
+    fatal('WORKER_BATCH_SEND must name `start-and-send` or `start-only`.');
   }
   const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-queue-admit-'));
 
@@ -1423,19 +1508,23 @@ async function runBatchAdmitChild() {
         role: ROLE,
         clock,
         requested: count,
+        offset,
+        send: sendPhase,
         started: 0,
         created: 0,
         replayed: 0,
+        sent: 0,
         accepted: 0,
         refusals: {},
         conversationDigests: [],
         receiptDigests: [],
       };
       for (let index = 1; index <= count; index += 1) {
+        const slot = offset + index;
         const started = await foundation.start.start({
           authorization: AUTHORIZATION,
           subject: SUBJECT,
-          idempotencyKey: queueStartKey(index),
+          idempotencyKey: queueStartKey(slot),
         });
         if (started.ok !== true) {
           const key = `start:${typeof started.code === 'string' ? started.code : 'unknown_failure'}`;
@@ -1445,11 +1534,13 @@ async function runBatchAdmitChild() {
         report.started += 1;
         if (started.disposition === 'created') report.created += 1;
         else report.replayed += 1;
+        if (sendPhase === 'start-only') continue;
+        report.sent += 1;
         const sent = await foundation.send.send({
           authorization: AUTHORIZATION,
           subject: SUBJECT,
           conversationId: started.conversationId,
-          clientMessageId: queueMessageId(index),
+          clientMessageId: queueMessageId(slot),
           text: CUSTOMER_TEXT,
         });
         if (sent.ok !== true) {
@@ -1669,6 +1760,50 @@ async function runQueueTickChild() {
   }
 }
 
+/**
+ * `--retention-tick`: one ordinary retention pass of the same compiled composition, at one instant.
+ *
+ * This is the service port itself and nothing beside it: no work pass, no issuance role, no proof call
+ * and no request, so the counts this process prints are the retention service's own and nothing else's.
+ * The composition is the one every other child composes, and the pass is `foundation.retention.tick()`
+ * exactly as the compiled maintenance cadence calls it — the same pages, the same per-conversation
+ * session locks and the same transitions. The child reports the pass's bounded summary only; whether a
+ * disposal, a retirement or a pause moved a row is decided by the parent's own readback, never by this
+ * line. One process makes one tick, so a lane that needs two passes composes two children.
+ */
+async function runRetentionTickChild() {
+  apiRequire('reflect-metadata');
+  const application = checkedDsn('DATABASE_URL');
+  const ledger = checkedDsn('WORKER_FIXTURE_LEDGER_DSN');
+  distinctStores(application, ledger);
+  const clock = clockFromEnv();
+  const phase = process.env.WORKER_PHASE?.trim() || 'unspecified';
+  const fixtureDir = mkdtempSync(join(tmpdir(), 'teekirol-conversations-retention-tick-'));
+
+  try {
+    const composed = await composeReadFoundation({
+      databaseUrl: application.url,
+      ledgerDsn: ledger.url,
+      clock,
+      fixtureDir,
+      heldReply: null,
+    });
+    try {
+      const retention = composed.foundation?.retention ?? null;
+      if (retention === null || typeof retention.tick !== 'function') {
+        throw new Error('the retention service did not resolve from DI');
+      }
+      const summary = await retention.tick();
+      console.log(`READ_RETENTION ${JSON.stringify({ role: ROLE, phase, clock, summary })}`);
+    } finally {
+      await composed.app.close().catch(() => undefined);
+      await composed.composition.stop().catch(() => undefined);
+    }
+  } finally {
+    rmSync(fixtureDir, { recursive: true, force: true });
+  }
+}
+
 // ------------------------------------------------------------------ parent: child processes
 
 /** A bounded, redacted excerpt of a child's output, for a failure line only. */
@@ -1775,6 +1910,10 @@ function runProofRole(operation, databaseUrl, ledgerDsn, clock, extra = {}) {
       WORKER_FIXTURE_LEDGER_DSN: ledgerDsn,
       WORKER_CLOCK: clock,
       WORKER_PROOF_SUBMISSION_ID: extra.submissionId ?? null,
+      // The one explicit tuple a dedicated run may name, so a child is pointed at the challenge of the
+      // conversation this lane is about rather than at whichever active tuple is read first.
+      WORKER_PROOF_CONVERSATION_ID: extra.tuple?.conversationId ?? null,
+      WORKER_PROOF_CHALLENGE_ALIAS: extra.tuple?.challengeAlias ?? null,
     }),
   );
   return {
@@ -1851,7 +1990,10 @@ function runOperatorStep(databaseUrl, ledgerDsn, clock, { stage, operatorCaseId 
   });
 }
 
-/** One continuation-queue role of this file, in a process of its own, with this lane's explicit inputs. */
+/**
+ * One continuation-queue or retention role of this file, in a process of its own, with this lane's
+ * explicit inputs.
+ */
 function runQueueChild(role, databaseUrl, ledgerDsn, clock, extra = {}) {
   const run = runNode(
     SELF,
@@ -1863,13 +2005,15 @@ function runQueueChild(role, databaseUrl, ledgerDsn, clock, extra = {}) {
       WORKER_PHASE: extra.phase ?? null,
       WORKER_TEXT_CHOICE: extra.textChoice ?? null,
       WORKER_BATCH_SIZE: extra.batchSize === undefined || extra.batchSize === null ? null : `${extra.batchSize}`,
+      WORKER_BATCH_OFFSET: extra.batchOffset === undefined || extra.batchOffset === null ? null : `${extra.batchOffset}`,
+      WORKER_BATCH_SEND: extra.batchSend ?? null,
       WORKER_PROVE_SCOPE: extra.proveScope ?? null,
       WORKER_TICK_MODEL: extra.tickModel ?? null,
       WORKER_TICK_CONTEXTS:
         extra.tickContexts === undefined || extra.tickContexts === null ? null : `${extra.tickContexts}`,
     }),
   );
-  const prefix = role === '--admit-batch' ? 'READ_BATCH ' : role === '--prove' ? 'READ_PROVE ' : 'READ_TICK ';
+  const prefix = { '--admit-batch': 'READ_BATCH ', '--prove': 'READ_PROVE ', '--retention-tick': 'READ_RETENTION ' }[role] ?? 'READ_TICK ';
   return {
     ok: run.status === 0,
     report: run.json(prefix),
@@ -2872,6 +3016,345 @@ const sameEvidence = (ledger, facts) => {
   const actual = ledgerEvidence(ledger);
   return Object.keys(expected).every((set) => JSON.stringify(actual[set]) === JSON.stringify(expected[set]));
 };
+
+// --------------------------------------------------------------------------- retention readback
+
+/**
+ * The retention lanes' own scoped snapshot, read independently on this driver's own connection.
+ *
+ * The compiled pass reports counts; this states the rows those counts are about. Everything is read
+ * inside one read-only `RepeatableRead` transaction scoped to this tenant, so each snapshot is of one
+ * instant and no phase can be held against rows read a moment later. Every identifier leaves this
+ * function as a short digest except where a lane needs the value itself to name a child's input — the
+ * conversation a `--page` child walks and the start key that names it — and none of those is printed.
+ *
+ * What it states is what retention is allowed to move and what it is not: the conversation's own start
+ * row and its two deadlines, the accepted receipt with the checkpoint, decision and server message
+ * identity it bound, whether the witness material and the checkpoint pointer are still there, the
+ * disposal instant, the one occupied turn, that admission's own checkpoint row and its decision, the
+ * replay fingerprints that decision originated at the `intake` stage, the queued continuation, the
+ * committed transcript membership, the case origin and the scoped issuance tuple. A read that fails is
+ * `null`, never an empty snapshot.
+ */
+async function readRetentionFacts(databaseUrl) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const snapshot = await prisma.$transaction(
+      async (db) => ({
+        conversations: await db.conversation.findMany({
+          where: { companyId: COMPANY_ID },
+          orderBy: { conversationId: 'asc' },
+          select: {
+            conversationId: true,
+            startKey: true,
+            caseId: true,
+            createdAt: true,
+            retireAt: true,
+            retiredAt: true,
+            admissionCounter: true,
+            visibilityCounter: true,
+          },
+        }),
+        receipts: await db.conversationReceipt.findMany({
+          where: { companyId: COMPANY_ID },
+          orderBy: [{ conversationId: 'asc' }, { clientMessageId: 'asc' }],
+          select: {
+            conversationId: true,
+            clientMessageId: true,
+            messageId: true,
+            decisionId: true,
+            checkpointId: true,
+            state: true,
+            acceptedAt: true,
+            replayExpiresAt: true,
+            disposedAt: true,
+            witnessDigest: true,
+            admissionOrdinal: true,
+          },
+        }),
+        turns: await db.conversationTurn.findMany({
+          where: { companyId: COMPANY_ID },
+          select: { conversationId: true, clientMessageId: true, state: true, reservedAt: true },
+        }),
+        checkpoints: await db.guardInboxCheckpoint.findMany({
+          where: { companyId: COMPANY_ID },
+          select: { checkpointId: true, decisionId: true, messageId: true, intakeStatus: true },
+        }),
+        decisions: await db.guardDecisionRecord.findMany({
+          where: { companyId: COMPANY_ID },
+          select: { decisionId: true, logicalRequestId: true, stage: true, evaluationSequence: true },
+        }),
+        fingerprints: await db.guardReplayFingerprint.findMany({
+          where: { companyId: COMPANY_ID },
+          select: { logicalRequestId: true, stage: true, scope: true },
+        }),
+        continuations: await db.conversationContinuation.findMany({
+          where: { companyId: COMPANY_ID },
+          select: {
+            conversationId: true,
+            clientMessageId: true,
+            state: true,
+            queuedAt: true,
+            dueAt: true,
+            completedAt: true,
+            retiredAt: true,
+          },
+        }),
+        members: await db.conversationMessageVisibility.findMany({
+          where: { companyId: COMPANY_ID },
+          orderBy: [{ conversationId: 'asc' }, { sequence: 'asc' }],
+          select: { conversationId: true, sequence: true, messageId: true, role: true, provenance: true, createdAt: true },
+        }),
+        origins: await db.caseOriginRecord.findMany({
+          where: { companyId: COMPANY_ID },
+          select: { caseId: true, origin: true, capability: true, classification: true, classifiedAt: true, writerGeneration: true },
+        }),
+        intents: await db.conversationIssuanceIntent.findMany({
+          where: { companyId: COMPANY_ID },
+          select: {
+            conversationId: true,
+            challengeAlias: true,
+            verificationId: true,
+            state: true,
+            generation: true,
+            expiresAt: true,
+            activatedAt: true,
+            promptedAt: true,
+          },
+        }),
+      }),
+      { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 20_000 },
+    );
+
+    const conversationDigest = new Map(
+      snapshot.conversations.map((row) => [row.conversationId, digest(row.conversationId)]),
+    );
+    const facts = {
+      conversations: snapshot.conversations.map((row) => ({
+        conversationId: row.conversationId,
+        idDigest: conversationDigest.get(row.conversationId),
+        startKey: row.startKey,
+        startDigest: digest(row.startKey),
+        caseDigest: row.caseId === null ? null : digest(row.caseId),
+        createdAt: isoOrNull(row.createdAt),
+        retireAt: isoOrNull(row.retireAt),
+        retiredAt: isoOrNull(row.retiredAt),
+        admissionCounter: Number(row.admissionCounter),
+        visibilityCounter: Number(row.visibilityCounter),
+      })),
+      receipts: snapshot.receipts.map((row) => ({
+        conversationId: row.conversationId,
+        conversationDigest: conversationDigest.get(row.conversationId),
+        callerDigest: digest(row.clientMessageId),
+        messageDigest: row.messageId === null ? null : digest(row.messageId),
+        decisionDigest: row.decisionId === null ? null : digest(row.decisionId),
+        checkpointDigest: row.checkpointId === null ? null : digest(row.checkpointId),
+        state: row.state,
+        acceptedAt: isoOrNull(row.acceptedAt),
+        replayExpiresAt: isoOrNull(row.replayExpiresAt),
+        disposedAt: isoOrNull(row.disposedAt),
+        witnessPresent: row.witnessDigest !== null,
+        admissionOrdinal: row.admissionOrdinal === null ? null : Number(row.admissionOrdinal),
+      })),
+      turns: snapshot.turns.map((row) => ({
+        conversationId: row.conversationId,
+        conversationDigest: conversationDigest.get(row.conversationId),
+        ownerDigest: digest(row.clientMessageId),
+        state: row.state,
+        reservedAt: isoOrNull(row.reservedAt),
+      })),
+      checkpoints: snapshot.checkpoints.map((row) => ({
+        checkpointDigest: digest(row.checkpointId),
+        decisionDigest: digest(row.decisionId),
+        messageDigest: row.messageId === null ? null : digest(row.messageId),
+        intakeStatus: row.intakeStatus,
+      })),
+      decisions: snapshot.decisions.map((row) => ({
+        decisionDigest: digest(row.decisionId),
+        logicalRequestDigest: digest(row.logicalRequestId),
+        stage: row.stage,
+        evaluationSequence: row.evaluationSequence,
+      })),
+      fingerprints: snapshot.fingerprints.map((row) => ({
+        logicalRequestDigest: digest(row.logicalRequestId),
+        stage: row.stage,
+        scopeDigest: digest(row.scope),
+      })),
+      continuations: snapshot.continuations.map((row) => ({
+        conversationId: row.conversationId,
+        conversationDigest: conversationDigest.get(row.conversationId),
+        ownerDigest: digest(row.clientMessageId),
+        state: row.state,
+        queuedAt: isoOrNull(row.queuedAt),
+        dueAt: isoOrNull(row.dueAt),
+        completedAt: isoOrNull(row.completedAt),
+        retiredAt: isoOrNull(row.retiredAt),
+      })),
+      members: snapshot.members.map((row) => ({
+        conversationDigest: conversationDigest.get(row.conversationId),
+        sequence: Number(row.sequence),
+        messageDigest: digest(row.messageId),
+        role: row.role,
+        provenance: row.provenance,
+        createdAt: isoOrNull(row.createdAt),
+      })),
+      origins: snapshot.origins.map((row) => ({
+        caseDigest: digest(row.caseId),
+        origin: row.origin,
+        capability: row.capability,
+        classification: row.classification,
+        classifiedAt: isoOrNull(row.classifiedAt),
+        writerGeneration: row.writerGeneration,
+      })),
+      intents: snapshot.intents.map((row) => ({
+        conversationId: row.conversationId,
+        conversationDigest: conversationDigest.get(row.conversationId),
+        challengeAlias: row.challengeAlias,
+        aliasDigest: digest(row.challengeAlias),
+        verificationId: row.verificationId,
+        verificationDigest: digest(row.verificationId),
+        state: row.state,
+        generation: row.generation,
+        expiresAt: isoOrNull(row.expiresAt),
+        activatedAt: isoOrNull(row.activatedAt),
+        promptedAt: isoOrNull(row.promptedAt),
+      })),
+    };
+    const counts = {
+      conversations: facts.conversations.length,
+      receipts: facts.receipts.length,
+      accepted: facts.receipts.filter((row) => row.state === 'accepted').length,
+      spent: facts.receipts.filter((row) => row.state === 'spent').length,
+      turns: facts.turns.length,
+      checkpoints: facts.checkpoints.length,
+      decisions: facts.decisions.length,
+      intakeFingerprints: facts.fingerprints.filter((row) => row.stage === 'intake').length,
+      continuations: facts.continuations.length,
+      members: facts.members.length,
+      origins: facts.origins.length,
+      intents: facts.intents.length,
+    };
+    return { ...facts, counts, detail: JSON.stringify(counts) };
+  } catch {
+    return null;
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * One admission of the snapshot, as the rows that decide whether retention moved it.
+ *
+ * A receipt's decision names the logical request whose `intake` fingerprints that admission covered, so
+ * the checkpoint row and the fingerprint count are attributed through the decision the receipt itself
+ * bound — never through an identifier this driver wrote or guessed. The immutable half is what disposal
+ * may not touch: the caller and server message identities, the decision, the admission order and the two
+ * instants it was accepted and is recoverable until.
+ */
+function retentionAdmissions(facts) {
+  return facts.receipts.map((receipt) => {
+    const decision = facts.decisions.find((row) => row.decisionDigest === receipt.decisionDigest) ?? null;
+    const logicalRequestDigest = decision?.logicalRequestDigest ?? null;
+    const turn = facts.turns.find((row) => row.conversationId === receipt.conversationId) ?? null;
+    return {
+      conversationDigest: receipt.conversationDigest,
+      callerDigest: receipt.callerDigest,
+      messageDigest: receipt.messageDigest,
+      decisionDigest: receipt.decisionDigest,
+      admissionOrdinal: receipt.admissionOrdinal,
+      acceptedAt: receipt.acceptedAt,
+      replayExpiresAt: receipt.replayExpiresAt,
+      state: receipt.state,
+      disposedAt: receipt.disposedAt,
+      witnessPresent: receipt.witnessPresent,
+      checkpointLinked: receipt.checkpointDigest !== null,
+      checkpointPresent: facts.checkpoints.some((row) => row.checkpointDigest === receipt.checkpointDigest),
+      decisionPresent: decision !== null,
+      intakeFingerprints: facts.fingerprints.filter(
+        (row) => row.stage === 'intake' && row.logicalRequestDigest === logicalRequestDigest,
+      ).length,
+      turnPresent: turn !== null,
+      turnOwnedByReceipt: turn !== null && turn.ownerDigest === receipt.callerDigest,
+    };
+  });
+}
+
+/** The immutable half of every admission, for a comparison across two phases. */
+const immutableAdmissions = (facts) =>
+  JSON.stringify(
+    retentionAdmissions(facts)
+      .map((row) => [
+        row.conversationDigest,
+        row.callerDigest,
+        row.messageDigest,
+        row.decisionDigest,
+        row.admissionOrdinal,
+        row.acceptedAt,
+        row.replayExpiresAt,
+      ])
+      .sort(byTuple),
+  );
+
+/** Every conversation's own start row: what retirement may stamp and what nothing else may move. */
+const startRows = (facts) =>
+  JSON.stringify(
+    facts.conversations
+      .map((row) => [
+        row.idDigest,
+        row.startDigest,
+        row.caseDigest,
+        row.createdAt,
+        row.retireAt,
+        row.retiredAt,
+        row.admissionCounter,
+      ])
+      .sort(byTuple),
+  );
+
+/** The same start row with the retirement column left out: the half no pass may ever move. */
+const startRowBinding = (facts) =>
+  JSON.stringify(
+    facts.conversations
+      .map((row) => [row.idDigest, row.startDigest, row.caseDigest, row.createdAt, row.retireAt, row.admissionCounter])
+      .sort(byTuple),
+  );
+
+/**
+ * One conversation's whole slice of a snapshot, as the held lane compares it across its phases.
+ *
+ * The lane is about one conversation and the rows behind its one admission, so the slice keeps exactly
+ * those and nothing of the tenant's other conversation: its start row, its receipts, its occupied turn,
+ * its continuations, its committed members, its own intent, its decision and checkpoint rows with the
+ * fingerprints that decision originated at the `intake` stage, and the origin of the case it is bound
+ * to. Two slices compare as strings, which is how a repeat that changed nothing is told apart from a
+ * pass that did.
+ */
+function retentionSlice(facts, conversationId) {
+  const conversation = facts.conversations.find((row) => row.conversationId === conversationId) ?? null;
+  if (conversation === null) return null;
+  const receipts = facts.receipts.filter((row) => row.conversationId === conversationId);
+  const decisionDigests = new Set(receipts.map((row) => row.decisionDigest).filter((value) => value !== null));
+  const decisions = facts.decisions.filter((row) => decisionDigests.has(row.decisionDigest));
+  const logicalRequests = new Set(decisions.map((row) => row.logicalRequestDigest));
+  return {
+    conversation,
+    receipts,
+    turns: facts.turns.filter((row) => row.conversationId === conversationId),
+    continuations: facts.continuations.filter((row) => row.conversationId === conversationId),
+    intents: facts.intents.filter((row) => row.conversationId === conversationId),
+    members: facts.members.filter((row) => row.conversationDigest === conversation.idDigest),
+    decisions,
+    checkpoints: facts.checkpoints.filter((row) => decisionDigests.has(row.decisionDigest)),
+    intakeFingerprints: facts.fingerprints.filter(
+      (row) => row.stage === 'intake' && logicalRequests.has(row.logicalRequestDigest),
+    ).length,
+    origins:
+      conversation.caseDigest === null
+        ? []
+        : facts.origins.filter((row) => row.caseDigest === conversation.caseDigest),
+  };
+}
 
 // ------------------------------------------------------------------------- trusted handoff journeys
 
@@ -6014,6 +6497,668 @@ async function continuationQueueJourney(application, ledger) {
   );
 }
 
+/**
+ * The bounded-disposal lane: 130 due admissions, and the pass that can only reach 128 of them.
+ *
+ * One trusted admission settles the credential and one occupied turn at the anchor; one ordinary batch
+ * adds `RETENTION_BOUND_BATCH` further conversations, each its own start and its own guarded send, so the
+ * tenant holds 130 pre-case admissions whose one recovery deadline is exactly the same instant. No case is
+ * bound, nothing is issued and the provider is never contacted, which is what makes the provider's own
+ * ledger a zero this lane can hold against.
+ *
+ * The pass is then run three times, one child at a time: at the 24-hour deadline the compiled retention
+ * service walks its own default bound of four pages of thirty-two candidates and spends exactly 128; a
+ * fresh child spends the two the bound did not reach; a third fresh child finds no candidate and writes
+ * nothing. Nothing is overlapped and nothing is raced — the observation is the bound itself, held against
+ * the rows rather than asserted from the pass's own line.
+ */
+async function retentionBoundJourney(application, ledger) {
+  const expectedAdmissions = RETENTION_BOUND_BATCH + 1;
+
+  // 1. The trusted admission: this pair's credential, and the baseline pre-case turn.
+  const admission = runAdmission(application.url);
+  check('the trusted smoke provisioned the credential and admitted the baseline pre-case turn', admission.ok, admission.output);
+  if (!admission.ok) return;
+
+  // 2. The further ordinary conversations, at the anchor, on the same owned subject and credential.
+  const batch = runQueueChild('--admit-batch', application.url, ledger.url, ADMISSION_CLOCK, {
+    phase: 'retention-bound-batch',
+    batchSize: RETENTION_BOUND_BATCH,
+    batchOffset: 0,
+  });
+  check(
+    `${RETENTION_BOUND_BATCH} further ordinary starts were created and ${RETENTION_BOUND_BATCH} ordinary guarded sends were accepted, with no replay and no refusal`,
+    batch.ok === true &&
+      batch.report?.requested === RETENTION_BOUND_BATCH &&
+      batch.report.started === RETENTION_BOUND_BATCH &&
+      batch.report.created === RETENTION_BOUND_BATCH &&
+      batch.report.replayed === 0 &&
+      batch.report.sent === RETENTION_BOUND_BATCH &&
+      batch.report.accepted === RETENTION_BOUND_BATCH &&
+      new Set(batch.report.conversationDigests).size === RETENTION_BOUND_BATCH &&
+      Object.keys(batch.report.refusals ?? {}).length === 0,
+    batch.output,
+  );
+  if (batch.ok !== true) return;
+
+  // 3. The phase before any pass: the rows, read on this driver's own connection, and the provider's own
+  // ledger counted on its own.
+  const providerBefore = await readProviderIssuanceCounts(ledger.url);
+  const before = await readRetentionFacts(application.url);
+  if (before === null) {
+    check('the tenant snapshot could be read independently', false, 'the scoped repeatable-read snapshot failed');
+    return;
+  }
+  const due = retentionAdmissions(before);
+  check(
+    `the tenant holds exactly ${expectedAdmissions} pre-case admissions at the anchor: one accepted receipt each, with its witness, its checkpoint row and its decision, and one occupied turn per conversation`,
+    before.counts.conversations === expectedAdmissions &&
+      before.counts.receipts === expectedAdmissions &&
+      before.counts.accepted === expectedAdmissions &&
+      before.counts.spent === 0 &&
+      before.counts.turns === expectedAdmissions &&
+      before.counts.intents === 0 &&
+      before.counts.continuations === 0 &&
+      before.counts.members === 0 &&
+      before.counts.origins === 0 &&
+      due.length === expectedAdmissions &&
+      due.every(
+        (row) =>
+          row.state === 'accepted' &&
+          row.disposedAt === null &&
+          row.witnessPresent === true &&
+          row.checkpointLinked === true &&
+          row.checkpointPresent === true &&
+          row.decisionPresent === true &&
+          row.intakeFingerprints >= 1 &&
+          row.turnOwnedByReceipt === true &&
+          row.admissionOrdinal === 1 &&
+          row.acceptedAt === ADMISSION_CLOCK &&
+          row.replayExpiresAt === RETENTION_DISPOSAL_CLOCK,
+      ),
+    before.detail,
+  );
+  check(
+    'every one of them is unretired, is bound to no case, was created at the anchor and carries its retirement deadline thirty days later',
+    before.conversations.length === expectedAdmissions &&
+      before.conversations.every(
+        (row) =>
+          row.retiredAt === null &&
+          row.caseDigest === null &&
+          row.createdAt === ADMISSION_CLOCK &&
+          row.retireAt === RETENTION_CUTOFF &&
+          row.admissionCounter === 1,
+      ),
+    before.detail,
+  );
+  check(
+    'the fixture provider holds no issue entry, no acceptance and no realized key for this tenant before any pass',
+    providerBefore.invocations === 0 && providerBefore.acceptances === 0 && providerBefore.keys === 0,
+    JSON.stringify(providerBefore),
+  );
+  if (before.counts.accepted !== expectedAdmissions) return;
+
+  // 4. The first ordinary pass at the 24-hour deadline: exactly the compiled bound, and not one more.
+  const first = runQueueChild('--retention-tick', application.url, ledger.url, RETENTION_DISPOSAL_CLOCK, {
+    phase: 'retention-bound-first',
+  });
+  const firstSummary = first.report?.summary ?? null;
+  check(
+    `one ordinary retention tick at the 24-hour deadline spent exactly the bound of ${RETENTION_TICK_BOUND} candidates and released their turns, with nothing deferred, paused, withheld or retired`,
+    first.ok === true &&
+      firstSummary !== null &&
+      firstSummary.scannedReplay === RETENTION_TICK_BOUND &&
+      firstSummary.spent === RETENTION_TICK_BOUND &&
+      firstSummary.released === RETENTION_TICK_BOUND &&
+      firstSummary.withheld === 0 &&
+      firstSummary.deferred === 0 &&
+      firstSummary.replayed === 0 &&
+      firstSummary.paused === 0 &&
+      firstSummary.scannedRetirements === 0 &&
+      firstSummary.retired === 0,
+    `${JSON.stringify(firstSummary)} | ${first.output}`,
+  );
+  if (firstSummary === null) return;
+
+  const afterFirst = await readRetentionFacts(application.url);
+  if (afterFirst === null) {
+    check('the tenant snapshot after the first pass could be read independently', false, 'the scoped snapshot failed');
+    return;
+  }
+  const spentFirst = retentionAdmissions(afterFirst);
+  const unspentFirst = spentFirst.filter((row) => row.state !== 'spent');
+  check(
+    `exactly ${RETENTION_TICK_BOUND} receipts are spent at the disposal instant with their witness material and checkpoint pointer cleared, their checkpoint row and their decision's intake fingerprints deleted, and their occupied turn released`,
+    spentFirst.filter((row) => row.state === 'spent').length === RETENTION_TICK_BOUND &&
+      spentFirst
+        .filter((row) => row.state === 'spent')
+        .every(
+          (row) =>
+            row.disposedAt === RETENTION_DISPOSAL_CLOCK &&
+            row.witnessPresent === false &&
+            row.checkpointLinked === false &&
+            row.checkpointPresent === false &&
+            row.intakeFingerprints === 0 &&
+            row.turnPresent === false &&
+            row.decisionPresent === true &&
+            row.callerDigest !== null &&
+            row.messageDigest !== null,
+        ),
+    afterFirst.detail,
+  );
+  check(
+    `the ${expectedAdmissions - RETENTION_TICK_BOUND} admissions the bound did not reach are untouched: still accepted, still witnessed, their checkpoint row and their occupied turn still in place`,
+    unspentFirst.length === expectedAdmissions - RETENTION_TICK_BOUND &&
+      unspentFirst.every(
+        (row) =>
+          row.state === 'accepted' &&
+          row.disposedAt === null &&
+          row.witnessPresent === true &&
+          row.checkpointLinked === true &&
+          row.checkpointPresent === true &&
+          row.intakeFingerprints >= 1 &&
+          row.turnOwnedByReceipt === true,
+      ),
+    afterFirst.detail,
+  );
+  check(
+    'the immutable half of every admission is the one this lane admitted, and no start row moved or was retired',
+    immutableAdmissions(afterFirst) === immutableAdmissions(before) &&
+      startRowBinding(afterFirst) === startRowBinding(before) &&
+      afterFirst.conversations.every((row) => row.retiredAt === null),
+    afterFirst.detail,
+  );
+
+  // 5. A fresh child for the two the bound did not reach.
+  const second = runQueueChild('--retention-tick', application.url, ledger.url, RETENTION_DISPOSAL_CLOCK, {
+    phase: 'retention-bound-second',
+  });
+  const secondSummary = second.report?.summary ?? null;
+  check(
+    `a fresh child at the same instant read the ${expectedAdmissions - RETENTION_TICK_BOUND} admissions the bound had left and spent both of them`,
+    second.ok === true &&
+      secondSummary !== null &&
+      secondSummary.scannedReplay === expectedAdmissions - RETENTION_TICK_BOUND &&
+      secondSummary.spent === expectedAdmissions - RETENTION_TICK_BOUND &&
+      secondSummary.released === expectedAdmissions - RETENTION_TICK_BOUND &&
+      secondSummary.deferred === 0 &&
+      secondSummary.paused === 0 &&
+      secondSummary.retired === 0,
+    `${JSON.stringify(secondSummary)} | ${second.output}`,
+  );
+  const afterSecond = await readRetentionFacts(application.url);
+  if (afterSecond === null) {
+    check('the tenant snapshot after the second pass could be read independently', false, 'the scoped snapshot failed');
+    return;
+  }
+  check(
+    `all ${expectedAdmissions} receipts are spent at the one disposal instant, no occupied turn and no admission checkpoint remains, and every start row is still the same one`,
+    afterSecond.counts.accepted === 0 &&
+      afterSecond.counts.spent === expectedAdmissions &&
+      afterSecond.counts.turns === 0 &&
+      afterSecond.receipts.every((row) => row.disposedAt === RETENTION_DISPOSAL_CLOCK) &&
+      afterSecond.checkpoints.length === 0 &&
+      afterSecond.fingerprints.filter((row) => row.stage === 'intake').length === 0 &&
+      immutableAdmissions(afterSecond) === immutableAdmissions(before) &&
+      startRowBinding(afterSecond) === startRowBinding(before),
+    afterSecond.detail,
+  );
+
+  // 6. A third fresh child at the same instant: no candidate at all, and no row written.
+  const repeat = runQueueChild('--retention-tick', application.url, ledger.url, RETENTION_DISPOSAL_CLOCK, {
+    phase: 'retention-bound-repeat',
+  });
+  const repeatSummary = repeat.report?.summary ?? null;
+  const afterRepeat = await readRetentionFacts(application.url);
+  if (afterRepeat === null) {
+    check('the tenant snapshot after the repeated pass could be read independently', false, 'the scoped snapshot failed');
+    return;
+  }
+  check(
+    'a third fresh child at the same instant found no candidate on either deadline and wrote nothing',
+    repeat.ok === true &&
+      repeatSummary !== null &&
+      [
+        'scannedReplay',
+        'spent',
+        'released',
+        'withheld',
+        'deferred',
+        'replayed',
+        'paused',
+        'scannedRetirements',
+        'retired',
+        'retirementsReplayed',
+        'retirementsPaused',
+        'scannedHandles',
+        'handlesDisposed',
+        'handlesRetained',
+        'handlesReplayed',
+        'handlesPaused',
+      ].every((field) => repeatSummary[field] === 0),
+    `${JSON.stringify(repeatSummary)} | ${repeat.output}`,
+  );
+  check(
+    'that repeated pass changed no row of this tenant: the whole snapshot after it is the one before it',
+    JSON.stringify(afterRepeat) === JSON.stringify(afterSecond),
+    afterRepeat.detail,
+  );
+
+  // 7. The provider, counted again on its own connection after every pass.
+  const providerAfter = await readProviderIssuanceCounts(ledger.url);
+  check(
+    'the fixture provider still holds no issue entry, no acceptance and no realized key: the whole lane contacted it never',
+    JSON.stringify(providerAfter) === JSON.stringify(providerBefore),
+    JSON.stringify(providerAfter),
+  );
+
+  console.log(
+    `RETENTION_BOUND ${JSON.stringify({
+      clock: RETENTION_DISPOSAL_CLOCK,
+      admissions: expectedAdmissions,
+      bound: RETENTION_TICK_BOUND,
+      ticks: [firstSummary, secondSummary, repeatSummary],
+      provider: { before: providerBefore, after: providerAfter },
+    })}`,
+  );
+  note(
+    'the bound is an observation of one pass at a time, not a concurrency claim',
+    'each child ran alone, in the order listed, and no two passes of this lane overlapped: the pages are the service\'s own four of thirty-two, and what a second simultaneous pass would do is not measured here',
+  );
+  note(
+    'the disposal instant is the receipt\'s own read deadline, judged on the injected clock',
+    `the pass wrote ${RETENTION_DISPOSAL_CLOCK} into every spent receipt's disposal column; no receipt was spent early and none was left to a later wall clock`,
+  );
+}
+
+/**
+ * The held-cursor lane: one conversation whose first admission is inside its last five minutes.
+ *
+ * The trusted admission settles this pair's credential and leaves its own baseline conversation behind;
+ * the baseline is not this lane's subject, because a conversation created at the anchor cannot hold an
+ * admission with a recovery window of its own past the cutoff. So one further owned conversation is
+ * created at the anchor by the ordinary start service alone, and its first guarded send is admitted five
+ * minutes before the thirty-day deadline: that admission's own window (twenty-four hours) and the
+ * conversation's retirement deadline are then both genuinely ahead of it, which is what makes a walk of
+ * it, a cursor of that walk and the cutoff itself temporally meaningful.
+ *
+ * The ordinary preparation-only and full lifecycle children issue and activate its challenge, and the
+ * ordinary proof children verify it and complete its grant, so its continuation is queued under the one
+ * turn the send still occupies, at instants the rows themselves carry. A first page of size one then
+ * issues a real cursor, and that cursor continues one member a minute before the deadline.
+ *
+ * At the documented cutoff the unchanged cursor is refused the contract's own `404` while the
+ * conversation's retirement column is still null: the read obeys the deadline, not the stamp. One
+ * ordinary maintenance pass at that same instant stamps the retirement, spends the admission, ends the
+ * challenge, releases that turn and retires the queued continuation in the same commit, and a fresh child
+ * retrying the very same cursor is refused `404` again with nothing processed. The snapshot is this
+ * driver's own read of one conversation before, between and after those steps.
+ */
+async function retentionHeldJourney(application, ledger) {
+  const startKey = queueStartKey(RETENTION_BOUND_BATCH + 1);
+
+  // 1. The trusted admission: the credential this lane presents, and its own baseline conversation.
+  const admission = runAdmission(application.url);
+  check('the trusted smoke provisioned the credential and admitted its own baseline conversation', admission.ok, admission.output);
+  if (!admission.ok) return;
+
+  // 2. One separately named owned conversation, created at the anchor through the ordinary start only.
+  const created = runQueueChild('--admit-batch', application.url, ledger.url, ADMISSION_CLOCK, {
+    phase: 'retention-held-start',
+    batchSize: 1,
+    batchOffset: RETENTION_BOUND_BATCH,
+    batchSend: 'start-only',
+  });
+  check(
+    'one further owned conversation was created at the anchor by the ordinary start service, with no message offered and no receipt written',
+    created.ok === true &&
+      created.report?.requested === 1 &&
+      created.report.started === 1 &&
+      created.report.created === 1 &&
+      created.report.replayed === 0 &&
+      created.report.sent === 0 &&
+      created.report.accepted === 0 &&
+      created.report.receiptDigests.length === 0,
+    created.output,
+  );
+  if (created.ok !== true) return;
+
+  const born = await readRetentionFacts(application.url);
+  const named = born === null ? [] : born.conversations.filter((row) => row.startKey === startKey);
+  const heldStart = named.length === 1 ? named[0] : null;
+  check(
+    'exactly one conversation answers that start key, created at the anchor with its retirement deadline exactly thirty days later, still empty',
+    heldStart !== null &&
+      heldStart.createdAt === ADMISSION_CLOCK &&
+      heldStart.retireAt === RETENTION_CUTOFF &&
+      heldStart.retiredAt === null &&
+      heldStart.caseDigest === null &&
+      born.receipts.filter((row) => row.conversationId === heldStart.conversationId).length === 0,
+    born === null ? 'the scoped snapshot failed' : JSON.stringify({ named: named.length, createdAt: heldStart?.createdAt }),
+  );
+  if (heldStart === null) return;
+  const heldId = heldStart.conversationId;
+  console.log(`synthetic C digest=${heldStart.idDigest}`);
+
+  // 3. Its first M five minutes before the cutoff: the same start key replays, the send is its first.
+  const admitted = runQueueChild('--admit-batch', application.url, ledger.url, HELD_ADMIT_CLOCK, {
+    phase: 'retention-held-admit',
+    batchSize: 1,
+    batchOffset: RETENTION_BOUND_BATCH,
+  });
+  check(
+    'the same start key replayed that one conversation and its first guarded send was accepted five minutes before the cutoff, with no new conversation',
+    admitted.ok === true &&
+      admitted.report?.started === 1 &&
+      admitted.report.replayed === 1 &&
+      admitted.report.created === 0 &&
+      admitted.report.sent === 1 &&
+      admitted.report.accepted === 1 &&
+      Object.keys(admitted.report.refusals ?? {}).length === 0,
+    admitted.output,
+  );
+  if (admitted.ok !== true) return;
+
+  // 4. The ordinary lifecycle, four minutes before the cutoff: the one turn still inside its window
+  // prepared, issued and active, and the baseline's own closed window left alone.
+  const prepared = runIssuanceRole('--prepare', application.url, ledger.url, HELD_ISSUE_CLOCK);
+  check(
+    'one preparation-only pass scanned and prepared exactly one of the two admitted turns: the trusted baseline was admitted at the anchor, so its own 24-hour recovery deadline closed before this instant',
+    prepared.ok && prepared.report?.work?.scanned === 1 && prepared.report?.work?.prepared === 1,
+    prepared.output,
+  );
+  const issued = runIssuanceRole('--issue', application.url, ledger.url, HELD_ISSUE_CLOCK);
+  check(
+    'the full lifecycle issued, activated and prompted exactly that one prepared intent, so that conversation carries one active scoped tuple and the baseline carries none',
+    issued.ok && issued.report?.issuance?.activated === 1 && issued.report?.issuance?.prompted === 1,
+    issued.output,
+  );
+  if (!issued.ok) return;
+
+  const issuedFacts = await readRetentionFacts(application.url);
+  const intent = issuedFacts === null ? null : issuedFacts.intents.find((row) => row.conversationId === heldId) ?? null;
+  check(
+    'that conversation holds one active scoped issuance tuple with its public alias and its own deadline before any proof',
+    intent !== null &&
+      intent.state === 'active' &&
+      intent.activatedAt === HELD_ISSUE_CLOCK &&
+      intent.promptedAt === HELD_ISSUE_CLOCK,
+    intent === null ? 'the scoped issuance tuple was not read' : JSON.stringify({ state: intent.state, generation: intent.generation }),
+  );
+  if (intent === null) return;
+
+  // 5. The ordinary matching proof and its completion, three minutes before the cutoff.
+  const tuple = { conversationId: heldId, challengeAlias: intent.challengeAlias };
+  const submissionId = queueSubmissionId(intent.challengeAlias);
+  const submitted = runProofRole('--submit', application.url, ledger.url, HELD_MATCH_CLOCK, {
+    tuple,
+    submissionId,
+  });
+  check(
+    'one ordinary matching submission verified that challenge three minutes before the cutoff',
+    submitted.ok && submitted.report?.outcome === 'verified',
+    submitted.output,
+  );
+  const completed = runProofRole('--complete', application.url, ledger.url, HELD_MATCH_CLOCK, { tuple, submissionId });
+  check(
+    'its completion granted the continuation and left that turn queued, with nothing published',
+    completed.ok && completed.report?.kind === 'completed' && completed.report?.continuationQueued === true,
+    completed.output,
+  );
+  if (!completed.ok) return;
+
+  // 6. The state the walk is about: two committed members, one queued continuation of the receipt and
+  // the one turn that receipt still occupies.
+  const beforePageFacts = await readRetentionFacts(application.url);
+  const beforePage = beforePageFacts === null ? null : retentionSlice(beforePageFacts, heldId);
+  const heldMembers = beforePage?.members ?? [];
+  const memberShape = JSON.stringify(heldMembers.map((row) => `${row.sequence}:${row.role}:${row.provenance}`));
+  check(
+    'the case is verified: its two committed members, its one accepted receipt, its one granted completion and its queued continuation of exactly that receipt, its one occupied turn held by that receipt since the send, and one case origin',
+    beforePage !== null &&
+      memberShape === JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
+      beforePage.receipts.length === 1 &&
+      beforePage.receipts[0].state === 'accepted' &&
+      beforePage.receipts[0].disposedAt === null &&
+      beforePage.turns.length === 1 &&
+      beforePage.turns[0].state === 'accepted' &&
+      beforePage.turns[0].ownerDigest === beforePage.receipts[0].callerDigest &&
+      beforePage.turns[0].reservedAt === HELD_ADMIT_CLOCK &&
+      beforePage.continuations.length === 1 &&
+      beforePage.continuations[0].ownerDigest === beforePage.receipts[0].callerDigest &&
+      beforePage.continuations[0].state === 'queued' &&
+      beforePage.continuations[0].queuedAt === HELD_MATCH_CLOCK &&
+      beforePage.continuations[0].dueAt === HELD_MATCH_CLOCK &&
+      beforePage.continuations[0].completedAt === null &&
+      beforePage.continuations[0].retiredAt === null &&
+      beforePage.origins.length === 1,
+    beforePage === null ? 'the scoped snapshot failed' : memberShape,
+  );
+  if (beforePage === null || heldMembers.length !== 2) return;
+
+  // 7. A page of size one issues a real cursor, and that cursor continues one minute before the deadline.
+  const firstPage = runReadRole('--page', application.url, ledger.url, HELD_PAGE_CLOCK, {
+    conversationId: heldId,
+    limit: 1,
+  });
+  const cursor = firstPage.report?.page?.nextCursor ?? null;
+  check(
+    'a page of size one two minutes before the cutoff answers the first stored member and issues a real cursor',
+    firstPage.ok === true &&
+      firstPage.report?.page?.ok === true &&
+      firstPage.report.page.count === 1 &&
+      firstPage.report.page.memberDigests[0] === heldMembers[0].messageDigest &&
+      typeof cursor === 'string' &&
+      cursor !== '',
+    firstPage.output,
+  );
+  if (cursor === null) return;
+
+  const continued = runReadRole('--page', application.url, ledger.url, HELD_CONTINUE_CLOCK, {
+    conversationId: heldId,
+    limit: 1,
+    cursor,
+  });
+  check(
+    'that same cursor one minute before the cutoff walks the second stored member and its own derived null end',
+    continued.ok === true &&
+      continued.report?.page?.ok === true &&
+      continued.report.page.count === 1 &&
+      continued.report.page.memberDigests[0] === heldMembers[1].messageDigest &&
+      continued.report.page.nextCursor === null,
+    continued.output,
+  );
+
+  // 8. At the documented cutoff, the unchanged cursor is refused before any pass has run.
+  const atCutoff = runReadRole('--page', application.url, ledger.url, RETENTION_CUTOFF, {
+    conversationId: heldId,
+    limit: 1,
+    cursor,
+  });
+  check(
+    "at the documented cutoff the unchanged cursor's owner is refused the contract's own 404 before any pass has run",
+    atCutoff.ok === true &&
+      atCutoff.report?.page?.ok === false &&
+      atCutoff.report.page.status === 404 &&
+      atCutoff.report.page.code === 'not_found',
+    `${JSON.stringify(atCutoff.report?.page ?? null)} | ${atCutoff.output}`,
+  );
+  const beforePassFacts = await readRetentionFacts(application.url);
+  const beforePass = beforePassFacts === null ? null : retentionSlice(beforePassFacts, heldId);
+  check(
+    'that refusal wrote nothing: the conversation is not yet retired, and every row this lane had read is the one it reads again',
+    beforePass !== null &&
+      beforePass.conversation.retiredAt === null &&
+      JSON.stringify(beforePass) === JSON.stringify(beforePage),
+    beforePass === null ? 'the scoped snapshot failed' : JSON.stringify({ retiredAt: beforePass?.conversation.retiredAt }),
+  );
+
+  // 9. One ordinary maintenance pass at the exact cutoff.
+  const providerBefore = {
+    issuance: await readProviderIssuanceCounts(ledger.url),
+    proof: await readProviderLedger(ledger.url, { verificationId: intent.verificationId }),
+  };
+  check(
+    'before the cutoff pass the provider holds exactly one invocation, one realized acceptance under one issue key for this tenant, and exactly one check and one matched result for that verification',
+    providerBefore.issuance.invocations === 1 &&
+      providerBefore.issuance.acceptances === 1 &&
+      providerBefore.issuance.keys === 1 &&
+      providerBefore.proof.invocations === 1 &&
+      providerBefore.proof.results === 1 &&
+      JSON.stringify(providerBefore.proof.outcomes) === JSON.stringify(['matched']),
+    JSON.stringify(providerBefore),
+  );
+
+  const pass = runReadRole('--maintain', application.url, ledger.url, RETENTION_CUTOFF, {
+    conversationId: heldId,
+    phase: 'retention-held-cutoff',
+  });
+  check(
+    'one ordinary maintenance pass at the exact cutoff ran the compiled cadences without an error and drafted no reply',
+    pass.ok === true && pass.maintenance?.errors === 0 && pass.heldView?.calls === 0,
+    pass.output,
+  );
+
+  const afterPassFacts = await readRetentionFacts(application.url);
+  const afterPass = afterPassFacts === null ? null : retentionSlice(afterPassFacts, heldId);
+  const afterReceipt = afterPass?.receipts[0] ?? null;
+  check(
+    'that pass retired the conversation at exactly the cutoff and spent its one admission at the same instant: witness, checkpoint pointer, checkpoint row and its decision\'s intake fingerprints all gone',
+    afterPass !== null &&
+      afterPass.conversation.retiredAt === RETENTION_CUTOFF &&
+      afterReceipt !== null &&
+      afterReceipt.state === 'spent' &&
+      afterReceipt.disposedAt === RETENTION_CUTOFF &&
+      afterReceipt.witnessPresent === false &&
+      afterReceipt.checkpointDigest === null &&
+      afterPass.checkpoints.length === 0 &&
+      afterPass.intakeFingerprints === 0,
+    afterPass === null ? 'the scoped snapshot failed' : JSON.stringify({ retiredAt: afterPass?.conversation.retiredAt, receipt: afterReceipt?.state }),
+  );
+  check(
+    'nothing of the two committed members, the case origin or the admission identity was rewritten, and the one occupied turn was released',
+    afterPass !== null &&
+      beforePage !== null &&
+      afterPass.members.length === 2 &&
+      JSON.stringify(afterPass.members) === JSON.stringify(beforePage.members) &&
+      JSON.stringify(afterPass.origins) === JSON.stringify(beforePage.origins) &&
+      afterPass.turns.length === 0 &&
+      JSON.stringify(
+        afterPass.receipts.map((row) => [
+          row.callerDigest,
+          row.messageDigest,
+          row.decisionDigest,
+          row.admissionOrdinal,
+          row.acceptedAt,
+          row.replayExpiresAt,
+        ]),
+      ) ===
+        JSON.stringify(
+          (beforePage?.receipts ?? []).map((row) => [
+            row.callerDigest,
+            row.messageDigest,
+            row.decisionDigest,
+            row.admissionOrdinal,
+            row.acceptedAt,
+            row.replayExpiresAt,
+          ]),
+        ),
+    afterPass === null ? 'the scoped snapshot failed' : afterPass.conversation.retiredAt,
+  );
+  const afterContinuation = afterPass?.continuations[0] ?? null;
+  const beforeContinuation = beforePage?.continuations[0] ?? null;
+  check(
+    'the same held continuation is retired at exactly the cutoff on the owner and the queue instant it already had, with its schedule cleared, no completion and no reply drafted: only its state, its terminal column and the due instant the terminal rule clears moved',
+    afterContinuation !== null &&
+      beforeContinuation !== null &&
+      afterPass.continuations.length === 1 &&
+      afterContinuation.state === 'retired' &&
+      afterContinuation.retiredAt === RETENTION_CUTOFF &&
+      afterContinuation.completedAt === null &&
+      afterContinuation.dueAt === null &&
+      afterContinuation.ownerDigest === beforeContinuation.ownerDigest &&
+      afterContinuation.queuedAt === beforeContinuation.queuedAt,
+    afterContinuation === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({ state: afterContinuation.state, retiredAt: afterContinuation.retiredAt }),
+  );
+
+  // 10. The same cursor again, in a fresh ordinary process, after that pass.
+  const retried = runReadRole('--page', application.url, ledger.url, RETENTION_CUTOFF, {
+    conversationId: heldId,
+    limit: 1,
+    cursor,
+  });
+  check(
+    'after that pass a fresh child calling the same unchanged cursor is refused 404 again, on the same owner and the same members',
+    retried.ok === true &&
+      retried.report?.page?.ok === false &&
+      retried.report.page.status === 404 &&
+      retried.report.page.code === 'not_found',
+    `${JSON.stringify(retried.report?.page ?? null)} | ${retried.output}`,
+  );
+  const afterRetryFacts = await readRetentionFacts(application.url);
+  const afterRetry = afterRetryFacts === null ? null : retentionSlice(afterRetryFacts, heldId);
+  check(
+    'that retried read processed nothing: the conversation reads back exactly as the pass left it',
+    afterRetry !== null && afterPass !== null && JSON.stringify(afterRetry) === JSON.stringify(afterPass),
+    afterRetry === null ? 'the scoped snapshot failed' : afterRetry.conversation.retiredAt,
+  );
+
+  // 11. A further fresh retention child at the same cutoff: nothing of this conversation again.
+  const repeat = runQueueChild('--retention-tick', application.url, ledger.url, RETENTION_CUTOFF, {
+    phase: 'retention-held-repeat',
+  });
+  const repeatSummary = repeat.report?.summary ?? null;
+  const afterRepeatFacts = await readRetentionFacts(application.url);
+  const afterRepeat = afterRepeatFacts === null ? null : retentionSlice(afterRepeatFacts, heldId);
+  check(
+    'a further fresh retention child at the same cutoff retired nothing again and left this conversation exactly as it was',
+    repeat.ok === true &&
+      repeatSummary !== null &&
+      repeatSummary.retired === 0 &&
+      repeatSummary.retirementsReplayed === 0 &&
+      afterRepeat !== null &&
+      afterRetry !== null &&
+      JSON.stringify(afterRepeat) === JSON.stringify(afterRetry),
+    `${JSON.stringify(repeatSummary)} | ${repeat.output}`,
+  );
+
+  // 12. The provider again, counted on its own connection after the pass and the repeat.
+  const providerAfter = {
+    issuance: await readProviderIssuanceCounts(ledger.url),
+    proof: await readProviderLedger(ledger.url, { verificationId: intent.verificationId }),
+  };
+  check(
+    'the provider holds exactly what it held before the cutoff: no new issue, no new acceptance and no new check or result',
+    JSON.stringify(providerAfter) === JSON.stringify(providerBefore),
+    JSON.stringify(providerAfter),
+  );
+
+  console.log(
+    `RETENTION_HELD ${JSON.stringify({
+      cutoff: RETENTION_CUTOFF,
+      admit: HELD_ADMIT_CLOCK,
+      cursorPage: HELD_PAGE_CLOCK,
+      retiredAt: afterRepeat?.conversation.retiredAt ?? null,
+      receipt: afterRepeat?.receipts[0]?.state ?? null,
+      provider: providerAfter,
+    })}`,
+  );
+  note(
+    'the refusal is the deadline, not the cursor and not the stamp',
+    `the page was issued at ${HELD_PAGE_CLOCK} and a cursor lives fifteen minutes from its first page, so it was still valid at ${RETENTION_CUTOFF}; the retirement column was still null when the first 404 was answered, and the same 404 came back after the pass stamped it`,
+  );
+  note(
+    'nothing here is a shutdown, a restart race or a repeated pass',
+    'the "restart" is one further ordinary process, no child was signalled or killed, and the repeat is a separate retention child at the same instant whose only claim is that it changed no row of this conversation',
+  );
+  note(
+    "the lane's own baseline is not its subject",
+    'the admission also leaves the trusted smoke\'s own conversation on this pair; it was admitted at the anchor, so it carries no admission of its own past the cutoff, and every readback above is scoped to the one conversation this lane created and named',
+  );
+}
+
 const ROLE_RUNNERS = {
   '--state': runStateChild,
   '--page': runPageChild,
@@ -6024,6 +7169,7 @@ const ROLE_RUNNERS = {
   '--admit-batch': runBatchAdmitChild,
   '--prove': runProveChild,
   '--tick': runQueueTickChild,
+  '--retention-tick': runRetentionTickChild,
 };
 
 /** The chosen mode's journey, on a pair checked exactly as the read journey checks its own. */
@@ -6042,6 +7188,10 @@ async function runMode() {
   if (MODE === '--publication-interruption') return publicationInterruptionJourney(application, ledger);
   // The continuation-queue lane drafts through that same in-process port and needs nothing else.
   if (MODE === '--continuation-queue') return continuationQueueJourney(application, ledger);
+  // Neither retention lane drafts, mounts a route or contacts a service: both are the compiled
+  // composition's own service ports on one pair, so neither needs the assistant's two values.
+  if (MODE === '--retention-bound') return retentionBoundJourney(application, ledger);
+  if (MODE === '--retention-held') return retentionHeldJourney(application, ledger);
   // The operator-progression lane requests and reads through the customer's own ports and drives the
   // compiled operator case service from its own children: it drafts nothing, so it needs no assistant.
   if (MODE === '--operator-progression') return operatorProgressionJourney(application, ledger);

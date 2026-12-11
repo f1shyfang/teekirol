@@ -576,9 +576,9 @@ const GROUPS = [
     name: 'retention',
     status: 'partial',
     scope:
-      'Two ordinary retention journeys, each on its own migrated application database and its own provider ledger. One pre-case admission across its two deadlines: at 24 hours the ordinary maintenance pass spends the witnessed replay material, clears the checkpoint pointer and releases the turn while the spent identity, decision, disposition and scoped reference survive and the retry answers 409 replay_unavailable; a second pass writes nothing; at 30 days the conversation is retired once, its State, page and retry answer 404, the spent start key cannot recreate it and every row stays. And one never-contacted prepared issuance — generation 0, no contacting, activation, prompt or terminal instant — across its own deadline: the same ordinary cadence terminates exactly that intent with one opaque withdrawal, releases the occupied turn and then spends the admission (witness material and checkpoint pointer cleared, the checkpoint row and that decision’s intake fingerprints deleted), the compiled attached read answers the terminal state the database implies — `expired` from the conversation’s own terminal issuance, never still `issuing` — one genuinely fresh valid `M` on the same credential answers 409 verification_unavailable with exactly one owned refusal audit and nothing admitted, issued, held or spent beside it, a further fresh process at the same instant finds no candidate and writes nothing, and the provider’s own ledger holds no invocation and no acceptance for that tenant.',
+      'Four ordinary retention journeys, each on its own migrated application database and its own provider ledger. One pre-case admission across its two deadlines: at 24 hours the ordinary maintenance pass spends the witnessed replay material, clears the checkpoint pointer and releases the turn while the spent identity, decision, disposition and scoped reference survive and the retry answers 409 replay_unavailable; a second pass writes nothing; at 30 days the conversation is retired once, its State, page and retry answer 404, the spent start key cannot recreate it and every row stays. And one never-contacted prepared issuance — generation 0, no contacting, activation, prompt or terminal instant — across its own deadline: the same ordinary cadence terminates exactly that intent with one opaque withdrawal, releases the occupied turn and then spends the admission (witness material and checkpoint pointer cleared, the checkpoint row and that decision’s intake fingerprints deleted), the compiled attached read answers the terminal state the database implies — `expired` from the conversation’s own terminal issuance, never still `issuing` — one genuinely fresh valid `M` on the same credential answers 409 verification_unavailable with exactly one owned refusal audit and nothing admitted, issued, held or spent beside it, a further fresh process at the same instant finds no candidate and writes nothing, and the provider’s own ledger holds no invocation and no acceptance for that tenant. The read driver adds two lanes on fresh pairs of their own. On `bound-app`/`bound-ledger`, 130 pre-case admissions share one 24-hour deadline and one bound: one ordinary retention tick spends exactly the compiled 128, a fresh child spends the two the bound did not reach, a third finds no candidate and writes nothing, every admission keeps its caller and server identity, decision, order and two instants with its turn gone and its start row unmoved, and the provider’s ledger is the same empty count before and after. On `held-app`/`held-ledger`, one conversation whose first send is admitted five minutes before its 30-day deadline is issued, verified and completed and holds one occupied turn and one queued continuation; a size-one page’s cursor walks its second member, the unchanged cursor answers 404 at the cutoff while the retirement column is still null, one maintenance pass then stamps the retirement, spends the receipt, releases the turn and retires that continuation on its own owner and queue instant, and a fresh child’s retry is refused 404 with nothing moved and no provider record added.',
     remaining:
-      'no cleanup raced with a retry or a send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement.',
+      'no cleanup raced with a retry or a send, no `contacting` intent at its own cutoff, and no overlapping pass: neither read-driver lane measures concurrency, and the bound is one child at a time held against the rows.',
     commands: [
       {
         label: 'retention driver (pre-case admission)',
@@ -589,6 +589,18 @@ const GROUPS = [
         label: 'retention driver (prepared issuance at its deadline)',
         argv: [RETENTION_PREPARED_DRIVER],
         dsn: { DATABASE_URL: 'prepared-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'prepared-ledger' },
+      },
+      {
+        label: 'fixture read driver (bounded disposal: 130 due admissions and the 128-candidate bound)',
+        argv: [READ_DRIVER, '--retention-bound'],
+        dsn: { DATABASE_URL: 'bound-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'bound-ledger' },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture read driver (held continuation and cursor across the retirement cutoff)',
+        argv: [READ_DRIVER, '--retention-held'],
+        dsn: { DATABASE_URL: 'held-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'held-ledger' },
+        consumer: 'offline',
       },
     ],
   },
