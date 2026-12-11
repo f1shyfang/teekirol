@@ -86,6 +86,14 @@ export interface ConciergeTransactionScope extends TransactionScope {
    * Owner-scoped conversation intake. It is the one namespace in which the guard decision, the
    * sanitized checkpoint, the exact-text witness, the receipt and the conversation's sole turn
    * commit together, so a guarded admission cannot leave a half-admitted message id behind.
+   *
+   * It also owns the physical side of retention: the two bounded, unlocked candidate pages a
+   * maintenance pass walks (expired replay material and conversations past their retirement
+   * deadline) and the two exact transitions that act on them — the disposal that releases the slot,
+   * spends the receipt and deletes only that admission's own checkpoint and covered replay
+   * fingerprints, and the one-way retirement stamp. Neither transition deletes a conversation, a
+   * receipt, a decision, a negative tombstone, an alias or a case origin, and neither takes the
+   * session advisory lock: the pass takes that itself, on the conversation's own private address.
    */
   readonly intake: ConversationIntakeRepository;
   /**

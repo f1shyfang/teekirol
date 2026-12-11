@@ -22,6 +22,14 @@
  *   conversation, then the admission's own receipt and derived records. No advisory lock is taken
  *   here, so a caller that already holds the session advisory lock cannot nest one, and no
  *   transaction of this module waits on model or provider IO while holding a row.
+ *
+ * Retention is the same kind of property. The 24-hour disposal and the 30-day retirement are
+ * physical acts of this namespace, not of a caller's own query: their candidate pages are bounded,
+ * keyed and unlocked, and their transitions lock the conversation's exact tuple and re-read every
+ * row they act on, so a page that waited for the session lock can neither dispose of nor retire a row
+ * another writer moved. Nothing here deletes a conversation, a receipt, a decision, a negative
+ * tombstone, an alias, a case or its origin: a spent admission loses its payload, its witness and its
+ * retry binding and keeps its identity, and a retired conversation keeps everything it ever carried.
  */
 import { randomUUID } from 'node:crypto';
 
@@ -428,6 +436,206 @@ export type LockWorkBindingResult =
   | { readonly kind: 'conversation_not_found' };
 
 /**
+ * One admitted message whose replay window has ended while the material it proved is still stored.
+ *
+ * The retention pass acts on the exact rows this names and on nothing else: the tenant tuple its
+ * session lock is taken on — company, principal, owner and the conversation's own private address —
+ * the admitted `(C, M)`, the message, checkpoint and decision the receipt cites, and the instants
+ * that decide whether it is due. Every field is a candidate, never an authority: the spend re-reads
+ * the conversation, the receipt, its checkpoint and its decision under their locks and compares them
+ * with this row, so a page that waited cannot dispose of a row another writer moved.
+ *
+ * A conversation whose first case was never bound is a candidate like any other. The receipt is what
+ * decides, and a pre-case admission holds exactly the same 24-hour recovery material.
+ */
+export interface ReplayRetentionCandidate {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  /** The conversation's private stored address: the key of the session lock a pass takes. */
+  readonly address: string;
+  readonly clientMessageId: string;
+  readonly messageId: string;
+  readonly checkpointId: string;
+  readonly decisionId: string;
+  readonly acceptedAt: Date;
+  /** The exact deadline the receipt was admitted under; the spend compares it back. */
+  readonly replayExpiresAt: Date;
+}
+
+/**
+ * The position one page stopped at, in the scan's own committed order.
+ *
+ * It is the last row the caller was handed — a date plus the row's own remaining keys — never a count
+ * of skipped rows, so a page that is retried after a failure neither loses nor repeats work, and a
+ * row that cannot be acted on now is still read again by a later pass.
+ */
+export interface ReplayRetentionCursor {
+  readonly replayExpiresAt: Date;
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+}
+
+export interface ReadReplayRetentionCandidatesInput {
+  readonly companyId: string;
+  /** The configured endpoint this pass serves; part of every candidate's principal. */
+  readonly endpoint: string;
+  /** The instant the page is judged at: only windows that ended at or before it are due. */
+  readonly at: Date;
+  /** The last row of the previous page; omitted for the first page. */
+  readonly after?: ReplayRetentionCursor;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/**
+ * One conversation at or past its 30-day retirement deadline.
+ *
+ * Neither a case nor a receipt is part of the candidate's identity: a conversation that never bound
+ * its first case, and one that never admitted a message at all, still has to be retired. The row
+ * carries the exact tuple the retiring transaction locks (`company`, `principal`, `owner`, the
+ * conversation's private `address`), the case it may already name, and the two instants that decide
+ * whether it is due.
+ */
+export interface RetirementCandidate {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  /** The conversation's private stored address: the key of the session lock a pass takes. */
+  readonly address: string;
+  /** Null while the first case has not been bound; a pre-case conversation is retired too. */
+  readonly caseId: string | null;
+  readonly createdAt: Date;
+  /** The exact deadline this conversation was created with; the retirement compares it back. */
+  readonly retireAt: Date;
+}
+
+export interface RetirementCursor {
+  readonly retireAt: Date;
+  readonly conversationId: string;
+}
+
+export interface ReadRetirementCandidatesInput {
+  readonly companyId: string;
+  /** The configured endpoint this pass serves; part of every candidate's principal. */
+  readonly endpoint: string;
+  /** The instant the page is judged at: only conversations due at or before it are returned. */
+  readonly at: Date;
+  /** The last row of the previous page; omitted for the first page. */
+  readonly after?: RetirementCursor;
+  /** At most this many candidates, clamped to the module's own bound. */
+  readonly limit?: number;
+}
+
+/**
+ * One expired admission the pass decided to dispose of.
+ *
+ * The caller names the row it read as a candidate and the deadline it read with it. Nothing else is
+ * an input: the acceptance instant, the identity, the decision and the guard rows are all re-read
+ * from the receipt's own stored evidence inside this call.
+ */
+export interface SpendExpiredAdmissionInput {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  /** The conversation's own private address, as the candidate and the session lock name it. */
+  readonly address: string;
+  readonly clientMessageId: string;
+  /** The replay deadline the pass read; another value means the row is not this pass's work. */
+  readonly expectedReplayExpiresAt: Date;
+}
+
+/**
+ * The outcome of disposing of one expired admission.
+ *
+ * `spent` is the only answer that changed a row. Every other answer wrote nothing at all — not the
+ * slot release, not the disposition, not the deletions — and each names the state the pass has to
+ * answer from: a retired or foreign conversation is absent, a message id that never committed stays
+ * a distinct negative tombstone, an already spent receipt is the same answer a repeat produces, a
+ * receipt that is not due is not this pass's work, proof work the app still owes has to be settled or
+ * repaired first, and evidence that does not belong to this exact admission is left untouched.
+ */
+export type SpendExpiredAdmissionResult =
+  | {
+      readonly kind: 'spent';
+      /** The receipt as it now stands: its identity, decision and spent disposition. */
+      readonly receipt: IntakeReceipt;
+      /** Whether this admission was still occupying the conversation's sole turn. */
+      readonly releasedTurn: boolean;
+      /** The one API checkpoint this admission owned, which was deleted. */
+      readonly deletedCheckpointId: string;
+      /** How many replay fingerprints of this exact admission were deleted with it. */
+      readonly deletedFingerprints: number;
+    }
+  /** The conversation is absent for this company, principal, owner and address. */
+  | { readonly kind: 'conversation_not_found' }
+  /** No receipt of this exact `(C, M)` under this conversation's principal. */
+  | { readonly kind: 'receipt_not_found' }
+  /** A content-free negative tombstone: an occupied key that is never disposed of again. */
+  | { readonly kind: 'negative_tombstone'; readonly receipt: IntakeReceipt }
+  /** Retention already spent it; a repeated pass reads the same disposition. */
+  | { readonly kind: 'already_spent'; readonly receipt: IntakeReceipt }
+  /**
+   * The stored deadline is not the one the pass read, or it has not ended at the sampled instant, so
+   * this pass may not dispose of the receipt yet.
+   */
+  | { readonly kind: 'not_due'; readonly receipt: IntakeReceipt }
+  /**
+   * This admission still owes proof work: a counted slot the provider may answer, or a matched
+   * completion the app has to settle, complete or repair. Retention leaves that work — and the
+   * material it needs — exactly as it stands.
+   */
+  | { readonly kind: 'work_outstanding'; readonly receipt: IntakeReceipt }
+  /**
+   * The checkpoint, decision or guard fingerprint origin the receipt cites is not this admission's
+   * own, so nothing was released or deleted.
+   */
+  | { readonly kind: 'evidence_mismatch'; readonly receipt: IntakeReceipt };
+
+/**
+ * One conversation the pass decided to retire physically.
+ *
+ * The deadline travels back with the tuple for the same reason every other exact transition names
+ * it: the retirement only matches the conversation this pass read, at the address its session lock
+ * was taken on, at the deadline it was created with.
+ */
+export interface RetireConversationInput {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly conversationId: string;
+  /** The conversation's own private address, as the candidate and the session lock name it. */
+  readonly address: string;
+  /** The retirement deadline the pass read; another value means the row is not this pass's work. */
+  readonly expectedRetireAt: Date;
+}
+
+/**
+ * The outcome of stamping one conversation's retirement.
+ *
+ * `retired` stamps the instant once. `already_retired` is the same answer a repeated or restarted
+ * pass reads, and it writes nothing: a retirement is never lifted and never re-dated. `not_due` is a
+ * conversation this pass may not retire yet, and `conversation_not_found` is one that is absent at
+ * this exact owner and address.
+ *
+ * `unspentReceipts` is reported, not decided: a conversation is retired at its deadline whatever its
+ * receipts still hold, and the count is how the caller knows which admitted work a later pass in the
+ * same cadence still has to dispose of.
+ */
+export type RetireConversationResult =
+  | {
+      readonly kind: 'retired';
+      readonly conversation: IntakeConversation;
+      readonly unspentReceipts: number;
+    }
+  | { readonly kind: 'already_retired'; readonly conversation: IntakeConversation }
+  | { readonly kind: 'conversation_not_found' }
+  | { readonly kind: 'not_due'; readonly conversation: IntakeConversation };
+
+/**
  * The company-bound intake namespace of one transaction.
  *
  * Every method runs in the caller's transaction, so the guard decision, the checkpoint, the witness,
@@ -526,6 +734,90 @@ export interface ConversationIntakeRepository {
    * case's origin and customer binding before it answers with it.
    */
   bindCase(input: BindCaseInput): Promise<BindCaseResult>;
+  /**
+   * A bounded, deterministic, non-locking page of admitted messages whose replay window has ended.
+   *
+   * A candidate is one accepted receipt of this company and this composition's endpoint whose
+   * `replayExpiresAt` is at or before the judged instant — the same deadline the receipt was admitted
+   * under, so nothing here can extend or shorten the 24 hours — joined to its own conversation for
+   * the tenant tuple the session lock is taken on, and to the principal for the endpoint. Whether the
+   * conversation already bound a case, whether it is still live and whether a spend would be refused
+   * for owed proof work are not filters: a pre-case admission and one whose challenge is still being
+   * settled are exactly the rows a later pass has to read again.
+   *
+   * The page is ordered by the deadline, then by the conversation and the message, and it is seeked
+   * strictly after the cursor a previous page returned, so a page that is retried after a failure
+   * neither loses nor repeats a row and a row that cannot be acted on now cannot starve the rows
+   * behind it. Nothing is locked, disposed of or decided by reading it.
+   */
+  readReplayRetentionCandidates(
+    input: ReadReplayRetentionCandidatesInput,
+  ): Promise<ReplayRetentionCandidate[]>;
+  /**
+   * A bounded, deterministic, non-locking page of conversations at or past their retirement deadline.
+   *
+   * A candidate is one unretired conversation of this company and this composition's endpoint whose
+   * `retireAt` is at or before the judged instant. It is selected by the conversation's own row and
+   * the principal that names the endpoint, never through a case or a receipt, so a conversation that
+   * bound no case and one that never admitted a message are candidates exactly like a busy one. An
+   * already retired conversation is not returned: it is the one state this page cannot progress.
+   *
+   * The page is ordered by the deadline and then by the conversation and is seeked strictly after the
+   * cursor a previous page returned, for the same reason as the replay page. Nothing is locked or
+   * decided here.
+   */
+  readRetirementCandidates(input: ReadRetirementCandidatesInput): Promise<RetirementCandidate[]>;
+  /**
+   * Dispose of one expired admission: release its slot, spend it and delete its own recoverable rows.
+   *
+   * It runs in the caller's transaction, which the caller opens on the conversation's own private
+   * address, and it takes the conversation's row lock first — the same exact tuple, address included,
+   * that every other protected write of this conversation takes — then the receipt's own row lock, and
+   * only then samples the injected instant. The order inside the transaction is the one the database's
+   * own constraints require, and each step repeats the exact identity it read:
+   *
+   *  1. the receipt has to be the accepted, unexpired-in-identity row of this exact `(C, M)`, at the
+   *     deadline the candidate carried, and that deadline has to have ended at the sampled instant;
+   *  2. no counted slot of this admission's challenge may still be waiting on a provider and no
+   *     matched completion of this `(C, M)` may still be outstanding — the app's historical repair
+   *     runs before retention removes the material it would need;
+   *  3. the sanitized checkpoint and the intake decision the receipt cites are re-read and have to be
+   *     this admission's own: the receipt's exact id, company, delivery reference, message and
+   *     decision, and a decision whose logical request, stage, channel and message are the origin of
+   *     the checkpoint's own replay fingerprints;
+   *  4. the exact occupied turn of this message is released — before the receipt is spent, because the
+   *     slot foreign key pins the occupying admission until it is;
+   *  5. the receipt is spent as one conditional statement: `spent`, disposed at the sampled instant,
+   *     with the checkpoint pointer, the retry binding and the witness cleared, and its identity, its
+   *     admission order, its decision and its scoped inbound reference kept;
+   *  6. the one checkpoint row is deleted, by its own id and with every binding repeated, and the
+   *     replay fingerprints this admission covered are deleted — only that logical request's `intake`
+   *     stage rows, never another delivery's, another company's or another stage's.
+   *
+   * The decision row, the proof scope and its verdicts, the conversation and its owner, the
+   * conversation's start key and the negative tombstones of other message ids are never touched.
+   * A repeated call answers `already_spent` and changes nothing.
+   */
+  spendExpiredAdmission(
+    input: SpendExpiredAdmissionInput,
+  ): Promise<SpendExpiredAdmissionResult>;
+  /**
+   * Stamp one conversation's 30-day retirement, exactly once.
+   *
+   * It locks the conversation through its whole tenant tuple, address included, then samples the
+   * injected instant and compares the deadline the candidate read. It writes one column of one row —
+   * `retiredAt` — and reports how many receipts of the conversation were still admitted, so the caller
+   * knows which disposal a later pass in the same cadence still owes. Owner, principal, start key,
+   * session, address, deadlines, the case link and its immutable origin, the shared subject aliases,
+   * the receipts, the decisions, the proof history and the audit are all left exactly as they stand,
+   * and no row of this conversation is deleted: retirement is what makes every work scan and every
+   * completion scan stop treating it as work.
+   *
+   * The occupied turn is not released here. The caller releases it with the existing exact slot
+   * release in the same transaction, so one conditional delete names the occupying message whether it
+   * is a published reply, an audited withholding or this retirement.
+   */
+  retireConversation(input: RetireConversationInput): Promise<RetireConversationResult>;
 }
 
 interface PrincipalRow {
@@ -585,6 +877,51 @@ interface WorkCandidateRow {
   readonly eligibleKidId: string | null;
 }
 
+/** One due admission, read through its own conversation and principal. Never locked by the scan. */
+interface ReplayRetentionRow {
+  readonly conversationId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+  readonly clientMessageId: string;
+  readonly messageId: string;
+  readonly checkpointId: string;
+  readonly decisionId: string;
+  readonly acceptedAt: Date;
+  readonly replayExpiresAt: Date;
+}
+
+/** One due conversation, read through its own principal. Never locked by the scan. */
+interface RetirementRow {
+  readonly conversationId: string;
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly ownerId: string;
+  readonly address: string;
+  readonly caseId: string | null;
+  readonly createdAt: Date;
+  readonly retireAt: Date;
+}
+
+/**
+ * The guard rows a spend proved to be one admission's own.
+ *
+ * `owned` carries the exact values the deletion statements repeat — the checkpoint id and delivery
+ * reference, the message, the decision and the logical request that originated its fingerprints —
+ * so the deletion never falls back to a company-wide or channel-wide predicate.
+ */
+type AdmissionEvidence =
+  | {
+      readonly kind: 'owned';
+      readonly checkpointId: string;
+      readonly logicalRequestId: string;
+      readonly decisionId: string;
+      readonly deliveryRef: string;
+      readonly messageId: string;
+    }
+  | { readonly kind: 'not_owned' };
+
 /** The bounded queue page: how many candidates one scan may name, and its default. */
 const DEFAULT_WORK_SCAN = 16;
 const MAX_WORK_SCAN = 64;
@@ -595,6 +932,46 @@ function workScanLimit(limit: number | undefined): number {
     throw contractViolation('a work scan needs a positive whole page size', { limit });
   }
   return Math.min(limit, MAX_WORK_SCAN);
+}
+
+/**
+ * The bounded retention page: how many rows one scan may name, and its default.
+ *
+ * A maintenance pass acts on each page under the session lock, so the bound is what keeps one pass
+ * from holding a session for an unbounded time; the cursor is what keeps the rest of the work
+ * reachable by the next page.
+ */
+const DEFAULT_RETENTION_SCAN = 16;
+const MAX_RETENTION_SCAN = 64;
+
+function retentionScanLimit(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_RETENTION_SCAN;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw contractViolation('a retention scan needs a positive whole page size', { limit });
+  }
+  return Math.min(limit, MAX_RETENTION_SCAN);
+}
+
+/**
+ * The configured endpoint a scan serves.
+ *
+ * A scan is selected by the composition it belongs to, not by a caller-chosen address: the endpoint
+ * is part of every principal the page's rows name, so a row of another composition's endpoint is
+ * never this pass's work.
+ */
+function scanEndpoint(companyId: string, endpoint: string, message: string): string {
+  if (typeof endpoint !== 'string' || endpoint.length === 0) {
+    throw contractViolation(message, { companyId });
+  }
+  return endpoint;
+}
+
+/** A date a caller sampled; a value that is not one is refused before it reaches a predicate. */
+function assertInstant(value: Date, message: string): Date {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw contractViolation(message, {});
+  }
+  return value;
 }
 
 const SCOPE_MEMBERS: ReadonlySet<string> = new Set<string>(Object.values(ConversationScope));
@@ -688,6 +1065,35 @@ function toWorkCandidate(row: WorkCandidateRow): ConversationWorkCandidate {
     clientMessageId: row.clientMessageId,
     admittingKidId: row.admittingKidId,
     eligibleKidId: row.eligibleKidId,
+  };
+}
+
+function toReplayRetentionCandidate(row: ReplayRetentionRow): ReplayRetentionCandidate {
+  return {
+    companyId: row.companyId,
+    principalId: row.principalId,
+    ownerId: row.ownerId,
+    conversationId: row.conversationId,
+    address: row.address,
+    clientMessageId: row.clientMessageId,
+    messageId: row.messageId,
+    checkpointId: row.checkpointId,
+    decisionId: row.decisionId,
+    acceptedAt: row.acceptedAt,
+    replayExpiresAt: row.replayExpiresAt,
+  };
+}
+
+function toRetirementCandidate(row: RetirementRow): RetirementCandidate {
+  return {
+    companyId: row.companyId,
+    principalId: row.principalId,
+    ownerId: row.ownerId,
+    conversationId: row.conversationId,
+    address: row.address,
+    caseId: row.caseId,
+    createdAt: row.createdAt,
+    retireAt: row.retireAt,
   };
 }
 
@@ -816,6 +1222,138 @@ export function createConversationIntakeRepository(
       },
     });
     return row === null ? null : toReceipt(row);
+  }
+
+  /**
+   * The receipt of one exact `(C, M)` under its row lock.
+   *
+   * Retention is the only writer that spends a receipt, and it has to serialize with the admission,
+   * the explicit retry and the publish of the same conversation, all of which move this row. The
+   * lock names the same tenant tuple the plain read does, so a receipt of another principal is not
+   * merely untouched — it is invisible.
+   */
+  async function lockStoredReceipt(input: {
+    companyId: string;
+    principalId: string;
+    conversationId: string;
+    clientMessageId: string;
+  }): Promise<ConversationReceiptRow | null> {
+    const rows = await tx.$queryRaw<ConversationReceiptRow[]>`
+      SELECT "conversationId", "clientMessageId", "companyId", "principalId", "messageId",
+             "inboundRef", "acceptedAt", "admissionOrdinal", "admittingKidId", "eligibleKidId",
+             "witnessDigest", "witnessKeyVersion", "witnessExpiresAt", "checkpointId", "decisionId",
+             "state", "replayExpiresAt", "disposedAt"
+      FROM "ConversationReceipt"
+      WHERE "companyId" = ${input.companyId}::uuid
+        AND "principalId" = ${input.principalId}::uuid
+        AND "conversationId" = ${input.conversationId}::uuid
+        AND "clientMessageId" = ${input.clientMessageId}::uuid
+      FOR UPDATE`;
+    return rows[0] ?? null;
+  }
+
+  /**
+   * Whether this exact admission still owes proof work the app has to finish first.
+   *
+   * Two rows say so, and only these two: a counted slot of the challenge this `(C, M)` was issued
+   * that the provider may still answer, and a matched completion of this `(C, M)` that is still
+   * outstanding. Both are read from the proof store's own committed rows through this conversation
+   * and message, so no unrelated challenge of the same conversation can defer the disposal, and no
+   * grant or continuation is created, renewed or retired by asking.
+   */
+  async function hasOwedProofWork(input: {
+    companyId: string;
+    conversationId: string;
+    clientMessageId: string;
+  }): Promise<boolean> {
+    const rows = await tx.$queryRaw<{ present: boolean }[]>`
+      SELECT (
+        EXISTS (
+          SELECT 1
+          FROM "ConversationProofCompletion" p
+          WHERE p."companyId" = ${input.companyId}::uuid
+            AND p."conversationId" = ${input.conversationId}::uuid
+            AND p."clientMessageId" = ${input.clientMessageId}::uuid
+            AND p."state" = 'outstanding'::"ConversationProofCompletionState"
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM "VerificationAttemptReservation" r
+          JOIN "ConversationProofScope" s
+            ON s."companyId" = r."companyId"
+           AND s."verificationId" = r."verificationId"
+          WHERE s."companyId" = ${input.companyId}::uuid
+            AND s."conversationId" = ${input.conversationId}::uuid
+            AND s."clientMessageId" = ${input.clientMessageId}::uuid
+            AND r."outcome" = 'pending'::"VerificationAttemptOutcome"
+        )
+      ) AS "present"`;
+    return rows[0]?.present === true;
+  }
+
+  /**
+   * The recoverable guard rows of one admitted receipt, re-read and proven to be its own.
+   *
+   * The checkpoint is read by the exact id the receipt cites, and the decision by the exact id the
+   * receipt cites; the two are then compared with the receipt and with each other. Only the rows this
+   * admission wrote can survive that comparison: the checkpoint's channel, delivery reference, message
+   * and decision are the receipt's, and the decision's logical request, stage, channel and message are
+   * the checkpoint's. That is what makes the fingerprint origin — the decision's logical request at
+   * the `intake` stage — the admission's own, so the deletion that follows cannot reach another
+   * delivery, another conversation, another company or another stage.
+   *
+   * A receipt that cites a checkpoint or a decision this company does not hold is an integrity fault
+   * rather than an absence: the tenant-scoped foreign keys make it impossible, so it is refused loudly
+   * instead of being cleaned around.
+   */
+  async function readAdmissionEvidence(
+    companyId: string,
+    receipt: IntakeReceipt,
+  ): Promise<AdmissionEvidence> {
+    const { checkpointId, decisionId, messageId, inboundRef } = receipt;
+    if (checkpointId === null || decisionId === null || messageId === null || inboundRef === null) {
+      return { kind: 'not_owned' };
+    }
+
+    const checkpoint = await tx.guardInboxCheckpoint.findUnique({
+      where: { companyId_checkpointId: { companyId, checkpointId } },
+    });
+    if (checkpoint === null) {
+      throw conflict('the admitted receipt cites a checkpoint this company does not hold', {
+        companyId,
+        checkpointId,
+      });
+    }
+
+    const decision = await tx.guardDecisionRecord.findUnique({
+      where: { companyId_decisionId: { companyId, decisionId } },
+    });
+    if (decision === null) {
+      throw conflict('the admitted receipt cites an intake decision this company does not hold', {
+        companyId,
+        decisionId,
+      });
+    }
+
+    const owned =
+      checkpoint.channel === 'web_chat' &&
+      checkpoint.deliveryRef === inboundRef &&
+      checkpoint.messageId === messageId &&
+      checkpoint.decisionId === decisionId &&
+      decision.logicalRequestId === checkpoint.logicalRequestId &&
+      decision.stage === 'intake' &&
+      decision.channel === checkpoint.channel &&
+      decision.messageId === messageId;
+    if (!owned) return { kind: 'not_owned' };
+
+    return {
+      kind: 'owned',
+      checkpointId,
+      logicalRequestId: checkpoint.logicalRequestId,
+      decisionId,
+      deliveryRef: inboundRef,
+      messageId,
+    };
   }
 
   /**
@@ -1500,6 +2038,295 @@ export function createConversationIntakeRepository(
       const current = await lockCaseTarget(input);
       if (current === null || current.caseId === null) return { kind: 'not_bindable' };
       return { kind: 'already_bound', caseId: current.caseId };
+    },
+
+    async readReplayRetentionCandidates(input) {
+      assertCompany(context, input.companyId);
+      const endpoint = scanEndpoint(
+        input.companyId,
+        input.endpoint,
+        'the replay retention scan needs the endpoint it serves',
+      );
+      const at = assertInstant(input.at, 'a replay retention scan needs the instant it is judged at');
+      const limit = retentionScanLimit(input.limit);
+      const after = input.after;
+
+      // The scan is one indexed read of this company's receipts by their own deadline, joined to the
+      // conversation for the tenant tuple a pass locks and to the principal for the endpoint. It is
+      // deliberately not filtered by case, by conversation liveness or by proof work: a pre-case
+      // admission is due like any other, and a row a spend refuses must stay readable so a later pass
+      // can progress it instead of losing it behind the page.
+      //
+      // The seek is the row comparison over the same three columns the order names, so a page that
+      // follows a cursor is the exact continuation of the page before it.
+      const seek =
+        after === undefined
+          ? Prisma.empty
+          : Prisma.sql`AND (r."replayExpiresAt", r."conversationId", r."clientMessageId")
+              > (${assertInstant(after.replayExpiresAt, 'a replay retention cursor needs its instant').toISOString()}::timestamptz,
+                 ${after.conversationId}::uuid, ${after.clientMessageId}::uuid)`;
+      const rows = await tx.$queryRaw<ReplayRetentionRow[]>`
+        SELECT r."conversationId", r."companyId", r."principalId", c."ownerId", c."address",
+               r."clientMessageId", r."messageId", r."checkpointId", r."decisionId",
+               r."acceptedAt", r."replayExpiresAt"
+        FROM "ConversationReceipt" r
+        JOIN "Conversation" c
+          ON c."companyId" = r."companyId"
+         AND c."principalId" = r."principalId"
+         AND c."conversationId" = r."conversationId"
+        JOIN "ConversationPrincipal" p
+          ON p."companyId" = c."companyId"
+         AND p."principalId" = c."principalId"
+        WHERE r."companyId" = ${input.companyId}::uuid
+          AND p."endpoint" = ${endpoint}
+          AND r."state" = 'accepted'
+          AND r."replayExpiresAt" IS NOT NULL
+          AND r."replayExpiresAt" <= ${at.toISOString()}::timestamptz
+          AND r."messageId" IS NOT NULL
+          AND r."checkpointId" IS NOT NULL
+          AND r."decisionId" IS NOT NULL
+          AND r."acceptedAt" IS NOT NULL
+          ${seek}
+        ORDER BY r."replayExpiresAt", r."conversationId", r."clientMessageId"
+        LIMIT ${limit}`;
+      return rows.map(toReplayRetentionCandidate);
+    },
+
+    async readRetirementCandidates(input) {
+      assertCompany(context, input.companyId);
+      const endpoint = scanEndpoint(
+        input.companyId,
+        input.endpoint,
+        'the retirement scan needs the endpoint it serves',
+      );
+      const at = assertInstant(
+        input.at,
+        'a retirement scan needs the instant it is judged at',
+      );
+      const limit = retentionScanLimit(input.limit);
+      const after = input.after;
+
+      // A candidate is the conversation row and its principal, and nothing else: a conversation with
+      // no case and one with no receipt at all are retired exactly like a busy one. Only the row this
+      // page can actually progress is excluded — a conversation already retired.
+      const seek =
+        after === undefined
+          ? Prisma.empty
+          : Prisma.sql`AND (c."retireAt", c."conversationId")
+              > (${assertInstant(after.retireAt, 'a retirement cursor needs its instant').toISOString()}::timestamptz,
+                 ${after.conversationId}::uuid)`;
+      const rows = await tx.$queryRaw<RetirementRow[]>`
+        SELECT c."conversationId", c."companyId", c."principalId", c."ownerId", c."address",
+               c."caseId", c."createdAt", c."retireAt"
+        FROM "Conversation" c
+        JOIN "ConversationPrincipal" p
+          ON p."companyId" = c."companyId"
+         AND p."principalId" = c."principalId"
+        WHERE c."companyId" = ${input.companyId}::uuid
+          AND p."endpoint" = ${endpoint}
+          AND c."retiredAt" IS NULL
+          AND c."retireAt" <= ${at.toISOString()}::timestamptz
+          ${seek}
+        ORDER BY c."retireAt", c."conversationId"
+        LIMIT ${limit}`;
+      return rows.map(toRetirementCandidate);
+    },
+
+    async spendExpiredAdmission(input) {
+      assertCompany(context, input.companyId);
+      const expected = assertInstant(
+        input.expectedReplayExpiresAt,
+        'a retention spend needs the replay deadline the pass read',
+      );
+
+      // The conversation is the row this transaction holds first, through the whole tuple and the
+      // private address the pass took its session lock on: a conversation of another owner, another
+      // principal or another address is absent here, so nothing below can act on it.
+      const locked = await lockCaseTarget(input);
+      if (locked === null) return { kind: 'conversation_not_found' };
+
+      // The receipt, under its own row lock: retention serializes with the admission, the explicit
+      // retry and the publish of this conversation, all of which move the same row.
+      const stored = await lockStoredReceipt(input);
+      if (stored === null) return { kind: 'receipt_not_found' };
+      const receipt = toReceipt(stored);
+
+      // The instant is sampled only now, after the locks: a deadline must never be judged against a
+      // clock this transaction read before it waited.
+      const at = context.clock();
+
+      if (receipt.state === 'negative') return { kind: 'negative_tombstone', receipt };
+      if (receipt.state === 'spent') return { kind: 'already_spent', receipt };
+      if (
+        receipt.replayExpiresAt === null ||
+        receipt.replayExpiresAt.getTime() !== expected.getTime() ||
+        receipt.replayExpiresAt.getTime() > at.getTime() ||
+        receipt.messageId === null ||
+        receipt.checkpointId === null ||
+        receipt.decisionId === null
+      ) {
+        return { kind: 'not_due', receipt };
+      }
+
+      // Work the app still owes its own history is discontinued, never cut off: a counted slot the
+      // provider may answer and an outstanding matched completion both keep the admission, its
+      // checkpoint and its fingerprints exactly as they stand until they are settled, completed or
+      // repaired.
+      if (await hasOwedProofWork(input)) return { kind: 'work_outstanding', receipt };
+
+      // The recoverable rows are read back from the receipt's own evidence and have to be this
+      // admission's own before anything is released or deleted: the checkpoint it cites, and the
+      // decision whose logical request, stage, channel and message are the origin of the fingerprints
+      // this admission covered.
+      const evidence = await readAdmissionEvidence(input.companyId, receipt);
+      if (evidence.kind !== 'owned') return { kind: 'evidence_mismatch', receipt };
+
+      // The occupied turn goes first: the slot foreign key pins the occupying admission while it is
+      // accepted, so a receipt cannot be spent until its own slot is released. The delete names this
+      // exact message, so a slot another message holds is not this call's to release.
+      const released = await tx.conversationTurn.deleteMany({
+        where: {
+          companyId: input.companyId,
+          conversationId: input.conversationId,
+          clientMessageId: input.clientMessageId,
+        },
+      });
+
+      // One conditional disposition of the row this transaction already holds: the exact accepted
+      // receipt, at the exact deadline the pass read, at or after that deadline at the instant sampled
+      // above. The predicate repeats the proof the lock gave rather than racing for it, and only the
+      // payload, the witness, the checkpoint pointer and the retry binding go: the identity, the
+      // decision, the admission order and the scoped inbound reference stay.
+      const spentRows = await tx.$queryRaw<ConversationReceiptRow[]>`
+        UPDATE "ConversationReceipt"
+        SET "state" = 'spent',
+            "disposedAt" = ${at.toISOString()}::timestamptz,
+            "checkpointId" = NULL,
+            "eligibleKidId" = NULL,
+            "witnessDigest" = NULL,
+            "witnessKeyVersion" = NULL,
+            "witnessExpiresAt" = NULL
+        WHERE "companyId" = ${input.companyId}::uuid
+          AND "principalId" = ${input.principalId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "clientMessageId" = ${input.clientMessageId}::uuid
+          AND "state" = 'accepted'
+          AND "replayExpiresAt" = ${expected.toISOString()}::timestamptz
+          AND "replayExpiresAt" <= ${at.toISOString()}::timestamptz
+        RETURNING "conversationId", "clientMessageId", "companyId", "principalId", "messageId",
+                  "inboundRef", "acceptedAt", "admissionOrdinal", "admittingKidId", "eligibleKidId",
+                  "witnessDigest", "witnessKeyVersion", "witnessExpiresAt", "checkpointId",
+                  "decisionId", "state", "replayExpiresAt", "disposedAt"`;
+      const spent = spentRows[0];
+      if (spent === undefined) {
+        // The row was locked and verified above, so this conditional write can only miss on a row
+        // that changed under its own lock. The slot is already released, so the transaction has to
+        // roll both back rather than report a non-spent result that would commit the free slot.
+        throw conflict('the release of this admission did not spend the receipt it held', {
+          conversationId: input.conversationId,
+          clientMessageId: input.clientMessageId,
+        });
+      }
+
+      // The checkpoint is deleted by its own id with every binding of this admission repeated, so a
+      // row that is not the one this call verified matches nothing rather than being deleted by
+      // company and channel.
+      const deletedCheckpoint = await tx.guardInboxCheckpoint.deleteMany({
+        where: {
+          companyId: input.companyId,
+          checkpointId: evidence.checkpointId,
+          channel: 'web_chat',
+          deliveryRef: evidence.deliveryRef,
+          messageId: evidence.messageId,
+          decisionId: evidence.decisionId,
+          logicalRequestId: evidence.logicalRequestId,
+        },
+      });
+      if (deletedCheckpoint.count !== 1) {
+        throw conflict('the admitted checkpoint is not the one this pass verified', {
+          conversationId: input.conversationId,
+          clientMessageId: input.clientMessageId,
+          checkpointId: evidence.checkpointId,
+        });
+      }
+
+      // The covered fingerprints are the ones this admission's own decision originated: its logical
+      // request at the `intake` stage, every sequence of it. Another delivery's rows, another
+      // company's rows and every other stage are left untouched.
+      const deletedFingerprints = await tx.guardReplayFingerprint.deleteMany({
+        where: {
+          companyId: input.companyId,
+          logicalRequestId: evidence.logicalRequestId,
+          stage: 'intake',
+        },
+      });
+
+      return {
+        kind: 'spent',
+        receipt: toReceipt(spent),
+        releasedTurn: released.count > 0,
+        deletedCheckpointId: evidence.checkpointId,
+        deletedFingerprints: deletedFingerprints.count,
+      };
+    },
+
+    async retireConversation(input) {
+      assertCompany(context, input.companyId);
+      const expected = assertInstant(
+        input.expectedRetireAt,
+        'a retirement needs the deadline the pass read',
+      );
+
+      // The conversation is locked through its whole tenant tuple, address included, so a retirement
+      // and every other protected write of this conversation serialize on the same row.
+      const locked = await lockCaseTarget(input);
+      if (locked === null) return { kind: 'conversation_not_found' };
+
+      // The instant is sampled after the lock, and the deadline it is compared with is the one the
+      // pass read, so a retirement cannot be stamped from a stale page.
+      const at = context.clock();
+      if (locked.retiredAt !== null) return { kind: 'already_retired', conversation: locked };
+      if (locked.retireAt.getTime() !== expected.getTime() || locked.retireAt.getTime() > at.getTime()) {
+        return { kind: 'not_due', conversation: locked };
+      }
+
+      // One column of one row, once: an already retired row matches nothing, so a repeated or
+      // restarted pass re-dates nothing and lifts nothing.
+      const stamped = await tx.$queryRaw<ConversationRow[]>`
+        UPDATE "Conversation"
+        SET "retiredAt" = ${at.toISOString()}::timestamptz,
+            "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "companyId" = ${input.companyId}::uuid
+          AND "principalId" = ${input.principalId}::uuid
+          AND "ownerId" = ${input.ownerId}::uuid
+          AND "conversationId" = ${input.conversationId}::uuid
+          AND "address" = ${input.address}
+          AND "retiredAt" IS NULL
+          AND "retireAt" = ${expected.toISOString()}::timestamptz
+          AND "retireAt" <= ${at.toISOString()}::timestamptz
+        RETURNING "conversationId", "companyId", "principalId", "ownerId", "sessionId", "address",
+                  "caseId", "admissionCounter", "createdAt", "retireAt", "retiredAt"`;
+      const retired = stamped[0];
+      if (retired === undefined) {
+        const current = await lockCaseTarget(input);
+        if (current === null) return { kind: 'conversation_not_found' };
+        return current.retiredAt === null
+          ? { kind: 'not_due', conversation: current }
+          : { kind: 'already_retired', conversation: current };
+      }
+
+      // Reported, not decided: the conversation is retired at its deadline whatever admitted work it
+      // still holds, and this count is what tells a later pass in the same cadence what it still owes.
+      const unspentReceipts = await tx.conversationReceipt.count({
+        where: {
+          companyId: input.companyId,
+          principalId: input.principalId,
+          conversationId: input.conversationId,
+          state: 'accepted',
+        },
+      });
+
+      return { kind: 'retired', conversation: toConversation(retired), unspentReceipts };
     },
   };
 }
