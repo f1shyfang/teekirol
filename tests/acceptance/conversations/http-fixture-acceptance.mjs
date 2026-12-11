@@ -100,7 +100,13 @@
  *      other reason, the ledger is reported unmeasured and the absence claim is skipped rather than
  *      passed. When a shared booking fixture is named instead, that local file is not this run's
  *      evidence at all — the composed provider is another process — so the absence claim is reported
- *      unmeasured there and the fixture's own recorder is measured as described above.
+ *      unmeasured there, and what that fixture realized is measured during this run's own primary
+ *      SDK/curl journey — one baseline, one sample after each of its five supported steps and a final
+ *      per-lane read — from its own snapshot and its authenticated booking read, never a row of its
+ *      recorder, which is only a pre-dedup invocation and not an effect. The bounded observation
+ *      file, and the summary line that reports it, are the mounted evidence of this run only when
+ *      every contributing check passed; a run with one failure writes nothing and prints the count
+ *      instead. Name a fresh, empty retained root for every run.
  *  10. The opt-in ordinary negative lane, when the operator names its own two fresh databases. An
  *      ordinary customer is locked out: one fresh message is admitted, the challenge it issued is
  *      answered with the three documented wrong answers the default profile allows (200 `mismatched`
@@ -659,6 +665,13 @@ const READ_ONLY_BEARER = `tkc_${READ_ONLY_KID_ID}.${READ_ONLY_KID_SECRET}`;
 
 /** The private scratch root of this run: every manifest, fixture directory and log lives under it. */
 const RUN_ROOT = mkdtempSync(join(tmpdir(), 'teekirol-http-fixture-'));
+/**
+ * The optional root this run leaves its bounded observations in, or `null` when none was named.
+ *
+ * A named root is fresh and empty for each run: a file already in it is some earlier run's and is not
+ * evidence of this one. Because a run whose contributing checks failed writes no file at all, the
+ * summary says out loud whether this run wrote one.
+ */
 const RETAINED_ROOT = (() => {
   const configured = process.env.CONVERSATIONS_HTTP_FIXTURE_ROOT?.trim() ?? '';
   if (configured === '') return null;
@@ -8149,10 +8162,17 @@ function inspectionReason(error) {
  */
 function checkNoBookingWrite(prefix, claim) {
   // A shared fixture is composed instead of the in-process simulator, so this run's own snapshot file
-  // is not the record of what the provider did: the recorder read below is, and this claim is reported
-  // unmeasured here rather than passed on a file nothing of this run writes.
+  // is written by no process of it and proves neither absence nor a write. The shared provider's
+  // realized state is measured during this run's own primary SDK/curl journey — one baseline, one
+  // sample after each of its five supported steps and the closing per-lane read — from its snapshot
+  // and its authenticated booking read, and a row of its recorder is a pre-dedup invocation taken
+  // before the execution layer decides to apply, so a count of those rows is not a booking effect.
+  // This claim is reported unmeasured here rather than passed, and never passed on the recorder.
   if (SHARED_BOOKING !== null) {
-    console.log(`SKIP  ${prefix}: ${claim} (the composed provider is the shared fixture's: its realized state is measured by the recorder, not by this run's snapshot file)`);
+    console.log(
+      `SKIP  ${prefix}: ${claim} (Pre-dedup invocations come from the recorder. Realized state comes`
+        + ' from the standalone snapshot and authenticated booking read.)',
+    );
     return { named: RETAINED_ROOT !== null, observed: 'unmeasured', reason: 'shared_fixture_measured_elsewhere' };
   }
   const ledger = readBookingLedger();
@@ -8727,7 +8747,12 @@ async function main() {
         },
       };
 
-    const path = writeObservationFile({
+    // The retained record is this run's own summary, so it is written — and reported as written — only
+    // when every contributing scored check passed: the mounted and preparation checks, the shared
+    // baseline and its five checkpoints, both wire lanes, and the two closing app and provider reads
+    // above. `failed` counts exactly those, so one failure writes nothing and prints the count instead.
+    const earned = failed === 0;
+    const path = earned ? writeObservationFile({
       label: 'conversations-http-fixture',
       statuses: {
         flagOffRoute: 404,
@@ -8756,13 +8781,21 @@ async function main() {
         bookingLedger: bookingLedger.observed,
         sharedFixture: sharedSummary,
       },
-    });
+    }) : null;
     console.log(
-      path === null
-        ? `observation  transcript=${roles.join('|')} handoffs=${observation.handoffs} turns=${observation.pendingTurns}`
-        : `observation  written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+      !earned
+        ? `observation  written=false contributing_checks_failed=${failed}`
+        : path === null
+          ? `observation  transcript=${roles.join('|')} handoffs=${observation.handoffs} turns=${observation.pendingTurns}`
+          : `observation  written=true digest=${digest(readFileSync(path, 'utf8'))}`,
     );
-    if (sharedSummary.measured) {
+    if (!sharedSummary.measured) {
+      console.log('shared fixture  unmeasured=no_shared_fixture_named');
+    } else if (!earned) {
+      // A configured measurement of a run that failed is stated as that and nothing else: the counts
+      // below read like the summary of a clean run, so none of them is printed here.
+      console.log(`shared fixture  measured=false contributing_checks_failed=${failed}`);
+    } else {
       // The bounded measurement, in the same form it is written: counts and states, never a booking,
       // a charge, an operation key or a credential.
       console.log(
@@ -8774,8 +8807,6 @@ async function main() {
           + ` curl_proposals=${sharedSummary.cases.curl?.proposals ?? 'unmeasured'}`
           + ` curl_operations=${sharedSummary.cases.curl?.operations ?? 'unmeasured'}`,
       );
-    } else {
-      console.log('shared fixture  unmeasured=no_shared_fixture_named');
     }
   }
 
