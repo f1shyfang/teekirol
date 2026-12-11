@@ -12,7 +12,12 @@ import type {
 } from '@teekirol/db';
 import { webChatMessageId } from '@teekirol/integrations';
 
+import {
+  BOOKING_CHANGE_DECLINED_TEXT,
+  bookingStatusCopy,
+} from '../booking-appointment.js';
 import type { ConversationCaseBindService, LockedReceiptContext } from '../case-bind-service.js';
+import type { HeldReplyDraft } from '../held-reply.js';
 import type { ConversationFollowUpSeam } from '../follow-up-turn.js';
 import type { ConversationIssuanceService, IssuancePreparation } from '../issuance-service.js';
 import { ConversationWorkProcessor } from '../work-processor.js';
@@ -194,6 +199,16 @@ class FakeWorkStore {
   drift: 'none' | 'projection' | 'model' | 'publication' = 'none';
   /** What the injected model answers: a publishable draft, or nothing at all. */
   draftAnswer: 'reply' | null = 'reply';
+  /** The kind of draft the injected model answers with: what the publisher's own copy depends on. */
+  draftKind: HeldReplyDraft['kind'] = 'reply';
+  /** Every appointment read a turn made, by the exact scope it was handed. Never a booking selector. */
+  readonly appointmentReads: {
+    readonly companyId: string;
+    readonly caseId: string;
+    readonly resourceId: string;
+  }[] = [];
+  /** The body of every reply the guard's publication was handed, in the order it saw them. */
+  readonly publishedTexts: string[] = [];
   /** The guard's review of the stored inbound: kept, or withheld as its own durable decision. */
   reviewWithholds = false;
   /** Whether the revision moves while the withholding is being decided, before it is committed. */
@@ -435,7 +450,7 @@ class FakeWorkStore {
           store.calls.push('model');
           if (store.drift === 'model') store.verificationId = OTHER_VERIFICATION_ID;
           if (store.draftAnswer === null) return null;
-          return { kind: 'reply' as const, text: 'Synthetic reply from the local fixture.' };
+          return { kind: store.draftKind, text: 'Synthetic reply from the local fixture.' };
         },
       },
       publication: {
@@ -445,8 +460,27 @@ class FakeWorkStore {
         async publishWithOrigin(_scope: unknown, message: unknown) {
           store.calls.push('publish');
           store.published += 1;
+          store.publishedTexts.push(
+            (message as { readonly content: { readonly text: string } }).content.text,
+          );
           if (store.drift === 'publication') store.verificationId = OTHER_VERIFICATION_ID;
           return { kind: 'admitted' as const, origin: 'original' as const, message };
+        },
+      },
+      // The read-only appointment port: it records the scope it was handed and answers the one configured
+      // appointment. It has no write and no second method, so a turn can only read under a proved scope.
+      bookingFacts: {
+        async read(input: {
+          readonly companyId: string;
+          readonly caseId: string;
+          readonly resourceId: string;
+        }) {
+          store.calls.push('appointment');
+          store.appointmentReads.push(input);
+          return {
+            kind: 'available' as const,
+            appointment: { date: '2026-03-06', startTime: '10:00', timeZone: 'Europe/London' },
+          };
         },
       },
       projection: {
@@ -846,6 +880,52 @@ test('a composed follow-up drafts, publishes and releases its exact slot', async
   assert.equal(store.conversations.get(CONVERSATION_ID)?.caseId, CASE_ID);
   assert.equal(store.calls.includes('prepare'), false);
   assert.equal(store.issuances.length, 0);
+});
+
+test('a status answer reads the appointment once, after the draft, under the proved scope', async () => {
+  const store = seededFollowUp({ draftKind: 'booking_status' });
+
+  const summary = await store.processor().tick();
+
+  assert.equal(summary?.outcomes[0]?.kind, 'replied');
+  // Exactly one read, of exactly the scope this turn's proof names: this company, this case and the
+  // internal resource reference the view was projected with — never a selector a model or a customer named.
+  assert.deepEqual(store.appointmentReads, [
+    { companyId: COMPANY_A, caseId: CASE_ID, resourceId: BOOKING_ID },
+  ]);
+  assert.equal(store.calls.filter((call) => call === 'appointment').length, 1);
+  // The draft comes first, and the model's own words are never the schedule: the body the guard decided is
+  // this app's copy of the fact it read.
+  assert.ok(
+    store.calls.indexOf('model') < store.calls.indexOf('appointment'),
+    'the read follows the draft',
+  );
+  assert.deepEqual(store.publishedTexts, [
+    bookingStatusCopy({
+      kind: 'available',
+      appointment: { date: '2026-03-06', startTime: '10:00', timeZone: 'Europe/London' },
+    }),
+  ]);
+});
+
+test('a declined change and an ordinary reply read no appointment at all', async () => {
+  for (const kind of ['declined_change', 'reply'] as const) {
+    const store = seededFollowUp({ draftKind: kind });
+
+    const summary = await store.processor().tick();
+
+    assert.equal(summary?.outcomes[0]?.kind, 'replied', `${kind}: the turn is answered`);
+    // Neither kind is a question about the appointment, so the port is never called and nothing is read.
+    assert.deepEqual(store.appointmentReads, [], `${kind}: no appointment was read`);
+    assert.equal(store.calls.includes('appointment'), false, `${kind}: the port was never called`);
+    // The decline is this app's fixed guarded copy, which offers an adviser and requests nothing; a reply is
+    // published as the model wrote it.
+    assert.deepEqual(
+      store.publishedTexts,
+      [kind === 'declined_change' ? BOOKING_CHANGE_DECLINED_TEXT : 'Synthetic reply from the local fixture.'],
+      `${kind}: the copy that is published`,
+    );
+  }
 });
 
 test('a proof that moves while the reply is drafted or decided publishes nothing', async () => {

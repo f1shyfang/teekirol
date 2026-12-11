@@ -11,6 +11,7 @@ import type { ResourceDirectoryPort } from '../cases/ports.js';
 import { LOCAL_VERIFICATION_CONNECTOR_ID } from '../concierge/verification.js';
 import type { WebContentGate } from '../guardrails/content-gate.js';
 import { ConversationAuthenticator } from './authenticator.js';
+import type { BookingFactPort } from './booking-appointment.js';
 import { ConversationCaseBindService } from './case-bind-service.js';
 import { CONVERSATION_FIXTURE_POSTURE, type ConversationFixtureConfig } from './config.js';
 import { checkLoopbackDatabaseUrl } from './database-url.js';
@@ -356,6 +357,16 @@ export interface ConversationFoundationInput {
     readonly publication: TranscriptPublication;
     readonly projection: TranscriptProjectionPort;
   } | null;
+  /**
+   * The read-only appointment port the held turn and an ordinary follow-up share, or absent.
+   *
+   * It is the *same* port for both paths, so the two cannot answer one appointment differently. It carries
+   * no write, no quote and no second method, and it is handed only the scope a turn's own case authority
+   * proved. Absent, a status answer truthfully says the details cannot be confirmed and nothing infers a
+   * schedule. Nothing it returns is added to the model's view: the model answers with a closed kind and the
+   * app renders the sentence from this port's own outcome.
+   */
+  readonly bookingFacts?: BookingFactPort | null;
 }
 
 /**
@@ -412,8 +423,9 @@ export function createConversationFoundation(
     now,
   });
 
-  // The held-turn reply seam, or nothing: the same four facts answer both the proof path's held turn
-  // and an ordinary follow-up turn, so it is built once and handed to both.
+  // The held-turn reply seam, or nothing: the same facts answer both the proof path's held turn and an
+  // ordinary follow-up turn, so it is built once and handed to both — including the one read-only
+  // appointment port, so neither path can answer the same appointment differently.
   const heldReplySeam =
     input.heldReply === undefined || input.heldReply === null
       ? null
@@ -422,6 +434,7 @@ export function createConversationFoundation(
           publication: input.heldReply.publication,
           projection: input.heldReply.projection,
           directory: input.resources,
+          bookingFacts: input.bookingFacts ?? null,
         };
 
   // The proof path is its own opt-in, and it is composed last because it depends on the issuance

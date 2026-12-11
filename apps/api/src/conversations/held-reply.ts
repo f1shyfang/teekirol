@@ -41,6 +41,12 @@
 import { CONTRACT_VERSION, type OutboundMessage } from '@teekirol/shared-types';
 import { deterministicUuid } from '@teekirol/integrations';
 
+import {
+  BOOKING_CHANGE_DECLINED_TEXT,
+  bookingStatusCopy,
+  type BookingFactOutcome,
+} from './booking-appointment.js';
+
 /** The one channel this composition serves: the channel the held turn was admitted on. */
 export const HELD_REPLY_CHANNEL = 'web_chat' as const;
 
@@ -95,18 +101,22 @@ export interface HeldTurnView {
  *
  * `reply` is the answer to the request the held turn made, `clarification` is the real answer when the
  * view carries no usable request, `declined_change` declines a booking change this channel cannot make,
- * and `request_handoff` records that the customer asked for a person. None of them names a claim, a
- * proposal, a confirmation or an operation, so a draft cannot assert that anything was changed, looked
- * up or transferred.
+ * `booking_status` says the customer asked about the appointment the case was proved on, and
+ * `request_handoff` records that the customer asked for a person. None of them names a claim, a proposal,
+ * a confirmation or an operation, so a draft cannot assert that anything was changed, looked up or
+ * transferred.
  *
- * `request_handoff` is a *typed outcome*, not a publication: its text is refused by `heldReplyText`, so a
- * draft of that kind never becomes a message. The caller writes the request itself, in the transaction that
- * publishes its own fixed sentence about the queue item, and the model's words are no part of that copy.
+ * Two of them are *typed outcomes*, not publications: `heldReplyText` refuses the text of `request_handoff`
+ * and of `booking_status`, so neither kind ever becomes a message as the model wrote it. The caller writes
+ * the request itself for the first, in the transaction that publishes its own fixed sentence about the
+ * queue item, and `heldReplyFixedCopy` names the app's own sentence for the second: a schedule is only ever
+ * repeated from a fact the app read under the proved authority, never from a model's wording.
  */
 export const HELD_REPLY_DRAFT_KINDS = [
   'reply',
   'clarification',
   'declined_change',
+  'booking_status',
   'request_handoff',
 ] as const;
 
@@ -156,10 +166,13 @@ export function heldTurnSummaryCandidate(value: unknown): string | null {
  * A blank, non-textual or over-long body is not silently trimmed: the caller treats it as a definite
  * omission, so a model that answers with nothing usable cannot have its answer padded into the
  * transcript by this module. A `request_handoff` draft is not a body at all — the caller's own fixed copy
- * answers the queue item it writes — so it never becomes a message, whatever text it carries.
+ * answers the queue item it writes — and a `booking_status` draft is not one either, because the only
+ * schedule this channel may repeat is the app's own projection of a scoped read. Both never become a
+ * message whatever text they carry.
  */
 export function heldReplyText(draft: HeldReplyDraft): string | null {
   if (draft.kind === 'request_handoff') return null;
+  if (draft.kind === 'booking_status') return null;
   const text = draft.text;
   if (typeof text !== 'string') return null;
   if (text.trim().length === 0) return null;
@@ -167,6 +180,29 @@ export function heldReplyText(draft: HeldReplyDraft): string | null {
   return draft.kind === 'reply' || draft.kind === 'clarification' || draft.kind === 'declined_change'
     ? text
     : null;
+}
+
+/**
+ * The app's own sentence for the two outcomes whose copy is not the model's, or null for the drafts whose
+ * text is published as it stands (and then decided by the guard).
+ *
+ *  * a `declined_change` is the fixed guarded decline: it refuses the booking change this channel cannot
+ *    make, states that nothing was changed and offers an adviser. It is not a referral, so no transfer is
+ *    requested and none is claimed;
+ *  * a `booking_status` is rendered from the appointment facts the caller read under the proved authority.
+ *    No facts — because none were read, the read was unavailable or the authority did not name this
+ *    composition's booking — is answered with that outcome's own truthful bounded sentence, so no
+ *    schedule, date or time is ever inferred from the absence of a fact.
+ */
+export function heldReplyFixedCopy(
+  draft: HeldReplyDraft,
+  facts: BookingFactOutcome | null,
+): string | null {
+  if (draft.kind === 'declined_change') return BOOKING_CHANGE_DECLINED_TEXT;
+  if (draft.kind === 'booking_status') {
+    return bookingStatusCopy(facts ?? { kind: 'unavailable' });
+  }
+  return null;
 }
 
 /** The one stable message id of one held turn's reply, so a replay names the same row. */

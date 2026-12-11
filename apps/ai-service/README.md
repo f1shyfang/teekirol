@@ -86,7 +86,9 @@ Settings (all optional, all environment): `TEEKIROL_SHARED_TYPES_DIR`,
 
 `POST /v1/held-replies` is not a turn: it accepts no actor, case, proposal, operation, handoff or
 booking fact, stores nothing and drafts nothing but a `reply`, a `clarification`, a
-`declined_change` or the discrete `request_handoff` outcome. It is answered by the local
+`declined_change`, the discrete `booking_status` outcome — a kind, whose text describes no date, time,
+zone or record because the orchestrator renders what a customer reads from the facts it read itself —
+or the discrete `request_handoff` outcome. It is answered by the local
 deterministic provider only and exists only when `TEEKIROL_AI_HELD_REPLY_FIXTURE` opted the process
 in; a normal start answers as if it did not exist.
 

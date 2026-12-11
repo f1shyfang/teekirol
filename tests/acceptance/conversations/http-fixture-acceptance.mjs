@@ -52,7 +52,9 @@
  *        does not carry (the ordinary mismatch the surface refuses as `400 invalid_cursor`, after
  *        which the walk itself continues from the very same token to its null end),
  *      - the first held turn's guarded final assistant message, awaited in addition to the stored
- *        verification prompt before a second message is admitted, so its turn release is evidenced,
+ *        verification prompt before a second message is admitted, so its turn release is evidenced —
+ *        and, because that turn asked when the appointment is, the reply states the configured booking's
+ *        own date, start time and zone, read from the trusted pilot seed rather than from the app's copy,
  *      - a second admitted message whose guarded reply is the adviser request it decided (the app's
  *        own queue copy, not the model's words), with the request status read from the State and the
  *        documented explicit handoff replayed afterwards — no proof is reissued,
@@ -64,9 +66,13 @@
  *      submission identities, so nothing of the SDK lane is overwritten — walks start and its
  *      identical replay, send, the exact zero-byte retry, State, the state-dependent page refusal
  *      before the proof, an ordinary correct proof and its exact zero-byte retry, the verified State
- *      and page, and the explicit adviser request with its idempotent replay. Each child `curl` reads
- *      its authorization header from a private `0600` config file and its body bytes from stdin, so
- *      no secret, proof or sent text is ever an argument or an output line. Every answer's status,
+ *      and page, one ordinary verified follow-up about the appointment and one asking for a change this
+ *      channel cannot make — the first answered with the configured appointment's own date, start time
+ *      and zone, the second with the fixed guarded decline that offers an adviser and requests nothing —
+ *      and the explicit adviser request with its idempotent replay, which is the case's only request.
+ *      Each child `curl` reads its authorization header from a private `0600` config file and its body
+ *      bytes from stdin, so no secret, proof or sent text is ever an argument or an output line. Every
+ *      answer's status,
  *      declared headers, DTO names, allowed values and error envelope are compared with the checked-in
  *      `packages/conversations/openapi/v1.yaml`, which that same interpreter loads through PyYAML's
  *      safe loader in `lib/contract-artifact.mjs`; the routine refusals that lane also makes are the
@@ -261,6 +267,50 @@ const OTHER_SUBJECT = 'synthetic-http-subject-0002';
 const CURL_START_KEY = '55555555-5555-4555-8555-555555555555';
 const CURL_MESSAGE = '66666666-6666-4666-8666-666666666666';
 const CURL_SUBMISSION = '77777777-7777-4777-8777-777777777777';
+const CURL_STATUS_MESSAGE = '88888888-8888-4888-8888-888888888888';
+const CURL_DECLINE_MESSAGE = '99999999-9999-4999-8999-999999999999';
+
+/**
+ * The two ordinary verified follow-ups that lane sends before it asks for a person.
+ *
+ * The case is proved by then, so each send is an admitted message of its own with its own
+ * caller-chosen id: one asks about the appointment, and one asks for a change this channel cannot
+ * make. Each text selects exactly one documented outcome of the local assistant, and both are
+ * asserted by digest or by their fixed fragments and never printed.
+ */
+const CURL_STATUS_TEXT = 'What time is my appointment? I would like to check the details.';
+const CURL_DECLINE_TEXT = 'Could I change my appointment to a later time on Friday?';
+
+/**
+ * The pilot booking this run's compiled fixture is configured with, read from the trusted fixture
+ * source rather than from the implementation that answers with it.
+ *
+ * `PILOT_BOOKING` is the seed the pilot booking is provisioned from, and this run overrides none of
+ * its identifiers and not its zone: the compiled configuration names exactly this company, booking
+ * and time zone. The appointment below is therefore the date, start time and zone a customer's
+ * guarded reply has to state, and it is compared as substrings of that reply, so no assertion depends
+ * on how the app phrases its own sentence.
+ */
+const { PILOT_BOOKING } = apiRequire('@teekirol/integrations');
+const BOOKING_APPOINTMENT = Object.freeze({
+  date: PILOT_BOOKING.fromSlot.date,
+  startTime: PILOT_BOOKING.fromSlot.startTime,
+  timeZone: PILOT_BOOKING.timezone,
+});
+
+/**
+ * Which of the three appointment facts one guarded reply omits, if any.
+ *
+ * A reply that states the appointment states all three of them; the fixed sentences for a withheld or
+ * unavailable fact state none of them, and this answers with what is missing rather than with a
+ * digest, so a failure names the fact instead of the sentence.
+ */
+function missingAppointmentFacts(text) {
+  const sentence = String(text ?? '');
+  return ['date', 'startTime', 'timeZone'].filter(
+    (fact) => !sentence.includes(BOOKING_APPOINTMENT[fact]),
+  );
+}
 
 /**
  * The caller-chosen identities of the opt-in ordinary negative lane.
@@ -1785,6 +1835,121 @@ async function runCurlWireLane({ preCaseCursor = null } = {}) {
     `nextCursor=${firstPageByDefault.body?.nextCursor === null ? 'null' : 'present'}`,
   );
 
+  // ---- one ordinary verified follow-up about the appointment, on the proved case: an admitted message
+  // of this lane with an id of its own, and the guarded reply it is answered with. That reply states the
+  // same configured appointment the SDK lane's held turn does, from the fixture's own seed.
+  const statusSent = await curlRequest({
+    label: 'booking-status-follow-up',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ clientMessageId: CURL_STATUS_MESSAGE, text: CURL_STATUS_TEXT }),
+  });
+  checkCurlSuccess('the curl booking-status follow-up', statusSent, 'send');
+  check(
+    'the booking-status follow-up is admitted as its own message',
+    statusSent.body?.conversationId === conversationId
+      && statusSent.body?.clientMessageId === CURL_STATUS_MESSAGE
+      && statusSent.body?.status === 'accepted',
+    statusSent.body?.status ?? 'no_status',
+  );
+  const statusPage = await waitFor('the curl booking-status answer', async () => {
+    const answer = await curlRequest({
+      label: 'page-booking-status',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}/messages?limit=50`,
+      headers: [authorization, subject],
+    });
+    const messages = Array.isArray(answer.body?.messages) ? answer.body.messages : [];
+    const spoken = messages.filter((message) => message.role !== 'customer');
+    return spoken.length >= 3 ? answer : null;
+  });
+  checkCurlSuccess('the curl page holding the booking-status answer', statusPage, 'read_messages');
+  const statusReply = (statusPage.body?.messages ?? [])
+    .filter((message) => message.role !== 'customer')
+    .at(-1);
+  const statusReplyMissing = missingAppointmentFacts(statusReply?.text);
+  check(
+    'the ordinary follow-up states the configured appointment date, start time and zone',
+    statusReplyMissing.length === 0,
+    statusReplyMissing.length === 0 ? '' : `missing=${statusReplyMissing.join(',')}`,
+  );
+  check(
+    'the ordinary follow-up is not the model placeholder for a booking it never read',
+    !String(statusReply?.text ?? '').includes("I can't look up booking details"),
+    digest(statusReply?.text ?? ''),
+  );
+
+  // ---- one ordinary verified follow-up asking for a change this channel cannot make: the reply is the
+  // fixed guarded decline, which refuses the change, says nothing was changed and offers an adviser as an
+  // option. It is not a referral, so no request exists afterwards — the explicit one below is the first.
+  const declineSent = await curlRequest({
+    label: 'declined-change-follow-up',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ clientMessageId: CURL_DECLINE_MESSAGE, text: CURL_DECLINE_TEXT }),
+  });
+  checkCurlSuccess('the curl declined-change follow-up', declineSent, 'send');
+  check(
+    'the declined-change follow-up is admitted as its own message',
+    declineSent.body?.conversationId === conversationId
+      && declineSent.body?.clientMessageId === CURL_DECLINE_MESSAGE
+      && declineSent.body?.status === 'accepted',
+    declineSent.body?.status ?? 'no_status',
+  );
+  const declinePage = await waitFor('the curl declined-change answer', async () => {
+    const answer = await curlRequest({
+      label: 'page-declined-change',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}/messages?limit=50`,
+      headers: [authorization, subject],
+    });
+    const messages = Array.isArray(answer.body?.messages) ? answer.body.messages : [];
+    const spoken = messages.filter((message) => message.role !== 'customer');
+    return spoken.length >= 4 ? answer : null;
+  });
+  checkCurlSuccess('the curl page holding the declined-change answer', declinePage, 'read_messages');
+  const declineReply = String(
+    (declinePage.body?.messages ?? [])
+      .filter((message) => message.role !== 'customer')
+      .at(-1)?.text ?? '',
+  );
+  // The fixed decline, in its own three fragments: the change is refused, nothing is claimed to have
+  // changed, and an adviser is offered as something the customer may ask for.
+  check(
+    'the change is declined in the open, with nothing claimed to have changed',
+    declineReply.includes("I can't change a booking from this conversation")
+      && declineReply.includes('nothing has been changed'),
+    digest(declineReply),
+  );
+  check(
+    'the decline offers an adviser as an option rather than a request',
+    declineReply.includes('an adviser can help you with it')
+      && !declineReply.includes('in the queue')
+      && !declineReply.includes('transferred'),
+    digest(declineReply),
+  );
+  // Neither answer requested a person: the request is still the explicit one the route below writes, and
+  // an offer of an adviser inside a sentence is not that request.
+  const stateBeforeHandoff = await curlRequest({
+    label: 'state-before-explicit-handoff',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the curl State before the explicit handoff', stateBeforeHandoff, 'read');
+  check(
+    'neither follow-up requested a person',
+    stateBeforeHandoff.body?.handoff === null,
+    stateBeforeHandoff.body?.handoff?.status ?? 'no_handoff',
+  );
+  check(
+    'both follow-ups left the case authority proved',
+    stateBeforeHandoff.body?.access === 'verified',
+    stateBeforeHandoff.body?.access ?? 'no_access',
+  );
+
   // ---- the explicit adviser request, and its own idempotent replay.
   const handoffHeaders = [authorization, subject, media];
   const requested = await curlRequest({
@@ -2971,6 +3136,29 @@ async function runSdkJourney({ sdk, firstApplication }) {
     beforeSecond.every((message) => ['customer', 'assistant', 'adviser'].includes(message.role)),
   );
 
+  // ---- the answer to the held request, `M1_TEXT` ("What time is my appointment?"): the guarded reply has
+  // to state the appointment this fixture is configured with — the trusted pilot seed's own date, start
+  // time and zone, read from that source above, never from the app's copy of them. The text is compared
+  // as three substrings, so what is asserted is that the customer was told them, not how they were phrased.
+  const firstReplyText = held.spoken.at(-1)?.text ?? '';
+  const firstReplyMissing = missingAppointmentFacts(firstReplyText);
+  const fixtureEnv = conversationFixtureEnv();
+  check(
+    'this run overrides neither the pilot booking nor its zone',
+    fixtureEnv.CONCIERGE_PILOT_BOOKING_ID === undefined
+      && fixtureEnv.CONCIERGE_PILOT_TIMEZONE === undefined,
+  );
+  check(
+    'the guarded reply states the configured appointment date, start time and zone',
+    firstReplyMissing.length === 0,
+    firstReplyMissing.length === 0 ? '' : `missing=${firstReplyMissing.join(',')}`,
+  );
+  check(
+    'the guarded reply is not the model placeholder for a booking it never read',
+    !firstReplyText.includes("I can't look up booking details"),
+    digest(firstReplyText),
+  );
+
   // ---- the protected page and its cursor: the continuation inherits the bound size.
   const firstPage = await client.listMessages({ conversationId, limit: 1 });
   check('a bounded first page answers exactly its bound', firstPage.messages.length === 1, `messages=${firstPage.messages.length}`);
@@ -3449,15 +3637,17 @@ async function main() {
       check('the curl lane conversation can be observed', false, 'observation_unavailable');
     } else {
       const curlRoles = curlObservation.transcript.map((row) => `${row.role}:${row.provenance}`).sort();
+      // Three admitted inbounds — the lane's first message and its two ordinary verified follow-ups — the
+      // one prompt that conversation was issued, and one guarded reply per inbound.
       check(
-        'the curl conversation holds its admitted inbound, its prompt and its guarded reply',
+        'the curl conversation holds its three admitted inbounds, its one prompt and their guarded replies',
         curlObservation.transcript
           .filter((row) => row.provenance === 'receipt_linked_inbound')
-          .reduce((total, row) => total + row.count, 0) === 1
+          .reduce((total, row) => total + row.count, 0) === 3
           && curlObservation.transcript.some((row) => row.provenance === 'issued_prompt' && row.count === 1)
           && curlObservation.transcript
             .filter((row) => row.provenance === 'model_reply')
-            .reduce((total, row) => total + row.count, 0) === 1,
+            .reduce((total, row) => total + row.count, 0) === 3,
         curlRoles.join(','),
       );
       check(

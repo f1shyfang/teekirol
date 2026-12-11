@@ -143,6 +143,7 @@ test('the kinds a draft may carry are one closed list', () => {
     'reply',
     'clarification',
     'declined_change',
+    'booking_status',
     'request_handoff',
   ]);
 });

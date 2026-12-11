@@ -9,10 +9,11 @@
  * This module is the whole declared surface of that turn — the seam a composition injects and the
  * one stable identity a reply is written under. It ships no model, no publication and no directory:
  *
- *  * **One seam, four facts.** `model` drafts from one proved view, `publication` is the
+ *  * **One seam, five facts.** `model` drafts from one proved view, `publication` is the
  *    composition's guarded transcript writer, `projection` is the same current-revision re-check the
  *    attached read uses, `directory` is the trusted directory the case authority is decided against,
- *    and `gate` is the composition's content gate for the guard's own case attachment ledger.
+ *    `gate` is the composition's content gate for the guard's own case attachment ledger, and
+ *    `bookingFacts` is the read-only appointment port that authority scopes.
  *  * **Absent means nothing runs.** Without the seam a follow-up turn pauses with a bounded reason
  *    and writes nothing; no default model, no fallback copy and no placeholder outcome exists here.
  *  * **The model is handed a proved view and nothing else.** `HeldTurnView` is that view for an
@@ -26,6 +27,7 @@ import { deterministicUuid } from '@teekirol/integrations';
 import type { ResourceDirectoryPort } from '../cases/ports.js';
 import type { WebContentGate } from '../guardrails/content-gate.js';
 import type { TranscriptPublication } from '../guardrails/transcript-writer.js';
+import type { BookingFactPort } from './booking-appointment.js';
 import type { HeldReplyModelPort } from './held-reply.js';
 import type { TranscriptProjectionPort } from './read-service.js';
 
@@ -57,6 +59,17 @@ export interface ConversationFollowUpSeam {
    * admission and the attachment it became in one place.
    */
   readonly gate: WebContentGate;
+  /**
+   * The read-only appointment port, or null.
+   *
+   * It is the same port the held turn uses and it is handed only the scope this turn's own case authority
+   * proved — this company, this case and the exact internal resource reference that record was scoped to.
+   * It has no write, no quote and no second method, so an ordinary turn can read the configured
+   * appointment but can never change, price or reserve anything. It is read only for a `booking_status`
+   * draft, and only after it, under an authority proved again for that read; absent, no schedule can be
+   * confirmed and a status answer says so. Nothing it returns is added to the model's view.
+   */
+  readonly bookingFacts?: BookingFactPort | null;
 }
 
 /**

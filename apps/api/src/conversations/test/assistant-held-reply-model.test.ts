@@ -126,6 +126,7 @@ test('every kind the service may answer with becomes a draft and nothing else', 
     'reply',
     'clarification',
     'declined_change',
+    'booking_status',
     'request_handoff',
   ]);
 });

@@ -259,6 +259,13 @@ export type CaseReadDecision =
       readonly ok: true;
       readonly caseId: string;
       readonly verificationId: string;
+      /**
+       * The exact internal resource reference the proved record was scoped to.
+       *
+       * It is what a read-only fact about that resource is scoped by, so a caller never has to name a
+       * resource of its own. It is never projected to a State, a page, a model or a reply.
+       */
+      readonly resourceId: string;
       /** The subject the verification names, which the directory's current resource is owned by. */
       readonly subjectActorId: string;
       readonly challenge: ConversationChallengeState;
@@ -515,6 +522,14 @@ export function decideCaseRead(facts: CaseReadFacts): CaseReadDecision {
     caseId,
     verificationId: verification.verificationId,
     subjectActorId: verification.subjectActorId,
+    /**
+     * The exact internal resource reference this read's own record was scoped to.
+     *
+     * It is the resource the decision above already proved — not a value a caller names — and it stays
+     * internal: it is what lets a caller read a fact *about that resource* under this authority, and it is
+     * never projected to a State, a page, a model or a reply.
+     */
+    resourceId: verification.scope.resourceId,
     challenge,
     completionState: completion.state,
     addressBinding,

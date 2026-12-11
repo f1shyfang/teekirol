@@ -149,19 +149,22 @@ def test_a_booking_change_is_declined_in_this_channel(client: TestClient) -> Non
     assert draft["kind"] == "declined_change"
     assert draft["text"] == held_reply.DECLINE_TEXT
     assert "nothing has been changed" in draft["text"]
+    # An adviser is offered, and nothing is claimed about one: no referral is recorded or accepted here.
+    assert "an adviser can help you with it" in draft["text"]
 
 
-def test_a_booking_question_is_not_answered_from_a_lookup_that_does_not_exist(
-    client: TestClient,
-) -> None:
+def test_a_booking_question_is_a_kind_and_never_an_invented_lookup(client: TestClient) -> None:
     response = post(client, view(text="What time is my booking?"))
 
     assert response.status_code == 200, response.text
     draft = response.json()
-    assert draft["kind"] == "reply"
-    assert draft["text"] == held_reply.LOOKUP_TEXT
+    # The outcome is the discrete `booking_status`: the orchestrator renders what a customer reads from
+    # the facts it read itself, so this service answers with a kind and a placeholder, not an answer.
+    assert draft["kind"] == "booking_status"
+    assert draft["text"] == held_reply.BOOKING_STATUS_TEXT
     # No date, time, reference or slot is described, because this service read no record.
     assert "10:00" not in draft["text"]
+    assert "2026-" not in draft["text"]
 
 
 def test_a_view_with_nothing_to_answer_is_clarified(client: TestClient) -> None:

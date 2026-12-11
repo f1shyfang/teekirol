@@ -33,6 +33,7 @@ import {
   type LockedReceiptContext,
 } from './case-bind-service.js';
 import { readConversationCaseAuthority } from './case-read-authority.js';
+import type { BookingFactOutcome } from './booking-appointment.js';
 import {
   followUpReplyMessageId,
   type ConversationFollowUpSeam,
@@ -40,6 +41,7 @@ import {
 } from './follow-up-turn.js';
 import { handoffReplyCopy } from './handoff-copy.js';
 import {
+  heldReplyFixedCopy,
   heldReplyMessage,
   heldTurnSummaryCandidate,
   HELD_REPLY_CHANNEL,
@@ -304,6 +306,8 @@ interface PreparedFollowUpTurn {
   readonly subjectActorId: string;
   /** The verification the held case's proof completed: publication re-proves exactly this one. */
   readonly verificationId: string;
+  /** The exact internal resource reference that proof was scoped to. Never projected. */
+  readonly resourceId: string;
 }
 
 /** What the projection half produced: the view to draft from, or the answer that nothing may run. */
@@ -322,6 +326,14 @@ interface ProvedFollowUpCase {
   readonly caseId: string;
   readonly verificationId: string;
   readonly subjectActorId: string;
+  /**
+   * The exact internal resource reference the proved record was scoped to.
+   *
+   * It is not projected anywhere: it scopes the read-only appointment port, and the publication half
+   * demands it again so a sentence about an appointment is never disclosed under an authority that has
+   * moved to another resource since the view was projected.
+   */
+  readonly resourceId: string;
 }
 
 /**
@@ -821,14 +833,16 @@ export class ConversationWorkProcessor {
   /**
    * One subsequent message, answered as an ordinary verified turn of the case it belongs to.
    *
-   * Five steps, and no row transaction is crossed between them: a short projection that proves the
+   * Six steps, and no row transaction is crossed between them: a short projection that proves the
    * turn's whole authority on the rows it locks — both halves of the grant, the case under the store's
    * lock order with automation owning it, the shared read proof and the revision in force — and reads
    * the inbound's stored text and the case's summary as two undecided candidates; the guard's
    * current-revision review of *each* of those fields, with its own stable field key and with no
    * transaction open, because the gate reads the revision in force itself; a re-read of the revision in
    * force after that projection, so a view decided under one revision is never dispatched under
-   * another; the model, with no transaction and no lock; and a last short transaction that proves all
+   * another; the model, with no transaction and no lock; a status answer's appointment fact, read
+   * outside every transaction through the same reproof taken once more in a short transaction of its
+   * own and only when the draft asked for it; and a last short transaction that proves all
    * of it again — after the guard's slow publication decision as well as before it — before it
    * publishes the reply, stamps it and releases the exact occupied slot.
    *
@@ -922,7 +936,9 @@ export class ConversationWorkProcessor {
     );
     if (reproved !== null) return reproved.outcome;
 
-    // The model, with no lock and no transaction: it is handed the closed view and nothing else.
+    // The model, with no lock and no transaction: it is handed the closed view and nothing else. The
+    // reproof above is the last thing before it: nothing is awaited between that proof and this call, so
+    // the view reaches the model under exactly the authority that was just proved for it.
     const view: HeldTurnView = {
       channel: HELD_REPLY_CHANNEL,
       caseId: held.caseId,
@@ -941,9 +957,62 @@ export class ConversationWorkProcessor {
       return pausedOutcome(candidate, 'model_unavailable');
     }
 
+    // The appointment fact, read only for the one kind that asks for it and only after the model has
+    // answered: a change this channel declines, a request for a person, an ordinary reply, a draft nobody
+    // could build and a model that omitted its answer all read nothing at all. The read is scoped by the
+    // authority, so the same reproof is taken again in a transaction of its own that ends before the port
+    // is called; the sentence that repeats a schedule is then rendered by this app from this outcome after
+    // the publication's own re-proof, never from the model's wording.
+    let facts: BookingFactOutcome | null = null;
+    if (draft?.kind === 'booking_status') {
+      const appointment = await this.bookingStatusFacts(candidate, held);
+      if (appointment.kind === 'paused') return appointment.outcome;
+      facts = appointment.facts;
+    }
+
     return this.store.transaction(candidate.companyId, (tx) =>
-      this.publishFollowUp(tx, candidate, held, view, draft),
+      this.publishFollowUp(tx, candidate, held, view, draft, facts),
     );
+  }
+
+  /**
+   * The one appointment read of this turn, taken only for a `booking_status` draft and only after it.
+   *
+   * The read is scoped by the authority, so it is not taken from a proof that was taken before a model ran:
+   * the same reproof the dispatch takes is taken again in a transaction of its own, which writes nothing and
+   * ends before the port is called, and only an authority that still stands leaves this turn with a fact. The
+   * read itself is of exactly the scope that proof names — this company, this case and the internal resource
+   * reference the view was projected with — and it decides nothing else. A port this composition never
+   * injected, or one that throws, is not a fact: both leave `null`, and the copy that answers a status
+   * question then says truthfully that the details cannot be confirmed. Nothing from this read is added to
+   * the view the model was handed.
+   */
+  private async bookingStatusFacts(
+    candidate: ConversationWorkCandidate,
+    held: PreparedFollowUpTurn,
+  ): Promise<
+    | { readonly kind: 'paused'; readonly outcome: ConversationWorkSettlement }
+    | { readonly kind: 'read'; readonly facts: BookingFactOutcome | null }
+  > {
+    const refused = await this.store.transaction(candidate.companyId, (tx) =>
+      this.reproveProjectedFollowUp(tx, candidate, held),
+    );
+    if (refused !== null) return { kind: 'paused', outcome: refused.outcome };
+
+    const port = this.followUp?.bookingFacts ?? null;
+    if (port === null) return { kind: 'read', facts: null };
+    try {
+      return {
+        kind: 'read',
+        facts: await port.read({
+          companyId: candidate.companyId,
+          caseId: held.caseId,
+          resourceId: held.resourceId,
+        }),
+      };
+    } catch {
+      return { kind: 'read', facts: null };
+    }
   }
 
   /**
@@ -1018,6 +1087,7 @@ export class ConversationWorkProcessor {
         kidId: kid.kidId,
         subjectActorId: proved.authority.subjectActorId,
         verificationId: proved.authority.verificationId,
+        resourceId: proved.authority.resourceId,
       },
     };
   }
@@ -1100,6 +1170,7 @@ export class ConversationWorkProcessor {
     held: PreparedFollowUpTurn,
     view: HeldTurnView,
     draft: HeldReplyDraft | null,
+    facts: BookingFactOutcome | null,
   ): Promise<ConversationWorkOutcome> {
     const seam = this.followUp;
     if (seam === null) return pausedOutcome(candidate, 'transcript_unavailable');
@@ -1136,7 +1207,11 @@ export class ConversationWorkProcessor {
     if (!proved.ok) return pausedOutcome(candidate, proved.reason);
     if (
       proved.authority.subjectActorId !== held.subjectActorId ||
-      proved.authority.verificationId !== held.verificationId
+      proved.authority.verificationId !== held.verificationId ||
+      // The appointment fact this turn read was scoped by the internal resource reference the view was
+      // projected with, so an authority that now names another resource cannot disclose a sentence about
+      // the old one.
+      proved.authority.resourceId !== held.resourceId
     ) {
       return pausedOutcome(candidate, 'case_unproven');
     }
@@ -1168,13 +1243,19 @@ export class ConversationWorkProcessor {
     };
 
     const copy = handoff === null ? null : handoffReplyCopy(handoff);
+    // The two outcomes whose copy is this app's, not the model's: the fixed guarded decline of a change
+    // this channel cannot make (which offers an adviser and requests nothing) and the status sentence
+    // rendered from the appointment fact read under this authority. A model's own wording never becomes a
+    // schedule, a change or a referral claim.
+    const fixed = handoff === null && draft !== null ? heldReplyFixedCopy(draft, facts) : null;
     // A draft that could not be built into a publishable message — none was returned at all, or its
     // body was blank, not text, or past the bound — decided nothing durable: the guard never saw it,
     // so there is no omission of its own to commit. The turn therefore pauses and keeps its slot,
     // rather than being closed as a refusal nobody made, and this path never types a dummy body, a
     // fixed substitute or a canned claim into a transcript to fill the gap.
+    const text = copy ?? fixed;
     const answer: HeldReplyDraft | null =
-      copy !== null ? { kind: 'reply', text: copy } : handoff === null ? draft : null;
+      text !== null ? { kind: 'reply', text } : handoff === null ? draft : null;
     const message =
       answer === null
         ? null
@@ -1214,10 +1295,12 @@ export class ConversationWorkProcessor {
     if (!provedLate.ok) return stop(provedLate.reason);
     // The reply is written under one case, one actor and one proof, and the authority that closes this
     // turn — after the guard's slow decision as well as before it — has to be the same three: anything
-    // else is a case, a subject or a verification that moved, so nothing protected is left behind.
+    // else is a case, a subject or a verification that moved, so nothing protected is left behind. The
+    // resource the sentence about an appointment was scoped by is part of that identity.
     if (
       provedLate.authority.subjectActorId !== held.subjectActorId ||
-      provedLate.authority.verificationId !== held.verificationId
+      provedLate.authority.verificationId !== held.verificationId ||
+      provedLate.authority.resourceId !== held.resourceId
     ) {
       return stop('case_unproven');
     }
@@ -1469,6 +1552,7 @@ export class ConversationWorkProcessor {
         caseId: authority.caseId,
         verificationId: authority.verificationId,
         subjectActorId: authority.subjectActorId,
+        resourceId: authority.resourceId,
       },
       serviceCase,
     };
@@ -1522,7 +1606,10 @@ export class ConversationWorkProcessor {
     if (!proved.ok) return settledAs(paused(candidate, proved.reason));
     if (
       proved.authority.subjectActorId !== held.subjectActorId ||
-      proved.authority.verificationId !== held.verificationId
+      proved.authority.verificationId !== held.verificationId ||
+      // The internal resource reference a status answer's read is scoped by is part of what the view was
+      // projected with, so an authority that now names another resource is not this turn's.
+      proved.authority.resourceId !== held.resourceId
     ) {
       return settledAs(paused(candidate, 'case_unproven'));
     }

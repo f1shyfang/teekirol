@@ -26,6 +26,10 @@ import { CONTRACT_VERSION } from '@teekirol/shared-types';
 
 import { ConversationAuthenticator } from '../authenticator.js';
 import {
+  BOOKING_CHANGE_DECLINED_TEXT,
+  bookingStatusCopy,
+} from '../booking-appointment.js';
+import {
   FIXTURE_PROOF_CONNECTOR_ID,
   type FixtureProofCheckCommand,
   type FixtureProofCheckResult,
@@ -33,7 +37,7 @@ import {
   type FixtureProofResultLookup,
   type FixtureProofResultQuery,
 } from '../fixture-proof.js';
-import { heldReplyMessageId, type HeldTurnView } from '../held-reply.js';
+import { heldReplyMessageId, type HeldReplyDraft, type HeldTurnView } from '../held-reply.js';
 import type { ConversationIssuanceService } from '../issuance-service.js';
 import {
   ConversationProofService,
@@ -181,6 +185,14 @@ class World {
   /** Every view the model port was handed, and whether it was handed one inside a row transaction. */
   readonly views: HeldTurnView[] = [];
   modelInsideTransaction = false;
+  /** Every appointment read a pass made, by the exact scope it was handed. Never a booking selector. */
+  readonly appointmentReads: {
+    readonly companyId: string;
+    readonly caseId: string;
+    readonly resourceId: string;
+  }[] = [];
+  /** The body of every reply the publication half was handed, in the order it saw them. */
+  readonly publishedTexts: string[] = [];
 
   readonly slots: SlotRow[] = [];
   readonly verdicts: { readonly slot: SlotRow; readonly verdict: ApiProofVerdict }[] = [];
@@ -1246,23 +1258,49 @@ function buildConnector(world: World): FixtureProofConnector {
  * read is where a test lets the world move, because it is the only instant between the two field reviews
  * and the dispatch check that exists there.
  */
-function buildHeldReply(world: World): ConversationHeldReplySeam {
+function buildHeldReply(
+  world: World,
+  kind: HeldReplyDraft['kind'] = 'reply',
+): ConversationHeldReplySeam {
   const seam = {
     model: {
       async draft(view: HeldTurnView) {
         world.log.push('model');
         world.views.push(view);
         world.modelInsideTransaction = world.openTransactions !== 0;
-        return { kind: 'reply' as const, text: 'Synthetic reply from the local fixture.' };
+        return { kind, text: 'Synthetic reply from the local fixture.' };
       },
     },
     publication: {
       async publish() {
         return null;
       },
-      async publishWithOrigin(_scope: unknown, message: { readonly messageId: string }) {
+      async publishWithOrigin(
+        _scope: unknown,
+        message: {
+          readonly messageId: string;
+          readonly content: { readonly kind: 'text'; readonly text: string };
+        },
+      ) {
         world.log.push('publication:publish');
+        world.publishedTexts.push(message.content.text);
         return { kind: 'admitted' as const, origin: 'original' as const, message };
+      },
+    },
+    // The read-only appointment port: it records the scope it was handed and answers the one configured
+    // appointment. It has no write and no second method, so a pass can only read under a proved scope.
+    bookingFacts: {
+      async read(input: {
+        readonly companyId: string;
+        readonly caseId: string;
+        readonly resourceId: string;
+      }) {
+        world.log.push('appointment');
+        world.appointmentReads.push(input);
+        return {
+          kind: 'available' as const,
+          appointment: { date: '2026-03-06', startTime: '10:00', timeZone: 'Europe/London' },
+        };
       },
     },
     projection: {
@@ -1793,6 +1831,55 @@ test('a held continuation re-proves its dispatch authority and drafts one reply 
   assert.equal(world.continuations[0]?.state, 'completed');
   assert.equal(world.held, false);
   assert.equal(world.turnOpen, false);
+});
+
+test('a status answer reads the appointment once, after the draft, under the proved scope', async () => {
+  const world = await heldWorld();
+  const { service } = harness({ world, seams: { heldReply: buildHeldReply(world, 'booking_status') } });
+
+  const summary = await service.tick();
+
+  assert.deepEqual(summary, { scanned: 1, paused: 0, absent: 0, replied: 1, withheld: 0 });
+  // Exactly one read, of exactly the scope this turn's authority proved: this company, this case and the
+  // internal resource reference the view was prepared with — never a selector the model or a customer named.
+  assert.deepEqual(world.appointmentReads, [
+    { companyId: COMPANY_A, caseId: CASE_ID, resourceId: 'aaaaaaaa-9999-4999-8999-999999999999' },
+  ]);
+  // The draft comes first, and the model was handed no fact: the read is taken after it, and the sentence a
+  // customer reads is this app's own copy of that read, never the model's wording.
+  assert.ok(world.log.indexOf('model') < world.log.indexOf('appointment'), 'the read follows the draft');
+  assert.deepEqual(world.views.length, 1);
+  assert.deepEqual(world.publishedTexts, [
+    bookingStatusCopy({
+      kind: 'available',
+      appointment: { date: '2026-03-06', startTime: '10:00', timeZone: 'Europe/London' },
+    }),
+  ]);
+});
+
+test('a declined change and an ordinary reply read no appointment at all', async () => {
+  for (const kind of ['declined_change', 'reply'] as const) {
+    const world = await heldWorld();
+    const { service } = harness({ world, seams: { heldReply: buildHeldReply(world, kind) } });
+
+    const summary = await service.tick();
+
+    assert.deepEqual(
+      summary,
+      { scanned: 1, paused: 0, absent: 0, replied: 1, withheld: 0 },
+      `${kind}: the turn is answered`,
+    );
+    // Neither kind is a question about the appointment, so the port is never called and nothing is read.
+    assert.deepEqual(world.appointmentReads, [], `${kind}: no appointment was read`);
+    assert.equal(world.log.includes('appointment'), false, `${kind}: the port was never called`);
+    // The decline is this app's fixed guarded copy, which offers an adviser and requests nothing; a reply is
+    // published as the model wrote it.
+    assert.deepEqual(
+      world.publishedTexts,
+      [kind === 'declined_change' ? BOOKING_CHANGE_DECLINED_TEXT : 'Synthetic reply from the local fixture.'],
+      `${kind}: the copy that is published`,
+    );
+  }
 });
 
 test('a revision or a proof deadline that moves while the fields are reviewed stops the draft', async () => {

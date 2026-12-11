@@ -88,6 +88,7 @@ import { createPolicyRegistry, createPolicyRepository, ensurePilotPolicy } from 
 import { createConciergeRepositories, type ConciergeRepositories } from './repositories.js';
 import { AssistantClient } from './assistant.js';
 import { createBookingFreshnessReader } from './booking-freshness.js';
+import { createFixtureBookingFactPort } from './booking-fact-port.js';
 import { createLocalPilotVerificationProvider, VerificationMetadataStore } from './verification.js';
 import { createWebContentGate, type WebContentGate } from '../guardrails/content-gate.js';
 import { GuardDispatchReviewService } from '../guardrails/dispatch-review.service.js';
@@ -801,6 +802,15 @@ export async function createConciergeComposition(
             companyId: heldReplyFixtureConfig.assistant?.companyId,
           });
 
+  // One durable ledger for the readers and, by default, the one the simulator writes. A shared
+  // fixture process writes the snapshot instead, so the store here stays a read-only view of
+  // the same file for the Coach negotiation: this deployment never saves it.
+  const bookingFixture = createLocalBookingFixtureStore({ filePath: config.files.bookingFixture });
+  const connector =
+    config.sharedBookingFixture === null
+      ? bookingSimulator(config, log, bookingFixture, clock)
+      : sharedBookingFixtureConnector(config.sharedBookingFixture, log, clock);
+
   // The foundation's services run over the store, content gate, Guardrails key, advisory lock and
   // clock this composition already owns; nothing is forked or stubbed for it.
   let conversations: ConversationFoundation | null = null;
@@ -873,6 +883,20 @@ export async function createConciergeComposition(
               publication,
               projection: transcriptProjection,
             },
+      // The one read-only appointment port of both reply paths, or nothing: it reads the configured pilot
+      // booking through the very connector this composition already owns — the in-process simulator for the
+      // local fixture and the shared fixture process for the shared one, so both answer the same booking — and
+      // it states the configured zone. It is composed only beside the explicit held-reply fixture, because
+      // that is the only seam that may answer an appointment, and it has no write, quote or second method.
+      bookingFacts:
+        heldReplyFixtureConfig === null || heldReplyModel === null
+          ? null
+          : createFixtureBookingFactPort({
+              connector,
+              companyId: config.companyId,
+              bookingId: config.booking.bookingId,
+              timeZone: config.booking.timezone,
+            }),
     });
     // The line reports the composition that exists on this checkpoint, not the surfaces of an earlier one:
     // each fixture surface is named only when its own explicit option composed it, the case-attached read
@@ -899,15 +923,6 @@ export async function createConciergeComposition(
       ].join('; '),
     );
   }
-
-  // One durable ledger for the readers and, by default, the one the simulator writes. A shared
-  // fixture process writes the snapshot instead, so the store here stays a read-only view of
-  // the same file for the Coach negotiation: this deployment never saves it.
-  const bookingFixture = createLocalBookingFixtureStore({ filePath: config.files.bookingFixture });
-  const connector =
-    config.sharedBookingFixture === null
-      ? bookingSimulator(config, log, bookingFixture, clock)
-      : sharedBookingFixtureConnector(config.sharedBookingFixture, log, clock);
 
   const ids: IdGenerator = {
     next(kind) {

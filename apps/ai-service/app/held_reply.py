@@ -16,6 +16,11 @@ Two rules make it safe to read a held view here:
   fixed, claim-free sentence, and a view that carries nothing to answer is answered with a
   clarification rather than a guess.
 
+A question about an appointment is reported as the discrete `booking_status` outcome, whose text is
+a bounded placeholder that describes nothing — no date, no time, no zone and no record. The
+orchestrator owns that sentence: it renders it from the deterministic facts it read itself under the
+case's own authority, and never publishes this placeholder as an answer about a booking.
+
 A request for a person is reported as the discrete `request_handoff` outcome. It is not a
 transfer: the atomic handoff authority and its writes belong to the orchestrator, and this
 service publishes nothing on its own.
@@ -32,12 +37,20 @@ from .provider import InterpretationRequest, ModelProvider, ReplyRequest
 HANDOFF_TEXT = "I can't transfer this conversation to a person, and nothing has been transferred."
 
 # The customer asked for a booking change. This channel may not write to the booking system, so the
-# change is declined in the open: no proposal, no confirmation and no claim that one was recorded.
-DECLINE_TEXT = "I can't change a booking from this conversation, and nothing has been changed."
+# change is declined in the open — no proposal, no confirmation and no claim that one was recorded —
+# and the customer is offered a person who can help with it. It is an offer, not a referral: nothing
+# is queued, accepted or claimed on the customer's behalf.
+DECLINE_TEXT = (
+    "I can't change a booking from this conversation, and nothing has been changed. "
+    "If you'd like, an adviser can help you with it."
+)
 
-# The customer asked about a booking. Without a live lookup this service holds no booking fact, so
-# it says what it cannot do instead of describing a record it never read.
-LOOKUP_TEXT = (
+# The customer asked about a booking, and this outcome says so without reading anything: this
+# service holds no booking fact, so the placeholder below names no date, time, zone or record and
+# claims nothing was looked up. It is a kind, never a disclosure — the orchestrator renders the
+# sentence a customer reads from its own deterministic copy of the facts it read under the case's
+# authority, so this text is never published as an appointment answer.
+BOOKING_STATUS_TEXT = (
     "I can't look up booking details from this conversation, so I can't confirm a time or date. "
     "Nothing has been changed."
 )
@@ -89,17 +102,20 @@ def _outcome(intent: Intent, *, has_request: bool) -> tuple[str, str]:
         # a booking change is declined in this channel either way.
         return "declined_change", DECLINE_TEXT
     if intent == Intent.BOOKING_STATUS:
-        return "reply", LOOKUP_TEXT
+        # The customer asked about the appointment. This service read no record, so the answer is the
+        # `booking_status` outcome with a placeholder that describes nothing: the orchestrator renders the
+        # sentence about an appointment from the facts it read itself, and this text is not published as one.
+        return "booking_status", BOOKING_STATUS_TEXT
     if has_request:
         return "reply", REPLY_TEXT
     return "clarification", CLARIFY_TEXT
 
 
 __all__ = [
+    "BOOKING_STATUS_TEXT",
     "CLARIFY_TEXT",
     "DECLINE_TEXT",
     "HANDOFF_TEXT",
-    "LOOKUP_TEXT",
     "REPLY_TEXT",
     "draft",
 ]

@@ -199,13 +199,19 @@ class HeldReplyResult(Envelope):
 
     `kind` is a closed set that names no claim, proposal, confirmation or operation: a `reply`
     answers the request, a `clarification` asks for what the view does not carry,
-    `declined_change` refuses a booking change in this channel and `request_handoff` records that
-    the customer asked for a person. None of them asserts that anything was changed or
-    transferred.
+    `declined_change` refuses a booking change in this channel and offers an adviser,
+    `booking_status` says the customer asked about the appointment the case was proved on, and
+    `request_handoff` records that the customer asked for a person. None of them asserts that
+    anything was changed or transferred.
+
+    `booking_status` is a kind, never a disclosure: `text` is a bounded, claim-free placeholder
+    that describes no date, time, zone or record, because no booking fact is read here. The
+    orchestrator renders the sentence a customer reads about an appointment from its own
+    deterministic facts copy, so this field is refused rather than published for this kind.
     """
 
     contractVersion: str = CONTRACT_VERSION
-    kind: Literal["reply", "clarification", "declined_change", "request_handoff"]
+    kind: Literal["reply", "clarification", "declined_change", "booking_status", "request_handoff"]
     text: str = Field(min_length=1, max_length=500)
 
 
