@@ -1252,6 +1252,60 @@ test('a projection outage returns no partial page', async () => {
   assert.equal(page.reason, 'transcript_unavailable');
 });
 
+test('an issued page cursor resumes after the projection dependency is restored', async () => {
+  // The ordinary walk of a two-member case, one member per page: the first page hands out a genuine
+  // cursor, and the second answers the walk's own terminal member and no further position.
+  const state = world();
+  const read = serviceFor(state, true);
+  const first = await read.readMessages({ ...REQUEST, limit: 1 });
+  assert.equal(first.ok, true);
+  if (!first.ok || first.kind !== 'page') return assert.fail('a page was expected');
+  const cursor = (first.page as { nextCursor: string | null }).nextCursor;
+  assert.equal(typeof cursor, 'string');
+  if (cursor === null) return assert.fail('a cursor was expected');
+
+  const before = await read.readMessages({ ...REQUEST, cursor });
+  assert.equal(before.ok, true);
+  if (!before.ok || before.kind !== 'page') return assert.fail('a page was expected');
+  const terminal = before.page as {
+    messages: readonly { messageId: string; role: string }[];
+    nextCursor: string | null;
+  };
+  assert.deepEqual(
+    terminal.messages.map((message) => [message.messageId, message.role]),
+    [[PROMPT_MESSAGE, 'assistant']],
+  );
+  assert.equal(terminal.nextCursor, null);
+
+  // The dependency this page is projected through is the composition's own injected port, and it is
+  // down for two bounded retries: the same legitimate cursor answers the typed outage each time.
+  state.projectionUnavailable = true;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const refused = await read.readMessages({ ...REQUEST, cursor });
+    assert.equal(refused.ok, false, `attempt ${attempt}`);
+    if (refused.ok) continue;
+    assert.equal(refused.code, 'temporarily_unavailable', `attempt ${attempt}`);
+    assert.equal(refused.status, 503, `attempt ${attempt}`);
+    assert.equal(refused.reason, 'transcript_unavailable', `attempt ${attempt}`);
+    assert.equal(refused.retryAfterSeconds, 1, `attempt ${attempt}`);
+    // The whole shape: the typed refusal and nothing of the page, its members or the cursor asked with.
+    assert.deepEqual(
+      Object.keys(refused).sort(),
+      ['code', 'ok', 'reason', 'retryAfterSeconds', 'status'],
+      `attempt ${attempt}`,
+    );
+    assert.equal((refused as { page?: unknown }).page, undefined, `attempt ${attempt}`);
+    assert.equal(JSON.stringify(refused).includes(cursor), false, `attempt ${attempt}`);
+  }
+
+  // Restored: the identical genuine cursor answers the identical terminal page it answered before.
+  state.projectionUnavailable = false;
+  const restored = await read.readMessages({ ...REQUEST, cursor });
+  assert.equal(restored.ok, true);
+  if (!restored.ok || restored.kind !== 'page') return assert.fail('a page was expected');
+  assert.deepEqual(restored.page, before.page);
+});
+
 test('a page whose authority was revoked after projection is refused whole', async () => {
   const state = world();
   // The first read authorizes; the final re-check then reads a case that lost its link.

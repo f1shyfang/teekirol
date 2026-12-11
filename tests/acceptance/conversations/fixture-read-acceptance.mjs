@@ -72,8 +72,12 @@
  *    append one further valid fixture member above that watermark, and continue the same walk to its
  *    null end. The complete old walk is compared against an independent PostgreSQL readback of the
  *    conversation's committed membership (identities, order, roles, instants), and a fresh first-page
- *    walk afterwards reaches the later member. Nothing about the default run changes: its own journey,
- *    clocks, fixtures and report are the ones documented above.
+ *    walk afterwards reaches the later member. One ordinary held continuation of that same already
+ *    authorized conversation then publishes the guard's model reply through the product's own writer,
+ *    above the `239` members that walk read; the last page cursor that walk issued is used once more
+ *    against the bound it captured, and one fresh `37`-member walk of the `240` members that result is
+ *    compared page by page with an independent readback of the same rows. Nothing about the default
+ *    run changes: its own journey, clocks, fixtures and report are the ones documented above.
  *
  * And one further opt-in mode interrupts the publication of the held turn at its own local model port:
  *
@@ -349,6 +353,19 @@ const MEMBERSHIP_WALK_CLOCKS = [at(390), at(400), at(410), at(420), at(430), at(
 const MEMBERSHIP_APPEND_CLOCK = at(480);
 /** A fresh walk after the publication: `239` members, the same size, its own deadline. */
 const MEMBERSHIP_FRESH_CLOCKS = [at(510), at(520), at(530), at(540), at(550), at(560), at(570)];
+/**
+ * The product's own reply, the one re-use of the last issued page cursor, and the walk that follows.
+ *
+ * `MEMBERSHIP_REPLY_CLOCK` is one ordinary maintenance pass of the same conversation: the continuation
+ * the ordinary admission queued is still held, so the pass drafts once and publishes the guard's reply
+ * through the product's own writer, which takes the next committed position above `239`.
+ * `MEMBERSHIP_REPLAY_CLOCK` is the last page cursor of the `239`-member walk used once more, held
+ * against the `239` bound it captured. The seven instants after it are one fresh walk of the `240`
+ * members in `37`-member pages, all inside the issued challenge's own window.
+ */
+const MEMBERSHIP_REPLY_CLOCK = at(580);
+const MEMBERSHIP_REPLAY_CLOCK = at(590);
+const MEMBERSHIP_FINAL_CLOCKS = [at(600), at(610), at(620), at(630), at(640), at(650), at(660)];
 
 /** Two fixed submission identities: the mismatching one is not part of this run. */
 const SUBMISSION_MATCH = '44444444-4444-4444-8444-444444444444';
@@ -2153,28 +2170,63 @@ async function readProviderIssuanceCounts(ledgerDsn) {
  * This is the oracle the walk is compared against: the same rows the pages were projected from, read
  * without the composition, the authority, the projection or the cursor. Each member keeps its exact
  * message identity (so one page's order can be compared member by member), the digest the page reports
- * for it, its proven role and provenance, and the instant the relation stored. Nothing here is text.
+ * for it, its proven role and provenance, and the instant the relation stored.
+ *
+ * The counter and the ordered members are read inside one read-only `RepeatableRead` transaction scoped
+ * to this tenant and this C, so a snapshot is of one instant and a page can never be held against a
+ * longer membership read a moment later. The message each member was stamped from is read in that same
+ * snapshot — its own case, direction, channel and stored reply-to — so a later reply's answers are the
+ * rows themselves rather than a second read's. Nothing here is text: identities, enum members, digests
+ * and instants only.
  */
 async function readMembership(databaseUrl, conversationId) {
   const { PrismaClient } = apiRequire('@teekirol/db');
   const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
   try {
-    const conversation = await prisma.conversation.findFirst({
-      where: { companyId: COMPANY_ID, conversationId },
-    });
-    const members = await prisma.conversationMessageVisibility.findMany({
-      where: { companyId: COMPANY_ID, conversationId },
-      orderBy: { sequence: 'asc' },
-    });
+    const snapshot = await prisma.$transaction(
+      async (tx) => {
+        const conversation = await tx.conversation.findFirst({
+          where: { companyId: COMPANY_ID, conversationId },
+          select: { caseId: true, visibilityCounter: true },
+        });
+        const members = await tx.conversationMessageVisibility.findMany({
+          where: { companyId: COMPANY_ID, conversationId },
+          orderBy: { sequence: 'asc' },
+          select: {
+            sequence: true,
+            messageId: true,
+            caseId: true,
+            role: true,
+            provenance: true,
+            createdAt: true,
+            message: {
+              select: { caseId: true, direction: true, channel: true, inReplyToMessageId: true },
+            },
+          },
+        });
+        return { conversation, members };
+      },
+      { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 20_000 },
+    );
     return {
-      counter: conversation === null ? null : Number(conversation.visibilityCounter),
-      members: members.map((member) => ({
+      counter: snapshot.conversation === null ? null : Number(snapshot.conversation.visibilityCounter),
+      caseId: snapshot.conversation === null ? null : snapshot.conversation.caseId,
+      members: snapshot.members.map((member) => ({
         sequence: Number(member.sequence),
         messageId: member.messageId,
         messageDigest: digest(member.messageId),
         role: member.role,
         provenance: member.provenance,
         createdAt: isoOrNull(member.createdAt),
+        // The stored message's own facts: the membership row's case and its message's must be one.
+        caseDigest: digest(member.caseId),
+        caseMatches: member.message !== null && member.caseId === member.message.caseId,
+        direction: member.message?.direction ?? null,
+        channel: member.message?.channel ?? null,
+        inReplyToMemberDigest:
+          member.message?.inReplyToMessageId === null || member.message?.inReplyToMessageId === undefined
+            ? null
+            : digest(member.message.inReplyToMessageId),
       })),
     };
   } finally {
@@ -3206,6 +3258,30 @@ function pageMatchesSlice(page, slice) {
 }
 
 /**
+ * One committed member's own read-back facts, in the order the relation keeps them.
+ *
+ * Two independent reads of the transcript are compared by these tuples: a `238` prefix read before a
+ * walk against the longer read after a later append, and a `239` snapshot against the `240` one a reply
+ * made. They are identities, enum members, digests and instants, so a prefix that moved, reordered or
+ * re-stamped a member cannot compare equal, and no text or identifier is printed.
+ */
+const memberTuples = (members) =>
+  members.map((member) =>
+    [
+      member.sequence,
+      member.messageId,
+      member.role,
+      member.provenance,
+      member.createdAt,
+      member.caseDigest,
+      member.caseMatches,
+      member.direction,
+      member.channel,
+      member.inReplyToMemberDigest,
+    ].join(':'),
+  );
+
+/**
  * The opt-in membership lane: one already authorized case, `237+` committed members, `37`-member pages.
  *
  * The order is the lane's whole point: the case is authorized first through the ordinary children, the
@@ -3214,6 +3290,13 @@ function pageMatchesSlice(page, slice) {
  * append after that page is what makes the comparison mean something — the same walk must exclude it
  * *and* the complete walk must equal an independent readback of the rows below it — and the fresh walk
  * afterwards is what shows the repository's later publication is visible to a walk that starts after it.
+ *
+ * One ordinary held continuation of that same conversation then does what the read journey's own child
+ * does: it drafts once from the proved view and publishes the guard's reply through the product's own
+ * writer, which takes the next committed position above the `239` members the fresh walk read. The last
+ * page cursor that walk issued is used once more afterwards, against the `239` bound it captured, and
+ * compared with the page it answered before; a second fresh walk of the `240` members is then held page
+ * by page against an independent readback of the same rows.
  *
  * Nothing here probes a foreign identity, tampers with a cursor, replays a paused step or runs an
  * adversarial flow: every request is the same trusted local customer's, every member is written by a
@@ -3293,7 +3376,22 @@ async function membershipWalkJourney(application, ledger) {
   );
   if (!seeded.ok) return;
 
-  // 3. The first page of the walk, and the high water its own cursor carries.
+  // 3. The transcript before the walk asks anything, read independently on this driver's own
+  // connection: the two settled turns and every seeded member, in committed order.
+  const beforeWalk = await readMembership(application.url, conversationId);
+  const inboundDigest = beforeWalk.members[0]?.messageDigest ?? null;
+  check(
+    'before the first page the independent readback is 238 committed members that begin with the two settled turns',
+    beforeWalk.counter === committedBeforeWalk &&
+      beforeWalk.members.length === committedBeforeWalk &&
+      beforeWalk.members.every((member, index) => member.sequence === index + 1) &&
+      JSON.stringify(beforeWalk.members.slice(0, 2).map((member) => member.messageDigest)) ===
+        JSON.stringify(authorized.report.page.memberDigests) &&
+      typeof inboundDigest === 'string',
+    JSON.stringify({ counter: beforeWalk.counter, members: beforeWalk.members.length }),
+  );
+
+  // 4. The first page of the walk, and the high water its own cursor carries.
   const first = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_WALK_CLOCKS[0], {
     conversationId,
     limit: MEMBERSHIP_PAGE,
@@ -3313,7 +3411,7 @@ async function membershipWalkJourney(application, ledger) {
   if (cursor === null) return;
   const pages = [first.report.page];
 
-  // 4. One further valid fixture member, published above the high water that cursor captured.
+  // 5. One further valid fixture member, published above the high water that cursor captured.
   const appended = runSeed(application.url, ledger.url, MEMBERSHIP_APPEND_CLOCK, {
     conversationId,
     seedCount: 1,
@@ -3333,7 +3431,7 @@ async function membershipWalkJourney(application, ledger) {
   );
   if (!appended.ok) return;
 
-  // 5. The same cursor continued to the end of its walk: every later page inherits the size the walk
+  // 6. The same cursor continued to the end of its walk: every later page inherits the size the walk
   // was started with, and the walk stops at the null cursor.
   let next = cursor;
   for (let index = 1; index < MEMBERSHIP_WALK_CLOCKS.length && next !== null; index += 1) {
@@ -3360,7 +3458,7 @@ async function membershipWalkJourney(application, ledger) {
     JSON.stringify({ pages: pages.length, members: walked.length, ended: next === null }),
   );
 
-  // 6. The independent readback of the same rows, and the complete walk held against it.
+  // 7. The independent readback of the same rows, and the complete walk held against it.
   const committed = await readMembership(application.url, conversationId);
   const belowWater = committed.members.slice(0, committedBeforeWalk);
   const laterMember = committed.members[committedBeforeWalk] ?? null;
@@ -3381,6 +3479,13 @@ async function membershipWalkJourney(application, ledger) {
       walked: walked.length,
       pagesMatched: pages.map((page, index) => pageMatchesSlice(page, pageSlices[index])),
     }),
+  );
+  check(
+    'the 238 members read before the first page still hold, member for member, after the one synthetic append',
+    committed.members.length === committedAfterAppend &&
+      JSON.stringify(memberTuples(committed.members).slice(0, committedBeforeWalk)) ===
+        JSON.stringify(memberTuples(beforeWalk.members)),
+    JSON.stringify({ prefix: committedBeforeWalk, committed: committed.members.length }),
   );
   check(
     'no member is reported twice and no page widens a role beyond the two proven ones this case holds',
@@ -3404,11 +3509,14 @@ async function membershipWalkJourney(application, ledger) {
     JSON.stringify({ later: laterMember, tied: MEMBERSHIP_TIED_CLOCK }),
   );
 
-  // 7. A fresh walk started after that publication: its own first page captures the newer high water,
-  // and the later member is what its walk ends on.
+  // 8. A fresh walk started after that publication: its own first page captures the newer high water,
+  // and the later member is what its walk ends on. The cursor that walk's last page was asked with is
+  // kept, because it is the one continuation this lane uses again afterwards.
   const freshPages = [];
   let freshNext = null;
+  let lastPageCursor = null;
   for (let index = 0; index < MEMBERSHIP_FRESH_CLOCKS.length; index += 1) {
+    const asked = index === 0 ? null : freshNext;
     const page = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_FRESH_CLOCKS[index], {
       conversationId,
       ...(index === 0 ? { limit: MEMBERSHIP_PAGE } : { cursor: freshNext }),
@@ -3419,9 +3527,13 @@ async function membershipWalkJourney(application, ledger) {
     }
     freshPages.push(page.report.page);
     freshNext = page.report.page.nextCursor;
-    if (freshNext === null) break;
+    if (freshNext === null) {
+      lastPageCursor = asked;
+      break;
+    }
   }
   const freshWalked = freshPages.flatMap((page) => page.memberDigests ?? []);
+  const lastPage = freshPages[freshPages.length - 1] ?? null;
   check(
     'a fresh first-page walk after the publication sees the later member: it is the walk\'s last member and its total is one more',
     freshNext === null &&
@@ -3432,10 +3544,169 @@ async function membershipWalkJourney(application, ledger) {
       freshPages[0].count === MEMBERSHIP_PAGE,
     JSON.stringify({ fresh: freshWalked.length, later: laterMember?.messageDigest ?? null }),
   );
+  if (lastPageCursor === null || lastPage === null) {
+    check('the fresh walk issued a cursor its last page could be asked with', false);
+    return;
+  }
+
+  // 9. The transcript before the product's own writer runs: the independent readback of the 239 members
+  // that fresh walk just read, and no final reply in it.
+  const beforeReply = await readMembership(application.url, conversationId);
+  check(
+    'the independent readback before the publication is those 239 members, ending on the synthetic one and holding no reply',
+    beforeReply.counter === committedAfterAppend &&
+      beforeReply.members.length === committedAfterAppend &&
+      JSON.stringify(memberTuples(beforeReply.members)) === JSON.stringify(memberTuples(committed.members)) &&
+      beforeReply.members[beforeReply.members.length - 1]?.messageDigest === laterMember?.messageDigest &&
+      beforeReply.members.every((member) => member.createdAt !== MEMBERSHIP_REPLY_CLOCK),
+    JSON.stringify({ counter: beforeReply.counter, members: beforeReply.members.length }),
+  );
+
+  // 10. One genuine reply: the ordinary held continuation of this same already authorized conversation,
+  // published by the product's own writer through the guard on this file's own in-process model port.
+  const published = runReadRole('--maintain', application.url, ledger.url, MEMBERSHIP_REPLY_CLOCK, {
+    conversationId,
+    heldModel: 'model',
+  });
+  const heldView = published.heldView;
+  check(
+    'the fresh compiled maintenance child drafted exactly once, from this same conversation and the stored first admitted inbound',
+    published.ok &&
+      heldView?.calls === 1 &&
+      heldView.heldModel === 'model' &&
+      heldView.view?.channel === 'web_chat' &&
+      heldView.view.conversationMatches === true &&
+      heldView.view.conversationIdDigest === digest(conversationId) &&
+      heldView.view.messageIdDigest === inboundDigest &&
+      heldView.view.textMatchesCustomer === true &&
+      heldView.view.requestedAt === MEMBERSHIP_REPLY_CLOCK,
+    published.output,
+  );
+  check(
+    'that one pass published exactly one guarded reply and reported no stage error, withholding or pause',
+    published.ok &&
+      published.maintenance?.errors === 0 &&
+      published.maintenance.proof?.scanned === 1 &&
+      published.maintenance.proof.replied === 1 &&
+      published.maintenance.proof.withheld === 0 &&
+      published.maintenance.proof.paused === 0,
+    published.output,
+  );
+
+  // 11. The 240 members the writer left, read independently: one added member at the next committed
+  // position, answering the stored first admitted inbound of this same scoped case.
+  const afterReply = await readMembership(application.url, conversationId);
+  const replyMember = afterReply.members[afterReply.members.length - 1] ?? null;
+  check(
+    'the append is one genuine model reply at commit position 240, in this case, answering the first admitted inbound',
+    afterReply.counter === committedAfterAppend + 1 &&
+      afterReply.members.length === committedAfterAppend + 1 &&
+      JSON.stringify(memberTuples(afterReply.members).slice(0, committedAfterAppend)) ===
+        JSON.stringify(memberTuples(beforeReply.members)) &&
+      afterReply.members.every((member) => member.caseMatches && member.caseDigest === digest(afterReply.caseId)) &&
+      replyMember !== null &&
+      replyMember.sequence === committedAfterAppend + 1 &&
+      replyMember.role === 'assistant' &&
+      replyMember.provenance === 'model_reply' &&
+      replyMember.createdAt === MEMBERSHIP_REPLY_CLOCK &&
+      replyMember.direction === 'outbound' &&
+      replyMember.channel === 'web_chat' &&
+      replyMember.inReplyToMemberDigest === inboundDigest,
+    JSON.stringify({
+      counter: afterReply.counter,
+      sequence: replyMember?.sequence ?? null,
+      digest: replyMember?.messageDigest ?? null,
+    }),
+  );
+
+  // 12. The last page cursor of the earlier walk, used once after that publication: the same terminal
+  // page it answered before, still bounded by the high water it captured, so the new reply is excluded.
+  // The page that walk ended on and the page this cursor answers now are both held against the suffix
+  // of the independent `239`-member snapshot that the walk's own page offset names, so the re-use is
+  // compared with the committed rows themselves and not only with the earlier answer.
+  const replayed = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_REPLAY_CLOCK, {
+    conversationId,
+    cursor: lastPageCursor,
+  });
+  const lastPageOffset = (freshPages.length - 1) * MEMBERSHIP_PAGE;
+  const lastPageSlice = beforeReply.members.slice(lastPageOffset, lastPageOffset + MEMBERSHIP_PAGE);
+  check(
+    'the last page cursor answers the page it answered before the publication, the same 239-member suffix, and ends at a null cursor',
+    replayed.ok &&
+      replayed.report?.page?.ok === true &&
+      replayed.report.requestedLimit === null &&
+      replayed.report.page.count === lastPage.count &&
+      replayed.report.page.idDigest === lastPage.idDigest &&
+      JSON.stringify(replayed.report.page.memberDigests) === JSON.stringify(lastPage.memberDigests) &&
+      JSON.stringify(replayed.report.page.roles) === JSON.stringify(lastPage.roles) &&
+      replayed.report.page.createdAtDigest === lastPage.createdAtDigest &&
+      replayed.report.page.replyTextMatches === 0 &&
+      replayed.report.page.nextCursor === null &&
+      lastPage.nextCursor === null &&
+      pageMatchesSlice(lastPage, lastPageSlice) &&
+      pageMatchesSlice(replayed.report.page, lastPageSlice),
+    replayed.output,
+  );
+  const afterReplay = await readMembership(application.url, conversationId);
+  check(
+    'that one re-use changed nothing: the transcript is still the 240 members the reply left',
+    JSON.stringify(memberTuples(afterReplay.members)) === JSON.stringify(memberTuples(afterReply.members)) &&
+      afterReplay.counter === afterReply.counter,
+    JSON.stringify({ counter: afterReplay.counter, members: afterReplay.members.length }),
+  );
+
+  // 13. A genuine fresh walk of those 240 members in 37-member pages, every page held against its own
+  // slice of the independent snapshot, and the walk ending where that snapshot does.
+  const finalSlices = [];
+  for (let offset = 0; offset < afterReplay.members.length; offset += MEMBERSHIP_PAGE) {
+    finalSlices.push(afterReplay.members.slice(offset, offset + MEMBERSHIP_PAGE));
+  }
+  const finalPages = [];
+  let finalNext = null;
+  for (let index = 0; index < MEMBERSHIP_FINAL_CLOCKS.length; index += 1) {
+    const page = runReadRole('--page', application.url, ledger.url, MEMBERSHIP_FINAL_CLOCKS[index], {
+      conversationId,
+      ...(index === 0 ? { limit: MEMBERSHIP_PAGE } : { cursor: finalNext }),
+    });
+    if (page.ok !== true || page.report?.page?.ok !== true) {
+      check('every page of the 240-member walk is a projected page of this case', false, page.output);
+      return;
+    }
+    const slice = finalSlices[index] ?? [];
+    check(
+      `the 240-member walk's page ${index + 1} is its own ${slice.length} committed members, in order`,
+      pageMatchesSlice(page.report.page, slice) &&
+        page.report.requestedLimit === (index === 0 ? MEMBERSHIP_PAGE : null),
+      page.output,
+    );
+    finalPages.push(page.report.page);
+    finalNext = page.report.page.nextCursor;
+    if (finalNext === null) break;
+  }
+  const finalWalked = finalPages.flatMap((page) => page.memberDigests ?? []);
+  const lastFinalPage = finalPages[finalPages.length - 1] ?? null;
+  const finalReplyTextMatches = finalPages.reduce((total, page) => total + (page.replyTextMatches ?? 0), 0);
+  check(
+    'the 240-member walk ends at a null cursor with one member more than the 239 walk, its last member the published reply and the only guarded reply text in its last page',
+    finalNext === null &&
+      finalPages.length === MEMBERSHIP_FINAL_CLOCKS.length &&
+      finalPages.length === finalSlices.length &&
+      finalWalked.length === committedAfterAppend + 1 &&
+      finalReplyTextMatches === 1 &&
+      lastFinalPage?.replyTextMatches === 1 &&
+      finalWalked.slice(0, freshWalked.length).join(':') === freshWalked.join(':') &&
+      finalWalked[finalWalked.length - 1] === replyMember?.messageDigest,
+    JSON.stringify({
+      pages: finalPages.length,
+      members: finalWalked.length,
+      replyTextMatches: finalReplyTextMatches,
+      ended: finalNext === null,
+    }),
+  );
 
   note(
-    'this lane claims the membership half of the group only: one trusted local customer, one already authorized case, 236 repository-stamped members at one tied instant and one later member, walked in 37-member pages against an independent readback',
-    'no foreign-identity probe, no cursor tampering, no concurrent insert, no crossed or tampered cursor matrix, no paused step replayed and no separate projection outage: the group stays partial',
+    'this lane claims the membership half of the group only: one trusted local customer, one already authorized case, 236 repository-stamped members at one tied instant and one later member, walked in 37-member pages against an independent readback, then the product writer\'s own guarded reply at 240, the last issued page cursor used once against its 239 bound, and a fresh 240-member walk compared page by page',
+    'no foreign-identity probe, no cursor tampering, no concurrent insert or late attach, no crossed or tampered cursor matrix, no paused step replayed and no separate projection outage: the group stays partial',
   );
 }
 
