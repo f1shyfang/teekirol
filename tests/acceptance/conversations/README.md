@@ -31,13 +31,13 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `scope-and-bootstrap` | **paused** | — (never invoked) | its matrix needs the interrupted session-namespace and cross-owner adversarial verification steps, which are stopped: guessed private session ids both ways, duplicate K/M/S across subjects, two tenants and endpoints, rotated/revoked/expired kids and their foreign SQL and audit effects. The ordinary startup journeys live in the `bootstrap` subset, never here |
 | `intake-crashes` | partial | `durable-worker-acceptance.mjs` | no K/M races, pretrim or conflict lanes, no post-commit response loss |
 | `single-turn` | **missing** | — (no mapped command) | the whole concurrent `turn_pending` matrix |
-| `issue-and-proof` | partial | `fixture-issuance-acceptance.mjs` | no expiry, prepared-predecessor or challenge-tightening lane |
+| `issue-and-proof` | partial | `fixture-issuance-acceptance.mjs`: the accepted-restart journey with its read-only unknown lookup, and `--expiry` on its own pair for the contacting intent at its immutable deadline | no definitive rejection, no no-slot or unknown settlement, no pending or matched verdict, no challenge tightening, mismatch or final lock, no stale `H`, wrong tuple or refusal to renew, and no mounted State-versus-SQL comparison across a restart |
 | `proof-race` | **missing** | — (no mapped command) | the plan's full delayed S1/S2 matrix in both orders with concurrent arrival and inverted A/B identities is deliberately not run, and no approved scope records which part of it the existing standalone proof fixture would stand for here |
-| `success-audit-and-authority` | partial | `fixture-proof-acceptance.mjs` (mapped independently of `proof-race`) | matched settlement and its repaired completion only; no admitter revocation and no verify-only authority schedule |
+| `success-audit-and-authority` | partial | `fixture-proof-acceptance.mjs` (mapped independently of `proof-race`): matched settlement and its repaired completion, plus the `--pending`, `--expiry` and `--historical` lanes, each on its own app+ledger pair | no admitter revocation, no verify-only authority schedule, no read+send receipt retry and no kill-after-settlement, during-link/audit or after-commit repeat; the `proof-race` concurrent-arrival matrix is never claimed here |
 | `projection-and-pages` | partial | `fixture-read-acceptance.mjs` | no 237+ seed, no foreign provenance, no crossed-cursor matrix |
 | `handoff-queue` | partial | `fixture-read-acceptance.mjs --text-first` and `--explicit-first`, each on its own pair | no shared-case race, no transactional fault, no empty/locked/foreign case |
-| `retention` | partial | `retention-acceptance.mjs` | no cleanup raced with a retry or send, no candidate matrix |
-| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read), plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
+| `retention` | partial | `retention-acceptance.mjs` (the pre-case admission at 24 hours and 30 days) and, on its own migrated app+ledger pair, `retention-prepared-issuance-acceptance.mjs` (one never-contacted prepared issuance across its 24-hour deadline, the terminal compiled read and one refused fresh `M`) | no cleanup raced with a retry or send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement |
+| `parser-and-contract` | partial | `http-fixture-acceptance.mjs`, whose contract is the **installed** package's own `openapi/v1.yaml` (proved byte for byte the checked-in candidate before it is read); `http-prepared-recovery-acceptance.mjs` on its own pair for the mounted pre-activation predecessor; `node --test packaging-artifact-parity.test.mjs` for that artifact's matching, missing, mismatched and escaped cases; plus `openapi-lint.sh` for independent 3.1 lint and operation parity | no 65,536-byte chunked boundary, no duplicate-credential lane, no scoped-audit outage, and one terminal predecessor rather than positive and negative fixtures for all eight routes; the flag-off process and the two startup refusals belong to the `bootstrap` subset |
 | `offline-consumer` | partial | `bash offline-consumer.sh` on a freshly packed tarball — including the installed `openapi/v1.yaml` being the checked-in candidate byte for byte | the mock Fetch is not a live surface; the CLI stage is opt-in |
 
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
@@ -57,18 +57,26 @@ replayed.
 | `extra-lanes` | the HTTP driver's opt-in ordinary negative lane over `curl` and the installed SDK, needing four explicitly provisioned databases |
 | `fresh-sdk` | `npm pack` plus `offline-consumer.sh`: the external consumer that the other units reuse |
 | `pages` | the read driver's guarded pagination fixtures only |
+| `prepared-recovery` | the opt-in select path for the mounted pre-activation predecessor: the same single command `parser-and-contract` lists, on its own app+ledger pair and its own ports, claiming nothing of that group's other obligations |
 | `regression` | `node tests/acceptance/run.mjs --quiet`, the repository's standard local regression |
 
-## Explicit optional entries
+## The prepared and terminal lanes
 
-Two prepared-issuance drivers are documented commands that `run.mjs` never selects, never maps to a
-group and never counts: each prints `OPTIONAL_ENTRY` and its own `COVERAGE` line, and neither changes
-any group's standing. Both use the same two slots, so they are run one at a time.
+Two prepared-issuance drivers are ordinary commands of this aggregate, each on its own explicitly
+provisioned application database and provider ledger: `run.mjs` selects them with the group that owns
+them, counts them with that group's commands and still reports each one's own `COVERAGE` line. Neither
+makes its group **FULL**: `retention` and `parser-and-contract` stay `partial`, and everything else
+those groups owe stays listed as unfinished.
 
-| Entry | Scope |
-| --- | --- |
-| `retention-prepared-issuance-acceptance.mjs` | one never-contacted prepared issuance across its 24-hour deadline, composed programmatically: preparation, the disposal's terminal withholding, the compiled terminal State and one refused fresh `M`, with the provider's own ledger counted before and after |
-| `http-prepared-recovery-acceptance.mjs` | **the mounted regression of the same predecessor**: the trusted seed's own `--step start`, `--step accept` and `--step prepare` children at one recent anchor, the runtime's own expiry of that never-claimed intent through the compiled listener's cadence (no provider contact), then the exact old `M`'s `202` recovery precedence, the terminal compiled State (`expired`, no `H`/`S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own |
+| Driver | Mapped as | Scope |
+| --- | --- | --- |
+| `retention-prepared-issuance-acceptance.mjs` | one command of `retention`, on slots `prepared-app` and `prepared-ledger` | one never-contacted prepared issuance across its 24-hour deadline, composed programmatically: preparation, the disposal's terminal withholding, the compiled terminal State and one refused fresh `M`, with the provider's own ledger counted before and after |
+| `http-prepared-recovery-acceptance.mjs` | one command of `parser-and-contract` on the same two slot names, and also selectable alone as the `prepared-recovery` subset | **the mounted regression of the same predecessor**: the trusted seed's own `--step start`, `--step accept` and `--step prepare` children at one recent anchor, the runtime's own expiry of that never-claimed intent through the compiled listener's cadence (no provider contact), then the exact old `M`'s `202` recovery precedence, the terminal compiled State (`expired`, no `H`/`S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own |
+
+The two slots of one command may not name the same database, and no database may be named by two
+commands of one invocation, so `retention` and `parser-and-contract` each use a second pair of their
+own when they run whole. `--list` prints the exact variable of every slot, and `prepared-recovery` names
+its own two (`CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_APP_DSN` and `…_LEDGER_DSN`).
 
 `http-prepared-recovery-acceptance.mjs` reuses the seed driver's steps with two variables the default
 journey never sets: `WORKER_CLOCK` (one explicit instant in the recent past, so the intent's own
@@ -111,6 +119,12 @@ export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_APP_DSN=postgresql://...@127.0.0
 export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_ledger
 export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EMPTY_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_ledger_empty
 
+# a unit with a second command names further slots of its own; `--list` prints every exact variable
+export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EXPIRY_APP_DSN=postgresql://...@127.0.0.1:5432/conv_issuance_expiry
+export CONVERSATIONS_ACCEPTANCE_ISSUE_AND_PROOF_EXPIRY_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_ledger_expiry
+export CONVERSATIONS_ACCEPTANCE_RETENTION_PREPARED_APP_DSN=postgresql://...@127.0.0.1:5432/conv_prepared
+export CONVERSATIONS_ACCEPTANCE_RETENTION_PREPARED_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_prepared_ledger
+
 # prerequisites the drivers themselves document
 export CONVERSATIONS_HTTP_PYTHON=/abs/path/to/python        # http-fixture units only
 export CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR=/abs/consumer  # optional: reuse an installed SDK
@@ -126,6 +140,8 @@ export CONVERSATIONS_OPENAPI_LINT_NODE=/abs/node               # optional, defau
 export CONVERSATIONS_HTTP_APP_PORT=16472
 export CONVERSATIONS_HTTP_AI_PORT=16471
 export CONVERSATIONS_HTTP_FIXTURE_ROOT=/abs/private/evidence
+export CONVERSATIONS_PREPARED_APP_PORT=16482   # the mounted pre-activation lane's own two ports
+export CONVERSATIONS_PREPARED_AI_PORT=16481
 ```
 
 `CONVERSATIONS_HTTP_FIXTURE_ROOT` is how independently captured mounted evidence reaches the
@@ -150,8 +166,10 @@ the unit reports the exact missing variable through `CONVERSATIONS_OPENAPI_LINT_
 
 The ordinary packaging behaviour of that resolver — a matching install, a missing artifact, a
 mismatched artifact, an escaped entry or artifact, a missing candidate — is covered deterministically
-by `packaging-artifact-parity.test.mjs`, which needs no database, service, network or `npm` and runs
-in the repository's own local suite (`node tests/acceptance/run.mjs`, `pnpm test`).
+by `packaging-artifact-parity.test.mjs`, which needs no database, service, network or `npm`. It is one
+target-specific command of `parser-and-contract` (`node --test tests/acceptance/conversations/packaging-artifact-parity.test.mjs`,
+run by `run.mjs` for that one file only) and it also runs in the repository's own local suite
+(`node tests/acceptance/run.mjs`, `pnpm test`); it names no slot and no precondition beyond `node`.
 
 Before a unit runs: `pnpm build`, `pnpm db:migrate:deploy` against that unit's application
 database, and `psql … -f tests/acceptance/conversations/fixture-issuance-ledger.sql` against each

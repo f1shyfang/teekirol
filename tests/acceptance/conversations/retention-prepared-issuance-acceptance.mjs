@@ -2,13 +2,14 @@
 /**
  * Conversations retention acceptance: one **never-contacted prepared issuance** across its deadline.
  *
- * This is an **explicit optional entry**. No root script, no `tests/acceptance/run.mjs` suite and no
- * CI gate runs it, and running it never makes the mandatory retention group pass: the group's other
- * ordinary schedules (cleanup raced with a retry or a send, a held or large candidate matrix, a stale
- * cursor or alias after retirement) are not run here. A run therefore reports this one case's result
- * only, and the mandatory group stays nonpassing until those schedules are each run as evidence. This
- * file deliberately claims nothing about them, and nothing about a `contacting` or `active` intent at
- * expiry.
+ * This is one ordinary command of the mandatory `retention` group in
+ * `tests/acceptance/conversations/run.mjs`, on its own migrated application database and its own
+ * provider ledger, and it is the only unit that maps it. Running it never makes that group pass: the
+ * group's other ordinary schedules (cleanup raced with a retry or a send, a held or large candidate
+ * matrix, a contacting or active intent at its own cutoff, a stale cursor or alias after retirement)
+ * are not run here. A run therefore reports this one case's result only, and the group stays
+ * nonpassing until those schedules are each run as evidence. This file deliberately claims nothing
+ * about them, and nothing about a `contacting` or `active` intent at expiry.
  *
  * Why the case exists: preparation commits an intent and stops. A process that prepared work and then
  * stopped before the first issue claim leaves a `prepared` row — generation 0, no contacting,

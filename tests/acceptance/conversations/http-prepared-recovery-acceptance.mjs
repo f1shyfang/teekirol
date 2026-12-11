@@ -2,11 +2,13 @@
 /**
  * Conversations mounted regressions: **one pre-activation terminal predecessor over the real listener**.
  *
- * This is an **explicit optional entry**. No root script, no `tests/acceptance/run.mjs` suite and no
- * CI gate runs it, and running it never makes an acceptance group pass: it is one ordinary local
- * lane, not a group. What it covers is the mounted half of one case — a conversation whose issuance
- * ended before its first provider claim — which the programmatic drivers can only observe from
- * inside the process they compose.
+ * This is one ordinary command of the mandatory `parser-and-contract` group in
+ * `tests/acceptance/conversations/run.mjs`, on its own freshly provisioned application and provider
+ * pair, and it is also selectable alone as that file's `prepared-recovery` subset. Running it never
+ * makes an acceptance group pass: it is one ordinary local lane, not a group, and the group's chunked
+ * boundary, duplicate-credential and scoped-audit-outage schedules stay unrun. What it covers is the
+ * mounted half of one case — a conversation whose issuance ended before its first provider claim —
+ * which the programmatic drivers can only observe from inside the process they compose.
  *
  * What one run proves, on one disposable migrated loopback database, its own ledger database, the
  * compiled listener and the installed client:

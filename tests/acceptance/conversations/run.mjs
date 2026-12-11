@@ -27,6 +27,14 @@
  * groups are FULL; this tree maps none of them completely, so the release gate stays nonzero on
  * every run by construction. That is the intended report, not a defect.
  *
+ * The prepared and terminal lanes. Two drivers that were documented here before they were mapped are
+ * now ordinary commands of this file, each on its own explicitly provisioned pair: the never-contacted
+ * prepared issuance followed across its 24-hour deadline is one command of `retention`, and the mounted
+ * pre-activation predecessor over the compiled listener is one command of `parser-and-contract`, also
+ * selectable alone as the `prepared-recovery` subset. Mapping them advances those groups' declared
+ * scope and nothing else: neither makes its group FULL, and every other schedule the two groups owe is
+ * still listed as unfinished.
+ *
  * The sequential lane. Each unit's commands run one child at a time, in the listed order, and the
  * next command starts only after the previous child exited, so no two units and no two commands of
  * one unit share a provider ledger or race the same fixture.
@@ -78,6 +86,9 @@ const PROOF_DRIVER = join(HERE, 'fixture-proof-acceptance.mjs');
 const ISSUANCE_DRIVER = join(HERE, 'fixture-issuance-acceptance.mjs');
 const WORKER_DRIVER = join(HERE, 'durable-worker-acceptance.mjs');
 const RETENTION_DRIVER = join(HERE, 'retention-acceptance.mjs');
+const RETENTION_PREPARED_DRIVER = join(HERE, 'retention-prepared-issuance-acceptance.mjs');
+const PREPARED_RECOVERY_DRIVER = join(HERE, 'http-prepared-recovery-acceptance.mjs');
+const PARITY_TEST = join(HERE, 'packaging-artifact-parity.test.mjs');
 
 /**
  * The HTTP driver's own optional, non-secret controls, passed through unchanged when the operator
@@ -90,6 +101,13 @@ const HTTP_PASSTHROUGH = [
   'CONVERSATIONS_HTTP_AI_PORT',
   'CONVERSATIONS_HTTP_FIXTURE_ROOT',
 ];
+
+/**
+ * The mounted pre-activation lane's own two optional, non-secret listener ports, passed through
+ * unchanged when the operator sets them. The driver refuses a busy port and a pair that is not
+ * distinct, and neither port is defaulted, created or probed here.
+ */
+const PREPARED_PASSTHROUGH = ['CONVERSATIONS_PREPARED_APP_PORT', 'CONVERSATIONS_PREPARED_AI_PORT'];
 
 const USAGE = [
   'usage: node tests/acceptance/conversations/run.mjs [--group <name>] [--subset <name>] [--list] [--quiet]',
@@ -253,17 +271,26 @@ const GROUPS = [
     name: 'issue-and-proof',
     status: 'partial',
     scope:
-      'One prepared intent through the real provider ledger: the trusted acceptance seam after the provider committed and before the app activated, an initialized ledger that holds no row answering unknown, ordinary recovery that issues, activates and publishes exactly once, a further process adding nothing, and the immutable tuple compared.',
+      'Two ordinary issuance journeys through the real provider ledger, each on its own migrated application database and its own ledger. The accepted-restart journey: the trusted acceptance seam after the provider committed and before the app activated, an initialized ledger that holds no row answering unknown to the real read-only lookup, ordinary recovery that issues, activates and publishes exactly once, a further process adding nothing, and the immutable tuple compared. The deadline journey: the same admission and preparation, the same interrupted acceptance, and one ordinary process at exactly the intent’s immutable deadline that settles the contacting challenge once — terminal `expired`, one bounded audit, the exact turn released, nothing issued through recovery — followed by a pass after the deadline that finds no candidate at all and changes nothing.',
     remaining:
-      'no expiry lane, no prepared-predecessor rerun and no challenge tightening in this command; each of those is a separately documented driver lane that needs its own provisioned pair.',
+      'the rest of the group’s matrix stays owed: a definitive provider rejection and its audited withholding, a no-slot and an unknown settlement, pending and matched verdicts, challenge tightening, mismatch and final lock, a stale `H`, a wrong tuple and the refusal to renew, plus the mounted State-versus-SQL comparison across a restart.',
     commands: [
       {
-        label: 'fixture issuance driver',
+        label: 'fixture issuance driver (accepted restart and read-only lookup)',
         argv: [ISSUANCE_DRIVER],
         dsn: {
           DATABASE_URL: 'app',
           CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger',
           CONVERSATIONS_FIXTURE_LEDGER_EMPTY_DSN: 'empty-ledger',
+        },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture issuance driver (contacting intent at its deadline)',
+        argv: [ISSUANCE_DRIVER, '--expiry'],
+        dsn: {
+          CONVERSATIONS_ACCEPTANCE_EXPIRY_DATABASE_URL: 'expiry-app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'expiry-ledger',
         },
         consumer: 'offline',
       },
@@ -280,14 +307,41 @@ const GROUPS = [
     name: 'success-audit-and-authority',
     status: 'partial',
     scope:
-      'Mapped independently of `proof-race`, and not as that group’s matrix: the fixture proof driver’s ordinary matched settlement — one counted matching slot settled through the trusted after-settlement seam with its completion still outstanding, the fresh bodyless retry that answers verified from the persisted verdict and repairs that completion in the same call, one repeated acknowledgement of the same completion, and the grant, link, success event and continuation read back on the driver’s own connection.',
+      'Mapped independently of `proof-race`, and not as that group’s matrix: four trusted proof journeys, each on its own migrated application database and its own provider ledger. The ordinary matched settlement — one counted matching slot settled through the trusted after-settlement seam with its completion still outstanding, the fresh bodyless retry that answers verified from the persisted verdict and repairs that completion in the same call, one repeated acknowledgement of the same completion, and the grant, link, success event and continuation read back on the driver’s own connection. A pending slot whose provider result never existed: the bodyless retry before the deadline answers 503 verification_pending and settles nothing, a code-bearing request is refused without a second slot and without any provider call, a fresh different valid submission is refused by the one-pending guard, and at the immutable deadline the exact retry settles the slot terminally with one `expired` verdict and one withholding. A challenge retired at its own deadline, where a fresh proof and its bodyless retry are both refused 409 verification_unavailable — not any refusal — with the one withholding and the absent held slot. And a settled-but-unrun history: one matching submission settled through the after-settlement seam, then one ordinary maintenance pass at the challenge’s own deadline that writes the link, the deterministic success event, the completion move and the continuation and retires that closed window, after which the bodyless retry answers 409 and never verified, and a second pass scans nothing.',
     remaining:
-      'the group’s own authority schedule is unrun: no revocation of the admitting kid, no verify-only settlement without model, final reply or transfer, and no read+send receipt retry. The proof driver’s mismatching slot and its before-completion-commit seam are part of what it runs; they are not claimed as proof-race evidence here, and the plan’s concurrent-arrival matrix is not run at all.',
+      'the group’s own authority schedule is unrun: no revocation of the admitting kid, no verify-only settlement without model, final reply or transfer, no read+send receipt retry and no revocation before handoff or route publication, and the plan’s kill-after-settlement, kill-during-link/audit and kill-after-commit-before-HTTP repeats stay unrun. The proof driver’s mismatching slot and its before-completion-commit seam are part of what it runs; they are not claimed as proof-race evidence here, and the plan’s concurrent-arrival matrix is not run at all.',
     commands: [
       {
         label: 'fixture proof driver (matched settlement and completion)',
         argv: [PROOF_DRIVER],
         dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture proof driver (pending slot)',
+        argv: [PROOF_DRIVER, '--pending'],
+        dsn: {
+          CONVERSATIONS_PROOF_PENDING_DATABASE_URL: 'pending-app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'pending-ledger',
+        },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture proof driver (challenge at its deadline)',
+        argv: [PROOF_DRIVER, '--expiry'],
+        dsn: {
+          CONVERSATIONS_PROOF_EXPIRY_DATABASE_URL: 'expiry-app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'expiry-ledger',
+        },
+        consumer: 'offline',
+      },
+      {
+        label: 'fixture proof driver (durable history, retired window)',
+        argv: [PROOF_DRIVER, '--historical'],
+        dsn: {
+          CONVERSATIONS_PROOF_HISTORICAL_DATABASE_URL: 'historical-app',
+          CONVERSATIONS_FIXTURE_LEDGER_DSN: 'historical-ledger',
+        },
         consumer: 'offline',
       },
     ],
@@ -334,14 +388,19 @@ const GROUPS = [
     name: 'retention',
     status: 'partial',
     scope:
-      'One pre-case admission across its two deadlines: at 24 hours the ordinary maintenance pass spends the witnessed replay material, clears the checkpoint pointer and releases the turn while the spent identity, decision, disposition and scoped reference survive and the retry answers 409 replay_unavailable; a second pass writes nothing; at 30 days the conversation is retired once, its State, page and retry answer 404, the spent start key cannot recreate it and every row stays.',
+      'Two ordinary retention journeys, each on its own migrated application database and its own provider ledger. One pre-case admission across its two deadlines: at 24 hours the ordinary maintenance pass spends the witnessed replay material, clears the checkpoint pointer and releases the turn while the spent identity, decision, disposition and scoped reference survive and the retry answers 409 replay_unavailable; a second pass writes nothing; at 30 days the conversation is retired once, its State, page and retry answer 404, the spent start key cannot recreate it and every row stays. And one never-contacted prepared issuance — generation 0, no contacting, activation, prompt or terminal instant — across its own deadline: the same ordinary cadence terminates exactly that intent with one opaque withdrawal, releases the occupied turn and then spends the admission (witness material and checkpoint pointer cleared, the checkpoint row and that decision’s intake fingerprints deleted), the compiled attached read answers the terminal state the database implies — `expired` from the conversation’s own terminal issuance, never still `issuing` — one genuinely fresh valid `M` on the same credential answers 409 verification_unavailable with exactly one owned refusal audit and nothing admitted, issued, held or spent beside it, a further fresh process at the same instant finds no candidate and writes nothing, and the provider’s own ledger holds no invocation and no acceptance for that tenant.',
     remaining:
-      'no cleanup raced with a retry or a send, no held or large candidate matrix, and no stale cursor or alias after retirement.',
+      'no cleanup raced with a retry or a send, no held or large candidate matrix, no contacting or active intent at its own cutoff, and no stale cursor or alias after retirement.',
     commands: [
       {
-        label: 'retention driver',
+        label: 'retention driver (pre-case admission)',
         argv: [RETENTION_DRIVER],
         dsn: { DATABASE_URL: 'app' },
+      },
+      {
+        label: 'retention driver (prepared issuance at its deadline)',
+        argv: [RETENTION_PREPARED_DRIVER],
+        dsn: { DATABASE_URL: 'prepared-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'prepared-ledger' },
       },
     ],
   },
@@ -349,9 +408,9 @@ const GROUPS = [
     name: 'parser-and-contract',
     status: 'partial',
     scope:
-      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation; and, separately, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
+      'The compiled listener over ordinary curl and the installed SDK on its own fresh pair, every answer compared with the installed package\'s own OpenAPI artifact — proved byte for byte the checked-in candidate before it is read — for statuses, request ids, no-store, the start Location, bodyless refusals, media, shape, credential, scope, cursor-mismatch and absent-conversation refusals, plus a read-only database observation. The mounted pre-activation lane on its own fresh application and provider pair: the trusted seed’s own start, accept and prepare children at one recent anchor, the runtime’s own expiry of that never-claimed intent through the compiled listener’s cadence with no provider contact, the exact old `M`’s `202` recovery precedence, the terminal compiled State (`expired`, no `H` and no `S`) and two fresh distinct valid `M`s — one over the installed SDK and one over `curl` — each answering the route-validated `409 verification_unavailable` with its declared headers and one owned audit of its own, all held against the same installed artifact. Separately, the deterministic packaging resolution of that artifact — a matching install, a missing artifact, a mismatched artifact, an escaped entry or artifact and a missing candidate, each with its own fixed refusal — as one target-specific unit command that needs no database, service, network or `npm`. And, separately again, an independent OpenAPI 3.1 lint of the contract by an operator-provisioned offline validator with operation parity against the operations the compiled client actually issues.',
     remaining:
-      'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane and no scoped-audit outage. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
+      'no 65,536/65,537-byte chunked boundary, no duplicate-credential lane and no scoped-audit outage, and the mounted lane is one terminal predecessor rather than positive and negative fixtures for all eight routes. The independent lint stays the operator’s: when its offline interpreter and tooling directory are absent the unit names the exact missing variable and claims no lint result. The flag-off process and the two ordinary startup refusals that the same driver also makes are claimed by the ordinary `bootstrap` subset, not here.',
     commands: [
       {
         label: 'HTTP fixture driver (wire and contract)',
@@ -360,6 +419,18 @@ const GROUPS = [
         consumer: 'http',
         python: true,
         passthrough: HTTP_PASSTHROUGH,
+      },
+      {
+        label: 'mounted pre-activation terminal recovery over the compiled listener',
+        argv: [PREPARED_RECOVERY_DRIVER],
+        dsn: { DATABASE_URL: 'prepared-app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'prepared-ledger' },
+        consumer: 'http',
+        python: true,
+        passthrough: PREPARED_PASSTHROUGH,
+      },
+      {
+        label: 'installed-artifact parity and missing or mismatched cases',
+        argv: ['--test', PARITY_TEST],
       },
       {
         label: 'independent OpenAPI 3.1 lint and operation parity',
@@ -444,6 +515,22 @@ const SUBSETS = [
     ],
   },
   {
+    name: 'prepared-recovery',
+    status: 'subset',
+    scope:
+      "The mounted pre-activation terminal lane on its own freshly provisioned application and provider pair: the same single command `parser-and-contract` lists — the trusted seed’s start, accept and prepare children at one recent anchor, the runtime’s own expiry of the never-claimed intent through the compiled listener’s cadence with no provider contact, the exact old `M`’s `202` recovery precedence, the terminal compiled State (`expired`, no `H` and no `S`) and two fresh distinct valid `M`s over the installed SDK and over `curl`, each refused with the artifact’s own `409 verification_unavailable`, its declared headers and one owned audit. It is an opt-in select path for that one command: it changes no group’s standing and claims nothing of `parser-and-contract`’s chunked boundary, duplicate-credential lane or scoped-audit outage.",
+    commands: [
+      {
+        label: 'mounted pre-activation terminal recovery over the compiled listener',
+        argv: [PREPARED_RECOVERY_DRIVER],
+        dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+        consumer: 'http',
+        python: true,
+        passthrough: PREPARED_PASSTHROUGH,
+      },
+    ],
+  },
+  {
     name: 'regression',
     status: 'subset',
     scope:
@@ -500,6 +587,17 @@ function display(argv) {
       return inside.startsWith('..') || inside === '' ? argument : inside;
     })
     .join(' ');
+}
+
+/**
+ * A unit's command line as the report spells it. A head that is neither `bash` nor an absolute script
+ * is a Node child with its own flags — the target-specific `node --test <one file>` unit and nothing
+ * else so far — so the line names `node` instead of starting with a bare flag.
+ */
+function displayCommand(command) {
+  const head = command.argv[0];
+  if (head === 'bash' || isAbsolute(head)) return display(command.argv);
+  return `node ${display(command.argv)}`;
 }
 
 /**
@@ -733,7 +831,7 @@ function runCommand(unitName, command, quiet) {
     if (python === '') {
       return {
         state: 'precondition-missing',
-        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHON is required: the independent lint is an offline interpreter of the operator\'s, not this repository\'s own reader.',
+        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHON is not available: the independent lint needs an offline interpreter of the operator\'s, not this repository\'s own reader.',
         variable: 'CONVERSATIONS_OPENAPI_LINT_PYTHON',
       };
     }
@@ -748,7 +846,7 @@ function runCommand(unitName, command, quiet) {
     if (tooling === '') {
       return {
         state: 'precondition-missing',
-        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH is required: the offline directory that provides openapi_spec_validator and yaml.',
+        issue: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH is not available: the independent lint needs the offline directory that provides openapi_spec_validator and yaml.',
         variable: 'CONVERSATIONS_OPENAPI_LINT_PYTHONPATH',
       };
     }
@@ -871,7 +969,7 @@ function printUnit(unit, kind) {
   if (optional.length !== 0) process.stdout.write(`   optional: ${optional.join(', ')}\n`);
   for (const command of unit.commands) {
     if (command.argv !== undefined) {
-      process.stdout.write(`   command: ${display(command.argv)}\n`);
+      process.stdout.write(`   command: ${displayCommand(command)}\n`);
     } else if (command.external === 'offline-consumer') {
       process.stdout.write(
         `   command: bash ${relative(ROOT, OFFLINE_CONSUMER)} --keep-consumer-dir <a freshly packed tarball>\n`,
