@@ -48,7 +48,9 @@
  *        bodyless submission retry on the proof's own lane), and the locked/verified projection it
  *        produces,
  *      - the protected page and its cursor, with the continuation's omitted `limit` inheriting the
- *        bound size of the walk it continues,
+ *        bound size of the walk it continues, one owned cursor of that walk presented with a size it
+ *        does not carry (the ordinary mismatch the surface refuses as `400 invalid_cursor`, after
+ *        which the walk itself continues from the very same token to its null end),
  *      - the first held turn's guarded final assistant message, awaited in addition to the stored
  *        verification prompt before a second message is admitted, so its turn release is evidenced,
  *      - a second admitted message whose guarded reply is the adviser request it decided (the app's
@@ -70,12 +72,24 @@
  *      safe loader in `lib/contract-artifact.mjs`; the routine refusals that lane also makes are the
  *      missing credential with its Bearer challenge, an insufficient scope, an absent subject, a
  *      wrong media type, malformed JSON, an undeclared field, a body on a bodyless request and an
- *      absent conversation.
+ *      absent conversation. That same lane also reads the transcript of the conversation it has just
+ *      started, before anything was said (an empty page named with no cursor), and then the first
+ *      page of the proved transcript, again named with no cursor at all.
  *   9. A read-only observation of the database this run wrote, so a coordinator has independent
  *      counts (transcript roles and provenance, the case's adviser request, the released turn). When a
  *      private retained root is named, the fixture provider's own booking ledger is pointed at a file
  *      in that root and its absence is reported as the truthful record that this run realized no
  *      booking write.
+ *  10. The opt-in ordinary negative lane, when the operator names its own two fresh databases. An
+ *      ordinary customer is locked out: one fresh message is admitted, the challenge it issued is
+ *      answered with the three documented wrong answers the default profile allows (200 `mismatched`
+ *      twice, then 200 `locked`), and a fresh send afterwards is refused with 409
+ *      `verification_unavailable` over both `curl` and the installed SDK, creating no receipt and
+ *      spending no key. A second, ordinary negative message is then retried bodylessly before it was
+ *      ever sent (409 `intake_not_committed`), and a late text under that same M is refused with 409
+ *      `intake_not_committed` and no committed receipt. The lane counts its own three conversations,
+ *      their receipts by state and their turn rows, so the two journeys above keep their own
+ *      independent counts unchanged.
  *
  * Setup, with the repository's own commands. The operator provisions one dedicated, migrated
  * application database and one empty provider ledger database, applies the provider's own ledger DDL
@@ -87,6 +101,9 @@
  *     pnpm db:migrate:deploy
  *   psql "postgresql://...@127.0.0.1:5432/teekirol_provider" -v ON_ERROR_STOP=1 \
  *     -f tests/acceptance/conversations/fixture-issuance-ledger.sql
+ *   # Opt in the ordinary negative lane by repeating both steps for two further fresh databases and
+ *   # naming them with CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN and
+ *   # CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN. Nothing of that lane is counted on the two above.
  *   PACK_DIR="$(mktemp -d)"; export CONVERSATIONS_HTTP_CONSUMER_DIR="$(mktemp -d)"
  *   (cd packages/conversations && npm pack --pack-destination "$PACK_DIR")
  *   (cd "$CONVERSATIONS_HTTP_CONSUMER_DIR" && npm init -y && npm install --offline --no-audit \
@@ -111,6 +128,12 @@
  *   CONVERSATIONS_HTTP_FIXTURE_ROOT    an existing private directory to keep this run's bounded
  *                                      observation file in, and the named booking ledger the fixture
  *                                      provider is pointed at; it is never created or emptied here
+ *   CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN, CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN
+ *                                      the opt-in ordinary negative lane's own two fresh databases:
+ *                                      one migrated application database and one empty provider
+ *                                      ledger with its DDL applied. They are named together or not
+ *                                      at all, and they are never either database above, so the two
+ *                                      journeys keep their own counts untouched.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -239,7 +262,41 @@ const CURL_START_KEY = '55555555-5555-4555-8555-555555555555';
 const CURL_MESSAGE = '66666666-6666-4666-8666-666666666666';
 const CURL_SUBMISSION = '77777777-7777-4777-8777-777777777777';
 
-// ------------------------------------------------------------------------------ run configuration
+/**
+ * The caller-chosen identities of the opt-in ordinary negative lane.
+ *
+ * That lane starts conversations of its own on its own fresh databases, so every key, message and
+ * submission below is a third set: nothing it sends can replay, retry or prove anything of the two
+ * journeys above, whose counts it therefore never moves.
+ */
+const EXTRA_LOCK_KEY = '0a0a0a0a-1111-4111-8111-111111111101';
+const EXTRA_LOCK_M = '0a0a0a0a-1111-4111-8111-111111111102';
+const EXTRA_LOCK_FRESH_M = '0a0a0a0a-1111-4111-8111-111111111103';
+const EXTRA_LOCK_S1 = '0a0a0a0a-1111-4111-8111-111111111104';
+const EXTRA_LOCK_S2 = '0a0a0a0a-1111-4111-8111-111111111105';
+const EXTRA_LOCK_S3 = '0a0a0a0a-1111-4111-8111-111111111106';
+const EXTRA_CURL_KEY = '0b0b0b0b-2222-4222-8222-222222222201';
+const EXTRA_CURL_M = '0b0b0b0b-2222-4222-8222-222222222202';
+const EXTRA_CURL_FRESH_M = '0b0b0b0b-2222-4222-8222-222222222203';
+const EXTRA_CURL_S1 = '0b0b0b0b-2222-4222-8222-222222222204';
+const EXTRA_CURL_S2 = '0b0b0b0b-2222-4222-8222-222222222205';
+const EXTRA_CURL_S3 = '0b0b0b0b-2222-4222-8222-222222222206';
+const EXTRA_NEG_KEY = '0c0c0c0c-3333-4333-8333-333333333301';
+const EXTRA_NEG_M = '0c0c0c0c-3333-4333-8333-333333333302';
+
+/**
+ * The three ordinary wrong answers each locked lane submits, under distinct submission ids.
+ *
+ * The default Guardrails profile allows three attempts for one challenge, so all three are really
+ * submitted — two mismatches, then the lock — and neither lane stops before the last one.
+ */
+const EXTRA_LOCK_SUBMISSIONS = Object.freeze([EXTRA_LOCK_S1, EXTRA_LOCK_S2, EXTRA_LOCK_S3]);
+const EXTRA_CURL_SUBMISSIONS = Object.freeze([EXTRA_CURL_S1, EXTRA_CURL_S2, EXTRA_CURL_S3]);
+
+/** The predetermined synthetic text of that lane, asserted by digest only and never printed. */
+const EXTRA_LOCK_TEXT = 'Hello, I would like to check the details of my booking.';
+const EXTRA_CURL_LOCK_TEXT = 'Hello, could you confirm the time of my appointment?';
+const EXTRA_NEG_TEXT = 'Hello, I would like to ask about my appointment.';
 
 const HOST = '127.0.0.1';
 const HTTP_TIMEOUT_MS = 20_000;
@@ -313,6 +370,15 @@ const READ_ONLY_KID_SECRET = randomBytes(32).toString('base64url');
 const OPERATOR_TOKEN = `synthetic-http-operator-${randomBytes(16).toString('hex')}`;
 const AI_SERVICE_TOKEN = `synthetic-http-assistant-${randomBytes(16).toString('hex')}`;
 const VERIFICATION_CODE = String(100_000 + (randomBytes(4).readUInt32BE(0) % 900_000));
+
+/**
+ * The documented wrong answer this lane gives, derived from the fixture's own code.
+ *
+ * It is a well-formed synthetic answer of the same six-digit shape that is never the fixture's code,
+ * so what the surface records is an ordinary mismatch and not a malformed submission.
+ */
+const WRONG_CODE = String(((Number(VERIFICATION_CODE) - 100_000 + 1) % 900_000) + 100_000);
+
 const BEARER = `tkc_${KID_ID}.${KID_SECRET}`;
 const READ_ONLY_BEARER = `tkc_${READ_ONLY_KID_ID}.${READ_ONLY_KID_SECRET}`;
 
@@ -418,6 +484,33 @@ if (APPLICATION.database === LEDGER.database) {
 }
 
 /**
+ * The opt-in ordinary negative lane's own pair of fresh databases, or null when it is not opted in.
+ *
+ * The lane writes conversations of its own, so it is given two databases of its own rather than the
+ * pair above: the two journeys keep their exact counts, and this lane counts what it wrote where it
+ * wrote it. The pair is named together or not at all, and neither may be one of the two databases
+ * above — the lane is meant to be counted on its own, not to move the evidence of the journeys.
+ */
+const EXTRA = (() => {
+  const application = process.env.CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN?.trim() ?? '';
+  const ledger = process.env.CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN?.trim() ?? '';
+  if (application === '' && ledger === '') return null;
+  if (application === '' || ledger === '') {
+    fatal('CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN and CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN must be named together.');
+  }
+  const extraApplication = checkedDsn('CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN');
+  const extraLedger = checkedDsn('CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN');
+  const named = [extraApplication.database, extraLedger.database];
+  if (new Set(named).size !== 2) {
+    fatal('CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN and CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN must name two different databases.');
+  }
+  if (named.includes(APPLICATION.database) || named.includes(LEDGER.database)) {
+    fatal('the extra lane must name two fresh databases of its own, not DATABASE_URL or the provider ledger.');
+  }
+  return { application: extraApplication, ledger: extraLedger };
+})();
+
+/**
  * The external project's installed package, resolved and proved to be inside its own install.
  *
  * This is the real published entry a partner imports, not a workspace path: a resolution that lands
@@ -481,18 +574,18 @@ async function requireFreePorts() {
  * company can only answer a *new* run's manifest with a refusal. That is a precondition, not a
  * finding: the operator's dedicated, migrated database is expected to be fresh.
  */
-async function requireFreshApplicationDatabase() {
-  const client = new PrismaClient({ datasourceUrl: APPLICATION.url });
+async function requireFreshApplicationDatabase({ variable = 'DATABASE_URL', url = APPLICATION.url } = {}) {
+  const client = new PrismaClient({ datasourceUrl: url });
   try {
     const rows = await client.$queryRawUnsafe(
       'SELECT count(*)::int AS count FROM "ConversationKid" WHERE "companyId" = $1::uuid',
       COMPANY_ID,
     );
     if (Number(rows[0]?.count ?? 0) !== 0) {
-      fatal('DATABASE_URL already holds a provisioned kid: run this journey against a fresh migrated database.');
+      fatal(`${variable} already holds a provisioned kid: run this journey against a fresh migrated database.`);
     }
   } catch {
-    fatal('DATABASE_URL could not be read: it must be the migrated application database.');
+    fatal(`${variable} could not be read: it must be the migrated application database.`);
   } finally {
     await client.$disconnect().catch(() => undefined);
   }
@@ -507,8 +600,12 @@ async function requireFreshApplicationDatabase() {
  * fixture provider writes into are there in *this* database, before anything of this run is asked of
  * it. A missing table is a precondition, not a finding.
  */
-async function requireProviderLedgerTables() {
-  const client = new PrismaClient({ datasourceUrl: LEDGER.url });
+async function requireProviderLedgerTables({
+  variable = 'CONVERSATIONS_FIXTURE_LEDGER_DSN',
+  url = LEDGER.url,
+  label = 'the provider ledger',
+} = {}) {
+  const client = new PrismaClient({ datasourceUrl: url });
   try {
     const rows = await client.$queryRawUnsafe(`
       SELECT to_regclass('conversations_fixture.issuance_invocation') IS NOT NULL AS "issuanceInvocation",
@@ -520,11 +617,11 @@ async function requireProviderLedgerTables() {
     const present = row.issuanceInvocation === true && row.issuanceAcceptance === true
       && row.proofInvocation === true && row.proofResult === true;
     if (!present) {
-      fatal('the provider ledger DSN has no four fixture tables: apply fixture-issuance-ledger.sql with psql first.');
+      fatal(`${variable} has no four fixture tables: apply fixture-issuance-ledger.sql with psql first.`);
     }
-    check('the provider ledger carries its own four tables, read only', present);
+    check(`${label} carries its own four tables, read only`, present);
   } catch {
-    fatal('the provider ledger DSN could not be read: it must be the dedicated, empty ledger database.');
+    fatal(`${variable} could not be read: it must be the dedicated, empty ledger database.`);
   } finally {
     await client.$disconnect().catch(() => undefined);
   }
@@ -773,12 +870,18 @@ function writeProvisioningManifest() {
   return statSync(MANIFEST_PATH).mode & 0o777;
 }
 
-/** Run the compiled offline provisioner against the private manifest and answer its exit code. */
-async function runOfflineProvisioning() {
+/**
+ * Run the compiled offline provisioner against the private manifest and answer its exit code.
+ *
+ * `overrides` is how the opt-in lane provisions its own application database from the same private
+ * manifest: the tenant, principal and both kids are provisioned once per database, so the lane
+ * carries the same credential as the journeys above against databases of its own.
+ */
+async function runOfflineProvisioning({ prefix = '', processLabel = 'provision', overrides = {} } = {}) {
   const mode = writeProvisioningManifest();
-  check('the provisioning manifest is private 0600', mode === 0o600, `mode=${mode.toString(8)}`);
+  check(`${prefix}the provisioning manifest is private 0600`, mode === 0o600, `mode=${mode.toString(8)}`);
   const state = captureProcess({
-    label: 'provision',
+    label: processLabel,
     command: process.execPath,
     args: [join(API_DIR, 'dist/conversations/provision.js')],
     env: {
@@ -786,17 +889,18 @@ async function runOfflineProvisioning() {
       TMPDIR: tmpdir(),
       DATABASE_URL: APPLICATION.url,
       ...conversationFixtureEnv(),
+      ...overrides,
     },
     cwd: ROOT,
   });
   const { code } = await state.exited;
-  check('offline provisioning succeeds', code === 0, `code=${code}`);
+  check(`${prefix}offline provisioning succeeds`, code === 0, `code=${code}`);
   // The offline entry is redacted by construction; this driver proves it for this run's material.
   const leaked = [KID_SECRET, READ_ONLY_KID_SECRET, VERIFICATION_CODE, OPERATOR_TOKEN, AI_SERVICE_TOKEN, 'postgresql://']
     .filter((value) => state.stdout.includes(value) || state.stderr.includes(value));
-  check('offline provisioning prints no secret, code or DSN', leaked.length === 0, `leaks=${leaked.length}`);
+  check(`${prefix}offline provisioning prints no secret, code or DSN`, leaked.length === 0, `leaks=${leaked.length}`);
   check(
-    'offline provisioning reports both manifest kids',
+    `${prefix}offline provisioning reports both manifest kids`,
     state.stdout.includes(`kid=${KID_ID}`) && state.stdout.includes(`kid=${READ_ONLY_KID_ID}`),
     `stdout_digest=${digest(state.stdout)}`,
   );
@@ -1463,12 +1567,16 @@ function checkCurlFailure(label, answer, { operation, code }) {
  * lane is replayed, retried or overwritten. What it walks is what an operator's shell would: start
  * and its identical replay, one durable send, the exact zero-byte retry of that send, the State, the
  * page refused while the case is unproved, one correct proof and its exact zero-byte retry, the
- * verified State and page, and the explicit adviser request with its own idempotent replay. Then the
- * routine refusals this surface has to make: no credential, a credential without the route scope, no
- * subject, the wrong media type, malformed JSON, an undeclared field, bytes on a bodyless request and
- * a conversation this caller never started.
+ * verified State and page, and the explicit adviser request with its own idempotent replay. It also
+ * reads the transcript of the conversation it just started, before anything was said, and then the
+ * first page of the proved transcript: both are ordinary pages that name no cursor at all. It also
+ * presents the continuation the SDK walk really issued for its own case on that same empty
+ * transcript — a well-formed token that belongs to another case, which the surface refuses as `400
+ * invalid_cursor`. Then the routine refusals this surface has to make: no credential, a credential
+ * without the route scope, no subject, the wrong media type, malformed JSON, an undeclared field,
+ * bytes on a bodyless request and a conversation this caller never started.
  */
-async function runCurlWireLane() {
+async function runCurlWireLane({ preCaseCursor = null } = {}) {
   const authorization = ['authorization', `Bearer ${BEARER}`];
   const subject = ['x-teekirol-subject', SUBJECT];
   const media = ['content-type', 'application/json'];
@@ -1498,6 +1606,48 @@ async function runCurlWireLane() {
     'the replay is a second answer with its own request id',
     replayed.headers['x-request-id'] !== started.headers['x-request-id'],
   );
+
+  // ---- an ordinary start, read before anything was said: the transcript of a conversation no case
+  // is attached to yet, named with no cursor and no limit at all. The empty page is the ordinary
+  // answer here, and it is what a caller's own first page of this lane looks like.
+  const nothingSaid = await curlRequest({
+    label: 'page-of-a-new-conversation',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the transcript of the conversation just started', nothingSaid, 'read_messages');
+  check(
+    'a conversation nothing was said in has an empty transcript and no continuation',
+    Array.isArray(nothingSaid.body?.messages)
+      && nothingSaid.body.messages.length === 0
+      && nothingSaid.body?.nextCursor === null,
+    `messages=${Array.isArray(nothingSaid.body?.messages) ? nothingSaid.body.messages.length : 'none'}`,
+  );
+
+  // ---- one owned cursor of the SDK walk, presented to this case while this case still has nothing
+  // to continue: the token is well formed and opaque, and this pre-case transcript has nothing to
+  // continue, so the ordinary pagination input is the contract's `400 invalid_cursor` rather than a
+  // page. It is the first thing this lane asks after its own empty page, so the empty page above is
+  // still the answer a first page owes, and no send of this lane has happened yet.
+  const preCaseBytes = typeof preCaseCursor === 'string' ? formatQueryComponent(preCaseCursor) : null;
+  check(
+    'the SDK walk issued the continuation this lane presents',
+    preCaseBytes !== null,
+    preCaseBytes === null ? 'no_usable_cursor' : `bytes=${preCaseBytes.length}`,
+  );
+  if (preCaseBytes !== null) {
+    const crossedPage = await curlRequest({
+      label: 'page-with-a-cursor-of-another-case',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}/messages?cursor=${preCaseBytes}`,
+      headers: [authorization, subject],
+    });
+    checkCurlFailure('the empty transcript named with a cursor of another case', crossedPage, {
+      operation: 'read_messages',
+      code: 'invalid_cursor',
+    });
+  }
 
   // ---- one durable send, and its exact zero-byte retry.
   const sent = await curlRequest({
@@ -1612,6 +1762,27 @@ async function runCurlWireLane() {
     'the page holds the one admitted inbound',
     (page.body?.messages ?? []).filter((message) => message.role === 'customer').length === 1,
     `messages=${(page.body?.messages ?? []).length}`,
+  );
+
+  // ---- the first page of that proved transcript, named with no cursor either: a first page needs
+  // none, and the fixed bound of that page is the contract's default rather than one this caller
+  // chose. It is the same page the bounded read above answered.
+  const firstPageByDefault = await curlRequest({
+    label: 'first-page-with-no-cursor',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the first page named with no cursor', firstPageByDefault, 'read_messages');
+  check(
+    'a first page that names no cursor answers the page the bounded read answered',
+    JSON.stringify(firstPageByDefault.body?.messages ?? []) === JSON.stringify(page.body?.messages ?? []),
+    `messages=${firstPageByDefault.body?.messages?.length ?? 'none'}`,
+  );
+  check(
+    'a transcript that fits its default page ends it',
+    firstPageByDefault.body?.nextCursor === null,
+    `nextCursor=${firstPageByDefault.body?.nextCursor === null ? 'null' : 'present'}`,
   );
 
   // ---- the explicit adviser request, and its own idempotent replay.
@@ -1737,6 +1908,540 @@ async function runCurlWireLane() {
   checkCurlFailure('a conversation this caller never started', absent, { operation: 'read', code: 'not_found' });
 
   return { conversationId };
+}
+
+// ------------------------------------------------------- the opt-in ordinary negative lane
+
+/**
+ * The explicit counts of one conversation of the opt-in lane, on that lane's own database.
+ *
+ * It is counts and nothing else: the conversation's receipts by state, the receipt rows of one
+ * caller identity (so a refusal that created neither a receipt nor a spent key is a count of zero),
+ * the transcript rows by role and provenance, its turn rows, and how many conversations this tenant
+ * holds. A read that cannot be made is reported as such rather than as a zero, so an unavailable
+ * count is never mistaken for a satisfied expectation.
+ */
+async function readExtraCounts(datasourceUrl, conversationId, clientMessageId) {
+  const unavailable = {
+    unavailable: true,
+    receipts: {},
+    receiptTotal: -1,
+    receiptForMessage: -1,
+    inbound: -1,
+    transcript: [],
+    turns: -1,
+    conversations: -1,
+  };
+  const client = new PrismaClient({ datasourceUrl });
+  try {
+    const receipts = await client.$queryRawUnsafe(
+      `SELECT state, count(*)::int AS count
+         FROM "ConversationReceipt"
+        WHERE "conversationId" = $1::uuid
+        GROUP BY state ORDER BY state`,
+      conversationId,
+    );
+    const forMessage = await client.$queryRawUnsafe(
+      'SELECT count(*)::int AS count FROM "ConversationReceipt" WHERE "conversationId" = $1::uuid AND "clientMessageId" = $2::uuid',
+      conversationId,
+      clientMessageId,
+    );
+    const transcript = await client.$queryRawUnsafe(
+      `SELECT role, provenance, count(*)::int AS count
+         FROM "ConversationMessageVisibility"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+        GROUP BY role, provenance ORDER BY role, provenance`,
+      COMPANY_ID,
+      conversationId,
+    );
+    const turns = await client.$queryRawUnsafe(
+      'SELECT count(*)::int AS count FROM "ConversationTurn" WHERE "conversationId" = $1::uuid',
+      conversationId,
+    );
+    const conversations = await client.$queryRawUnsafe(
+      'SELECT count(*)::int AS count FROM "Conversation" WHERE "companyId" = $1::uuid',
+      COMPANY_ID,
+    );
+    const rows = transcript.map((row) => ({ role: row.role, provenance: row.provenance, count: Number(row.count) }));
+    return {
+      unavailable: false,
+      receipts: Object.fromEntries(receipts.map((row) => [row.state, Number(row.count)])),
+      receiptTotal: receipts.reduce((total, row) => total + Number(row.count), 0),
+      receiptForMessage: Number(forMessage[0]?.count ?? 0),
+      inbound: rows.filter((row) => row.provenance === 'receipt_linked_inbound').reduce((total, row) => total + row.count, 0),
+      transcript: rows,
+      turns: Number(turns[0]?.count ?? 0),
+      conversations: Number(conversations[0]?.count ?? 0),
+    };
+  } catch {
+    return unavailable;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/** Write the opt-in lane's own bounded counts when a private root was named, and never create it here. */
+function writeExtraObservationFile(observation) {
+  if (RETAINED_ROOT === null) return null;
+  const path = join(RETAINED_ROOT, 'http-fixture-extra-lane-observation.json');
+  writeFileSync(path, `${JSON.stringify(observation, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return path;
+}
+
+/**
+ * One conversation whose challenge this lane locks: one admitted message, the three documented wrong
+ * answers the default profile allows, and one fresh send that the locked challenge can no longer let
+ * in.
+ *
+ * The three wrong answers are ordinary submissions, under distinct submission ids, of a synthetic
+ * answer that is not the fixture's code: the first two are the mismatches with attempts left and the
+ * third is the final allowed one that locks the challenge. Nothing here tampers with a submission, a
+ * cursor or a slot.
+ */
+async function runExtraLockedCaseSdk({ sdk }) {
+  const lane = createObservingFetch();
+  const client = new sdk.ConversationsClient({
+    baseUrl: APP_ORIGIN,
+    token: BEARER,
+    subject: SUBJECT,
+    fetch: lane.fetch,
+  });
+
+  const started = await client.startConversation({ idempotencyKey: EXTRA_LOCK_KEY });
+  const conversationId = started.conversationId;
+  check(
+    'extra lane: the SDK start names a canonical conversation',
+    typeof conversationId === 'string' && UUID.test(conversationId),
+  );
+  if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+
+  const admitted = await client.sendMessage({ conversationId, clientMessageId: EXTRA_LOCK_M, text: EXTRA_LOCK_TEXT });
+  check(
+    'extra lane: the first message of the case is admitted',
+    admitted.status === 'accepted' && admitted.clientMessageId === EXTRA_LOCK_M,
+  );
+
+  const issued = await waitFor('the extra lane challenge to be issued', async () => {
+    const state = await client.getConversation({ conversationId });
+    return state.challenge === null ? null : state;
+  });
+  check('extra lane: the fresh case exposes its own challenge', UUID.test(issued.challenge.challengeId));
+  check('extra lane: the unproved case grants no access', issued.access !== 'verified', `access=${issued.access}`);
+
+  const submission = (submissionId) => client.submitVerification({
+    conversationId,
+    challengeId: issued.challenge.challengeId,
+    submissionId,
+    code: WRONG_CODE,
+  });
+  const verdicts = [];
+  for (const submissionId of EXTRA_LOCK_SUBMISSIONS) {
+    const answer = await submission(submissionId);
+    verdicts.push(answer.outcome);
+  }
+  check(
+    'extra lane: the wrong answers are mismatches until the final allowed one locks the challenge',
+    verdicts.length === EXTRA_LOCK_SUBMISSIONS.length
+      && verdicts.at(-1) === 'locked'
+      && verdicts.slice(0, -1).every((outcome) => outcome === 'mismatched'),
+    verdicts.join(','),
+  );
+  check(
+    'extra lane: the documented limit of three attempts locks the challenge on the third wrong answer',
+    verdicts.length === 3 && verdicts[2] === 'locked',
+    verdicts.join(','),
+  );
+
+  const locked = await client.getConversation({ conversationId });
+  check(
+    'extra lane: the locked case exposes no challenge and grants nothing',
+    locked.challenge === null && locked.access !== 'verified',
+    `access=${locked.access}`,
+  );
+  check(
+    'extra lane: the locked case reports a terminal verification state',
+    ['locked', 'expired', 'unavailable'].includes(locked.verificationState),
+    `state=${locked.verificationState}`,
+  );
+  // Every ordinary answer of that case — the start, the one send, the reads and the two submissions —
+  // is held against the response its own operation declares.
+  checkSdkLaneContract('the extra lane SDK walk', lane.records);
+
+  // ---- a fresh message now needs fresh proof, which a locked challenge cannot issue: the answer is
+  // the declared 409, and it is one answer of its own lane, declared before it arrived.
+  const beforeRefusal = await readExtraCounts(EXTRA.application.url, conversationId, EXTRA_LOCK_FRESH_M);
+  const refusalLane = createObservingFetch({
+    expectedResponses: { ...DEFAULT_EXPECTED, send: { status: 409, code: 'verification_unavailable' } },
+  });
+  const refusalClient = new sdk.ConversationsClient({
+    baseUrl: APP_ORIGIN,
+    token: BEARER,
+    subject: SUBJECT,
+    fetch: refusalLane.fetch,
+  });
+  let refusal = null;
+  try {
+    await refusalClient.sendMessage({ conversationId, clientMessageId: EXTRA_LOCK_FRESH_M, text: EXTRA_LOCK_TEXT });
+  } catch (error) {
+    refusal = error;
+  }
+  check(
+    'extra lane: a fresh send on a locked challenge is refused as verification_unavailable',
+    refusal !== null && refusal.status === 409 && refusal.code === 'verification_unavailable',
+    `${refusal?.status ?? 0}:${refusal?.code ?? 'no_failure'}`,
+  );
+  check(
+    'extra lane: that refusal is one attributed send answer bearing a request id',
+    refusalLane.records.length === 1
+      && refusalLane.records[0].operation === 'send'
+      && typeof refusal?.requestId === 'string'
+      && UUID.test(refusal.requestId),
+    refusalLane.records.map((record) => `${record.method}:${record.operation}:${record.status}`).join(','),
+  );
+  checkSdkLaneContract('the extra lane refusal', refusalLane.records);
+
+  const afterRefusal = await readExtraCounts(EXTRA.application.url, conversationId, EXTRA_LOCK_FRESH_M);
+  check(
+    'extra lane: the refused fresh send created no receipt',
+    afterRefusal.receiptTotal === beforeRefusal.receiptTotal && afterRefusal.receiptTotal === 1,
+    `before=${beforeRefusal.receiptTotal} after=${afterRefusal.receiptTotal}`,
+  );
+  check(
+    'extra lane: the refused fresh send spent no key and left no receipt of its own',
+    afterRefusal.receiptForMessage === 0,
+    `receipts_for_message=${afterRefusal.receiptForMessage}`,
+  );
+  check(
+    'extra lane: the refused fresh send added no inbound, no customer row and no turn',
+    afterRefusal.inbound === beforeRefusal.inbound && afterRefusal.turns === beforeRefusal.turns,
+    `inbound=${afterRefusal.inbound} turns=${afterRefusal.turns}`,
+  );
+  return { conversationId, beforeRefusal, afterRefusal };
+}
+
+/** The same locked challenge and the same refusal, walked by an ordinary `curl` shell. */
+async function runExtraLockedCaseCurl() {
+  const authorization = ['authorization', `Bearer ${BEARER}`];
+  const subject = ['x-teekirol-subject', SUBJECT];
+  const media = ['content-type', 'application/json'];
+
+  const started = await curlRequest({
+    label: 'extra-locked-start',
+    method: 'POST',
+    path: BASE_PATH,
+    headers: [authorization, subject, media, ['idempotency-key', EXTRA_CURL_KEY]],
+    body: '{}',
+  });
+  checkCurlSuccess('the extra lane curl start', started, 'start');
+  const conversationId = started.body?.conversationId;
+  check(
+    'extra lane: the curl start names a canonical conversation',
+    typeof conversationId === 'string' && UUID.test(conversationId),
+  );
+  if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+
+  const sent = await curlRequest({
+    label: 'extra-locked-send',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ clientMessageId: EXTRA_CURL_M, text: EXTRA_CURL_LOCK_TEXT }),
+  });
+  checkCurlSuccess('the extra lane curl send', sent, 'send');
+  check(
+    'extra lane: the curl case admitted its first message',
+    sent.body?.status === 'accepted' && sent.body?.clientMessageId === EXTRA_CURL_M,
+  );
+
+  const issued = await waitFor('the extra lane curl challenge to be issued', async () => {
+    const answer = await curlRequest({
+      label: 'extra-locked-state',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}`,
+      headers: [authorization, subject],
+    });
+    return answer.body?.challenge === null || answer.body?.challenge === undefined ? null : answer;
+  });
+  checkCurlSuccess('the extra lane curl State before the answers', issued, 'read');
+  const challengeId = issued.body?.challenge?.challengeId;
+  check('extra lane: the curl case exposes its own challenge', typeof challengeId === 'string' && UUID.test(challengeId));
+  if (typeof challengeId !== 'string' || !UUID.test(challengeId)) return null;
+
+  const answer = (label, submissionId) => curlRequest({
+    label,
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/verification`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ challengeId, submissionId, code: WRONG_CODE }),
+  });
+  const verdicts = [];
+  for (const [step, submissionId] of EXTRA_CURL_SUBMISSIONS.entries()) {
+    const wrong = await answer(`extra-locked-wrong-answer-${step + 1}`, submissionId);
+    checkCurlSuccess(`the extra lane curl wrong answer ${step + 1}`, wrong, 'verify');
+    verdicts.push(wrong.body?.outcome ?? 'no_outcome');
+  }
+  check(
+    'extra lane: the curl wrong answers are mismatches until the final allowed one locks the challenge',
+    verdicts.length === EXTRA_CURL_SUBMISSIONS.length
+      && verdicts.at(-1) === 'locked'
+      && verdicts.slice(0, -1).every((outcome) => outcome === 'mismatched'),
+    verdicts.join(','),
+  );
+  check(
+    'extra lane: the documented limit of three attempts locks the curl challenge on the third wrong answer',
+    verdicts.length === 3 && verdicts[2] === 'locked',
+    verdicts.join(','),
+  );
+
+  const locked = await curlRequest({
+    label: 'extra-locked-state-after',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the extra lane curl State after the wrong answers', locked, 'read');
+  check(
+    'extra lane: the locked curl case exposes no challenge and grants nothing',
+    locked.body?.challenge === null && locked.body?.access !== 'verified',
+    `access=${locked.body?.access ?? 'no_access'}`,
+  );
+  check(
+    'extra lane: the locked curl case reports a terminal verification state',
+    ['locked', 'expired', 'unavailable'].includes(locked.body?.verificationState),
+    `state=${locked.body?.verificationState ?? 'no_state'}`,
+  );
+
+  const beforeRefusal = await readExtraCounts(EXTRA.application.url, conversationId, EXTRA_CURL_FRESH_M);
+  const refused = await curlRequest({
+    label: 'extra-locked-fresh-send',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ clientMessageId: EXTRA_CURL_FRESH_M, text: EXTRA_CURL_LOCK_TEXT }),
+  });
+  checkCurlFailure('the curl fresh send on a locked challenge', refused, {
+    operation: 'send',
+    code: 'verification_unavailable',
+  });
+
+  const afterRefusal = await readExtraCounts(EXTRA.application.url, conversationId, EXTRA_CURL_FRESH_M);
+  check(
+    'extra lane: the refused curl send created no receipt',
+    afterRefusal.receiptTotal === beforeRefusal.receiptTotal && afterRefusal.receiptTotal === 1,
+    `before=${beforeRefusal.receiptTotal} after=${afterRefusal.receiptTotal}`,
+  );
+  check(
+    'extra lane: the refused curl send spent no key and left no receipt of its own',
+    afterRefusal.receiptForMessage === 0,
+    `receipts_for_message=${afterRefusal.receiptForMessage}`,
+  );
+  check(
+    'extra lane: the refused curl send added no inbound, no customer row and no turn',
+    afterRefusal.inbound === beforeRefusal.inbound && afterRefusal.turns === beforeRefusal.turns,
+    `inbound=${afterRefusal.inbound} turns=${afterRefusal.turns}`,
+  );
+  return { conversationId, beforeRefusal, afterRefusal };
+}
+
+/**
+ * One ordinary negative message: retried bodylessly before any request ever carried it, and then
+ * sent with fresh text under that same M.
+ *
+ * The bodyless retry records the content-free negative identity — there is nothing to recover — and
+ * the late text is refused against it, so no receipt, message or turn of that M is ever committed.
+ */
+async function runExtraNegativeCaseCurl() {
+  const authorization = ['authorization', `Bearer ${BEARER}`];
+  const subject = ['x-teekirol-subject', SUBJECT];
+  const media = ['content-type', 'application/json'];
+
+  const started = await curlRequest({
+    label: 'extra-negative-start',
+    method: 'POST',
+    path: BASE_PATH,
+    headers: [authorization, subject, media, ['idempotency-key', EXTRA_NEG_KEY]],
+    body: '{}',
+  });
+  checkCurlSuccess('the extra lane negative start', started, 'start');
+  const conversationId = started.body?.conversationId;
+  check(
+    'extra lane: the negative start names a canonical conversation',
+    typeof conversationId === 'string' && UUID.test(conversationId),
+  );
+  if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+
+  const retried = await curlRequest({
+    label: 'extra-negative-retry',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages/${EXTRA_NEG_M}/retry`,
+    headers: [authorization, subject],
+  });
+  checkCurlFailure('a bodyless retry for a message no request carried', retried, {
+    operation: 'send_retry',
+    code: 'intake_not_committed',
+  });
+
+  const late = await curlRequest({
+    label: 'extra-negative-late-send',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ clientMessageId: EXTRA_NEG_M, text: EXTRA_NEG_TEXT }),
+  });
+  checkCurlFailure('a late text under the refused identity', late, {
+    operation: 'send',
+    code: 'intake_not_committed',
+  });
+
+  const counts = await readExtraCounts(EXTRA.application.url, conversationId, EXTRA_NEG_M);
+  check(
+    'extra lane: the negative identity holds one negative receipt and no committed receipt',
+    counts.unavailable === false && counts.receipts.negative === 1 && counts.receipts.accepted === undefined,
+    counts.unavailable ? 'counts_unavailable' : `receipts=${JSON.stringify(counts.receipts)}`,
+  );
+  check(
+    'extra lane: neither the retry nor the late text committed a message or a turn',
+    counts.unavailable === false && counts.transcript.length === 0 && counts.turns === 0,
+    counts.unavailable ? 'counts_unavailable' : `transcript=${counts.transcript.length} turns=${counts.turns}`,
+  );
+  return { conversationId, counts };
+}
+
+/**
+ * Phase: the opt-in ordinary negative lane, on its own two fresh databases.
+ *
+ * The lane is the same compiled surface, the same tenant and the same credential as the two journeys
+ * above, but nothing it writes can move their counts: its application database and its provider
+ * ledger are two further databases the operator names, provisioned from the same private manifest
+ * and observed here. Without those two variables the lane is skipped, and says so.
+ */
+async function runExtraOrdinaryLane({ sdk }) {
+  if (EXTRA === null) {
+    console.log(
+      'skip        the opt-in ordinary negative lane (name CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN and '
+      + 'CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN, two fresh databases, to run it)',
+    );
+    return null;
+  }
+
+  // ---- the lane's own two databases have to be what the journeys' pair is: one this run may
+  // provision into, and one that already carries the provider ledger's four tables.
+  await requireFreshApplicationDatabase({
+    variable: 'CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN',
+    url: EXTRA.application.url,
+  });
+  await requireProviderLedgerTables({
+    variable: 'CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN',
+    url: EXTRA.ledger.url,
+    label: 'the extra lane provider ledger',
+  });
+
+  const laneEnv = (flag) => appEnv({
+    flag,
+    overrides: {
+      DATABASE_URL: EXTRA.application.url,
+      CONVERSATIONS_FIXTURE_LEDGER_DSN: EXTRA.ledger.url,
+    },
+  });
+
+  // ---- the ordinary publication of the real default revision, in this lane's own database: the
+  // first revision is published on the flag-off process, exactly as this run's own database is
+  // prepared before its enabled surface starts.
+  const flagOff = await startApplication({ label: 'extra-compiled-flag-off', env: laneEnv('false') });
+  const health = await httpJson(`${APP_ORIGIN}/health`);
+  check('extra lane: health answers ok', health.status === 200 && health.body?.status === 'ok', `status=${health.status}`);
+  const published = await httpJson(`${APP_ORIGIN}/guard-settings/versions`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(defaultRevisionBody()),
+  });
+  check('extra lane: the Guardrails default revision publishes', published.status === 200, `status=${published.status}`);
+  check(
+    'extra lane: the published revision is the first one in this database',
+    published.body?.revision?.revision === 1,
+  );
+  await stopProcess(flagOff);
+  untrackApplication(flagOff);
+
+  // ---- offline provisioning from the private manifest, after the flag-off process has established
+  // this lane's fixture company, as this run's own database is prepared before its enabled surface.
+  await runOfflineProvisioning({
+    prefix: 'extra lane: ',
+    processLabel: 'extra-provision',
+    overrides: {
+      DATABASE_URL: EXTRA.application.url,
+      CONVERSATIONS_FIXTURE_LEDGER_DSN: EXTRA.ledger.url,
+    },
+  });
+
+  const application = await startApplication({ label: 'extra-compiled-flag-on', env: laneEnv('true') });
+  check(
+    'extra lane: the enabled surface reported its readiness line',
+    application.stdout.includes('conversations api: listening'),
+    `stdout_digest=${digest(application.stdout)}`,
+  );
+
+  try {
+    const sdkCase = await runExtraLockedCaseSdk({ sdk });
+    const curlCase = await runExtraLockedCaseCurl();
+    const negativeCase = await runExtraNegativeCaseCurl();
+
+    const counted = [sdkCase?.afterRefusal, curlCase?.afterRefusal, negativeCase?.counts]
+      .filter((counts) => counts !== undefined && counts !== null);
+    check(
+      'extra lane: the lane database could be counted',
+      counted.length === 3 && counted.every((counts) => counts.unavailable === false),
+      `counted=${counted.length}`,
+    );
+    // Each snapshot is cumulative: taken in order after the SDK, curl and negative cases, the lane has
+    // started exactly one, two and three conversations, so the ordered counts are 1, 2 and 3.
+    check(
+      'extra lane: the lane wrote exactly the three conversations it started',
+      counted.length === 3 && counted.every((counts, index) => counts.conversations === index + 1),
+      counted.map((counts) => `conversations=${counts.conversations}`).join(','),
+    );
+
+    const summary = {
+      label: 'conversations-http-fixture-extra-lane',
+      databases: { application: digest(EXTRA.application.database), ledger: digest(EXTRA.ledger.database) },
+      conversations: counted[0]?.conversations ?? -1,
+      locked: sdkCase === null ? null : {
+        conversation: digest(sdkCase.conversationId),
+        receipts: sdkCase.afterRefusal.receipts,
+        transcript: sdkCase.afterRefusal.transcript,
+        turns: sdkCase.afterRefusal.turns,
+        refusedMessageReceipts: sdkCase.afterRefusal.receiptForMessage,
+      },
+      lockedCurl: curlCase === null ? null : {
+        conversation: digest(curlCase.conversationId),
+        receipts: curlCase.afterRefusal.receipts,
+        transcript: curlCase.afterRefusal.transcript,
+        turns: curlCase.afterRefusal.turns,
+        refusedMessageReceipts: curlCase.afterRefusal.receiptForMessage,
+      },
+      negative: negativeCase === null ? null : {
+        conversation: digest(negativeCase.conversationId),
+        receipts: negativeCase.counts.receipts,
+        transcript: negativeCase.counts.transcript,
+        turns: negativeCase.counts.turns,
+      },
+    };
+    const path = writeExtraObservationFile(summary);
+    if (path === null) {
+      console.log(
+        `observation extra-lane conversations=${summary.conversations} `
+        + `locked_receipts=${JSON.stringify(summary.locked?.receipts ?? null)} `
+        + `negative_receipts=${JSON.stringify(summary.negative?.receipts ?? null)}`,
+      );
+    } else {
+      console.log(`observation extra-lane written=true digest=${digest(readFileSync(path, 'utf8'))}`);
+    }
+    return summary;
+  } finally {
+    await stopProcess(application);
+    untrackApplication(application);
+  }
 }
 
 // ------------------------------------------------------------------------------ SDK observation
@@ -1922,6 +2627,22 @@ async function readObservation(conversationId) {
 
 // ----------------------------------------------------------------------------------- the phases
 
+/**
+ * The real Guardrails default revision, as the ordinary operator route publishes it.
+ *
+ * It is the same body in every database of this run: the first revision is published once per
+ * application database, under the local `policy_admin` operator session.
+ */
+function defaultRevisionBody() {
+  return {
+    expectedRevision: null,
+    limits: DEFAULT_GUARD_SETTINGS.limits,
+    pii: Object.entries(DEFAULT_GUARD_SETTINGS.pii).flatMap(([direction, rules]) =>
+      Object.entries(rules).map(([piiClass, handling]) => ({ direction, piiClass, handling })),
+    ),
+  };
+}
+
 /** Phase: the flag-off process. Health, the absent route, and the real Guardrails publication. */
 async function runFlagOff(application) {
   const health = await httpJson(`${APP_ORIGIN}/health`);
@@ -1940,13 +2661,7 @@ async function runFlagOff(application) {
   check('flag off: the Conversations route does not exist', unrouted.status === 404, `status=${unrouted.status}`);
 
   // The real default revision, published by the ordinary operator route under `policy_admin`.
-  const revisionBody = {
-    expectedRevision: null,
-    limits: DEFAULT_GUARD_SETTINGS.limits,
-    pii: Object.entries(DEFAULT_GUARD_SETTINGS.pii).flatMap(([direction, rules]) =>
-      Object.entries(rules).map(([piiClass, handling]) => ({ direction, piiClass, handling })),
-    ),
-  };
+  const revisionBody = defaultRevisionBody();
   const published = await httpJson(`${APP_ORIGIN}/guard-settings/versions`, {
     method: 'PUT',
     headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
@@ -2308,7 +3023,44 @@ async function runSdkJourney({ sdk, firstApplication }) {
       === JSON.stringify(continuation.messages.map((message) => message.messageId)),
   );
 
+  // ---- one owned cursor of this walk, presented with a size that disagrees with the bound it
+  // carries: the ordinary mismatch the contract names is refused as `invalid_cursor`, and the token
+  // itself is untouched — the walk below continues from that very same token to its null end. A lane
+  // of its own declares the 400 in advance, so the answer is compared against an expectation and
+  // never against itself.
+  const cursorLane = createObservingFetch({
+    expectedResponses: { ...DEFAULT_EXPECTED, read_messages: { status: 400, code: 'invalid_cursor' } },
+  });
+  const cursorClient = new sdk.ConversationsClient({
+    baseUrl: APP_ORIGIN,
+    token: BEARER,
+    subject: SUBJECT,
+    fetch: cursorLane.fetch,
+  });
+  let cursorRefusal = null;
+  try {
+    await cursorClient.listMessages({ conversationId, limit: 2, cursor: firstPage.nextCursor });
+  } catch (error) {
+    cursorRefusal = error;
+  }
+  check(
+    'an owned cursor presented with a size it does not carry is refused as invalid_cursor',
+    cursorRefusal !== null && cursorRefusal.status === 400 && cursorRefusal.code === 'invalid_cursor',
+    `${cursorRefusal?.status ?? 0}:${cursorRefusal?.code ?? 'no_failure'}`,
+  );
+  check(
+    'that refusal is one attributed page request carrying the issued token and no second one',
+    cursorLane.records.length === 1
+      && cursorLane.records[0].operation === 'read_messages'
+      && cursorLane.records[0].target === `${APP_ORIGIN}${BASE_PATH}/${conversationId}/messages?limit=2&cursor=${cursorBytes}`
+      && typeof cursorRefusal?.requestId === 'string'
+      && UUID.test(cursorRefusal.requestId),
+    cursorLane.records.map((record) => `${record.method}:${record.operation}:${record.status}`).join(','),
+  );
+
   // ---- the genuine token walk: the token this surface issued, followed until it answers null.
+  // It starts from the very token the refusal above was made with, so the walk also proves that
+  // refusal spent nothing.
   const walked = [];
   let walkToken = firstPage.nextCursor;
   let walkSteps = 0;
@@ -2425,11 +3177,11 @@ async function runSdkJourney({ sdk, firstApplication }) {
   // ---- every answer the SDK read on the real wire carried the transport facts the contract fixes.
   // The lanes are kept apart: the ordinary ones (the start and its replay, the one send, the proof and
   // its retry, the rest of the walk) owe the contract's success statuses, the locked read owes the 403
-  // it declared, and the second subject's three reads owe a 404 each. Every record is attributed by
-  // the method and suffixes its own request carried, and compared against the status its lane
-  // declared before the answer arrived.
+  // it declared, the oversized cursor owes the 400 `invalid_cursor` it declared, and the second
+  // subject's three reads owe a 404 each. Every record is attributed by the method and suffixes its own
+  // request carried, and compared against the status its lane declared before the answer arrived.
   const successLane = [...startLane.records, ...sendLane.records, ...proofLane.records];
-  const refusalLane = [...lockedLane.records, ...absenceLane.records];
+  const refusalLane = [...lockedLane.records, ...cursorLane.records, ...absenceLane.records];
   const observedLane = [...successLane, ...refusalLane];
   const unnamed = observedLane.filter((record) => !Object.hasOwn(CONTRACT_STATUS, record.operation));
   check(
@@ -2469,7 +3221,17 @@ async function runSdkJourney({ sdk, firstApplication }) {
   checkSdkLaneContract('the ordinary SDK lane', successLane);
   checkSdkLaneContract('the refused SDK lane', refusalLane);
 
-  return { conversationId, beforeSecond, requested, verified, observedLane };
+  // The first continuation the authorized walk really issued is handed on, so the `curl` lane can
+  // present a token this run really owns to a case that token does not belong to.
+  return {
+    conversationId,
+    beforeSecond,
+    requested,
+    verified,
+    observedLane,
+    firstPageCursor: firstPage.nextCursor,
+    application: restarted,
+  };
 }
 
 
@@ -2645,7 +3407,7 @@ async function main() {
   await runWireChecks(journey);
 
   // ---- phase 7: the same surface over ordinary curl, on a second conversation of this fixture.
-  const curlLane = await runCurlWireLane();
+  const curlLane = await runCurlWireLane({ preCaseCursor: journey.firstPageCursor });
 
   // ---- phase 8: the read-only observation of what these requests wrote.
   const observation = await readObservation(journey.conversationId);
@@ -2749,6 +3511,14 @@ async function main() {
         : `observation  written=true digest=${digest(readFileSync(path, 'utf8'))}`,
     );
   }
+
+  // ---- phase 9: the opt-in ordinary negative lane, on its own two fresh databases. The listener the
+  // journeys used is closed first: that lane binds the same literal loopback port, so what answers on
+  // it has to be the lane's own process rather than the journeys' restarted one. Nothing above is
+  // replayed, retried or overwritten — the lane has databases, conversations and identities of its own.
+  await stopProcess(journey.application);
+  untrackApplication(journey.application);
+  await runExtraOrdinaryLane({ sdk });
 }
 
 try {
