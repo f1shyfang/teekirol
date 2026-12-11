@@ -1,5 +1,6 @@
 /**
- * Input resolution for the `package` group of the Python artifact harness.
+ * Input resolution for the `package` group of the Python artifact harness, and for the
+ * one scenario input the mounted `cli` group resolves before it binds anything.
  *
  * These cases never build, install or hash anything: they stop the harness inside
  * `resolveOptions`, so each one proves exactly one statement about how a path input
@@ -16,7 +17,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -56,8 +57,8 @@ function provided(directory, name) {
   return file;
 }
 
-function run(environment, args) {
-  const result = spawnSync(process.execPath, [RUNNER, "package", ...args], {
+function run(environment, args, group = "package") {
+  const result = spawnSync(process.execPath, [RUNNER, group, ...args], {
     cwd: tmpdir(),
     encoding: "utf8",
     env: {
@@ -260,20 +261,21 @@ test("both package invocations change directory before the assignments", () => {
     .map((line) => tail(line).trim().split(/\s+/u)[0]);
   assert.deepEqual(
     [...new Set(otherGroups)].sort(),
-    ["contract", "journey"],
+    ["cli", "contract", "journey"],
     `an undocumented invocation form reached the header: ${otherGroups.join(",")}`,
   );
-  //: Three forms assign their own inputs: both package forms and the journey composition. An
-  //: assignment prefixed to another command reaches only that command, so each of them changes
-  //: directory on a line of its own first.
+  //: Four forms assign their own inputs: both package forms, the journey composition and the mounted
+  //: console-script scenario. An assignment prefixed to another command reaches only that command, so
+  //: each of them changes directory on a line of its own first.
   assert.equal(
-    packageForms.length + otherGroups.filter((group) => group === "journey").length,
-    3,
-    "the forms that assign inputs are both package forms and the journey",
+    packageForms.length +
+      otherGroups.filter((group) => group === "journey" || group === "cli").length,
+    4,
+    "the forms that assign inputs are both package forms, the journey and the cli group",
   );
   assert.equal(
     lines.filter((line) => line.trim() === 'cd "$EXTERNAL_SCRATCH"').length,
-    3,
+    4,
     "each form that assigns its inputs changes directory on a line of its own",
   );
   for (const line of lines) {
@@ -293,4 +295,157 @@ test("both package invocations change directory before the assignments", () => {
   for (const line of assignments) {
     assert.match(line.trim(), /\\$/, `${line.trim()} must continue the node environment`);
   }
+});
+
+// --------------------------------------------------------------- the mounted cli group's inputs
+
+//: The one scenario input the cli group resolves, and the two databases it never reads from a flag.
+const CLI_SCENARIO = "lost-start";
+
+/** A full 40-character identifier, so a case stops at the input it is really about. */
+const FORMATTED_SHA = "0".repeat(40);
+
+/** The external project shape the group requires: one installed Node client, and nothing else. */
+function consumerProject(directory) {
+  const project = path.join(directory, "consumer");
+  const installed = path.join(project, "node_modules", "@teekirol", "conversations");
+  mkdirSync(installed, { recursive: true });
+  writeFileSync(path.join(installed, "package.json"), "{}\n");
+  return project;
+}
+
+/** Every flag of the cli group that must resolve before the scenario is even read. */
+function cliArguments(directory, { scenario = CLI_SCENARIO, blob = FORMATTED_SHA } = {}) {
+  const args = [
+    "--sha",
+    FORMATTED_SHA,
+    "--contract-blob",
+    blob,
+    "--assistant-python",
+    provided(directory, "assistant-python"),
+    "--sdk-python",
+    provided(directory, "sdk-python"),
+    "--http-consumer",
+    consumerProject(directory),
+    "--work",
+    directory,
+  ];
+  if (scenario !== null) args.push("--scenario", scenario);
+  return args;
+}
+
+test("the cli group requires exactly one explicit scenario", () => {
+  const directory = scratchDirectory();
+  try {
+    const missing = run({}, cliArguments(directory, { scenario: null }), "cli");
+    assert.notEqual(missing.code, 0);
+    assert.ok(
+      missing.output.includes("pass --scenario PATH") &&
+        missing.output.includes("set CONVERSATIONS_CLI_SCENARIO"),
+      `the missing scenario was not refused by both spellings: ${missing.output.slice(-400)}`,
+    );
+
+    const unknown = run({}, cliArguments(directory, { scenario: "lost-everything" }), "cli");
+    assert.notEqual(unknown.code, 0);
+    assert.ok(
+      unknown.output.includes("--scenario must be exactly one of lost-start, lost-send, lost-proof, example"),
+      `an unknown scenario was not refused as written: ${unknown.output.slice(-400)}`,
+    );
+
+    const blank = run(
+      { CONVERSATIONS_CLI_SCENARIO: CLI_SCENARIO },
+      [...cliArguments(directory, { scenario: null }), "--scenario", ""],
+      "cli",
+    );
+    assert.notEqual(blank.code, 0);
+    assert.ok(
+      blank.output.includes("is required") && blank.output.includes("set CONVERSATIONS_CLI_SCENARIO"),
+      `a blank scenario fell back to its variable: ${blank.output.slice(-400)}`,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the cli group requires its two fresh databases from the environment only", () => {
+  const directory = scratchDirectory();
+  try {
+    const missing = run({}, cliArguments(directory), "cli");
+    assert.notEqual(missing.code, 0);
+    assert.ok(
+      missing.output.includes("CONVERSATIONS_CLI_APPLICATION_DSN must name a fresh loopback database"),
+      `the application database was not required by name: ${missing.output.slice(-400)}`,
+    );
+
+    const oneNamed = run(
+      { CONVERSATIONS_CLI_APPLICATION_DSN: "postgresql://user@127.0.0.1:5432/app_cli" },
+      cliArguments(directory),
+      "cli",
+    );
+    assert.notEqual(oneNamed.code, 0);
+    assert.ok(
+      oneNamed.output.includes("CONVERSATIONS_CLI_LEDGER_DSN must name a fresh loopback database"),
+      `the provider ledger was not required by name: ${oneNamed.output.slice(-400)}`,
+    );
+
+    const sameDatabase = run(
+      {
+        CONVERSATIONS_CLI_APPLICATION_DSN: "postgresql://user@127.0.0.1:5432/one",
+        CONVERSATIONS_CLI_LEDGER_DSN: "postgresql://user@127.0.0.1:5432/one",
+      },
+      cliArguments(directory),
+      "cli",
+    );
+    assert.notEqual(sameDatabase.code, 0);
+    assert.ok(
+      sameDatabase.output.includes("needs two different databases"),
+      `one database was accepted twice: ${sameDatabase.output.slice(-400)}`,
+    );
+
+    const remote = run(
+      {
+        CONVERSATIONS_CLI_APPLICATION_DSN: "postgresql://user@db.example:5432/app_cli",
+        CONVERSATIONS_CLI_LEDGER_DSN: "postgresql://user@127.0.0.1:5432/provider_cli",
+      },
+      cliArguments(directory),
+      "cli",
+    );
+    assert.notEqual(remote.code, 0);
+    assert.ok(
+      remote.output.includes("must name a literal numeric loopback address"),
+      `a remote database was accepted: ${remote.output.slice(-400)}`,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the cli group's reviewed contract blob must be one full Git blob id", () => {
+  const directory = scratchDirectory();
+  try {
+    const partial = run({}, cliArguments(directory, { blob: "43c5aa1" }), "cli");
+    assert.notEqual(partial.code, 0);
+    assert.ok(
+      partial.output.includes("--contract-blob must be one full Git blob id"),
+      `a partial blob was accepted: ${partial.output.slice(-400)}`,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the scenario input belongs to the cli group alone", () => {
+  const fromFlag = run({}, ["--scenario", CLI_SCENARIO], "package");
+  assert.notEqual(fromFlag.code, 0);
+  assert.ok(
+    fromFlag.output.includes("--scenario (CONVERSATIONS_CLI_SCENARIO) is an input of the cli group only"),
+    `another group accepted the scenario flag: ${fromFlag.output.slice(-400)}`,
+  );
+
+  const fromEnvironment = run({ CONVERSATIONS_CLI_SCENARIO: CLI_SCENARIO }, [], "contract");
+  assert.notEqual(fromEnvironment.code, 0);
+  assert.ok(
+    fromEnvironment.output.includes("is an input of the cli group only"),
+    `another group accepted the scenario variable: ${fromEnvironment.output.slice(-400)}`,
+  );
 });

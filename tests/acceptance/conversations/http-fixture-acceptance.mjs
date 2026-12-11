@@ -115,6 +115,20 @@
  *      are compared with this checkout before any fixture I/O, and the parent then counts what the
  *      case wrote — in the application database and in the provider ledger — on read-only
  *      transactions of its own. Nothing of this lane exists in the default walk.
+ *  12. The opt-in installed CLI lane, when `CONVERSATIONS_HTTP_CLI_LANE` names the one fixed adapter
+ *      of that lane, `CONVERSATIONS_HTTP_CLI_SCENARIO` names exactly one scenario and
+ *      `CONVERSATIONS_HTTP_CLI_RELAY_PORT` names the caller relay's literal loopback port. It keeps
+ *      this driver's preconditions, assistant, flag-off publication, offline provisioning, two-database
+ *      rule, named booking ledger and close, and replaces the journeys above with one ordinary case of
+ *      the *actual installed console entry*: a fixture-only caller relay forwards every request to
+ *      this run's compiled application unchanged and drops exactly one completed successful answer —
+ *      the start, the first send or the completed proof of the declared scenario — before the console
+ *      script can receive it. A new console process then resumes the same journal with only the fresh
+ *      protected input it still needs, replays the identical start key or retries a saved message or
+ *      submission pair without a body, and ends on a verified page with exit 0. The `example` scenario
+ *      runs the resource the installed wheel ships instead, with the same protected standard input.
+ *      The parent then counts what the case wrote, on read-only transactions of its own. Nothing of
+ *      this lane exists in the default walk, and its evidence is never mixed with the journeys above.
  *
  * Setup, with the repository's own commands. The operator provisions one dedicated, migrated
  * application database and one empty provider ledger database, applies the provider's own ledger DDL
@@ -165,13 +179,24 @@
  *                                      the one adapter this file executes. There is no hook for any
  *                                      other script, endpoint or plugin.
  *   CONVERSATIONS_HTTP_SDK_PYTHON      the absolute interpreter of the venv the SDK was installed
- *                                      into; required with, and only with, the switch above. The lane
+ *                                      into; required with, and only with, either installed switch. The lane
  *                                      resolves that installation's own package directory and compares
  *                                      its contract with this checkout before it starts anything. That
  *                                      venv also carries the oracle's own YAML reader, because the
  *                                      child loads the artifact from the installed distribution and
  *                                      judges real answers with the same strict reader the contract
  *                                      group uses; it is never handed a second copy of the contract.
+ *   CONVERSATIONS_HTTP_CLI_LANE        the opt-in switch of the installed console-script lane, and
+ *                                      nothing else: it must be exactly
+ *                                      `tests/acceptance/conversations-python/cli_lifecycle.py`.
+ *                                      Naming it together with the Python journey switch is refused:
+ *                                      one installed lane runs at a time.
+ *   CONVERSATIONS_HTTP_CLI_SCENARIO    the one scenario of that lane —
+ *                                      `lost-start`, `lost-send`, `lost-proof` or `example` — with no
+ *                                      default and no matrix.
+ *   CONVERSATIONS_HTTP_CLI_RELAY_PORT  the caller relay's literal loopback port, which must differ
+ *                                      from both ports above and must be free before this run binds
+ *                                      anything.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -217,6 +242,7 @@ import {
   resolveInstalledContractArtifact,
 } from './lib/installed-artifact.mjs';
 import { pythonJourneySelection, runMountedPythonLane } from '../conversations-python/mounted-lifecycle.mjs';
+import { cliLaneSelection, runMountedCliLane } from '../conversations-python/mounted-cli.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
@@ -3542,6 +3568,17 @@ async function runWireChecks(client) {
  */
 const PYTHON_JOURNEY = pythonJourneySelection({ repositoryRoot: ROOT, environment: process.env, fatal });
 
+/**
+ * The installed console-script lane: one opt-in switch, one fixed adapter, one explicit scenario.
+ *
+ * Everything of that lane — its caller relay, its console invocations, its journal readings and the
+ * comparisons it makes at that caller boundary — is the item 21 module's own, and it reaches this
+ * driver's fixture only through the lifecycle seam injected below. Without the switch this value is
+ * null, none of the lane is reached, and the default Node and `curl` journeys are exactly what they
+ * were. Naming it beside the Python journey switch is refused by that resolution itself.
+ */
+const CLI_LANE = cliLaneSelection({ repositoryRoot: ROOT, environment: process.env, fatal });
+
 /** Everything this run started, so a failure at any point still closes it. */
 const started = { assistants: [], applications: [] };
 
@@ -3576,6 +3613,11 @@ function readBookingLedger() {
 }
 
 async function main() {
+  // The opt-in installed CLI lane is one ordinary scenario of the actual console entry, or of the
+  // packaged example the wheel ships. It keeps every precondition, the assistant, the flag-off
+  // publication, the offline provisioning, the fresh-database checks and the close above, and takes
+  // the read-only observations of its own case afterwards. When it is not opted into, nothing of this
+  // branch exists and the walk below is exactly what it was.
   // The opt-in installed Python lane is a journey of its own: it keeps the preconditions, the
   // assistant, the flag-off publication, the offline provisioning, the fresh-database checks and the
   // close above, replaces the Node and `curl` lanes with one ordinary Python case, and adds the
@@ -3583,6 +3625,61 @@ async function main() {
   // fixed adapter, its installed interpreter and the lifecycle it shares with the journeys below, and
   // nothing else: the pipe, the SQL and the after-reads are the item 21 module's. When the lane is
   // not opted into, nothing of this branch exists and the walk below is exactly what it was.
+  if (CLI_LANE !== null) {
+    await runMountedCliLane({
+      adapter: CLI_LANE.adapter,
+      interpreter: CLI_LANE.interpreter,
+      scenario: CLI_LANE.scenario,
+      relayPort: CLI_LANE.relayPort,
+      check,
+      fatal,
+      digest,
+      lifecycle: {
+        requireFreePorts,
+        requireFreshApplicationDatabase,
+        requireProviderLedgerTables,
+        startAssistant,
+        waitForHealth,
+        appEnv,
+        runFlagOff,
+        runOfflineProvisioning,
+        startApplication,
+        stopProcess,
+        untrackApplication,
+        captureProcess,
+        boundedDelay,
+        safeDetail,
+        trackAssistant: (state) => started.assistants.push(state),
+        appOrigin: APP_ORIGIN,
+        aiOrigin: AI_ORIGIN,
+        aiPort: AI_PORT,
+        retainedRoot: RETAINED_ROOT,
+      },
+      observation: {
+        prismaClient: PrismaClient,
+        applicationUrl: APPLICATION.url,
+        ledgerUrl: LEDGER.url,
+        bookingLedger: readBookingLedger,
+      },
+      artifacts: {
+        repositoryRoot: ROOT,
+        candidatePath: CANDIDATE_ARTIFACT,
+        resolveInstalledArtifact,
+        readCandidateArtifact,
+        InstalledArtifactRefusal,
+      },
+      fixture: {
+        companyId: COMPANY_ID,
+        principalId: PRINCIPAL_ID,
+        subject: SUBJECT,
+        bearer: BEARER,
+        code: VERIFICATION_CODE,
+        firstText: M1_TEXT,
+      },
+    });
+    return;
+  }
+
   if (PYTHON_JOURNEY !== null) {
     await runMountedPythonLane({
       adapter: PYTHON_JOURNEY.adapter,

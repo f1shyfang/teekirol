@@ -71,9 +71,10 @@
  * path is refused instead of resolved. The final JSON record goes to stdout and,
  * with `--report PATH`, to that file too.
  *
- * Not in scope, and reported as pending rather than attempted: the installed CLI
- * group, the item 20 aggregate command, the mounted refusal of a malformed or
- * non-token page query, and the installed example run against a real fixture.
+ * Not in scope, and reported as pending rather than attempted: the item 20 aggregate
+ * command, the Node quickstart's own CLI lane through the packed tarball, the mounted
+ * refusal of a malformed or non-token page query, and any mounted observation the
+ * accepted contract does not declare.
  *
  * The second group, `contract`, is the read-only comparison in
  * `contract-group.mjs`: it drives both installed clients over the fixed vectors,
@@ -99,7 +100,7 @@
  *   CONVERSATIONS_JOURNEY_APPLICATION_DSN=postgresql://...@127.0.0.1:5432/app_journey \
  *   CONVERSATIONS_JOURNEY_LEDGER_DSN=postgresql://...@127.0.0.1:5432/provider_journey \
  *     node "$REPO/tests/acceptance/conversations-python/run.mjs" journey \
- *       --repo "$REPO" --sha "$SDK_SHA" \
+ *       --repo "$REPO" --sha "$SDK_SHA" --contract-blob "$CONTRACT_BLOB" \
  *       --assistant-python /abs/assistant-venv/bin/python \
  *       --sdk-python /abs/sdk-venv/bin/python \
  *       --http-consumer /abs/consumer \
@@ -108,6 +109,31 @@
  * The compiled tree of that group is this worktree's own `apps/api/dist`, built by
  * `pnpm build` at the exact commit under test, so `--compiled-api` is refused there
  * instead of being read as the tree that ran.
+ *
+ * The fourth group, `cli`, is the mounted console-script composition in `cli-group.mjs`:
+ * it spawns the same driver with the opt-in switch of its installed CLI lane and exactly
+ * one scenario of that lane, so the actual installed console entry — or the packaged
+ * example the wheel ships — is driven at a caller boundary through a fixture-only
+ * loopback relay that forwards every request unchanged and drops one completed successful
+ * answer. One invocation is one scenario, `--scenario lost-start|lost-send|lost-proof|example`,
+ * with a fresh database pair the operator names in the environment and this group's own
+ * distinct loopback ports:
+ *   cd "$EXTERNAL_SCRATCH"
+ *
+ *   CONVERSATIONS_CLI_APPLICATION_DSN=postgresql://...@127.0.0.1:5432/app_cli \
+ *   CONVERSATIONS_CLI_LEDGER_DSN=postgresql://...@127.0.0.1:5432/provider_cli \
+ *     node "$REPO/tests/acceptance/conversations-python/run.mjs" cli \
+ *       --repo "$REPO" --sha "$SDK_SHA" --contract-blob "$CONTRACT_BLOB" \
+ *       --scenario lost-start \
+ *       --assistant-python /abs/assistant-venv/bin/python \
+ *       --sdk-python /abs/sdk-venv/bin/python \
+ *       --http-consumer /abs/consumer \
+ *       --work /abs/private/scratch --report /abs/private/cli.json
+ *
+ * `--contract-blob` (or `CONVERSATIONS_CONTRACT_BLOB`) is the independently reviewed YAML
+ * blob for every group that mounts something, `journey` and `cli` included: it is one full
+ * 40-character Git blob id, it is checked against the commit under test before any fixture
+ * I/O, and it is never derived from the commit itself.
  */
 
 import { spawnSync } from "node:child_process";
@@ -131,6 +157,7 @@ import {
   contractGroup,
   resolveContractOptions,
 } from "./contract-group.mjs";
+import { CLI_PENDING, cliGroup, resolveCliOptions } from "./cli-group.mjs";
 import { JOURNEY_PENDING, journeyGroup, resolveJourneyOptions } from "./journey-group.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -166,6 +193,7 @@ const ENV_INPUTS = {
   consumer: "CONVERSATIONS_HTTP_CONSUMER_DIR",
   compiledApi: "CONVERSATIONS_COMPILED_API",
   assistantPython: "CONVERSATIONS_ASSISTANT_PYTHON",
+  scenario: "CONVERSATIONS_CLI_SCENARIO",
 };
 
 //: The explicit flag of every input, so the parser and the diagnostics share one
@@ -186,12 +214,11 @@ const FLAGS = {
   consumer: "--http-consumer",
   compiledApi: "--compiled-api",
   assistantPython: "--assistant-python",
+  scenario: "--scenario",
 };
 
 const PENDING = [
-  "final mounted endpoints for the provisional installed CLI journey",
   "item 20 aggregate command over every group",
-  "installed README/example run against a mounted fixture",
 ];
 
 const checks = [];
@@ -244,7 +271,7 @@ function parseArguments(argv) {
     assert(value !== undefined && !value.startsWith("--"), `${token} needs a value`);
     options[key] = value;
   }
-  assert(options.group, "one group name is required (package, contract, journey)");
+  assert(options.group, "one group name is required (package, contract, journey, cli)");
   return options;
 }
 
@@ -1666,7 +1693,7 @@ function emit(report) {
     process.exitCode = 1;
     return;
   }
-  progress("all executed phase 5 checks passed; mounted groups remain pending");
+  progress("every check this group executed passed; any group not named here was not run");
 }
 
 //: What the contract group may use of this harness, so the comparison stays in its
@@ -1684,7 +1711,7 @@ const CONTRACT_HOST = {
   HarnessError,
   pending: PENDING,
   repoFromScript: REPO_FROM_SCRIPT,
-  inputs: { selected, requiredPath, optionalValue, origin, shownValue },
+  inputs: { selected, requiredValue, requiredPath, optionalValue, origin, shownValue },
 };
 
 /// The journey group reads the same host primitives and adds the two input checks it states first.
@@ -1694,17 +1721,37 @@ const JOURNEY_HOST = {
   exactCommitCheck,
 };
 
+/// The CLI group reads the same host primitives, and the two input checks it states first.
+const CLI_HOST = {
+  ...CONTRACT_HOST,
+  checkoutCheck,
+  exactCommitCheck,
+};
+
 function main() {
   const parsed = parseArguments(process.argv.slice(2));
+  //: The one scenario of an invocation is an input of the `cli` group and of nothing else, so a
+  //: caller who names it beside another group is refused instead of silently ignored.
+  if (parsed.group !== "cli") {
+    assert(
+      parsed.scenario === undefined && process.env[ENV_INPUTS.scenario] === undefined,
+      `${FLAGS.scenario} (${ENV_INPUTS.scenario}) is an input of the cli group only`,
+    );
+  }
   const options =
     parsed.group === "contract"
       ? resolveContractOptions(parsed, CONTRACT_HOST)
       : parsed.group === "journey"
         ? resolveJourneyOptions(parsed, JOURNEY_HOST)
-        : resolveOptions(parsed);
+        : parsed.group === "cli"
+          ? resolveCliOptions(parsed, CLI_HOST)
+          : resolveOptions(parsed);
   assert(
-    options.group === "package" || options.group === "contract" || options.group === "journey",
-    `group ${options.group} is not implemented here; implemented: package, contract, journey; pending: cli`,
+    options.group === "package" ||
+      options.group === "contract" ||
+      options.group === "journey" ||
+      options.group === "cli",
+    `group ${options.group} is not implemented here; implemented: package, contract, journey, cli`,
   );
   state.options = options;
   state.repo = options.repo;
@@ -1741,6 +1788,13 @@ function main() {
     //: installed-Python mode on a compiled tree, with a fresh database pair the operator supplied in
     //: the environment. Nothing of that group runs on the package lane's inputs.
     journeyGroup(options, JOURNEY_HOST);
+    return;
+  }
+
+  if (options.group === "cli") {
+    //: The CLI group is the mounted console-script composition: the same driver, its opt-in CLI
+    //: lane, exactly one scenario of that lane, and the fresh database pair the operator supplied.
+    cliGroup(options, CLI_HOST);
     return;
   }
 

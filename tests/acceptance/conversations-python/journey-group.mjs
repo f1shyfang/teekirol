@@ -46,9 +46,10 @@
  * The compiled tree is this worktree's own `apps/api/dist`, which is why a `--compiled-api` is
  * refused here instead of being read as the tree that ran.
  *
- * Not covered here, and reported as pending rather than attempted: the installed CLI's own loss and
- * restart scenarios, the item 20 aggregate command, and any mounted observation the accepted contract
- * does not declare.
+ * Not covered here, by design: the installed console script's own loss and restart scenarios are the
+ * separate `cli` group beside this one, so the two compositions never share a database pair, a
+ * listener or a count. Reported as pending rather than attempted: the item 20 aggregate command and
+ * any mounted observation the accepted contract does not declare.
  */
 
 import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
@@ -74,10 +75,13 @@ const COMPILED_ENTRIES = [
 const DEFAULT_APP_PORT = "16482";
 const DEFAULT_AI_PORT = "16481";
 
-/** What the group leaves to later batches instead of pretending to have run it. */
-export const JOURNEY_PENDING = [
-  "the installed CLI's own loss and restart scenarios",
-];
+/**
+ * What the group leaves to later batches instead of pretending to have run it.
+ *
+ * The installed console script's own loss and restart scenarios are not pending work of this group:
+ * they are the separate `cli` group, which owns its own fresh database pair and its own listeners.
+ */
+export const JOURNEY_PENDING = [];
 
 /** One literal loopback DSN, read from the environment only. */
 function environmentDsn(assert, name) {
