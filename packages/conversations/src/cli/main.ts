@@ -3,13 +3,14 @@
  * `teekirol-conversations-quickstart` — the executable quickstart shipped with
  * `@teekirol/conversations`.
  *
- * One invocation runs one step of the documented partner flow: start the
- * conversation, send one message, answer the current challenge, then read a
- * verified page. It never opens an adviser request on its own: a handoff is
- * reported only when the durable request already exists. Every outbound
- * state-changing call is preceded by a private, crash-safe journal write, so an
- * interrupted run can be continued by `--resume` without ever retransmitting a
- * message body or a proof code.
+ * One invocation advances through the documented partner flow, one journaled
+ * step at a time: start the conversation, send one message, answer the current
+ * challenge, then read a verified page. A single run can pass through several of
+ * those steps before it reaches an outcome. It never opens an adviser request on
+ * its own: a handoff is reported only when the durable request already exists.
+ * Every outbound state-changing call is preceded by a private, crash-safe
+ * journal write, so an interrupted run can be continued by `--resume` without
+ * ever retransmitting a message body or a proof code.
  *
  * The journal is the only thing written to disk. It holds the origin, the exact
  * phase and the opaque identifiers the contract publishes — the start key K, the
@@ -27,6 +28,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -627,9 +629,17 @@ function readTerminalLine(
 
 // ---------------------------------------------------------------------- runtime
 
-/** One monotonic budget, shared by every call and every poll of an invocation. */
+/**
+ * One monotonic budget, shared by every call and every poll of an invocation.
+ *
+ * Elapsed time is read from the monotonic clock, so a wall-clock adjustment
+ * cannot shorten or extend the budget. The single finite timer stays referenced
+ * for the whole run: it is what delivers the expiry, and an input wait on an
+ * in-memory stream may leave nothing else keeping the process alive. Every exit
+ * path disposes it, so a finished run still exits promptly.
+ */
 class Deadline {
-  readonly #startedAt = Date.now();
+  readonly #startedAt = performance.now();
   readonly #limit: number;
   readonly #controller = new AbortController();
   readonly #timer: NodeJS.Timeout;
@@ -637,7 +647,6 @@ class Deadline {
   constructor(limit: number) {
     this.#limit = limit;
     this.#timer = setTimeout(() => this.#controller.abort(), limit);
-    this.#timer.unref();
   }
 
   get signal(): AbortSignal {
@@ -645,7 +654,7 @@ class Deadline {
   }
 
   remaining(): number {
-    return Math.max(0, this.#limit - (Date.now() - this.#startedAt));
+    return Math.max(0, this.#limit - (performance.now() - this.#startedAt));
   }
 
   expired(): boolean {

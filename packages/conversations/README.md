@@ -63,10 +63,11 @@ identifiers and statuses only, never message text, the token or a proof code.
 
 ## Executable quickstart
 
-`teekirol-conversations-quickstart` is the packed executable. It runs one step of
-the documented flow per invocation and journals its position so an interrupted
-run continues where it stopped. Run the installed binary directly; it needs no
-runtime dependency beyond Node.js 22 and the package itself.
+`teekirol-conversations-quickstart` is the packed executable. It advances through
+the documented flow one journaled step at a time — a single run can pass through
+several steps before it reaches an outcome — and journals its position so an
+interrupted run continues where it stopped. Run the installed binary directly; it
+needs no runtime dependency beyond Node.js 22 and the package itself.
 
 ```sh
 export TEEKIROL_URL=https://partner.example
