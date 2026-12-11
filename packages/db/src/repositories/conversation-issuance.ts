@@ -1083,18 +1083,36 @@ function assertStageShape(row: IntentRow, state: IssuanceIntentState): void {
     }
     return;
   }
-  if (row.contactingAt === null) fail('a claimed intent records when it was claimed');
   if (state === 'contacting') {
+    if (row.contactingAt === null) fail('a contacting intent records when it was claimed');
     if (row.generation < 1) fail('a contacting intent has been claimed at least once');
     if (row.activatedAt !== null) fail('a contacting intent is not activated');
     return;
   }
   if (state === 'active') {
+    if (row.contactingAt === null) fail('an active intent records when it was claimed');
     if (row.activatedAt === null) fail('an active intent carries the provider acceptance');
     if (row.terminalAt !== null) fail('an active intent is not terminal');
     return;
   }
+  // A terminal intent keeps the stage markers it reached while it was live, and the one claim is the
+  // only move that sets a contacting instant or increments the generation.
   if (row.terminalAt === null) fail('a terminal intent records when it ended');
+  if (row.contactingAt === null) {
+    // The migration's own terminal rule ends a live stage and changes nothing else, so an intent that
+    // ended before its first issue claim is exactly generation 0 with no contacting, activation or
+    // prompt instant. A `prepared` intent that reached its deadline is that shape, and this decoder
+    // has to answer it: it is the row the terminal transition returns, and a refusal here would leave
+    // the admission's receipt, witness, checkpoint and occupied slot behind on every pass.
+    if (row.generation !== 0) fail('a terminal intent that was never claimed has claimed nothing');
+    if (row.activatedAt !== null) fail('a terminal intent that was never claimed was never activated');
+    if (row.promptedAt !== null) fail('a terminal intent that was never claimed was never prompted');
+  } else {
+    if (row.generation < 1) fail('a terminal intent that was claimed carries its claim generation');
+    if (row.activatedAt === null && row.promptedAt !== null) {
+      fail('a terminal intent that was never activated was never prompted');
+    }
+  }
   if (state === 'expired' && row.terminalAt !== null && row.terminalAt.getTime() < row.expiresAt.getTime()) {
     fail('an expiry is at or after the deadline it expires');
   }
