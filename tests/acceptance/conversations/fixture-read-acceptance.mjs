@@ -85,10 +85,17 @@
  *    fixed `PUBLICATION_DISPATCHED` marker and leaves its own process, outside any publication
  *    transaction and with no signal from this driver. The independent readback before and after that
  *    stop shows the same queued continuation, the same held slot, no reply, the same receipt and the
- *    same one proof, audit and provider effect. A fresh normal maintenance child then publishes the one
- *    guarded reply and releases exactly that slot, and one repeated pass afterwards changes no
- *    identity, invocation or effect. This is a service-port interruption on a local model port: it is
- *    not a mounted HTTP lane and it makes no claim about a stop inside a database transaction.
+ *    same one proof, audit and provider effect. Beside those reduced facts it reads a narrow snapshot of
+ *    the exact rows the claim is about — the accepted receipt with its caller `M`, server message
+ *    identity, acceptance instant and checkpoint/decision bindings, the one turn that holds the slot
+ *    with its owner and `reservedAt`, and the continuation, completion, proof-scope and issuance-intent
+ *    identities behind it — and of the provider's own issue and check counts, every identifier reduced
+ *    to a digest. The interrupted child alone is given a bounded wait, and a wait that expires is
+ *    reported as a timeout rather than read back as an exit. A fresh normal maintenance child then
+ *    publishes the one guarded reply, drafting exactly once, and releases exactly that slot while the
+ *    receipt stays as it was; one repeated pass afterwards drafts nothing and changes no identity,
+ *    invocation or effect. This is a service-port interruption on a local model port: it is not a
+ *    mounted HTTP lane and it makes no claim about a stop inside a database transaction.
  *
  * Usage (a reviewer provisions and migrates the scratch application database and applies
  * `fixture-issuance-ledger.sql` to the existing ledger):
@@ -228,6 +235,17 @@ const CURSOR_DEADLINE_CLOCK = new Date(Date.parse(SECOND_WALK_CLOCK) + 15 * 60 *
  * queued continuation and not a replay of the completed one.
  */
 const PUBLICATION_DISPATCH_CLOCK = at(210);
+
+/**
+ * The bounded wait of the one child this lane stops inside its own model port, and the one fixed
+ * sentence that wait is reported with when it expires.
+ *
+ * Only the dispatched child is given the wait: every other role of this file keeps the ordinary,
+ * unbounded `spawnSync` call it always had. The sentence is fixed because a stopped child's own output
+ * is not a diagnosis of the stop.
+ */
+const PUBLICATION_DISPATCH_WAIT_MS = 120_000;
+const PUBLICATION_DISPATCH_TIMEOUT = 'the dispatched child did not leave inside its bounded wait';
 
 /** The handoff journeys' own instants, all after the proof settled: nothing here reads a wall clock. */
 const UNAVAILABLE_CLOCK = at(210);
@@ -870,6 +888,9 @@ async function runMaintenanceChild() {
         channel: heldView.channel,
         caseIdDigest: digest(heldView.caseId),
         conversationMatches: heldView.conversationId === conversationId,
+        // The dispatched conversation itself, bounded to a digest so a marker line never carries an id:
+        // the parent holds it against the conversation it read independently.
+        conversationIdDigest: digest(heldView.conversationId),
         messageIdDigest: digest(heldView.messageId),
         requestedAt: heldView.requestedAt,
         textLength: heldView.text.length,
@@ -1096,11 +1117,21 @@ function childEnv(values) {
   return env;
 }
 
-function runNode(script, args, env) {
-  const result = spawnSync(process.execPath, [script, ...args], { cwd: ROOT, encoding: 'utf8', env });
+function runNode(script, args, env, { timeoutMs = null } = {}) {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    env,
+    // A bounded wait, named by the one caller that asks for it: a child that stops inside its own model
+    // port must not be able to hang the run, and a wait that expired is reported instead of being read
+    // back as an exit the child never made.
+    ...(timeoutMs === null ? {} : { timeout: timeoutMs }),
+  });
   const stdout = result.stdout ?? '';
   return {
     status: result.status,
+    /** The wait expired before the child left: not a confirmed exit, and never read as one. */
+    timedOut: result.error?.code === 'ETIMEDOUT',
     output: `${stdout}${result.stderr ?? ''}`,
     line: (prefix) => stdout.split('\n').find((entry) => entry.startsWith(prefix)) ?? null,
     json: (prefix) => {
@@ -1188,10 +1219,12 @@ function runReadRole(role, databaseUrl, ledgerDsn, clock, extra = {}) {
       CONVERSATIONS_LOCAL_ASSISTANT_PORT: assistant === null ? null : assistant.port,
       CONVERSATIONS_LOCAL_ASSISTANT_TOKEN: assistant === null ? null : assistant.token,
     }),
+    { timeoutMs: extra.timeoutMs ?? null },
   );
   const prefix = role === '--page' ? 'READ_PAGE ' : role === '--seed' ? 'READ_SEED ' : 'READ_STATE ';
   return {
     ok: run.status === 0,
+    timedOut: run.timedOut,
     report: run.json(prefix),
     heldView: run.json('HELD_VIEW '),
     dispatch: run.json('PUBLICATION_DISPATCHED '),
@@ -1511,6 +1544,121 @@ async function readApplicationFacts(databaseUrl, challenge, conversationId) {
 }
 
 /**
+ * The publication lane's own narrow snapshot of the exact identities its claim is about.
+ *
+ * `readApplicationFacts` reduces the conversation to a transcript index, the finished continuation and
+ * a handful of counts, which is enough for the read journeys but says only that *a* receipt, *a* slot
+ * and *a* held link still exist. The publication claim is narrower and more exact than that, so this
+ * read states the few rows it is about and nothing else: the accepted `ConversationReceipt` itself —
+ * its caller `M`, the server message identity it derived, the acceptance instant and the
+ * checkpoint/decision it bound — the one `ConversationTurn` that holds the slot with its owner and the
+ * instant it was reserved, and the continuation, completion, proof-scope and issuance-intent identities
+ * behind that held turn.
+ *
+ * Every identifier leaves this function only as a short digest, so two reads are compared for exact
+ * equality of the same identities and no identifier is ever printed. All statements are plain SELECTs
+ * issued inside one `RepeatableRead` transaction, so the groups are of one instant, and a read that
+ * fails is `null` rather than an empty snapshot.
+ */
+async function readPublicationSnapshot(databaseUrl, conversationId, challenge) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  const verificationId = challenge?.verificationId ?? null;
+  try {
+    const [receipts, turns, scopes, intents, continuations, completions, verdicts, slots, deliveries] =
+      await prisma.$transaction(
+        (db) => Promise.all([
+          db.conversationReceipt.findMany({ where: { companyId: COMPANY_ID, conversationId } }),
+          db.conversationTurn.findMany({ where: { companyId: COMPANY_ID, conversationId } }),
+          db.conversationProofScope.findMany({ where: { companyId: COMPANY_ID, conversationId } }),
+          db.conversationIssuanceIntent.findMany({ where: { companyId: COMPANY_ID, conversationId } }),
+          db.conversationContinuation.findMany({ where: { companyId: COMPANY_ID, conversationId } }),
+          db.conversationProofCompletion.findMany({ where: { companyId: COMPANY_ID, conversationId } }),
+          db.conversationProofVerdict.findMany({
+            where: { companyId: COMPANY_ID, verificationId: verificationId ?? undefined },
+            orderBy: { attemptNumber: 'asc' },
+          }),
+          db.verificationAttemptReservation.findMany({
+            where: { companyId: COMPANY_ID, verificationId: verificationId ?? undefined },
+            orderBy: { attemptNumber: 'asc' },
+          }),
+          db.inboundDelivery.findMany({ where: { companyId: COMPANY_ID } }),
+        ]),
+        { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 20_000 },
+      );
+    const heldLink = deliveries.filter((delivery) =>
+      verificationId === null
+        ? delivery.heldVerificationId !== null
+        : delivery.heldVerificationId === verificationId);
+    return {
+      receipts: receipts.map((row) => ({
+        callerDigest: digest(row.clientMessageId),
+        serverMessageDigest: row.messageId === null ? null : digest(row.messageId),
+        state: row.state,
+        acceptedAt: isoOrNull(row.acceptedAt),
+        admissionOrdinal: row.admissionOrdinal === null ? null : Number(row.admissionOrdinal),
+        checkpointDigest: row.checkpointId === null ? null : digest(row.checkpointId),
+        decisionDigest: row.decisionId === null ? null : digest(row.decisionId),
+        replayExpiresAt: isoOrNull(row.replayExpiresAt),
+        disposedAt: isoOrNull(row.disposedAt),
+        witnessPresent: row.witnessDigest !== null,
+      })),
+      turns: turns.map((row) => ({
+        ownerDigest: digest(row.clientMessageId),
+        state: row.state,
+        reservedAt: isoOrNull(row.reservedAt),
+      })),
+      scopes: scopes.map((row) => ({
+        verificationDigest: digest(row.verificationId),
+        aliasDigest: digest(row.challengeAlias),
+        issueKeyDigest: digest(row.issueKey),
+        attemptLimit: row.attemptLimit,
+        expiresAt: isoOrNull(row.expiresAt),
+        recordedAt: isoOrNull(row.recordedAt),
+      })),
+      intents: intents.map((row) => ({
+        verificationDigest: digest(row.verificationId),
+        aliasDigest: digest(row.challengeAlias),
+        issueKeyDigest: digest(row.issueKey),
+        ownerDigest: digest(row.clientMessageId),
+        state: row.state,
+        generation: row.generation,
+        contactingAt: isoOrNull(row.contactingAt),
+        activatedAt: isoOrNull(row.activatedAt),
+        promptedAt: isoOrNull(row.promptedAt),
+      })),
+      continuations: continuations.map((row) => ({
+        ownerDigest: digest(row.clientMessageId),
+        aliasDigest: digest(row.challengeAlias),
+        state: row.state,
+        queuedAt: isoOrNull(row.queuedAt),
+        dueAt: isoOrNull(row.dueAt),
+        attemptCount: row.attemptCount,
+        completedAt: isoOrNull(row.completedAt),
+        retiredAt: isoOrNull(row.retiredAt),
+      })),
+      completions: completions.map((row) => ({
+        verificationDigest: digest(row.verificationId),
+        submissionDigest: digest(row.submissionRef),
+        ownerDigest: digest(row.clientMessageId),
+        aliasDigest: digest(row.challengeAlias),
+        attemptNumber: row.attemptNumber,
+        state: row.state,
+        grantedAt: isoOrNull(row.grantedAt),
+        completedAt: isoOrNull(row.completedAt),
+      })),
+      verdicts: verdicts.map((row) => `${row.result}:${row.attemptNumber}`),
+      slots: slots.map((slot) => slot.outcome),
+      heldLinks: heldLink.length,
+    };
+  } catch {
+    return null;
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
  * The provider's own ledger, counted strictly per this challenge, on this driver's own connection.
  *
  * One invocation is one actual check entry and one result is one realized verdict, so a reply that
@@ -1533,6 +1681,39 @@ async function readProviderLedger(ledgerDsn, challenge) {
       invocations: invocations[0]?.count ?? 0,
       results: results.length,
       outcomes: results.map((row) => row.outcome).sort(),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The provider's own issuance rows, counted strictly for this tenant on this driver's own connection.
+ *
+ * The check counts above say what the proof path did; this says what the issue path did, and the two
+ * are separate on purpose. One invocation is one actual issue entry, committed before the connector
+ * validated anything, and one acceptance is one realized issue under one immutable issue key, so
+ * `keys` is the number of distinct realized keys. An entry count is only ever asserted to be at least
+ * the realization that succeeded: the claim loop may enter more than once under one key, while exactly
+ * one realization can exist. A repeat that re-issued, or a publication that issued at all, is therefore
+ * visible as a number rather than inferred.
+ */
+async function readProviderIssuanceCounts(ledgerDsn) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
+  try {
+    const rows = await prisma.$queryRaw`
+      SELECT
+        (SELECT count(*)::int FROM conversations_fixture.issuance_invocation
+          WHERE company_id = ${COMPANY_ID}::uuid) AS invocations,
+        (SELECT count(*)::int FROM conversations_fixture.issuance_acceptance
+          WHERE company_id = ${COMPANY_ID}::uuid) AS acceptances,
+        (SELECT count(DISTINCT issue_key)::int FROM conversations_fixture.issuance_acceptance
+          WHERE company_id = ${COMPANY_ID}::uuid) AS keys`;
+    return {
+      invocations: Number(rows[0]?.invocations ?? 0),
+      acceptances: Number(rows[0]?.acceptances ?? 0),
+      keys: Number(rows[0]?.keys ?? 0),
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
@@ -2850,6 +3031,15 @@ async function main() {
  * effect. A fresh normal child then publishes the one guarded reply and releases exactly that slot, and
  * one repeated pass afterwards changes no identity, invocation or effect.
  *
+ * Because this lane's claim is about the receipt and the slot themselves and not just about their
+ * presence, the read beside the reduced facts is a narrow snapshot of the exact rows: the accepted
+ * receipt with its caller `M`, its server message identity, its acceptance instant and the
+ * checkpoint/decision it bound; the one turn that holds the slot with its owner and its `reservedAt`;
+ * and the continuation, completion, proof-scope and issuance-intent identities behind that turn, plus
+ * the provider's own issue and check counts. Every identifier in that snapshot is a digest, so the
+ * before and after reads are compared exactly and nothing is printed. The interrupted child alone is
+ * given a bounded wait, and a wait that expires is reported as such rather than read back as an exit.
+ *
  * This is a service-port interruption on a local model port. It is not a mounted HTTP lane and it makes
  * no claim about a stop inside a database transaction.
  */
@@ -2864,15 +3054,68 @@ async function publicationInterruptionJourney(application, ledger) {
   const held = (facts) =>
     `${facts.continuations.length} continuation(s) state=${facts.continuations[0]?.state ?? 'none'}`
     + ` openTurns=${facts.openTurns} reply=${facts.replyDigestPresent}`;
+  /** How many final replies the transcript holds: the normal pass drafts one, every later pass none. */
+  const replies = (facts) => facts.members.filter((member) => member.provenance === 'model_reply').length;
+  /** The bounded facts one snapshot states: shapes and counts, never an identifier. */
+  const snapshotOf = (state) =>
+    state === null
+      ? 'observation_unavailable'
+      : `receipts=${state.receipts.length} turns=${state.turns.length}`
+        + ` scopes=${state.scopes.length} intents=${state.intents.length}`
+        + ` continuations=${state.continuations.length} completions=${state.completions.length}`
+        + ` slots=${state.slots.join('|') || 'none'} heldLinks=${state.heldLinks}`;
   /** Whether the provider's own ledger is still exactly one entry and one realized match. */
   const oneCheck = (counts) =>
     counts !== null
     && counts.invocations === 1
     && counts.results === 1
     && JSON.stringify(counts.outcomes) === JSON.stringify(['matched']);
+  /**
+   * The facts of one snapshot the interruption and every later pass must leave exactly as they found
+   * them: the receipt, the turn that holds the slot, the challenge and intent identities, the
+   * continuation's own state and the completion's.
+   *
+   * A pass's own scheduling counters are deliberately not part of it — the intent generation, the
+   * continuation's `dueAt` and `attemptCount` are what a scan may move while it works, and reading a
+   * move of those as a moved identity would make this lane assert something the claim never says.
+   */
+  const stable = (state) =>
+    state === null
+      ? null
+      : JSON.stringify({
+          receipts: state.receipts,
+          turns: state.turns,
+          scopes: state.scopes,
+          intents: state.intents.map((intent) => ({
+            verificationDigest: intent.verificationDigest,
+            aliasDigest: intent.aliasDigest,
+            issueKeyDigest: intent.issueKeyDigest,
+            ownerDigest: intent.ownerDigest,
+            state: intent.state,
+            activatedAt: intent.activatedAt,
+            promptedAt: intent.promptedAt,
+          })),
+          continuations: state.continuations.map((continuation) => ({
+            ownerDigest: continuation.ownerDigest,
+            aliasDigest: continuation.aliasDigest,
+            state: continuation.state,
+            queuedAt: continuation.queuedAt,
+            completedAt: continuation.completedAt,
+            retiredAt: continuation.retiredAt,
+          })),
+          completions: state.completions,
+          verdicts: state.verdicts,
+          slots: state.slots,
+          heldLinks: state.heldLinks,
+        });
+  /** Whether the provider realized exactly one issue under exactly one key for this tenant. */
+  const oneIssue = (counts) =>
+    counts !== null && counts.acceptances === 1 && counts.keys === 1 && counts.invocations >= 1;
 
   const before = await readApplicationFacts(application.url, challenge, conversationId);
   const ledgerBefore = await readProviderLedger(ledger.url, challenge);
+  const issuanceBefore = await readProviderIssuanceCounts(ledger.url);
+  const snapshotBefore = await readPublicationSnapshot(application.url, conversationId, challenge);
   check(
     'the verified case holds one queued continuation, the held slot and no final reply',
     members(before) === JSON.stringify(['1:customer:receipt_linked_inbound', '2:assistant:issued_prompt']) &&
@@ -2884,33 +3127,91 @@ async function publicationInterruptionJourney(application, ledger) {
       JSON.stringify(before.verdicts) === JSON.stringify(['verified']) &&
       before.completions.length === 1 &&
       before.identityVerifiedEvents === 1 &&
-      oneCheck(ledgerBefore),
+      oneCheck(ledgerBefore) &&
+      oneIssue(issuanceBefore),
     held(before),
   );
 
-  // 1. The interruption: one compiled maintenance child, stopped inside its own model port.
+  // The exact rows the interruption must not move: one accepted receipt, one turn owning the slot, and
+  // the one challenge, intent and continuation of that held turn.
+  check(
+    'the held turn is one accepted receipt with its server message, instant, checkpoint and decision',
+    snapshotBefore !== null &&
+      snapshotBefore.receipts.length === 1 &&
+      snapshotBefore.receipts[0].state === 'accepted' &&
+      snapshotBefore.receipts[0].serverMessageDigest === before.customerDigest &&
+      snapshotBefore.receipts[0].acceptedAt !== null &&
+      Number.isInteger(snapshotBefore.receipts[0].admissionOrdinal) &&
+      snapshotBefore.receipts[0].admissionOrdinal >= 1 &&
+      snapshotBefore.receipts[0].checkpointDigest !== null &&
+      snapshotBefore.receipts[0].decisionDigest !== null &&
+      snapshotBefore.receipts[0].witnessPresent === true &&
+      snapshotBefore.receipts[0].disposedAt === null &&
+      snapshotBefore.turns.length === 1 &&
+      snapshotBefore.turns[0].state === 'accepted' &&
+      snapshotBefore.turns[0].ownerDigest === snapshotBefore.receipts[0].callerDigest &&
+      snapshotBefore.turns[0].reservedAt !== null,
+    snapshotOf(snapshotBefore),
+  );
+
+  check(
+    'that held turn owns one proof scope, one issuance intent, one completion and one queued continuation',
+    snapshotBefore !== null &&
+      snapshotBefore.scopes.length === 1 &&
+      snapshotBefore.scopes[0].verificationDigest === digest(challenge?.verificationId ?? '') &&
+      snapshotBefore.scopes[0].aliasDigest === digest(challenge?.challengeAlias ?? '') &&
+      snapshotBefore.intents.length === 1 &&
+      snapshotBefore.intents[0].state === 'active' &&
+      snapshotBefore.intents[0].verificationDigest === snapshotBefore.scopes[0].verificationDigest &&
+      snapshotBefore.intents[0].issueKeyDigest === snapshotBefore.scopes[0].issueKeyDigest &&
+      snapshotBefore.intents[0].ownerDigest === snapshotBefore.receipts[0].callerDigest &&
+      snapshotBefore.completions.length === 1 &&
+      snapshotBefore.completions[0].state === 'outstanding' &&
+      snapshotBefore.completions[0].verificationDigest === snapshotBefore.scopes[0].verificationDigest &&
+      snapshotBefore.continuations.length === 1 &&
+      snapshotBefore.continuations[0].state === 'queued' &&
+      snapshotBefore.continuations[0].ownerDigest === snapshotBefore.receipts[0].callerDigest &&
+      snapshotBefore.continuations[0].aliasDigest === snapshotBefore.scopes[0].aliasDigest &&
+      snapshotBefore.continuations[0].completedAt === null &&
+      snapshotBefore.continuations[0].retiredAt === null &&
+      snapshotBefore.heldLinks === 1 &&
+      snapshotBefore.verdicts.length === 1 &&
+      snapshotBefore.verdicts[0].startsWith('verified:') &&
+      JSON.stringify(snapshotBefore.slots) === JSON.stringify(['matched']),
+    snapshotOf(snapshotBefore),
+  );
+
+  // 1. The interruption: one compiled maintenance child, stopped inside its own model port. It is the
+  // one child of this file given a bounded wait, and the marker it leaves is held against the
+  // conversation and the customer member this driver read on its own connection.
   const interrupted = runReadRole('--maintain', application.url, ledger.url, PUBLICATION_DISPATCH_CLOCK, {
     conversationId,
     heldModel: 'model',
     publicationSeam: 'before-draft',
+    timeoutMs: PUBLICATION_DISPATCH_WAIT_MS,
   });
   check(
     'the interrupted pass stopped at its own model port after exactly one dispatch and before any draft',
-    interrupted.ok === true &&
+    interrupted.timedOut === false &&
+      interrupted.ok === true &&
       interrupted.dispatch?.seam === 'before-draft' &&
       interrupted.dispatch.calls === 1 &&
       interrupted.dispatch.view?.conversationMatches === true &&
+      interrupted.dispatch.view?.conversationIdDigest === digest(conversationId) &&
+      interrupted.dispatch.view?.messageIdDigest === before.customerDigest &&
       interrupted.dispatch.view?.textMatchesCustomer === true &&
       interrupted.dispatch.clock === PUBLICATION_DISPATCH_CLOCK &&
       interrupted.heldView === null &&
       interrupted.maintenance === null,
-    interrupted.output,
+    interrupted.timedOut ? PUBLICATION_DISPATCH_TIMEOUT : interrupted.output,
   );
 
   const after = await readApplicationFacts(application.url, challenge, conversationId);
   const ledgerAfter = await readProviderLedger(ledger.url, challenge);
+  const issuanceAfter = await readProviderIssuanceCounts(ledger.url);
+  const snapshotAfter = await readPublicationSnapshot(application.url, conversationId, challenge);
   check(
-    'the interruption changed nothing: the same queued continuation, held slot, receipt and proof',
+    'the interruption changed nothing: the same receipt, turn, continuation, queued slot and proof',
     JSON.stringify(after.continuations) === JSON.stringify(before.continuations) &&
       after.openTurns === before.openTurns &&
       after.heldLinks === before.heldLinks &&
@@ -2925,7 +3226,11 @@ async function publicationInterruptionJourney(application, ledger) {
       JSON.stringify(after.slots) === JSON.stringify(before.slots) &&
       JSON.stringify(after.slotSubmissionBindings) === JSON.stringify(before.slotSubmissionBindings) &&
       after.identityVerifiedEvents === 1 &&
-      oneCheck(ledgerAfter),
+      oneCheck(ledgerAfter) &&
+      JSON.stringify(issuanceAfter) === JSON.stringify(issuanceBefore) &&
+      oneIssue(issuanceAfter) &&
+      stable(snapshotAfter) === stable(snapshotBefore) &&
+      stable(snapshotAfter) !== null,
     held(after),
   );
 
@@ -2937,17 +3242,22 @@ async function publicationInterruptionJourney(application, ledger) {
   check(
     'a fresh normal pass publishes the one guarded reply and pauses or withholds nothing',
     published.ok === true &&
+      published.timedOut === false &&
       published.maintenance?.heldModel === 'model' &&
       published.maintenance.errors === 0 &&
       published.maintenance.proof?.scanned === 1 &&
       published.maintenance.proof.replied === 1 &&
       published.maintenance.proof.withheld === 0 &&
-      published.maintenance.proof.paused === 0,
+      published.maintenance.proof.paused === 0 &&
+      // The one draft this lane allows: the normal pass's own model port was asked exactly once.
+      published.heldView?.calls === 1,
     published.output,
   );
 
   const publishedFacts = await readApplicationFacts(application.url, challenge, conversationId);
   const ledgerPublished = await readProviderLedger(ledger.url, challenge);
+  const issuancePublished = await readProviderIssuanceCounts(ledger.url);
+  const snapshotPublished = await readPublicationSnapshot(application.url, conversationId, challenge);
   check(
     'the published reply is the guarded held sentence answering that receipt, and the slot is released',
     publishedFacts.replyDigestPresent === true &&
@@ -2961,6 +3271,7 @@ async function publicationInterruptionJourney(application, ledger) {
           '2:assistant:issued_prompt',
           '3:assistant:model_reply',
         ]) &&
+      replies(publishedFacts) === 1 &&
       publishedFacts.continuations.length === 1 &&
       publishedFacts.continuations[0].state === 'completed' &&
       publishedFacts.continuations[0].completedAt !== null &&
@@ -2968,8 +3279,30 @@ async function publicationInterruptionJourney(application, ledger) {
       publishedFacts.heldLinks === 0 &&
       JSON.stringify(publishedFacts.verdicts) === JSON.stringify(['verified']) &&
       publishedFacts.completions.length === 1 &&
-      oneCheck(ledgerPublished),
+      oneCheck(ledgerPublished) &&
+      oneIssue(issuancePublished),
     held(publishedFacts),
+  );
+
+  // The receipt survives publication unchanged and the slot it held is gone; publishing issued nothing,
+  // so the provider's own issue and check counts are where the interrupted pass left them.
+  check(
+    'publication retained that exact receipt and released its slot without a second issue',
+    snapshotPublished !== null &&
+      JSON.stringify(snapshotPublished.receipts) === JSON.stringify(snapshotBefore.receipts) &&
+      snapshotPublished.turns.length === 0 &&
+      snapshotPublished.continuations.length === 1 &&
+      snapshotPublished.continuations[0].state === 'completed' &&
+      snapshotPublished.continuations[0].completedAt !== null &&
+      snapshotPublished.continuations[0].ownerDigest === snapshotBefore.continuations[0]?.ownerDigest &&
+      snapshotPublished.continuations[0].aliasDigest === snapshotBefore.continuations[0]?.aliasDigest &&
+      JSON.stringify(snapshotPublished.verdicts) === JSON.stringify(snapshotBefore.verdicts) &&
+      JSON.stringify(snapshotPublished.slots) === JSON.stringify(snapshotBefore.slots) &&
+      snapshotPublished.heldLinks === 0 &&
+      JSON.stringify(issuancePublished) === JSON.stringify(issuanceBefore) &&
+      oneCheck(ledgerPublished) &&
+      oneIssue(issuancePublished),
+    snapshotOf(snapshotPublished),
   );
 
   // 3. One repeated pass: no second reply, and no identity, invocation or effect moved.
@@ -2980,17 +3313,23 @@ async function publicationInterruptionJourney(application, ledger) {
   check(
     'the repeated pass replies nothing and withholds nothing',
     repeated.ok === true &&
+      repeated.timedOut === false &&
       repeated.maintenance?.errors === 0 &&
       repeated.maintenance.proof?.replied === 0 &&
       repeated.maintenance.proof.withheld === 0 &&
-      repeated.maintenance.heldModel === 'model',
+      repeated.maintenance.heldModel === 'model' &&
+      // The one draft belongs to the publishing pass alone: this pass's port was never asked.
+      repeated.heldView?.calls === 0,
     repeated.output,
   );
   const repeatedFacts = await readApplicationFacts(application.url, challenge, conversationId);
   const ledgerRepeated = await readProviderLedger(ledger.url, challenge);
+  const issuanceRepeated = await readProviderIssuanceCounts(ledger.url);
+  const snapshotRepeated = await readPublicationSnapshot(application.url, conversationId, challenge);
   check(
     'the repeated pass changed no identity, invocation or effect',
     JSON.stringify(repeatedFacts.members) === JSON.stringify(publishedFacts.members) &&
+      replies(repeatedFacts) === 1 &&
       repeatedFacts.customerDigest === publishedFacts.customerDigest &&
       repeatedFacts.promptDigest === publishedFacts.promptDigest &&
       repeatedFacts.replyDigest === publishedFacts.replyDigest &&
@@ -3000,7 +3339,11 @@ async function publicationInterruptionJourney(application, ledger) {
       repeatedFacts.openTurns === 0 &&
       repeatedFacts.heldLinks === 0 &&
       repeatedFacts.conversation?.visibilityCounter === publishedFacts.conversation?.visibilityCounter &&
-      JSON.stringify(ledgerRepeated) === JSON.stringify(ledgerPublished),
+      JSON.stringify(ledgerRepeated) === JSON.stringify(ledgerPublished) &&
+      JSON.stringify(issuanceRepeated) === JSON.stringify(issuanceBefore) &&
+      oneIssue(issuanceRepeated) &&
+      stable(snapshotRepeated) === stable(snapshotPublished) &&
+      stable(snapshotRepeated) !== null,
     held(repeatedFacts),
   );
 

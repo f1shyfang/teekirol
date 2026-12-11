@@ -4203,7 +4203,7 @@ async function readMountedState(conversationId) {
     Promise.all([
       db.$queryRawUnsafe(
         `SELECT "admissionCounter"::int AS admissions, "visibilityCounter"::int AS visibility,
-                "caseId"::text AS case_id, "createdAt" AS created_at
+                "caseId"::text AS case_id, "createdAt" AS created_at, "startKey"::text AS start_key
            FROM "Conversation"
           WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
         COMPANY_ID,
@@ -4344,6 +4344,10 @@ async function readMountedState(conversationId) {
       admissions: Number(conversations[0].admissions ?? 0),
       visibility: Number(conversations[0].visibility ?? 0),
       caseId: conversations[0].case_id ?? null,
+      /** The durable created instant a start answer replays, and the start key it was admitted under. */
+      createdAt: instantOf(conversations[0].created_at),
+      /** `K` as the row holds it. It is compared against the key this run presented and never printed. */
+      startKey: conversations[0].start_key ?? null,
       receipts: receipts.map((row) => ({
         clientMessageId: row.client_message_id,
         state: row.state,
@@ -5653,7 +5657,8 @@ async function runMountedFirstWriterLane({ sdk }) {
    * `request` is handed one lane client per listener and its index, so a pair of equal requests and a
    * pair of different ones are the same mechanism. The two assertions here are the mechanism's own:
    * both requests reached a Fetch before either was forwarded, and each is its own request on its own
-   * listener with its own id.
+   * listener with its own canonical id — an answer that carried no id, or the same id twice, could not
+   * be attributed to a request at all, so this lane requires both ids to be canonical and distinct.
    */
   const raceOnBothListeners = async (label, request) => {
     const barrier = createArrivalBarrier({ parties: 2 });
@@ -5673,14 +5678,29 @@ async function runMountedFirstWriterLane({ sdk }) {
         + ` outcomes=${lanes.map((lane) => lane.records[0]?.arrival?.outcome ?? 'none').join(',')}`,
     );
     check(
-      `${prefix}: the ${label} pair is two own requests on two listeners, with distinct request ids`,
+      `${prefix}: the ${label} pair is two own requests on two listeners, with distinct canonical request ids`,
       lanes.every((lane, index) => lane.records.length === 1 && lane.records[0].target.startsWith(`${origins[index]}/`))
-        && (lanes[0].records[0]?.requestId ?? '') !== ''
+        && lanes.every((lane) => UUID.test(lane.records[0]?.requestId ?? ''))
         && lanes[0].records[0].requestId !== lanes[1].records[0]?.requestId,
-      `requests=${lanes.map((lane) => lane.records.length).join(',')}`,
+      `requests=${lanes.map((lane) => lane.records.length).join(',')}`
+        + ` ids=${lanes.map((lane) => (UUID.test(lane.records[0]?.requestId ?? '') ? 'canonical' : 'missing')).join(',')}`,
     );
     return { barrier, lanes, outcomes };
   };
+
+  /**
+   * Whether one recorded wire is a declared answer of its own route.
+   *
+   * The lane records each answer against the response it expected, and an answer is read here against a
+   * candidate the race itself allows for that same operation: its declared status, the headers that
+   * response requires and the body the artifact declares — `$ref`s, `allOf` intersections and the inline
+   * code enum included. One route with two candidates is how one race is distinguished without a second
+   * contract: a lane either answered that route's accepted shape or its declared refusal shape.
+   */
+  const wireIsDeclared = (record, candidate) =>
+    record !== undefined
+    && record !== null
+    && sdkContractIssues({ ...record, expected: candidate }).length === 0;
 
   /** The stable point of one held first turn: one inbound member and its one issued prompt. */
   const awaitAttachment = (where, conversationId) =>
@@ -5732,6 +5752,11 @@ async function runMountedFirstWriterLane({ sdk }) {
       startRace.lanes.map((lane) => lane.records[0]?.status ?? 'none').join(','),
     );
     check(
+      `${prefix}: each racing start wire is the start route's own declared success answer`,
+      startRace.lanes.every((lane) => wireIsDeclared(lane.records[0], { status: CONTRACT_STATUS.start, code: null })),
+      startRace.lanes.map((lane) => lane.records[0]?.operation ?? 'none').join(','),
+    );
+    check(
       `${prefix}: each equal start answer carries that conversation's canonical Location and no-store`,
       startRace.lanes.every((lane) =>
         lane.records[0]?.location === startLocation(conversationId) && lane.records[0]?.cacheControl === 'no-store'),
@@ -5750,6 +5775,19 @@ async function runMountedFirstWriterLane({ sdk }) {
         && beforeSend.receipts.length === 0
         && beforeSend.turns.length === 0,
       beforeSend === null ? 'observation_unavailable' : `receipts=${beforeSend.receipts.length}`,
+    );
+    // The start answer is held against the row it is about: the created instant the answer replays and
+    // the exact start key the row was admitted under. Neither value is printed; the key is reported only
+    // as whether the row carries it.
+    check(
+      `${prefix}: the durable start row carries that answer's created instant and exactly that start key`,
+      beforeSend !== null
+        && beforeSend.createdAt === instantOf(startedAt)
+        && beforeSend.startKey === FIRST_WRITER_START_KEY,
+      beforeSend === null
+        ? 'observation_unavailable'
+        : `created=${beforeSend.createdAt === instantOf(startedAt)}`
+          + ` startKey=${beforeSend.startKey === FIRST_WRITER_START_KEY}`,
     );
     if (beforeSend === null) return null;
 
@@ -5776,6 +5814,11 @@ async function runMountedFirstWriterLane({ sdk }) {
       `${prefix}: each duplicate first message is its own declared 202 on its own listener`,
       duplicateRace.lanes.every((lane) => lane.records[0]?.operation === 'send' && lane.records[0]?.status === 202),
       duplicateRace.lanes.map((lane) => lane.records[0]?.status ?? 'none').join(','),
+    );
+    check(
+      `${prefix}: each duplicate first message wire is the send route's own declared receipt answer`,
+      duplicateRace.lanes.every((lane) => wireIsDeclared(lane.records[0], { status: CONTRACT_STATUS.send, code: null })),
+      duplicateRace.lanes.map((lane) => lane.records[0]?.operation ?? 'none').join(','),
     );
 
     const challenge = await waitFor(`${prefix}: the first conversation's challenge`, async () => {
@@ -5815,6 +5858,23 @@ async function runMountedFirstWriterLane({ sdk }) {
         && transcriptCount(attachedFirst, 'assistant', 'model_reply') === 0,
       `fingerprints=${attachedFirst.fingerprints} members=${attachedFirst.members.length}`
         + ` replies=${transcriptCount(attachedFirst, 'assistant', 'model_reply')}`,
+    );
+    // Both equal-M answers are that exact conversation's one receipt, and the receipt of that C is the
+    // one both of them answered: the row is read for this conversation alone, so an answer carrying
+    // another C's identity could not match it.
+    check(
+      `${prefix}: both equal-M receipts are that exact conversation's one receipt and no other`,
+      duplicateAnswers.length === 2
+        && duplicateAnswers.every((answer) =>
+          answer.conversationId === conversationId
+            && answer.clientMessageId === FIRST_WRITER_MESSAGE
+            && answer.messageId === firstReceipt?.messageId
+            && answer.acceptedAt === firstReceipt?.acceptedAt)
+        && attachedFirst.receipts.length === 1
+        && firstReceipt?.state === 'accepted'
+        && firstReceipt?.ordinal !== null,
+      `answers=${duplicateAnswers.length} receipts=${attachedFirst.receipts.length}`
+        + ` same=${duplicateAnswers.every((answer) => answer.messageId === firstReceipt?.messageId)}`,
     );
 
     // ---- 3. another first conversation of the same tenant: two distinct valid first messages race.
@@ -5865,6 +5925,18 @@ async function runMountedFirstWriterLane({ sdk }) {
         && distinctRace.lanes.filter((lane) => lane.records[0]?.status === 409).length === 1
         && distinctRace.lanes.every((lane) => lane.records[0]?.operation === 'send'),
       distinctRace.lanes.map((lane) => lane.records[0]?.status ?? 'none').join(','),
+    );
+    // The two wires are told apart by the send route's own contract and not by a status alone: one lane
+    // answered the route's declared receipt, the other the declared refusal whose own code enum names
+    // `turn_pending`. Either answer read against the other candidate would fail, so the pair cannot pass
+    // as two of the same wire.
+    check(
+      `${prefix}: one racing wire is the send route's declared receipt and the other its declared 409`,
+      wireIsDeclared(distinctRace.lanes[acceptedIndex].records[0], { status: CONTRACT_STATUS.send, code: null })
+        && wireIsDeclared(distinctRace.lanes[refusedIndex].records[0], { status: CONTRACT_STATUS.send, code: 'turn_pending' })
+        && !wireIsDeclared(distinctRace.lanes[refusedIndex].records[0], { status: CONTRACT_STATUS.send, code: null }),
+      `accepted=${distinctRace.lanes[acceptedIndex].records[0]?.status ?? 'none'}`
+        + ` refused=${distinctRace.lanes[refusedIndex].records[0]?.status ?? 'none'}`,
     );
     const refusedLane = distinctRace.lanes[refusedIndex];
     check(
