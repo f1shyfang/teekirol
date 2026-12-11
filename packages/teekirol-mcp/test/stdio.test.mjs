@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { Client } from '@modelcontextprotocol/client';
@@ -210,4 +211,78 @@ test('a closed stdout reader gets one fixed diagnostic and a clean exit', { time
     'TRANSPORT_FAILURE\n',
     'exactly one fixed diagnostic line and no stack',
   );
+});
+
+test('a closed diagnostic reader neither fails the session nor the exit', { timeout: 30000 }, async () => {
+  const child = spawn(process.execPath, [entry], {
+    cwd: packageRoot,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdin.on('error', () => {});
+  const replies = [];
+  let remainder = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    remainder += chunk;
+    let end = remainder.indexOf('\n');
+    while (end >= 0) {
+      replies.push(JSON.parse(remainder.slice(0, end)));
+      remainder = remainder.slice(end + 1);
+      end = remainder.indexOf('\n');
+    }
+  });
+  const closed = once(child, 'close');
+  const started = Date.now();
+  try {
+    // Only the diagnostic pipe loses its reader; the protocol pipe stays open,
+    // so the child's next stderr write is the one that fails, and it fails the
+    // way real Node reports it: asynchronously, after `write` has returned.
+    child.stderr.destroy();
+    await once(child.stderr, 'close');
+
+    // Two malformed frames ask for the one fixed framing diagnostic, so the
+    // failed diagnostic write happens here, before any protocol traffic. The
+    // listing after them then proves the session itself recovered.
+    child.stdin.write('not a frame\n');
+    child.stdin.write('{"jsonrpc":"2.0"}\n');
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+        params: {
+          _meta: {
+            [PROTOCOL_VERSION_KEY]: MODERN_REVISION,
+            [CLIENT_CAPABILITIES_KEY]: {},
+          },
+        },
+      })}\n`,
+    );
+
+    const deadline = Date.now() + 10000;
+    while (replies.length === 0 && Date.now() < deadline) await delay(20);
+    assert.equal(replies.length, 1, 'the listing after the failed diagnostic write is answered');
+    assert.equal(replies[0].id, 1);
+    assert.equal(replies[0].result?.resultType, 'complete');
+    assert.deepEqual(
+      replies[0].result.tools.map((tool) => tool.name),
+      TOOL_NAMES,
+      'the catalog is served unchanged after the failed diagnostic write',
+    );
+
+    child.stdin.end();
+    const outcome = await Promise.race([
+      closed.then(([code, signal]) => ({ code, signal })),
+      delay(5000).then(() => null),
+    ]);
+    assert.notEqual(outcome, null, 'the process exits instead of waiting on the dead sink');
+    assert.equal(outcome.signal, null, 'no signal ends the process');
+    assert.equal(outcome.code, 0, 'a closed diagnostic reader is not an unhandled error');
+    assert.ok(Date.now() - started < 5000, 'the clean shutdown stays bounded');
+    assert.equal(remainder, '', 'no partial frame is left on the wire');
+    assert.equal(replies.length, 1, 'exactly one reply frame reaches the protocol pipe');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await closed.catch(() => {});
+  }
 });

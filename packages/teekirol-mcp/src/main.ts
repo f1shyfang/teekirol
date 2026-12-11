@@ -54,12 +54,59 @@ function createDiagnostics(sink: Writable): (code: CliDiagnostic) => void {
   return (code) => {
     if (emitted.has(code)) return;
     emitted.add(code);
-    try {
-      sink.write(`${code}\n`);
-    } catch {
-      // A broken diagnostic sink must not change the protocol outcome.
-    }
+    writeDiagnostic(sink, `${code}\n`);
   };
+}
+
+/**
+ * Writes one fixed diagnostic line behind a one-shot guard for the stream error
+ * a closing reader raises.
+ *
+ * Node reports a failed write through the stream's own `'error'` event after
+ * `write` has already returned, so a `try`/`catch` around the call cannot take
+ * it: with no listener attached, a diagnostic reader that closed surfaces as an
+ * uncaught exception, a stack on stderr and a nonzero exit instead of the one
+ * fixed line. Each write therefore carries its own guard, `once` removes it
+ * when that event arrives, and a scheduled immediate removes it when the sink
+ * reports the failure through the write callback alone or never settles at all.
+ * A sink that stops draining is never waited on: the line is written once, the
+ * listener and at most one immediate are the only handles it leaves, and
+ * shutdown proceeds without them.
+ */
+function writeDiagnostic(sink: Writable, line: string): void {
+  // A sink that already failed or ended cannot carry another line, and its
+  // write-after-destroy error would arrive with no guard left to take it.
+  if (sink.destroyed || sink.writableEnded) return;
+  let removal: ReturnType<typeof setImmediate> | undefined;
+  const settle = (): void => {
+    sink.off('error', settle);
+    if (removal === undefined) return;
+    clearImmediate(removal);
+    removal = undefined;
+  };
+  const rearm = (): void => {
+    if (removal !== undefined) clearImmediate(removal);
+    removal = setImmediate(settle);
+  };
+  sink.once('error', settle);
+  rearm();
+  try {
+    sink.write(line, (error?: Error | null) => {
+      if (error === undefined || error === null) {
+        // A clean callback cannot be followed by this write's own error, so the
+        // guard comes off now instead of one turn later.
+        settle();
+        return;
+      }
+      // Node emits that `'error'` right after this callback and the guard has
+      // to outlive the emission, so it is re-armed for one more turn.
+      sink.once('error', settle);
+      rearm();
+    });
+  } catch {
+    // A sink that throws synchronously reports the same failure inline.
+    settle();
+  }
 }
 
 function toTool(descriptor: ToolDescriptor): Tool {

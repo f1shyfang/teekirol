@@ -90,6 +90,7 @@ FRAME_DEADLINE = 5.0
 EXIT_LIMIT = 1.0
 RESUME_WINDOW = 0.5
 CANCEL_SETTLE = 0.06
+HOLD_WINDOW = 0.05
 QUIET_WINDOW = 0.15
 FILL_LIMIT = 2.0
 SLOW_READER_REQUESTS = 64
@@ -145,6 +146,7 @@ class Checks:
         self.responses = 0
         self.digest: str | None = None
         self.failures: list[str] = []
+        self.notes: dict[str, Any] = {}
 
     def expect(self, condition: object, code: str) -> bool:
         self.count += 1
@@ -672,6 +674,25 @@ class Wire:
             pause(0.002)
         raise HarnessError("FILL_TIMEOUT")
 
+    def hold_full_pipe(self, window: float = HOLD_WINDOW) -> float:
+        """Waits with the observed full pipe left exactly as full and unread.
+
+        An outside observer only sees the pending write once the descriptor
+        really refuses bytes, and a reader that resumes as soon as it notices
+        fullness frees that room before the child retries, so the window has to
+        pass with nothing read from stdout: the selector is not serviced here.
+        The process is rechecked so a lane that ended early fails here instead
+        of in the next read.
+        """
+        end = time.monotonic() + window
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return time.monotonic()
+            if self.process.poll() is not None:
+                raise HarnessError("HOLD_EXIT")
+            pause(min(0.005, remaining))
+
     def wait_exit(self, limit: float) -> tuple[int | None, float]:
         started = time.monotonic()
         while True:
@@ -996,6 +1017,7 @@ class Harness:
                 "checks": checks.count,
                 "digest": checks.digest,
                 "failures": checks.failures,
+                "notes": checks.notes,
             }
         )
 
@@ -1263,7 +1285,19 @@ class Harness:
             stalled_at = wire.observe_full_pipe()
             checks.equal(wire.pending_output(), wire.capacity, "PIPE_FULL")
             checks.expect(wire.process.poll() is None, "PIPE_PROCESS_ALIVE")
-            checks.expect(time.monotonic() - stalled_at < RESUME_WINDOW, "PIPE_RESUME_WINDOW")
+            # The pipe stays exactly this full and unread for one short window,
+            # so the pending write is observable while it is pending; the drain
+            # below still starts well inside the resume budget.
+            resumed_at = wire.hold_full_pipe(HOLD_WINDOW)
+            checks.equal(wire.pending_output(), wire.capacity, "PIPE_FULL_HELD")
+            checks.expect(resumed_at - stalled_at >= HOLD_WINDOW, "PIPE_HOLD_WINDOW")
+            checks.expect(resumed_at - stalled_at < RESUME_WINDOW, "PIPE_RESUME_WINDOW")
+            checks.notes.update(
+                {
+                    "pipe_capacity": wire.capacity,
+                    "held_seconds": round(resumed_at - stalled_at, 4),
+                }
+            )
             received = 0
             total = 0
             deadline = time.monotonic() + 30.0
@@ -1309,6 +1343,13 @@ class Harness:
             checks.expect(code is not None, "STALL_EXIT_DEADLINE")
             checks.expect(elapsed <= EXIT_LIMIT, "STALL_EXIT_WITHIN_SECOND")
             checks.expect(time.monotonic() - stalled_at >= STALL_FLOOR, "STALL_DEADLINE_DRIVEN")
+            checks.notes.update(
+                {
+                    "pipe_capacity": wire.capacity,
+                    "stalled_seconds": round(time.monotonic() - stalled_at, 4),
+                    "exit_seconds": round(elapsed, 4),
+                }
+            )
             checks.equal(code, 0, "STALL_EXIT_STATUS")
             wire.drain()
             checks.equal(wire.stderr_bytes, len(DIAGNOSTIC_TRANSPORT_FAILURE), "STALL_DIAGNOSTIC_BYTES")
