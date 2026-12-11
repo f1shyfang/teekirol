@@ -3269,7 +3269,9 @@ function retentionAdmissions(facts) {
       disposedAt: receipt.disposedAt,
       witnessPresent: receipt.witnessPresent,
       checkpointLinked: receipt.checkpointDigest !== null,
-      checkpointPresent: facts.checkpoints.some((row) => row.checkpointDigest === receipt.checkpointDigest),
+      checkpointPresent:
+        receipt.decisionDigest !== null &&
+        facts.checkpoints.some((row) => row.decisionDigest === receipt.decisionDigest),
       decisionPresent: decision !== null,
       intakeFingerprints: facts.fingerprints.filter(
         (row) => row.stage === 'intake' && row.logicalRequestDigest === logicalRequestDigest,
@@ -6659,6 +6661,18 @@ async function retentionBoundJourney(application, ledger) {
           row.intakeFingerprints >= 1 &&
           row.turnOwnedByReceipt === true,
       ),
+    afterFirst.detail,
+  );
+  const spentDecisionDigests = new Set(
+    spentFirst.filter((row) => row.state === 'spent').map((row) => row.decisionDigest),
+  );
+  const untouchedDecisionDigests = new Set(unspentFirst.map((row) => row.decisionDigest));
+  check(
+    `the physical checkpoint table holds exactly the ${expectedAdmissions - RETENTION_TICK_BOUND} untouched admissions' rows after the first pass, with no row left for a spent decision`,
+    afterFirst.counts.checkpoints === expectedAdmissions - RETENTION_TICK_BOUND &&
+      afterFirst.checkpoints.length === unspentFirst.length &&
+      afterFirst.checkpoints.every((row) => untouchedDecisionDigests.has(row.decisionDigest)) &&
+      afterFirst.checkpoints.every((row) => !spentDecisionDigests.has(row.decisionDigest)),
     afterFirst.detail,
   );
   check(
