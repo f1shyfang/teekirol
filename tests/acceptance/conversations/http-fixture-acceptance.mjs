@@ -14,10 +14,12 @@
  *
  *   1. Preconditions. The compiled artifacts exist, the external consumer resolves the installed
  *      package entry *inside its own* `node_modules/@teekirol/conversations`, the configured Python
- *      interpreter can import its assistant service, and both DSNs name a literal numeric loopback
- *      address and two different databases. This driver applies only the provider ledger's own
- *      existing DDL (`fixture-issuance-ledger.sql`); the application database is the operator's
- *      already migrated one.
+ *      interpreter can import its assistant service and its own PyYAML (the `yaml` the repository's
+ *      `uvicorn[standard]` requirement supplies, which loads the checked-in contract), and both DSNs
+ *      name a literal numeric loopback address and two different databases. The operator applies the
+ *      provider ledger's own existing DDL (`fixture-issuance-ledger.sql`) with `psql` — see Setup —
+ *      and this driver then only *reads* that ledger to prove its four tables are there, so it never
+ *      grows a second schema path. The application database is the operator's already migrated one.
  *   2. Flag off. The compiled baseline/pilot starts with `CONCIERGE_CONVERSATIONS_API_ENABLED=false`:
  *      `GET /health` answers, `POST /v1/conversations` is not a route at all (404), and the ordinary
  *      `PUT /guard-settings/versions` publishes the real Guardrails default revision under the local
@@ -34,10 +36,11 @@
  *   6. The journey over the installed SDK's own eight methods, on real Fetch:
  *      - start (its first normal answer is *dropped* in an ordinary caller lane and recovered with
  *        the identical `Idempotency-Key`),
- *      - the durable initial send and its receipt,
+ *      - the durable initial send, whose own 202 is *dropped* on a lane of its own: no caller there
+ *        ever re-sends its text,
  *      - a restart of the compiled process while the admitted turn's pending work is still running,
- *      a bodyless receipt retry across that restart that answers the same receipt, and the challenge
- *        polled afterwards on the restarted process,
+ *        the exact bodyless receipt retry across that restart (the only recovery, which answers the
+ *        same receipt) and the challenge polled afterwards on the restarted process,
  *      - one deliberate page read before the proof, which the surface refuses with `403
  *        verification_required` while the case is unproved: that refusal, not a pre-proof transcript,
  *        is what the driver asserts before it submits anything,
@@ -54,17 +57,36 @@
  *      - a second subject of the same credential, for which the conversation is absent.
  *   7. Wire behaviour, authorized: request ids, `no-store`, the start `Location`, and the routine
  *      shape/media/credential/route failures with the contract's statuses and envelope.
- *   8. A read-only observation of the database this run wrote, so a coordinator has independent
- *      counts (transcript roles and provenance, the case's adviser request, the released turn).
+ *   8. The same surface over ordinary `curl`, on the restarted listener: a second conversation of this
+ *      same tenant, credential and subject — with its own caller-chosen start key, message and
+ *      submission identities, so nothing of the SDK lane is overwritten — walks start and its
+ *      identical replay, send, the exact zero-byte retry, State, the state-dependent page refusal
+ *      before the proof, an ordinary correct proof and its exact zero-byte retry, the verified State
+ *      and page, and the explicit adviser request with its idempotent replay. Each child `curl` reads
+ *      its authorization header from a private `0600` config file and its body bytes from stdin, so
+ *      no secret, proof or sent text is ever an argument or an output line. Every answer's status,
+ *      declared headers, DTO names, allowed values and error envelope are compared with the checked-in
+ *      `packages/conversations/openapi/v1.yaml`, which that same interpreter loads through PyYAML's
+ *      safe loader in `lib/contract-artifact.mjs`; the routine refusals that lane also makes are the
+ *      missing credential with its Bearer challenge, an insufficient scope, an absent subject, a
+ *      wrong media type, malformed JSON, an undeclared field, a body on a bodyless request and an
+ *      absent conversation.
+ *   9. A read-only observation of the database this run wrote, so a coordinator has independent
+ *      counts (transcript roles and provenance, the case's adviser request, the released turn). When a
+ *      private retained root is named, the fixture provider's own booking ledger is pointed at a file
+ *      in that root and its absence is reported as the truthful record that this run realized no
+ *      booking write.
  *
  * Setup, with the repository's own commands. The operator provisions one dedicated, migrated
- * application database and one empty provider ledger database, both reachable over literal loopback
- * PostgreSQL, installs the packed SDK into an external project, and points the driver at a Python
- * environment that can run the assistant:
+ * application database and one empty provider ledger database, applies the provider's own ledger DDL
+ * to the second with `psql`, installs the packed SDK into an external project, and points the driver
+ * at a Python environment that can run the assistant:
  *
  *   pnpm build
  *   DATABASE_URL=postgresql://...@127.0.0.1:5432/teekirol_conversations_http \
  *     pnpm db:migrate:deploy
+ *   psql "postgresql://...@127.0.0.1:5432/teekirol_provider" -v ON_ERROR_STOP=1 \
+ *     -f tests/acceptance/conversations/fixture-issuance-ledger.sql
  *   PACK_DIR="$(mktemp -d)"; export CONVERSATIONS_HTTP_CONSUMER_DIR="$(mktemp -d)"
  *   (cd packages/conversations && npm pack --pack-destination "$PACK_DIR")
  *   (cd "$CONVERSATIONS_HTTP_CONSUMER_DIR" && npm init -y && npm install --offline --no-audit \
@@ -78,24 +100,31 @@
  *   CONVERSATIONS_HTTP_PYTHON=/abs/path/to/python \
  *     node tests/acceptance/conversations/http-fixture-acceptance.mjs
  *
+ * That interpreter is the one `apps/ai-service/requirements.txt` describes — `uvicorn[standard]`,
+ * `fastapi` and the PyYAML (`yaml`) it supplies — so one environment both runs the assistant and
+ * loads the contract.
+ *
  * Documented knobs, all optional except the four above:
  *
  *   CONVERSATIONS_HTTP_APP_PORT        the compiled application's literal loopback port (16472)
  *   CONVERSATIONS_HTTP_AI_PORT         the assistant's literal loopback port (16471)
  *   CONVERSATIONS_HTTP_FIXTURE_ROOT    an existing private directory to keep this run's bounded
- *                                      observation file in; it is never created or emptied here
+ *                                      observation file in, and the named booking ledger the fixture
+ *                                      provider is pointed at; it is never created or emptied here
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
  * run already answers on.
  *
- * Everything else is fixed by this file: one synthetic tenant, one principal and kid, one operator
- * session, one company GoKeyring set and one provider ledger, identical across the restart. The
- * bearer secret, the operator and service tokens and the verification code are generated per run,
- * travel only in child environments and request headers, and are never a command-line argument, a
- * URL or an output line. Requests are addressed only to the literal loopback port this file checked;
- * the SDK is given an observing Fetch that refuses any other origin and hands every request to the
- * real native Fetch.
+ * Everything else is fixed by this file: one synthetic tenant, one principal and its two kids (one
+ * carrying the whole scope ceiling, one read-only so an insufficient scope is a real refusal of this
+ * surface), one operator session, one company GoKeyring set and one provider ledger, identical
+ * across the restart. The bearer secrets, the operator and service tokens and the verification code
+ * are generated per run, travel only in child environments, request headers, a private `0600` curl
+ * config file and a child's stdin, and are never a command-line argument, a URL or an output line.
+ * Requests are addressed only to the literal loopback port this file checked; the SDK is given an
+ * observing Fetch that refuses any other origin and hands every request to the real native Fetch,
+ * and every `curl` child is a separate process bounded in time.
  *
  * Outcomes: exit `0` when every assertion passed, `1` when one failed, `2` when a precondition is
  * missing. This is one fixture journey, not the release suite: no root script runs it, and it starts
@@ -119,10 +148,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { readContractArtifact } from './lib/contract-artifact.mjs';
+
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
 const AI_DIR = join(ROOT, 'apps/ai-service');
 const LEDGER_DDL = join(ROOT, 'tests/acceptance/conversations/fixture-issuance-ledger.sql');
+const CONTRACT_ARTIFACT = join(ROOT, 'packages/conversations/openapi/v1.yaml');
 const apiRequire = createRequire(join(API_DIR, 'package.json'));
 
 // ------------------------------------------------------------------ reporting and bounded failure
@@ -163,6 +195,15 @@ const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
 const ENDPOINT = 'local.fixture.v1';
 const PRINCIPAL_ID = '6d2a4c3e-1f10-4b22-8333-944455566677';
 const KID_ID = '7e3b5d4f-2a21-4c33-8444-a55566677788';
+/**
+ * A second kid of the same principal, granted this surface's read scope only.
+ *
+ * A scope refusal has to be the surface's own `403 insufficient_scope`, so it is made with a real
+ * credential of this fixture that genuinely lacks the scope: this kid is provisioned from the same
+ * offline manifest and can never pass a start, send, proof or handoff route scope.
+ */
+const READ_ONLY_KID_ID = '8f4c6e5a-3b32-4d44-9555-b66677788899';
+const READ_ONLY_SCOPES = ['conversations:read'];
 const OPERATOR_ID = 'eeeeeeee-0000-4000-8000-000000000001';
 
 const SCOPES = ['conversations:start', 'conversations:send', 'conversations:read', 'conversations:verify'];
@@ -187,6 +228,17 @@ const M2_TEXT = 'Could I speak to a human about my booking, please?';
 const SUBJECT = 'synthetic-http-subject-0001';
 const OTHER_SUBJECT = 'synthetic-http-subject-0002';
 
+/**
+ * The caller-chosen identities of the separate `curl` lane.
+ *
+ * The lane is a second conversation of this same tenant, credential and subject — one the operator's
+ * own shell would start — so it carries identities of its own and can never replay, retry or prove
+ * anything of the SDK lane above.
+ */
+const CURL_START_KEY = '55555555-5555-4555-8555-555555555555';
+const CURL_MESSAGE = '66666666-6666-4666-8666-666666666666';
+const CURL_SUBMISSION = '77777777-7777-4777-8777-777777777777';
+
 // ------------------------------------------------------------------------------ run configuration
 
 const HOST = '127.0.0.1';
@@ -195,6 +247,10 @@ const READY_TIMEOUT_MS = 120_000;
 const POLL_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 500;
 const CAPTURE_LIMIT = 8 * 1024;
+
+/** One `curl` child's bound on the wire, and the bound on the child itself, which is longer. */
+const CURL_TIMEOUT_SECONDS = 20;
+const CURL_CHILD_BOUND_MS = (CURL_TIMEOUT_SECONDS + 10) * 1_000;
 
 const APP_PORT = literalPort('CONVERSATIONS_HTTP_APP_PORT', 16472);
 const AI_PORT = literalPort('CONVERSATIONS_HTTP_AI_PORT', 16471);
@@ -253,10 +309,12 @@ function requiredVariable(variable) {
  */
 const keyMaterial = (label) => createHash('sha256').update(`teekirol/http-acceptance/${label}`).digest('base64url');
 const KID_SECRET = randomBytes(32).toString('base64url');
+const READ_ONLY_KID_SECRET = randomBytes(32).toString('base64url');
 const OPERATOR_TOKEN = `synthetic-http-operator-${randomBytes(16).toString('hex')}`;
 const AI_SERVICE_TOKEN = `synthetic-http-assistant-${randomBytes(16).toString('hex')}`;
 const VERIFICATION_CODE = String(100_000 + (randomBytes(4).readUInt32BE(0) % 900_000));
 const BEARER = `tkc_${KID_ID}.${KID_SECRET}`;
+const READ_ONLY_BEARER = `tkc_${READ_ONLY_KID_ID}.${READ_ONLY_KID_SECRET}`;
 
 /** The private scratch root of this run: every manifest, fixture directory and log lives under it. */
 const RUN_ROOT = mkdtempSync(join(tmpdir(), 'teekirol-http-fixture-'));
@@ -273,6 +331,16 @@ const RETAINED_ROOT = (() => {
   if ((statSync(root).mode & 0o077) !== 0) fatal('CONVERSATIONS_HTTP_FIXTURE_ROOT must be private (0700 or stricter).');
   return root;
 })();
+
+/**
+ * The name of the fixture provider's own booking ledger inside a retained root.
+ *
+ * The composed application already reads `CONCIERGE_BOOKING_FIXTURE_FILE`, and its default lives in
+ * the per-process `CONCIERGE_FIXTURE_DIR` this run deletes. When an operator names a private retained
+ * root, that root is where the ledger belongs: it is outside the transient credential scratch, so a
+ * coordinator can read the realized booking effects after both journeys.
+ */
+const BOOKING_FIXTURE_NAME = 'booking-fixture.json';
 
 /** A fresh private directory under this run's scratch root. */
 function privateDir(prefix) {
@@ -292,6 +360,34 @@ for (const [label, path] of [
   if (!existsSync(path)) fatal(`the compiled artifact ${label} is missing. Run \`pnpm build\` first.`);
 }
 if (!existsSync(LEDGER_DDL)) fatal('the provider ledger DDL is missing from this checkout.');
+if (!existsSync(CONTRACT_ARTIFACT)) fatal('the checked-in Conversations OpenAPI artifact is missing from this checkout.');
+
+/**
+ * The interpreter this run's assistant is started with, and the one that loads the artifact below.
+ *
+ * It is required here, before the contract, because the same interpreter does both: its own PyYAML
+ * (supplied by the repository's `uvicorn[standard]` requirement) loads the checked-in artifact, so
+ * no YAML grammar is carried in this driver.
+ */
+const PYTHON = requiredVariable('CONVERSATIONS_HTTP_PYTHON');
+if (!existsSync(PYTHON)) fatal('CONVERSATIONS_HTTP_PYTHON must name an existing interpreter.');
+
+/**
+ * The contract this run holds its own answers against, read once before anything starts.
+ *
+ * The facts come from the checked-in artifact (`packages/conversations/openapi/v1.yaml`), loaded by
+ * the configured interpreter's own safe YAML loader, so the expected statuses, response header
+ * names, DTO names and allowed values are the published ones rather than a second table kept beside
+ * them. A loader that cannot place the artifact refuses here: a parity check against a half-read
+ * contract would only prove itself.
+ */
+const CONTRACT = (() => {
+  try {
+    return readContractArtifact({ path: CONTRACT_ARTIFACT, interpreter: PYTHON });
+  } catch {
+    return fatal('the checked-in Conversations OpenAPI artifact could not be read by CONVERSATIONS_HTTP_PYTHON.');
+  }
+})();
 
 /** The shared loopback rule the compiled process itself applies, used before opening anything. */
 const { checkLoopbackDatabaseUrlFor } = apiRequire('./dist/conversations/database-url.js');
@@ -358,9 +454,6 @@ const CONSUMER_ENTRY = (() => {
   return entry;
 })();
 
-const PYTHON = requiredVariable('CONVERSATIONS_HTTP_PYTHON');
-if (!existsSync(PYTHON)) fatal('CONVERSATIONS_HTTP_PYTHON must name an existing interpreter.');
-
 /**
  * The three literal loopback ports this run binds are checked to be free before anything starts.
  *
@@ -405,84 +498,18 @@ async function requireFreshApplicationDatabase() {
   }
 }
 
-// ----------------------------------------------------------------------------- ledger schema
-
 /**
- * Split one SQL script into statements, respecting quotes, dollar-quoted bodies and comments.
+ * The provider ledger's four tables, proved present on a read-only connection.
  *
- * The provider's DDL creates a trigger function whose body is dollar-quoted, so a naive split on
- * `;` would cut it in half. The script is a checkout artifact, not untrusted input, but the split
- * has to be exact all the same.
+ * The DDL itself is the operator's own setup step — `psql ... -f fixture-issuance-ledger.sql`, which
+ * that file documents — so this driver applies no schema of its own, splits no SQL and writes
+ * nothing to the ledger. What it does is what an operator can check afterwards: the four tables the
+ * fixture provider writes into are there in *this* database, before anything of this run is asked of
+ * it. A missing table is a precondition, not a finding.
  */
-function splitSqlStatements(sql) {
-  const statements = [];
-  let current = '';
-  let index = 0;
-  while (index < sql.length) {
-    const character = sql[index];
-    const next = sql[index + 1];
-    if (character === '-' && next === '-') {
-      const end = sql.indexOf('\n', index);
-      index = end === -1 ? sql.length : end;
-      current += '\n';
-      continue;
-    }
-    if (character === '/' && next === '*') {
-      const end = sql.indexOf('*/', index + 2);
-      index = end === -1 ? sql.length : end + 2;
-      current += ' ';
-      continue;
-    }
-    if (character === "'") {
-      let cursor = index + 1;
-      while (cursor < sql.length) {
-        if (sql[cursor] === "'" && sql[cursor + 1] === "'") {
-          cursor += 2;
-          continue;
-        }
-        if (sql[cursor] === "'") {
-          cursor += 1;
-          break;
-        }
-        cursor += 1;
-      }
-      current += sql.slice(index, cursor);
-      index = cursor;
-      continue;
-    }
-    if (character === '$') {
-      const tag = /^\$[A-Za-z_0-9]*\$/u.exec(sql.slice(index));
-      if (tag !== null) {
-        const open = tag[0];
-        const close = sql.indexOf(open, index + open.length);
-        const end = close === -1 ? sql.length : close + open.length;
-        current += sql.slice(index, end);
-        index = end;
-        continue;
-      }
-    }
-    if (character === ';') {
-      const statement = current.trim();
-      if (statement !== '') statements.push(statement);
-      current = '';
-      index += 1;
-      continue;
-    }
-    current += character;
-    index += 1;
-  }
-  const tail = current.trim();
-  if (tail !== '') statements.push(tail);
-  return statements;
-}
-
-/** Apply the provider's own existing DDL to its dedicated ledger, then prove all four tables exist. */
-async function applyProviderLedgerDdl() {
-  const statements = splitSqlStatements(readFileSync(LEDGER_DDL, 'utf8'));
-  if (statements.length === 0) return fatal('the provider ledger DDL is empty.');
+async function requireProviderLedgerTables() {
   const client = new PrismaClient({ datasourceUrl: LEDGER.url });
   try {
-    for (const statement of statements) await client.$executeRawUnsafe(statement);
     const rows = await client.$queryRawUnsafe(`
       SELECT to_regclass('conversations_fixture.issuance_invocation') IS NOT NULL AS "issuanceInvocation",
              to_regclass('conversations_fixture.issuance_acceptance') IS NOT NULL AS "issuanceAcceptance",
@@ -492,11 +519,12 @@ async function applyProviderLedgerDdl() {
     const row = rows[0] ?? {};
     const present = row.issuanceInvocation === true && row.issuanceAcceptance === true
       && row.proofInvocation === true && row.proofResult === true;
-    check('the provider ledger carries its own four tables', present, `statements=${statements.length}`);
-    return present;
+    if (!present) {
+      fatal('the provider ledger DSN has no four fixture tables: apply fixture-issuance-ledger.sql with psql first.');
+    }
+    check('the provider ledger carries its own four tables, read only', present);
   } catch {
-    check('the provider ledger carries its own four tables', false, 'ddl_refused');
-    return false;
+    fatal('the provider ledger DSN could not be read: it must be the dedicated, empty ledger database.');
   } finally {
     await client.$disconnect().catch(() => undefined);
   }
@@ -504,9 +532,14 @@ async function applyProviderLedgerDdl() {
 
 // ------------------------------------------------------------------------------ child processes
 
-/** One bounded capture of a child's output: the tail is kept, nothing is ever printed raw. */
-function captureProcess({ label, command, args, env, cwd }) {
-  const child = spawn(command, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+/**
+ * One bounded capture of a child's output: the tail is kept, nothing is ever printed raw.
+ *
+ * `input` is how a child that reads a request body receives it: the bytes travel over the child's
+ * own stdin and are never an argument of the command that runs it.
+ */
+function captureProcess({ label, command, args, env, cwd, input = null }) {
+  const child = spawn(command, args, { env, cwd, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
   const state = { label, child, stdout: '', stderr: '', code: undefined, signal: undefined };
   const append = (text, into) => (into + text).slice(-CAPTURE_LIMIT);
   child.stdout?.on('data', (chunk) => {
@@ -515,6 +548,7 @@ function captureProcess({ label, command, args, env, cwd }) {
   child.stderr?.on('data', (chunk) => {
     state.stderr = append(chunk.toString('utf8'), state.stderr);
   });
+  if (input !== null) child.stdin?.end(input);
   state.exited = new Promise((settle) => {
     child.once('exit', (code, signal) => {
       state.code = code;
@@ -665,6 +699,10 @@ function conversationFixtureEnv() {
     CONVERSATIONS_CURSOR_KEY: CURSOR_KEY,
     CONVERSATIONS_PROVISIONING_FILE: MANIFEST_PATH,
     CONVERSATIONS_START_RETRY_LIMIT: '3',
+    // The provider's own booking ledger is named only when a private root is retained, and this file
+    // never creates it: an absent ledger is the truthful record that this run realized no booking
+    // write, and a present one is the fixture's own evidence a coordinator reads afterwards.
+    ...(RETAINED_ROOT === null ? {} : { CONCIERGE_BOOKING_FIXTURE_FILE: join(RETAINED_ROOT, BOOKING_FIXTURE_NAME) }),
   };
 }
 
@@ -723,7 +761,12 @@ function writeProvisioningManifest() {
     companyId: COMPANY_ID,
     endpoint: ENDPOINT,
     scopeCeiling: SCOPES,
-    kids: [{ kid: KID_ID, secret: KID_SECRET, scopes: SCOPES, expiresAt: null }],
+    kids: [
+      { kid: KID_ID, secret: KID_SECRET, scopes: SCOPES, expiresAt: null },
+      // The read-only kid exists so an insufficient scope is a refusal of this surface with a real
+      // credential of this fixture, not a claim about one.
+      { kid: READ_ONLY_KID_ID, secret: READ_ONLY_KID_SECRET, scopes: READ_ONLY_SCOPES, expiresAt: null },
+    ],
   };
   writeFileSync(MANIFEST_PATH, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
   chmodSync(MANIFEST_PATH, 0o600);
@@ -749,12 +792,12 @@ async function runOfflineProvisioning() {
   const { code } = await state.exited;
   check('offline provisioning succeeds', code === 0, `code=${code}`);
   // The offline entry is redacted by construction; this driver proves it for this run's material.
-  const leaked = [KID_SECRET, VERIFICATION_CODE, OPERATOR_TOKEN, AI_SERVICE_TOKEN, 'postgresql://']
+  const leaked = [KID_SECRET, READ_ONLY_KID_SECRET, VERIFICATION_CODE, OPERATOR_TOKEN, AI_SERVICE_TOKEN, 'postgresql://']
     .filter((value) => state.stdout.includes(value) || state.stderr.includes(value));
   check('offline provisioning prints no secret, code or DSN', leaked.length === 0, `leaks=${leaked.length}`);
   check(
-    'offline provisioning reports the manifest kid',
-    state.stdout.includes(`kid=${KID_ID}`),
+    'offline provisioning reports both manifest kids',
+    state.stdout.includes(`kid=${KID_ID}`) && state.stdout.includes(`kid=${READ_ONLY_KID_ID}`),
     `stdout_digest=${digest(state.stdout)}`,
   );
 }
@@ -817,6 +860,627 @@ const TEMPLATE_SLOTS = new Set(['C', 'M', 'H', 'S']);
 
 /** The one success status each operation answers with, read from that same table. */
 const CONTRACT_STATUS = Object.fromEntries(WIRE_OPERATIONS.map((entry) => [entry.operation, entry.status]));
+
+// ------------------------------------------------------------------------- contract parity
+
+/** The published `operationId` of each of the eight operations this driver names. */
+const CONTRACT_OPERATION = {
+  start: 'startConversation',
+  send: 'sendMessage',
+  send_retry: 'retryMessage',
+  read: 'getConversation',
+  read_messages: 'listMessages',
+  verify: 'submitVerification',
+  verify_retry: 'retryVerification',
+  handoff: 'requestHandoff',
+};
+
+/** The failure codes this run asserts, with the status the artifact maps each one to. */
+const WIRE_FAILURES = {
+  invalid_request: 400,
+  invalid_credential: 401,
+  insufficient_scope: 403,
+  verification_required: 403,
+  not_found: 404,
+  unsupported_media_type: 415,
+};
+
+function isContractObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Whether the artifact's own path template is the method-and-suffixes shape this driver routes on. */
+function pathMatchesTemplate(path, suffixes) {
+  const segments = String(path).split('/').slice(1);
+  if (segments.length !== suffixes.length + 2) return false;
+  if (segments[0] !== 'v1' || segments[1] !== 'conversations') return false;
+  return suffixes.every((suffix, index) => {
+    const segment = segments[index + 2];
+    return TEMPLATE_SLOTS.has(suffix) ? /^\{[A-Za-z]+\}$/u.test(segment) : segment === suffix;
+  });
+}
+
+/**
+ * Compare this driver's own expectations with the checked-in artifact before any request is made.
+ *
+ * The driver spells the eight operations out for its own routing and observation; the artifact
+ * spells the published contract out for a partner. These checks are where the two have to agree —
+ * method, success status, path template, the two headers every answer carries, the `Location` of the
+ * start receipt, one declared DTO per body, and the status every failure code maps to. A divergence
+ * is a finding about the artifact or about this file, and it is reported before a listener exists.
+ */
+function checkContractParity() {
+  const declared = WIRE_OPERATIONS.filter(
+    (entry) => CONTRACT.operations[CONTRACT_OPERATION[entry.operation]] !== undefined,
+  );
+  check(
+    'the artifact declares all eight operations this run names',
+    declared.length === WIRE_OPERATIONS.length,
+    `declared=${declared.length}`,
+  );
+  const mistyped = WIRE_OPERATIONS.filter((entry) => {
+    const operation = CONTRACT.operations[CONTRACT_OPERATION[entry.operation]];
+    return operation === undefined || operation.method !== entry.method || operation.successStatus !== entry.status;
+  });
+  check(
+    'the artifact declares the method and success status of every operation',
+    mistyped.length === 0,
+    mistyped.map((entry) => entry.operation).join(','),
+  );
+  const untemplated = WIRE_OPERATIONS.filter((entry) => {
+    const operation = CONTRACT.operations[CONTRACT_OPERATION[entry.operation]];
+    return operation === undefined || !pathMatchesTemplate(operation.path, entry.suffixes);
+  });
+  check(
+    'the artifact declares the path template of every operation',
+    untemplated.length === 0,
+    untemplated.map((entry) => entry.operation).join(','),
+  );
+  const headerless = WIRE_OPERATIONS.filter((entry) => {
+    const operation = CONTRACT.operations[CONTRACT_OPERATION[entry.operation]];
+    return operation === undefined
+      || !operation.headers.includes('Cache-Control')
+      || !operation.headers.includes('X-Request-Id');
+  });
+  check(
+    'the artifact declares the two headers every answer carries',
+    headerless.length === 0,
+    headerless.map((entry) => entry.operation).join(','),
+  );
+  check(
+    'the artifact declares the Location header of the start receipt',
+    CONTRACT.operations.startConversation?.headers.includes('Location') === true,
+  );
+  const bodiless = WIRE_OPERATIONS.filter((entry) => {
+    const operation = CONTRACT.operations[CONTRACT_OPERATION[entry.operation]];
+    return operation === undefined
+      || operation.bodySchema === null
+      || CONTRACT.schema(operation.bodySchema) === null;
+  });
+  check(
+    'the artifact declares the DTO of every operation body',
+    bodiless.length === 0,
+    bodiless.map((entry) => entry.operation).join(','),
+  );
+  const unmapped = Object.entries(WIRE_FAILURES).filter(
+    ([code, status]) => CONTRACT.errorCodeStatus[code] !== status,
+  );
+  check(
+    'the artifact maps every failure code this run asserts to the same status',
+    unmapped.length === 0,
+    unmapped.map(([code]) => code).join(','),
+  );
+}
+
+/**
+ * Every way one answer body departs from the schema the artifact declares for it.
+ *
+ * A required name must be there, no name may appear that the artifact does not declare for the DTO
+ * (a compatible optional addition has to be published first), and every value is walked through its
+ * own `$ref`, `anyOf` branch, array item, `enum`, `const` and `pattern`. The walk answers the
+ * findings as bounded text; the caller decides which check reports them.
+ */
+function contractShapeIssues(value, node, where = 'body') {
+  if (!isContractObject(node)) return [`${where} has no declared schema`];
+  let resolved;
+  try {
+    resolved = CONTRACT.resolve(node);
+  } catch {
+    return [`${where} names a schema the artifact does not declare`];
+  }
+  if (!isContractObject(resolved)) return [`${where} names no schema object`];
+  if (Array.isArray(resolved.anyOf)) {
+    const branches = resolved.anyOf.map((branch) => contractShapeIssues(value, branch, where));
+    return branches.some((issues) => issues.length === 0) ? [] : branches[0];
+  }
+  const types = Array.isArray(resolved.type)
+    ? resolved.type
+    : resolved.type === undefined ? [] : [resolved.type];
+  if (value === null) {
+    return types.length === 0 || types.includes('null')
+      ? []
+      : [`${where} is null where the artifact declares ${types.join('|')}`];
+  }
+  if (types.includes('object') || isContractObject(resolved.properties)) {
+    if (!isContractObject(value)) return [`${where} is not an object`];
+    const required = Array.isArray(resolved.required) ? resolved.required : [];
+    const declaredNames = isContractObject(resolved.properties) ? Object.keys(resolved.properties) : [];
+    const issues = [];
+    for (const name of required) {
+      if (!Object.hasOwn(value, name)) issues.push(`${where} misses ${name}`);
+    }
+    for (const name of Object.keys(value)) {
+      if (!declaredNames.includes(name)) issues.push(`${where} declares no ${name}`);
+    }
+    for (const name of declaredNames) {
+      if (!Object.hasOwn(value, name)) continue;
+      issues.push(...contractShapeIssues(value[name], resolved.properties[name], `${where}.${name}`));
+    }
+    return issues;
+  }
+  if (types.includes('array')) {
+    if (!Array.isArray(value)) return [`${where} is not an array`];
+    return value.flatMap((item, index) => contractShapeIssues(item, resolved.items, `${where}[${index}]`));
+  }
+  const issues = [];
+  if (types.includes('string') && typeof value !== 'string') issues.push(`${where} is not a string`);
+  if ((types.includes('integer') || types.includes('number')) && typeof value !== 'number') {
+    issues.push(`${where} is not a number`);
+  }
+  if (types.includes('boolean') && typeof value !== 'boolean') issues.push(`${where} is not a boolean`);
+  if (typeof value === 'string' && Array.isArray(resolved.enum) && !resolved.enum.includes(value)) {
+    issues.push(`${where} is not one of the declared values`);
+  }
+  if (Object.hasOwn(resolved, 'const') && value !== resolved.const) {
+    issues.push(`${where} is not the declared constant`);
+  }
+  if (typeof value === 'string' && typeof resolved.pattern === 'string') {
+    let pattern;
+    try {
+      pattern = new RegExp(resolved.pattern, 'u');
+    } catch {
+      return [`${where} declares a pattern that cannot be read`];
+    }
+    if (!pattern.test(value)) issues.push(`${where} does not match the declared pattern`);
+  }
+  return issues;
+}
+
+// ------------------------------------------------------------------------------- curl wire lane
+
+/** One quoted `curl` configuration value, escaped as `curl` reads it back. */
+function curlConfigValue(value) {
+  return `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+}
+
+/** The last header block one `curl --dump-header` wrote, as lowercase names and their values. */
+function curlAnswerHeaders(headerText) {
+  const headers = {};
+  for (const block of String(headerText).split(/\r?\n\r?\n/u)) {
+    const lines = block.split(/\r?\n/u).filter((line) => line !== '');
+    if (lines.length === 0 || !/^HTTP\//u.test(lines[0])) continue;
+    for (const line of lines.slice(1)) {
+      const colon = line.indexOf(':');
+      if (colon === -1) continue;
+      headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+    }
+  }
+  return headers;
+}
+
+/**
+ * One ordinary `curl` request to the loopback listener, as a child process of its own.
+ *
+ * Three things are kept out of the command line: the URL, the method and every header — the
+ * authorization included — live in a private `0600` configuration file; the request body travels
+ * over the child's stdin, named in that file as `@-`, so a proof code or the text a caller sent is
+ * never an argument; and the answer is written by `curl` to a private file this process reads back.
+ * The directory is removed once the answer is in memory, and the child is bounded twice: `--max-time`
+ * on the wire and a bound on the process itself, so a listener that stopped answering cannot hold
+ * the run open. Nothing about the request is printed, by this file or by `curl` (`--silent`), except
+ * one `--show-error` line on a transport failure, which is never echoed raw.
+ */
+async function curlRequest({ label, method, path, headers = [], body = null }) {
+  const dir = privateDir('curl-');
+  const configPath = join(dir, 'request.conf');
+  const headerPath = join(dir, 'answer.headers');
+  const bodyPath = join(dir, 'answer.body');
+  const config = [
+    `url = ${curlConfigValue(`${APP_ORIGIN}${path}`)}`,
+    `request = ${curlConfigValue(method)}`,
+    ...headers.map(([name, value]) => `header = ${curlConfigValue(`${name}: ${value}`)}`),
+    ...(body === null ? [] : ['data-binary = "@-"']),
+  ];
+  writeFileSync(configPath, `${config.join('\n')}\n`, { mode: 0o600 });
+  chmodSync(configPath, 0o600);
+  const state = captureProcess({
+    label: `curl ${label}`,
+    command: 'curl',
+    args: [
+      '--config', configPath,
+      '--silent', '--show-error',
+      '--max-time', String(CURL_TIMEOUT_SECONDS),
+      '--dump-header', headerPath,
+      '--output', bodyPath,
+      '--write-out', '%{http_code}',
+    ],
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TMPDIR: tmpdir() },
+    cwd: dir,
+    input: body,
+  });
+  const bound = boundedDelay(CURL_CHILD_BOUND_MS);
+  const exit = await Promise.race([state.exited, bound.promise]);
+  bound.clear();
+  if (exit === null) {
+    await stopProcess(state);
+    rmSync(dir, { recursive: true, force: true });
+    return { label, ok: false, status: 0, headers: {}, text: '', body: undefined, exitCode: null };
+  }
+  let headerText = '';
+  let text = '';
+  try {
+    headerText = readFileSync(headerPath, 'utf8');
+  } catch {
+    headerText = '';
+  }
+  try {
+    text = readFileSync(bodyPath, 'utf8');
+  } catch {
+    text = '';
+  }
+  rmSync(dir, { recursive: true, force: true });
+  const reported = String(state.stdout).trim();
+  let parsed;
+  try {
+    parsed = text === '' ? undefined : JSON.parse(text);
+  } catch {
+    parsed = undefined;
+  }
+  return {
+    label,
+    ok: exit.code === 0,
+    exitCode: exit.code,
+    status: /^\d{3}$/u.test(reported) ? Number(reported) : 0,
+    headers: curlAnswerHeaders(headerText),
+    text,
+    body: parsed,
+  };
+}
+
+/**
+ * One `curl` success, judged against the operation the artifact declares for it.
+ *
+ * The status is the artifact's own success status for that operation, the headers are the two every
+ * answer carries, and the body is walked through the DTO the artifact names for it.
+ */
+function checkCurlSuccess(label, answer, operation) {
+  const declared = CONTRACT.operations[CONTRACT_OPERATION[operation]];
+  if (declared === undefined) {
+    check(`${label} names an operation the artifact declares`, false, operation);
+    return;
+  }
+  check(
+    `${label} answers the ${declared.successStatus} the artifact declares`,
+    answer.status === declared.successStatus,
+    `status=${answer.status}`,
+  );
+  check(`${label} is JSON`, (answer.headers['content-type'] ?? '').startsWith('application/json'));
+  check(`${label} is never cached`, answer.headers['cache-control'] === 'no-store');
+  const requestId = answer.headers['x-request-id'];
+  check(`${label} carries a canonical request id`, typeof requestId === 'string' && UUID.test(requestId));
+  const schema = declared.bodySchema === null ? null : CONTRACT.schema(declared.bodySchema);
+  const issues = schema === null
+    ? [`the artifact declares no schema for this operation`]
+    : contractShapeIssues(answer.body, schema);
+  check(`${label} answers exactly the DTO the artifact declares`, issues.length === 0, issues.join(';'));
+}
+
+/**
+ * One `curl` failure, judged against the artifact's own code map and closed envelope.
+ *
+ * The status is the one the artifact maps the code to, the envelope is closed at both levels, and
+ * the request id in the body has to be the same server-generated value as the response header.
+ */
+function checkCurlFailure(label, answer, { code }) {
+  const status = CONTRACT.errorCodeStatus[code];
+  check(
+    `${label} answers the ${status} the artifact maps to ${code}`,
+    answer.status === status,
+    `status=${answer.status}`,
+  );
+  check(`${label} answers the contract code ${code}`, answer.body?.error?.code === code, answer.body?.error?.code ?? 'no_body');
+  const requestId = answer.headers['x-request-id'];
+  check(`${label} carries a canonical request id`, typeof requestId === 'string' && UUID.test(requestId));
+  check(`${label} repeats that exact request id in its envelope`, answer.body?.error?.requestId === requestId);
+  check(`${label} is never cached`, answer.headers['cache-control'] === 'no-store');
+  check(`${label} is JSON`, (answer.headers['content-type'] ?? '').startsWith('application/json'));
+  const issues = contractShapeIssues(answer.body, CONTRACT.schema('ErrorEnvelope'));
+  check(`${label} carries exactly the artifact's error envelope`, issues.length === 0, issues.join(';'));
+}
+
+/**
+ * Phase: the whole surface over ordinary `curl`, on a second conversation of this same fixture.
+ *
+ * The lane shares the tenant, the credential and the subject of the SDK journey, and nothing else:
+ * its own start key, message, submission and therefore its own conversation, so no answer of the SDK
+ * lane is replayed, retried or overwritten. What it walks is what an operator's shell would: start
+ * and its identical replay, one durable send, the exact zero-byte retry of that send, the State, the
+ * page refused while the case is unproved, one correct proof and its exact zero-byte retry, the
+ * verified State and page, and the explicit adviser request with its own idempotent replay. Then the
+ * routine refusals this surface has to make: no credential, a credential without the route scope, no
+ * subject, the wrong media type, malformed JSON, an undeclared field, bytes on a bodyless request and
+ * a conversation this caller never started.
+ */
+async function runCurlWireLane() {
+  const authorization = ['authorization', `Bearer ${BEARER}`];
+  const subject = ['x-teekirol-subject', SUBJECT];
+  const media = ['content-type', 'application/json'];
+
+  // ---- start, and the identical replay of the same scoped key.
+  const startHeaders = [authorization, subject, media, ['idempotency-key', CURL_START_KEY]];
+  const started = await curlRequest({ label: 'start', method: 'POST', path: BASE_PATH, headers: startHeaders, body: '{}' });
+  check('an ordinary curl request reaches the loopback listener', started.ok, `exit=${started.exitCode ?? 'none'}`);
+  checkCurlSuccess('the curl start', started, 'start');
+  const conversationId = started.body?.conversationId;
+  check('the curl start receipt names a canonical conversation', typeof conversationId === 'string' && UUID.test(conversationId));
+  if (typeof conversationId !== 'string' || !UUID.test(conversationId)) {
+    // Nothing below can be attributed to a conversation, and this lane does not guess one.
+    return { conversationId: null };
+  }
+  check(
+    'the curl start carries its canonical Location',
+    started.headers.location === startLocation(conversationId),
+    started.headers.location ?? 'no_location',
+  );
+
+  const replayed = await curlRequest({ label: 'start-replay', method: 'POST', path: BASE_PATH, headers: startHeaders, body: '{}' });
+  checkCurlSuccess('the replayed curl start', replayed, 'start');
+  check('the same scoped start key answers the identical receipt', replayed.text === started.text);
+  check('the same scoped start key answers the identical Location', replayed.headers.location === started.headers.location);
+  check(
+    'the replay is a second answer with its own request id',
+    replayed.headers['x-request-id'] !== started.headers['x-request-id'],
+  );
+
+  // ---- one durable send, and its exact zero-byte retry.
+  const sent = await curlRequest({
+    label: 'send',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ clientMessageId: CURL_MESSAGE, text: M1_TEXT }),
+  });
+  checkCurlSuccess('the curl send', sent, 'send');
+  check(
+    'the send receipt acknowledges this caller and this message',
+    sent.body?.conversationId === conversationId && sent.body?.clientMessageId === CURL_MESSAGE,
+  );
+  check('the send receipt was admitted', sent.body?.status === 'accepted', sent.body?.status ?? 'no_status');
+
+  const retried = await curlRequest({
+    label: 'send-retry',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages/${CURL_MESSAGE}/retry`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the curl zero-byte send retry', retried, 'send_retry');
+  check('the zero-byte retry answers the identical receipt', retried.text === sent.text);
+  check(
+    'the zero-byte retry is a second answer',
+    retried.headers['x-request-id'] !== sent.headers['x-request-id'],
+  );
+
+  // ---- the State, and the page refused while the case is unproved.
+  const stateBeforeProof = await waitFor('the curl conversation to expose its challenge', async () => {
+    const answer = await curlRequest({
+      label: 'state-before-proof',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}`,
+      headers: [authorization, subject],
+    });
+    return answer.body?.challenge === null || answer.body?.challenge === undefined ? null : answer;
+  });
+  checkCurlSuccess('the curl State before the proof', stateBeforeProof, 'read');
+  check(
+    'the unproved case is locked to this caller',
+    stateBeforeProof.body?.access === 'locked',
+    stateBeforeProof.body?.access ?? 'no_access',
+  );
+  check(
+    'the unproved case is answerable',
+    stateBeforeProof.body?.verificationState === 'answerable',
+    stateBeforeProof.body?.verificationState ?? 'no_state',
+  );
+  const challengeId = stateBeforeProof.body?.challenge?.challengeId;
+  check('the State exposes the public challenge handle', typeof challengeId === 'string' && UUID.test(challengeId));
+
+  const refusedPage = await curlRequest({
+    label: 'page-before-proof',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}/messages?limit=10`,
+    headers: [authorization, subject],
+  });
+  checkCurlFailure('the page before the proof', refusedPage, { code: 'verification_required' });
+
+  // ---- one ordinary correct proof, and its exact zero-byte retry.
+  const proof = await curlRequest({
+    label: 'proof',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/verification`,
+    headers: [authorization, subject, media],
+    body: JSON.stringify({ challengeId, submissionId: CURL_SUBMISSION, code: VERIFICATION_CODE }),
+  });
+  checkCurlSuccess('the curl proof', proof, 'verify');
+  check('the correct code settles as a completed proof', proof.body?.outcome === 'verified', proof.body?.outcome ?? 'no_outcome');
+
+  const proofRetry = await curlRequest({
+    label: 'proof-retry',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/verification/${challengeId}/submissions/${CURL_SUBMISSION}/retry`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the curl zero-byte proof retry', proofRetry, 'verify_retry');
+  check('the zero-byte proof retry answers the same verdict', proofRetry.text === proof.text);
+  check(
+    'the zero-byte proof retry is a second answer',
+    proofRetry.headers['x-request-id'] !== proof.headers['x-request-id'],
+  );
+
+  // ---- the proved State, and the protected page with its guarded reply.
+  const proved = await waitFor('the curl case to be proved', async () => {
+    const answer = await curlRequest({
+      label: 'state-after-proof',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}`,
+      headers: [authorization, subject],
+    });
+    return answer.body?.access === 'verified' ? answer : null;
+  });
+  checkCurlSuccess('the curl State after the proof', proved, 'read');
+  check('the proved case reports its committed state', proved.body?.verificationState === 'verified');
+  check('a proved State no longer exposes a challenge', proved.body?.challenge === null);
+
+  const page = await waitFor('the curl page to hold its guarded reply', async () => {
+    const answer = await curlRequest({
+      label: 'page',
+      method: 'GET',
+      path: `${BASE_PATH}/${conversationId}/messages?limit=50`,
+      headers: [authorization, subject],
+    });
+    const messages = Array.isArray(answer.body?.messages) ? answer.body.messages : [];
+    return messages.filter((message) => message.role !== 'customer').length >= 2 ? answer : null;
+  });
+  checkCurlSuccess('the curl page after the proof', page, 'read_messages');
+  check(
+    'the page holds the one admitted inbound',
+    (page.body?.messages ?? []).filter((message) => message.role === 'customer').length === 1,
+    `messages=${(page.body?.messages ?? []).length}`,
+  );
+
+  // ---- the explicit adviser request, and its own idempotent replay.
+  const handoffHeaders = [authorization, subject, media];
+  const requested = await curlRequest({
+    label: 'handoff',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/handoff`,
+    headers: handoffHeaders,
+    body: '{}',
+  });
+  checkCurlSuccess('the curl explicit handoff', requested, 'handoff');
+  check(
+    'the adviser request reports the status this case really has',
+    requested.body?.status === 'requested',
+    requested.body?.status ?? 'no_status',
+  );
+  const requestedAgain = await curlRequest({
+    label: 'handoff-replay',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/handoff`,
+    headers: handoffHeaders,
+    body: '{}',
+  });
+  checkCurlSuccess('the replayed curl explicit handoff', requestedAgain, 'handoff');
+  check('the replayed request answers the same open request', requestedAgain.text === requested.text);
+  const stateAfterHandoff = await curlRequest({
+    label: 'state-after-handoff',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}`,
+    headers: [authorization, subject],
+  });
+  checkCurlSuccess('the curl State after the handoff', stateAfterHandoff, 'read');
+  check(
+    'the State reports the queued request, not a transfer',
+    stateAfterHandoff.body?.handoff?.status === 'requested',
+    stateAfterHandoff.body?.handoff?.status ?? 'no_handoff',
+  );
+  check('the State keeps the proved case authority', stateAfterHandoff.body?.access === 'verified');
+
+  // ---- the refusals this surface has to make, all of them ordinary requests.
+  const unauthenticated = await curlRequest({
+    label: 'no-credential',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}`,
+    headers: [subject],
+  });
+  checkCurlFailure('a request with no credential', unauthenticated, { code: 'invalid_credential' });
+  check(
+    'a refused credential carries the bare Bearer challenge',
+    unauthenticated.headers['www-authenticate'] === 'Bearer',
+    unauthenticated.headers['www-authenticate'] ?? 'no_challenge',
+  );
+
+  const unscoped = await curlRequest({
+    label: 'insufficient-scope',
+    method: 'POST',
+    path: BASE_PATH,
+    headers: [['authorization', `Bearer ${READ_ONLY_BEARER}`], subject, media, ['idempotency-key', randomUUID()]],
+    body: '{}',
+  });
+  checkCurlFailure('a read-only credential asking to start', unscoped, { code: 'insufficient_scope' });
+
+  const noSubject = await curlRequest({
+    label: 'no-subject',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}`,
+    headers: [authorization],
+  });
+  checkCurlFailure('a request with no subject', noSubject, { code: 'invalid_request' });
+
+  const wrongMedia = await curlRequest({
+    label: 'wrong-media',
+    method: 'POST',
+    path: BASE_PATH,
+    headers: [authorization, subject, ['content-type', 'text/plain'], ['idempotency-key', randomUUID()]],
+    body: '{}',
+  });
+  checkCurlFailure('a start with a wrong media type', wrongMedia, { code: 'unsupported_media_type' });
+
+  const malformed = await curlRequest({
+    label: 'malformed-json',
+    method: 'POST',
+    path: BASE_PATH,
+    headers: [authorization, subject, media, ['idempotency-key', randomUUID()]],
+    body: '{"text":',
+  });
+  checkCurlFailure('a start with malformed JSON', malformed, { code: 'invalid_request' });
+
+  const undeclared = await curlRequest({
+    label: 'undeclared-field',
+    method: 'POST',
+    path: BASE_PATH,
+    headers: [authorization, subject, media, ['idempotency-key', randomUUID()]],
+    body: '{"limit":1}',
+  });
+  checkCurlFailure('a start with an undeclared field', undeclared, { code: 'invalid_request' });
+
+  const bytesOnRead = await curlRequest({
+    label: 'bytes-on-read',
+    method: 'GET',
+    path: `${BASE_PATH}/${conversationId}/messages`,
+    headers: [authorization, subject],
+    body: '{}',
+  });
+  checkCurlFailure('a page request that carries bytes', bytesOnRead, { code: 'invalid_request' });
+
+  const bytesOnRetry = await curlRequest({
+    label: 'bytes-on-retry',
+    method: 'POST',
+    path: `${BASE_PATH}/${conversationId}/messages/${CURL_MESSAGE}/retry`,
+    headers: [authorization, subject, media],
+    body: '{}',
+  });
+  checkCurlFailure('a body on a bodyless retry', bytesOnRetry, { code: 'invalid_request' });
+
+  const absent = await curlRequest({
+    label: 'absent-conversation',
+    method: 'GET',
+    path: `${BASE_PATH}/${randomUUID()}`,
+    headers: [authorization, subject],
+  });
+  checkCurlFailure('a conversation this caller never started', absent, { code: 'not_found' });
+
+  return { conversationId };
+}
 
 // ------------------------------------------------------------------------------ SDK observation
 
@@ -1105,12 +1769,44 @@ async function runSdkJourney({ sdk, firstApplication }) {
 
   const conversationId = startReceipt.conversationId;
 
-  // ---- the durable initial send, and its receipt.
-  const send = await client.sendMessage({ conversationId, clientMessageId: M1, text: M1_TEXT });
+  // ---- the durable initial send: its 202 is dropped in a lane of its own, and the exact bodyless
+  // retry across the restart below is the only recovery. Nothing is re-sent with its text.
+  const sendLane = createObservingFetch({ dropOperation: 'send' });
+  const sendClient = new sdk.ConversationsClient({
+    baseUrl: APP_ORIGIN,
+    token: BEARER,
+    subject: SUBJECT,
+    fetch: sendLane.fetch,
+  });
+  let sendFailure = null;
+  try {
+    await sendClient.sendMessage({ conversationId, clientMessageId: M1, text: M1_TEXT });
+  } catch (error) {
+    sendFailure = error;
+  }
+  const droppedSend = sendLane.takeDropped();
+  check(
+    'a dropped send answer is a network failure with a possibly committed write',
+    sendFailure !== null && sendFailure.name === 'ConversationsNetworkError' && sendFailure.commitUnknown === true,
+    sendFailure?.name ?? 'no_failure',
+  );
+  check(
+    'the dropped send answer had already served 202',
+    droppedSend?.status === 202,
+    `status=${droppedSend?.status ?? 'none'}`,
+  );
+  check(
+    'the send lane is that one body-carrying request',
+    sendLane.records.length === 1
+      && sendLane.records[0].operation === 'send'
+      && sendLane.records[0].bodyless === false,
+    sendLane.records.map((record) => `${record.method}:${record.operation}:${record.bodyless}`).join(','),
+  );
+  const send = droppedSend?.body ?? {};
   check('the initial message is admitted with a receipt', send.status === 'accepted' && send.conversationId === conversationId);
   check('the receipt names the message this caller sent', send.clientMessageId === M1);
-  check('the receipt carries a server message id', UUID.test(send.messageId));
-  check('the receipt carries an RFC 3339 instant', Number.isFinite(Date.parse(send.acceptedAt)));
+  check('the receipt carries a server message id', UUID.test(send.messageId ?? ''));
+  check('the receipt carries an RFC 3339 instant', Number.isFinite(Date.parse(send.acceptedAt ?? '')));
   const beforeRestart = await client.getConversation({ conversationId });
   check(
     'before the restart the turn is not yet proved',
@@ -1351,11 +2047,12 @@ async function runSdkJourney({ sdk, firstApplication }) {
   );
 
   // ---- every answer the SDK read on the real wire carried the transport facts the contract fixes.
-  // The three lanes are kept apart: the two ordinary ones owe the contract's success statuses, the
-  // locked read owes the 403 it declared, and the second subject's three reads owe a 404 each. Every
-  // record is attributed by the method and suffixes its own request carried, and compared against the
-  // status its lane declared before the answer arrived.
-  const successLane = [...startLane.records, ...proofLane.records];
+  // The lanes are kept apart: the ordinary ones (the start and its replay, the one send, the proof and
+  // its retry, the rest of the walk) owe the contract's success statuses, the locked read owes the 403
+  // it declared, and the second subject's three reads owe a 404 each. Every record is attributed by
+  // the method and suffixes its own request carried, and compared against the status its lane
+  // declared before the answer arrived.
+  const successLane = [...startLane.records, ...sendLane.records, ...proofLane.records];
   const refusalLane = [...lockedLane.records, ...absenceLane.records];
   const observedLane = [...successLane, ...refusalLane];
   const unnamed = observedLane.filter((record) => !Object.hasOwn(CONTRACT_STATUS, record.operation));
@@ -1471,25 +2168,66 @@ function writeObservationFile(observation) {
   return path;
 }
 
+/**
+ * What the fixture provider's own booking ledger holds, as a bounded observation.
+ *
+ * This file is the composed application's, not this driver's: it is written only when a booking
+ * operation is realized, and this run never creates, seeds or empties it. With a private retained
+ * root named, the fixture provider writes it there — outside the transient credential scratch — so a
+ * coordinator can read the same effects after both journeys. What comes back is a bounded fact
+ * (named, present, one digest), never the ledger's content.
+ */
+function readBookingLedger() {
+  if (RETAINED_ROOT === null) return { named: false, present: false };
+  const path = join(RETAINED_ROOT, BOOKING_FIXTURE_NAME);
+  if (!existsSync(path)) return { named: true, present: false };
+  try {
+    const text = readFileSync(path, 'utf8');
+    return { named: true, present: true, bytes: Buffer.byteLength(text, 'utf8'), digest: digest(text) };
+  } catch {
+    return { named: true, present: true, unreadable: true };
+  }
+}
+
 async function main() {
   const sdk = await loadConsumerSdk();
   check('the consumer resolves the installed package inside its own node_modules', existsSync(CONSUMER_ENTRY));
   check('the installed package is the published client', typeof sdk.ConversationsClient === 'function');
 
+  // The artifact is the expectation of the lane below, so it is compared with this file before a
+  // listener exists rather than after a request has been made.
+  checkContractParity();
+
+  // The interpreter runs the assistant and loads the artifact, so its assistant service and its own
+  // PyYAML (`yaml`, which the repository's `uvicorn[standard]` requirement supplies) are both proved
+  // here, before a listener exists.
   const pythonProbe = captureProcess({
     label: 'python-probe',
     command: PYTHON,
-    args: ['-c', 'import uvicorn, fastapi'],
+    args: ['-c', 'import uvicorn, fastapi, yaml'],
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TMPDIR: tmpdir(), PYTHONDONTWRITEBYTECODE: '1' },
     cwd: AI_DIR,
   });
   const pythonExit = await pythonProbe.exited;
   check('the configured interpreter can run the assistant', pythonExit.code === 0, `code=${pythonExit.code ?? 'signal'}`);
 
+  // The ordinary command an operator's shell would use, proved present before it is relied on. A
+  // missing `curl` is a missing precondition, not a failure of the surface.
+  const curlProbe = captureProcess({
+    label: 'curl-probe',
+    command: 'curl',
+    args: ['--version'],
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TMPDIR: tmpdir() },
+    cwd: ROOT,
+  });
+  const curlExit = await curlProbe.exited;
+  if (curlExit.code !== 0) fatal('curl is required by the wire lane of this driver and is not installed.');
+  check('curl is installed for the wire lane', curlExit.code === 0);
+
   check('the application DSN and the provider ledger are two databases', APPLICATION.database !== LEDGER.database);
   await requireFreePorts();
   await requireFreshApplicationDatabase();
-  await applyProviderLedgerDdl();
+  await requireProviderLedgerTables();
 
   // ---- a deterministic assistant with its held-reply fixture, on its own literal loopback port.
   const assistant = startAssistant({ label: 'assistant', port: AI_PORT, heldReply: true });
@@ -1525,8 +2263,12 @@ async function main() {
   // ---- phase 6: the routine wire behaviour, authorized, on the restarted listener.
   await runWireChecks(journey);
 
-  // ---- phase 7: the read-only observation of what these requests wrote.
+  // ---- phase 7: the same surface over ordinary curl, on a second conversation of this fixture.
+  const curlLane = await runCurlWireLane();
+
+  // ---- phase 8: the read-only observation of what these requests wrote.
   const observation = await readObservation(journey.conversationId);
+  const curlObservation = curlLane.conversationId === null ? null : await readObservation(curlLane.conversationId);
   if (observation === null) {
     check('the database this run wrote can be observed', false, 'observation_unavailable');
   } else {
@@ -1553,7 +2295,43 @@ async function main() {
     check('the case holds exactly one adviser request', observation.handoffs === 1, `handoffs=${observation.handoffs}`);
     check('the first turn was released, so no turn row is pending', observation.pendingTurns === 0, `turns=${observation.pendingTurns}`);
     check('one Guardrails revision is in force', observation.guardrailsRevision >= 1, `revision=${observation.guardrailsRevision}`);
-    check('this run wrote exactly one conversation', observation.conversations === 1, `conversations=${observation.conversations}`);
+    // Two conversations really were started by this run: the SDK lane's, and the curl lane's own. The
+    // count is the whole tenant, so it is also the fact that nothing else of it was written.
+    check(
+      'this run wrote exactly the two conversations it started',
+      observation.conversations === 2 && curlLane.conversationId !== null,
+      `conversations=${observation.conversations}`,
+    );
+    if (curlObservation === null) {
+      check('the curl lane conversation can be observed', false, 'observation_unavailable');
+    } else {
+      const curlRoles = curlObservation.transcript.map((row) => `${row.role}:${row.provenance}`).sort();
+      check(
+        'the curl conversation holds its admitted inbound, its prompt and its guarded reply',
+        curlObservation.transcript
+          .filter((row) => row.provenance === 'receipt_linked_inbound')
+          .reduce((total, row) => total + row.count, 0) === 1
+          && curlObservation.transcript.some((row) => row.provenance === 'issued_prompt' && row.count === 1)
+          && curlObservation.transcript
+            .filter((row) => row.provenance === 'model_reply')
+            .reduce((total, row) => total + row.count, 0) === 1,
+        curlRoles.join(','),
+      );
+      check(
+        'the curl conversation holds its one adviser request and no pending turn',
+        curlObservation.handoffs === 1 && curlObservation.pendingTurns === 0,
+        `handoffs=${curlObservation.handoffs} turns=${curlObservation.pendingTurns}`,
+      );
+    }
+
+    // The fixture provider's own booking ledger, read and never written here: an absent file is the
+    // truthful record that this normal fixture realized no booking write.
+    const bookingLedger = readBookingLedger();
+    check(
+      'the normal fixture realized no booking write',
+      bookingLedger.present === false,
+      `digest=${bookingLedger.digest ?? 'none'}`,
+    );
 
     const path = writeObservationFile({
       label: 'conversations-http-fixture',
@@ -1564,12 +2342,14 @@ async function main() {
         proof: 200,
         read: 200,
         handoff: 200,
+        curl: { start: 201, send: 202, retry: 202, proof: 200, page: 200, handoff: 200, refusedPage: 403 },
       },
       digests: {
         conversation: digest(journey.conversationId),
         firstMessage: digest(journey.beforeSecond[0]?.messageId ?? ''),
         prompt: digest(journey.beforeSecond[1]?.messageId ?? ''),
         reply: digest(journey.requested.page.messages.at(-1)?.messageId ?? ''),
+        curlConversation: digest(curlLane.conversationId ?? ''),
       },
       counts: {
         transcript: observation.transcript,
@@ -1577,6 +2357,9 @@ async function main() {
         pendingTurns: observation.pendingTurns,
         conversations: observation.conversations,
         guardrailsRevision: observation.guardrailsRevision,
+      },
+      effects: {
+        bookingLedger: bookingLedger.named ? (bookingLedger.present ? 'present' : 'absent') : 'not_named',
       },
     });
     console.log(

@@ -252,6 +252,16 @@ identifier values are the artifact's synthetic examples, so replace them with
 the ones you recorded. The cursor is required only for the continuation page
 shown further down, so the earlier examples run without one.
 
+Add `-i` (or `--write-out '%{http_code}\n'` with `--output`) when you want the
+status and headers on screen: each answer is `application/json` with
+`Cache-Control: no-store` and a server `X-Request-Id`, and the start receipt
+also carries `Location`. Responses are never cached and never fetched twice.
+Recovery is caller-managed and exact: repeat the **same** `Idempotency-Key` for a
+lost start answer, and repeat the **same bodyless retry** for a lost send or
+proof answer — never send the text, the code or a new key again. Against a local
+fixture the origin is a literal loopback address such as
+`http://127.0.0.1:16472`; HTTPS is required for anything that is not loopback.
+
 ```sh
 : "${TEEKIROL_URL:?set TEEKIROL_URL to the API origin, e.g. https://partner.example}"
 : "${TEEKIROL_TOKEN:?set TEEKIROL_TOKEN to tkc_<kid>.<secret>}"
