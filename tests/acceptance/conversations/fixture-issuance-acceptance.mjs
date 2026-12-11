@@ -21,15 +21,21 @@
  *      Its immutable tuple is captured here, so a later stage can prove nothing rewrote it.
  *   3. A dedicated process composes the full lifecycle with the trusted acceptance seam, which stops it
  *      at the one instant that matters: after the fixture provider committed the acceptance in its own
- *      ledger and before anything activated it. The app-side claim is already durable at that point, so
- *      the next process must find the app contacting and nothing else.
+ *      ledger and before anything activated it. The app-side claim — generation one, the contacting claim
+ *      this composition takes of its own intent — is already durable at that point, so the next process
+ *      must find the app contacting and nothing else.
  *   4. A process pointed at a second, initialized provider ledger that holds no row for this key proves
  *      what "absent" means: the real read-only lookup answers unknown, the intent keeps its original
  *      key, stays contacting, issues nothing and gains no verification, no grant and no proof.
- *   5. A fresh process on the real ledger recovers the acceptance by the normal application path and
- *      the real read-only connector: one activation, one pending verification, one exact held inbound
- *      link, one guarded prompt and its single durable marker. The provider holds exactly one
- *      invocation and one acceptance for this key, each read on the connection of this driver.
+ *   5. A fresh process on the real ledger recovers the acceptance by the normal application path: a
+ *      fenced application recovery claim of its own — the empty-ledger pass of step 4 is the one that
+ *      takes generation two, as `stillContacting.intent?.generation === 2` records — then one activation,
+ *      one pending verification, one exact held inbound link, one guarded prompt and its single durable
+ *      marker. That later claim hands the real read-only connector the exact company, verification and
+ *      original issue key and no generation argument at all, so it can only answer the one acceptance
+ *      the earlier claim already committed. Only the tightening scenario reaches generation two directly
+ *      for a successful recovery. The provider holds exactly one invocation and one acceptance for this
+ *      key, each read on the connection of this driver.
  *   6. A further ordinary process adds nothing: no second issue, no second verification, no second
  *      prompt, and every durable fact is the one the recovery committed.
  *
@@ -46,22 +52,30 @@
  * accepted key, writes exactly one pending `VerificationRecord` under that shorter deadline — the
  * intent's own nine-hundred-second deadline stays exactly as it was prepared — and publishes the one
  * prompt and the one held link, with no proof and no grant. A third revision at that same instant
- * restores the default window, and the readback proves it reissued nothing and rewrote nothing: the
- * provider still holds one call and one acceptance, and a looser revision cannot lengthen a window that
- * was written shorter. At exactly six hundred seconds the ordinary pass settles the challenge
- * `unavailable` rather than `expired` — one bounded `verification_withheld` audit, the exact turn
- * released, the held link cleared, the terminal record abandoned, the original prompt and receipt kept,
+ * restores the default window, and the readback after it compares the facts that revision could have
+ * moved: the same stage and generation, the same immutable deadline and persisted window, the same one
+ * pending record, the same one prompt and the same occupied turn and held delivery under their exact
+ * keys — while the provider still holds one call and one acceptance for this key, read on this driver's
+ * own connection. A looser revision cannot lengthen a window that was written shorter. At exactly six
+ * hundred seconds the ordinary pass settles the challenge `unavailable` rather than `expired` — one
+ * bounded `verification_withheld` audit, the exact turn released, the held link cleared, the terminal
+ * record abandoned, the original prompt and receipt kept,
  * and the immutable intent and the provider's one call and one effect exactly as they were. A pass after
  * that cutoff finds no candidate, writes no second audit, and the restored wider window revives nothing.
  *
  * The documented `--provider-refusal` run is a provider-only control, and it is reported as one. It
  * drives the compiled local fixture adapter alone, on its own fresh, initialized provider ledger, with
- * the application store kept empty and no intent prepared for it: one well-formed issue called at exactly
- * its own deadline is the adapter's own typed `out_of_date`, with one scoped invocation counted and no
- * acceptance realized, and the adapter's own read-only lookup of that same key then answers absent with
- * the counts unchanged. That is not the application's audited withholding of a definitive issue response:
+ * no intent prepared for it and its application half checked on a separate scratch database: the
+ * relevant application tables are counted with no tenant filter, so each count covers that whole store,
+ * and every counted table has to be zero both before and after with every count unchanged. One
+ * well-formed issue called at exactly its own deadline is the adapter's own
+ * typed `out_of_date`, with one scoped invocation counted and no acceptance realized, and the adapter's
+ * own read-only lookup of that same key then answers absent with the ledger counts unchanged. That is
+ * not the application's audited withholding of a definitive issue response:
  * this composition has no approved seam that yields a reliable rejection before the deadline, so no row of
  * this driver reaches the application half of that case, and it is reported here rather than improvised.
+ * The store claim is exactly that list of tables: it does not say the whole database is empty, and it
+ * says nothing about what any process read.
  *
  * Every count is a fixed number, an opaque identifier or a digest; no handle, key, token, address,
  * text, DSN or exception message is printed, and a failing child is reported in a bounded, redacted
@@ -843,6 +857,92 @@ function stableFacts(state) {
   };
 }
 
+/**
+ * The one occupied slot and the one held delivery of the conversation, as one explicit snapshot.
+ *
+ * Every member is a value the row really carries, or `null` when that row is absent, so two snapshots
+ * compare equal only when both readbacks saw the same rows. An equality is evidence only after the
+ * required members are proved present — `null` on both sides must never pass for a match — which is what
+ * [slotObserved] decides before either comparison below is read. Nothing here is printed: the two
+ * snapshots are compared in memory.
+ */
+function slotSnapshot(state) {
+  const conversation = state.conversation ?? null;
+  const receipt = state.receipt ?? null;
+  const turn = state.turn ?? null;
+  const held = state.deliveries.filter((delivery) => delivery.heldVerificationId !== null);
+  const delivery = held.length === 1 ? held[0] : null;
+  return {
+    conversation:
+      conversation === null
+        ? null
+        : {
+            companyId: conversation.companyId,
+            conversationId: conversation.conversationId,
+            ownerId: conversation.ownerId,
+            principalId: conversation.principalId,
+          },
+    receipt:
+      receipt === null
+        ? null
+        : {
+            companyId: receipt.companyId,
+            principalId: receipt.principalId,
+            conversationId: receipt.conversationId,
+            clientMessageId: receipt.clientMessageId,
+            messageId: receipt.messageId,
+            state: receipt.state,
+          },
+    turn:
+      turn === null
+        ? null
+        : {
+            companyId: turn.companyId,
+            conversationId: turn.conversationId,
+            clientMessageId: turn.clientMessageId,
+            state: turn.state,
+            reservedAt: isoOrNull(turn.reservedAt),
+          },
+    delivery:
+      delivery === null
+        ? null
+        : {
+            companyId: delivery.companyId,
+            channel: delivery.channel,
+            endpointRef: delivery.endpointRef,
+            address: delivery.address,
+            deliveryId: delivery.deliveryId,
+            messageId: delivery.messageId,
+            heldVerificationId: delivery.heldVerificationId,
+          },
+    heldDeliveries: held.length,
+  };
+}
+
+/** Whether a slot snapshot carries every member an equality between two of them may rest on. */
+function slotObserved(snapshot) {
+  return (
+    snapshot.conversation !== null &&
+    snapshot.receipt !== null &&
+    snapshot.turn !== null &&
+    snapshot.delivery !== null &&
+    snapshot.heldDeliveries === 1
+  );
+}
+
+/** The one published prompt, as the fields a restore is compared on, or `null` when none was read. */
+function promptSnapshot(message) {
+  if (message === null || message === undefined) return null;
+  return {
+    messageId: message.messageId,
+    inReplyToMessageId: message.inReplyToMessageId,
+    caseId: message.caseId,
+    companyId: message.companyId,
+    channel: message.channel,
+    createdAt: isoOrNull(message.createdAt),
+  };
+}
+
 /** Whether a child's own booking fixture shows no effect. */
 function noBookingEffect(booking) {
   if (booking?.snapshot === 'absent') return true;
@@ -908,6 +1008,101 @@ async function readProviderLedger(databaseUrl) {
 }
 
 // ---------------------------------------------------------------------------------- parent
+
+/**
+ * The application tables the provider-only control counts, by Prisma model and by table name.
+ *
+ * The list is the Conversations store itself — the conversation aggregate with its principals, owners,
+ * kids, aliases, receipts, receipt authorities, turns, intents, handles, proof scopes, verdicts,
+ * completions, continuations, transcript memberships and budgets — plus the case, case-origin,
+ * verification, guard, audit and effect tables an issuance journey could write. It is the whole store:
+ * no entry is filtered by tenant. Migration-seeded rows (`CaseOriginPolicy`) and the analytics tables no
+ * journey here touches are deliberately left out, so a zero count is a claim about these tables and not
+ * about an empty database.
+ */
+const COUNTED_APPLICATION_TABLES = [
+  ['conversation', 'Conversation'],
+  ['conversationOwner', 'ConversationOwner'],
+  ['conversationPrincipal', 'ConversationPrincipal'],
+  ['conversationKid', 'ConversationKid'],
+  ['conversationSubjectAlias', 'ConversationSubjectAlias'],
+  ['conversationReceipt', 'ConversationReceipt'],
+  ['conversationReceiptAuthority', 'ConversationReceiptAuthority'],
+  ['conversationTurn', 'ConversationTurn'],
+  ['conversationIssuanceIntent', 'ConversationIssuanceIntent'],
+  ['conversationIssuanceHandle', 'ConversationIssuanceHandle'],
+  ['conversationProofScope', 'ConversationProofScope'],
+  ['conversationProofVerdict', 'ConversationProofVerdict'],
+  ['conversationProofCompletion', 'ConversationProofCompletion'],
+  ['conversationContinuation', 'ConversationContinuation'],
+  ['conversationMessageVisibility', 'ConversationMessageVisibility'],
+  ['conversationHttpBudget', 'ConversationHttpBudget'],
+  ['serviceCase', 'ServiceCase'],
+  ['caseParticipant', 'CaseParticipant'],
+  ['caseLinkedChannel', 'CaseLinkedChannel'],
+  ['caseMessage', 'CaseMessage'],
+  ['caseOriginRecord', 'CaseOriginRecord'],
+  ['caseOriginEvidence', 'CaseOriginEvidence'],
+  ['caseOriginQuarantine', 'CaseOriginQuarantine'],
+  ['verificationRecord', 'VerificationRecord'],
+  ['verificationAttemptReservation', 'VerificationAttemptReservation'],
+  ['inboundDelivery', 'InboundDelivery'],
+  ['auditEventRecord', 'AuditEventRecord'],
+  ['operation', 'Operation'],
+  ['operationAttempt', 'OperationAttempt'],
+  ['actionProposalRecord', 'ActionProposalRecord'],
+  ['confirmationRecord', 'ConfirmationRecord'],
+  ['approvalRecord', 'ApprovalRecord'],
+  ['handoffRecord', 'HandoffRecord'],
+  ['policyDecisionRecord', 'PolicyDecisionRecord'],
+  ['policyVersionRecord', 'PolicyVersionRecord'],
+  ['guardDecisionRecord', 'GuardDecisionRecord'],
+  ['guardInboxCheckpoint', 'GuardInboxCheckpoint'],
+  ['guardOutboxIntent', 'GuardOutboxIntent'],
+  ['guardReplayFingerprint', 'GuardReplayFingerprint'],
+  ['guardQuoteBinding', 'GuardQuoteBinding'],
+  ['guardSettingsRevisionRecord', 'GuardSettingsRevisionRecord'],
+  ['guardSettingsCurrent', 'GuardSettingsCurrent'],
+];
+
+/**
+ * Every counted application table of one whole store, counted with no tenant filter at all.
+ *
+ * This is the provider-only control's only application-side evidence: a row written under any company
+ * would show here, not just one of the fixture tenant's. It reads counts and nothing else, so no row,
+ * payload or raw identity can leave the store through it, and it makes no claim about tables outside
+ * this list or about what any other process read.
+ */
+async function countApplicationTables(databaseUrl) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const counted = await Promise.all(
+      COUNTED_APPLICATION_TABLES.map(async ([delegate, table]) => [table, await prisma[delegate].count()]),
+    );
+    return Object.fromEntries(counted);
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/** Whether every counted table answered zero. */
+function countedTablesZero(counts) {
+  return COUNTED_APPLICATION_TABLES.every(([, table]) => counts[table] === 0);
+}
+
+/** The counted tables that are not zero, and their counts: table names and numbers only. */
+function nonZeroCounts(counts) {
+  return COUNTED_APPLICATION_TABLES.filter(([, table]) => counts[table] !== 0).map(([, table]) => ({
+    table,
+    count: counts[table] ?? null,
+  }));
+}
+
+/** One bounded, counts-only rendering of the whole store, for the successful run's own line. */
+function countedTablesLine(counts) {
+  return COUNTED_APPLICATION_TABLES.map(([, table]) => `${table}=${counts[table] ?? 'missing'}`).join(' ');
+}
 
 /**
  * The occupied admission this driver's lifecycle resumes from: one conversation, one accepted receipt
@@ -1643,6 +1838,7 @@ async function driveTightening({ admit }) {
   const tuple = preparedTuple(prepared.intent);
   const predecessor = predecessorSummary(prepared);
   const receiptMessageId = prepared.receipt.messageId;
+  const conversationId = prepared.conversation.conversationId;
   const noCallYet = await readLedger(realLedger.url, prepared.intent);
   check(
     'the provider ledger holds no invocation, no acceptance and so no effect under this key before anything claims it',
@@ -1743,6 +1939,7 @@ async function driveTightening({ admit }) {
   );
 
   const windowed = await readState(application().url);
+  const windowedSlot = slotSnapshot(windowed);
   const live = windowed.intent ?? {};
   const { VERIFICATION_PROMPT_TEXT, verificationPromptMessageId } = apiRequire(
     './dist/conversations/fixture-issuance-lifecycle.js',
@@ -1750,6 +1947,9 @@ async function driveTightening({ admit }) {
   check(
     'the recovered challenge is active at the next generation, activated and prompted at the tightened instant, and the prepared tuple — its settings revision, its attempt limit and its nine-hundred-second deadline included — is untouched',
     live.state === 'active' &&
+      // Generation one was the application's own contacting claim; generation two is a separate fenced
+      // application recovery claim, and the provider lookup it made named the exact company, verification
+      // and original issue key with no generation passed at all.
       live.generation === 2 &&
       live.activatedAt?.toISOString() === TIGHTEN_RECOVER_CLOCK &&
       live.promptedAt?.toISOString() === TIGHTEN_RECOVER_CLOCK &&
@@ -1803,6 +2003,38 @@ async function driveTightening({ admit }) {
       windowed.withheldAudits === 0,
     JSON.stringify(stableFacts(windowed)),
   );
+  // The pre-restore slot, taken as one explicit snapshot: the occupied turn, the one held delivery, and
+  // the conversation and receipt ownership they belong to. The required members are proved present here,
+  // so the equality read after the restore below cannot be satisfied by two absent rows.
+  check(
+    'before the restore exactly one turn occupies this conversation’s slot — this company, this conversation, this admitted message, accepted at the admission instant — and the one held delivery is this exact challenge’s, anchored to the intended pre-restore turn',
+    slotObserved(windowedSlot) &&
+      windowedSlot.conversation.companyId === COMPANY_ID &&
+      windowedSlot.conversation.conversationId === conversationId &&
+      windowedSlot.conversation.principalId === tuple.principalId &&
+      windowedSlot.receipt.companyId === COMPANY_ID &&
+      windowedSlot.receipt.principalId === tuple.principalId &&
+      windowedSlot.receipt.conversationId === conversationId &&
+      windowedSlot.receipt.clientMessageId === CLIENT_MESSAGE_ID &&
+      windowedSlot.receipt.messageId === receiptMessageId &&
+      windowedSlot.receipt.state === 'accepted' &&
+      windowedSlot.turn.companyId === COMPANY_ID &&
+      windowedSlot.turn.conversationId === conversationId &&
+      windowedSlot.turn.clientMessageId === CLIENT_MESSAGE_ID &&
+      windowedSlot.turn.state === 'accepted' &&
+      windowedSlot.turn.reservedAt === ADMISSION_CLOCK &&
+      windowedSlot.delivery.companyId === COMPANY_ID &&
+      windowedSlot.delivery.channel === 'web_chat' &&
+      windowedSlot.delivery.messageId === receiptMessageId &&
+      windowedSlot.delivery.heldVerificationId === tuple.verificationId,
+    JSON.stringify({
+      turns: windowed.turnCount,
+      holds: windowed.deliveryHolds,
+      hasTurn: windowedSlot.turn !== null,
+      hasDelivery: windowedSlot.delivery !== null,
+      reservedAt: windowedSlot.turn?.reservedAt ?? null,
+    }),
+  );
   const windowedLedger = await readLedger(realLedger.url, windowed.intent);
   check(
     'the recovery re-read the acceptance and issued nothing: the provider still holds exactly one invocation and one acceptance for this key',
@@ -1832,8 +2064,10 @@ async function driveTightening({ admit }) {
   );
 
   const afterRestore = await readState(application().url);
+  const restoredSlot = slotSnapshot(afterRestore);
+  const restoredPrompt = afterRestore.outbound[0] ?? null;
   check(
-    'restoring the wider window reissued nothing and rewrote nothing: the intent, its persisted shorter deadline, its prompt and its held turn are the ones the activation committed',
+    'restoring the wider window left the challenge where the recovery put it: still active at generation two, at its own immutable deadline and the persisted shorter one, with one pending record under that window and the same protected handle',
     afterRestore.intent?.state === 'active' &&
       afterRestore.intent?.generation === 2 &&
       afterRestore.intent?.expiresAt.toISOString() === tuple.expiresAt &&
@@ -1842,11 +2076,65 @@ async function driveTightening({ admit }) {
       afterRestore.verifications[0].status === 'pending' &&
       afterRestore.verifications[0].expiresAt.getTime() === windowed.verifications[0].expiresAt.getTime() &&
       afterRestore.serviceCase?.verificationExpiresAt?.getTime() === windowed.verifications[0].expiresAt.getTime() &&
-      afterRestore.outboundCount === 1 &&
       afterRestore.handle?.protectedHandle === windowed.handle?.protectedHandle,
     JSON.stringify({
       intent: afterRestore.intent === null ? null : intentSnapshot(afterRestore.intent),
       facts: stableFacts(afterRestore),
+    }),
+  );
+  check(
+    'the same exact turn still occupies the slot after the restore: this company, this conversation, the same admitted message, accepted, at the reservation instant the pre-restore readback recorded, with the same conversation ownership and the same receipt identity beside it',
+    slotObserved(windowedSlot) &&
+      slotObserved(restoredSlot) &&
+      afterRestore.turnCount === 1 &&
+      JSON.stringify(windowedSlot.turn) === JSON.stringify(restoredSlot.turn) &&
+      restoredSlot.turn.companyId === COMPANY_ID &&
+      restoredSlot.turn.conversationId === conversationId &&
+      restoredSlot.turn.clientMessageId === CLIENT_MESSAGE_ID &&
+      restoredSlot.turn.state === 'accepted' &&
+      restoredSlot.turn.reservedAt === windowedSlot.turn.reservedAt &&
+      JSON.stringify(windowedSlot.conversation) === JSON.stringify(restoredSlot.conversation) &&
+      JSON.stringify(windowedSlot.receipt) === JSON.stringify(restoredSlot.receipt),
+    JSON.stringify({
+      turns: afterRestore.turnCount,
+      hasTurn: restoredSlot.turn !== null,
+      sameTurn: JSON.stringify(windowedSlot.turn) === JSON.stringify(restoredSlot.turn),
+      reservedAt: restoredSlot.turn?.reservedAt ?? null,
+    }),
+  );
+  check(
+    'exactly one hold exists after the restore and it is the same held delivery: the same company, channel, endpoint reference, address and delivery id, the same message and the same holding challenge',
+    slotObserved(windowedSlot) &&
+      slotObserved(restoredSlot) &&
+      afterRestore.deliveryHolds === 1 &&
+      restoredSlot.heldDeliveries === 1 &&
+      JSON.stringify(windowedSlot.delivery) === JSON.stringify(restoredSlot.delivery) &&
+      restoredSlot.delivery.companyId === COMPANY_ID &&
+      restoredSlot.delivery.channel === 'web_chat' &&
+      restoredSlot.delivery.messageId === receiptMessageId &&
+      restoredSlot.delivery.heldVerificationId === tuple.verificationId,
+    JSON.stringify({
+      holds: afterRestore.deliveryHolds,
+      held: restoredSlot.heldDeliveries,
+      sameDelivery: JSON.stringify(windowedSlot.delivery) === JSON.stringify(restoredSlot.delivery),
+    }),
+  );
+  check(
+    'the one prompt is still exactly the message the recovery published — the same message id, the same reply target, the same case, company and channel at the same instant — and exactly one outbound message exists',
+    promptSnapshot(windowed.outbound[0] ?? null) !== null &&
+      windowed.outboundCount === 1 &&
+      afterRestore.outboundCount === 1 &&
+      JSON.stringify(promptSnapshot(windowed.outbound[0] ?? null)) === JSON.stringify(promptSnapshot(restoredPrompt)) &&
+      restoredPrompt?.messageId === verificationPromptMessageId(tuple.intentId) &&
+      restoredPrompt?.inReplyToMessageId === receiptMessageId &&
+      restoredPrompt?.caseId === tuple.caseId &&
+      restoredPrompt?.companyId === COMPANY_ID &&
+      restoredPrompt?.channel === 'web_chat' &&
+      restoredPrompt?.createdAt.toISOString() === TIGHTEN_RECOVER_CLOCK,
+    JSON.stringify({
+      outbound: afterRestore.outboundCount,
+      hasPrompt: restoredPrompt !== null,
+      digest: restoredPrompt === null ? null : digest(restoredPrompt.text),
     }),
   );
   const restoredLedger = await readLedger(realLedger.url, afterRestore.intent);
@@ -1940,7 +2228,7 @@ async function driveTightening({ admit }) {
   );
   const cutoffLedger = await readLedger(realLedger.url, withheld.intent);
   check(
-    'the withdrawal issued nothing and rewrote nothing: the provider still holds exactly one invocation and one acceptance, at the instant and deadline it committed',
+    'the withdrawal issued nothing: this key still has exactly one invocation and one acceptance in the provider ledger, at the instant and deadline it committed',
     cutoffLedger.invocations === 1 &&
       cutoffLedger.acceptances === 1 &&
       cutoffLedger.acceptance?.acceptedAt === CONTACT_CLOCK &&
@@ -2001,12 +2289,16 @@ async function driveTightening({ admit }) {
  *
  * This is the compiled local fixture adapter on its own fresh, initialized provider ledger, and nothing
  * else: no application intent is prepared, no maintenance cadence runs, no route is mounted and the
- * application store this run is pointed at stays empty. The scoped identities are literal values of this
- * control's own, so nothing about them is read from application data, and the one issue call is made at
- * exactly the deadline it is handed — the already-approved `out_of_date` control of the adapter's unit
+ * adapter is handed only that separate provider ledger. The application half is checked apart from it,
+ * on the separate scratch database this run is pointed at: the relevant application tables are counted
+ * with no tenant filter, so the count covers the whole of that store, and every counted table has to be
+ * zero both before and after. That is a claim about the counted tables only — not that the database
+ * holds nothing anywhere, and not about what any process read. The scoped identities are literal values
+ * of this control's own, so nothing about them is read from application data, and the one issue call is
+ * made at exactly the deadline it is handed — the already-approved `out_of_date` control of the adapter's unit
  * test, on the real ledger rather than a fake one. The adapter's own read-only lookup of that same key
- * then answers absent, and the counts are read independently, on this driver's own connection, before and
- * after each call.
+ * then answers absent, and the ledger counts are read independently, on this driver's own connection,
+ * before and after each call.
  *
  * What this is not: an application audited withholding of a definitive issue response. This composition
  * has no approved seam that produces a reliable rejection before the deadline, so the application half of
@@ -2019,22 +2311,16 @@ async function driveProviderRefusal() {
     fatal('CONVERSATIONS_FIXTURE_LEDGER_DSN must name a database other than the application’s: the fixture provider owns its own ledger.');
   }
 
-  // The application store is not this control's subject: it is kept empty, and proving that is the whole
-  // of its application-side claim.
-  const empty = await readState(application().url);
+  // The application store is not this control's subject: every counted table of this separate scratch
+  // database is counted across the whole store, with no tenant filter, so a row under any company would
+  // show. This is the whole of its application-side claim.
+  const beforeCounts = await countApplicationTables(application().url);
   check(
-    'provider-only: the application store is empty and stays empty — no admission, no preparation and no intent exists for this control',
-    empty.conversationCount === 0 &&
-      empty.receiptCount === 0 &&
-      empty.turnCount === 0 &&
-      empty.caseCount === 0 &&
-      empty.intentCount === 0 &&
-      empty.inbound.length === 0 &&
-      empty.outboundCount === 0 &&
-      empty.operations === 0,
-    JSON.stringify(stableFacts(empty)),
+    'provider-only: every counted application table of this separate scratch store holds no row at all before the control runs, counted with no tenant filter',
+    countedTablesZero(beforeCounts),
+    JSON.stringify({ tables: COUNTED_APPLICATION_TABLES.length, nonZero: nonZeroCounts(beforeCounts) }),
   );
-  if (empty.conversationCount !== 0 || empty.intentCount !== 0 || empty.caseCount !== 0) return null;
+  if (!countedTablesZero(beforeCounts)) return null;
 
   const { createFixtureIssuanceConnector } = apiRequire('./dist/conversations/fixture-issuance.js');
   const { createPostgresFixtureIssuanceLedger } = apiRequire('./dist/conversations/fixture-issuance-ledger.js');
@@ -2104,16 +2390,18 @@ async function driveProviderRefusal() {
     await ledger.close().catch(() => undefined);
   }
 
-  const stillEmpty = await readState(application().url);
+  const afterCounts = await countApplicationTables(application().url);
   check(
-    'provider-only: the application store is still empty — this refusal is the provider’s own, and no application row was read, prepared or written for it',
-    JSON.stringify(stableFacts(stillEmpty)) === JSON.stringify(stableFacts(empty)),
-    JSON.stringify(stableFacts(stillEmpty)),
+    'provider-only: every counted table is still zero after the control and every count is exactly the one read before it — this refusal is the provider’s own, and the application half of this store gained no row',
+    countedTablesZero(afterCounts) && JSON.stringify(afterCounts) === JSON.stringify(beforeCounts),
+    JSON.stringify({ tables: COUNTED_APPLICATION_TABLES.length, nonZero: nonZeroCounts(afterCounts) }),
   );
 
   console.log(
     `\nprovider-only refusal: ledger invocations=${afterLookup?.invocations.length ?? 0} ` +
       `acceptances=${afterLookup?.acceptances ?? 0} at ${PROVIDER_CLOCK}\n` +
+      `counted application tables, whole store, no tenant filter, ${COUNTED_APPLICATION_TABLES.length} tables: ` +
+      `before ${countedTablesLine(beforeCounts)} | after ${countedTablesLine(afterCounts)}\n` +
       'this is the adapter’s own out_of_date, not an application audited withholding of a definitive issue response: ' +
       'no approved seam produces a reliable pre-expiry rejection, so that control is unreachable by the existing ports',
   );
