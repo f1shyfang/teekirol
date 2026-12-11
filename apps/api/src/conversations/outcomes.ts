@@ -88,7 +88,13 @@ export type ConversationFailureReason =
   | 'transcript_unavailable'
   | 'revision_drift'
   /* The handoff request vocabulary: the case's one transfer already ended. */
-  | 'handoff_closed';
+  | 'handoff_closed'
+  /* The wire layer's own bounded reasons: which ordered check refused, never what it read. */
+  | 'rate_limited'
+  | 'wire_shape_refused'
+  | 'wire_media_refused'
+  | 'wire_body_too_large'
+  | 'wire_query_refused';
 
 export interface ConversationFailure {
   readonly ok: false;

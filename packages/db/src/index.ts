@@ -85,6 +85,28 @@ export {
   isStampedTranscriptPair,
   isTranscriptPageSize,
 } from './repositories/conversation-visibility.js';
+export {
+  HTTP_BUDGET_CEILINGS,
+  HTTP_BUDGET_GROUPS,
+  HTTP_BUDGET_RETAINED_PRIOR_WINDOWS,
+  HTTP_BUDGET_WINDOW_MS,
+  MAX_HTTP_BUDGET_SUBJECT_DIGESTS,
+  createConversationHttpRepository,
+  decideHttpBudget,
+  httpBudgetRetryAfterSeconds,
+  httpBudgetWindowStart,
+  isHttpBudgetGroup,
+  normalizeSubjectDigests,
+} from './repositories/conversation-http.js';
+export type {
+  ConsumeHttpBudgetInput,
+  ConversationHttpRepository,
+  HttpBudgetCeiling,
+  HttpBudgetDecision,
+  HttpBudgetDecisionInput,
+  HttpBudgetGroup,
+  HttpBudgetResult,
+} from './repositories/conversation-http.js';
 export type {
   PolicyRepository,
   PolicyVersionInput,
@@ -106,6 +128,8 @@ export type {
   IntakeReceipt,
   LockConversationAccessInput,
   LockConversationAccessResult,
+  LockConversationGrantInput,
+  LockConversationGrantResult,
   LockWorkBindingInput,
   LockWorkBindingResult,
   OccupiedTurnSlot,

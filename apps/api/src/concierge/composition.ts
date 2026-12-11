@@ -1207,15 +1207,16 @@ export async function createConciergeComposition(
     }
     // The Conversations pass runs only when the programmatic fixture option composed the foundation
     // and only inside this cadence: it drains admitted turns through the first-case bind into one
-    // prepared issuance intent each. It contacts no provider, and a failure here changes nothing the
-    // sweeps above did.
+    // prepared issuance intent each, and answers a subsequent message of an already-proved case as an
+    // ordinary verified turn — one guarded reply, or the guard's own durable omission, with its slot
+    // released. It contacts no provider, and a failure here changes nothing the sweeps above did.
     let conversationsWork: ConversationWorkSummary | null = null;
     if (conversations !== null) {
       try {
         conversationsWork = await conversations.work.tick();
         if (conversationsWork !== null && conversationsWork.scanned > 0) {
           log(
-            `concierge conversations: scanned ${conversationsWork.scanned} turn(s), prepared ${conversationsWork.prepared}, already prepared ${conversationsWork.replayed}, paused ${conversationsWork.paused}, moved ${conversationsWork.stale}, failed ${conversationsWork.failed}`,
+            `concierge conversations: scanned ${conversationsWork.scanned} turn(s), prepared ${conversationsWork.prepared}, already prepared ${conversationsWork.replayed}, answered ${conversationsWork.replied}, withheld ${conversationsWork.withheld}, paused ${conversationsWork.paused}, moved ${conversationsWork.stale}, failed ${conversationsWork.failed}`,
           );
         }
       } catch {

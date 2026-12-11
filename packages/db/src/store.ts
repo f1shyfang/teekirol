@@ -37,6 +37,10 @@ import { createApprovalRepository, type ApprovalRepository } from './repositorie
 import { createAuditRepository } from './repositories/audit.js';
 import { createCaseRepository, type ConciergeCaseRepository } from './repositories/cases.js';
 import {
+  createConversationHttpRepository,
+  type ConversationHttpRepository,
+} from './repositories/conversation-http.js';
+import {
   createConversationIntakeRepository,
   type ConversationIntakeRepository,
 } from './repositories/conversation-intake.js';
@@ -106,6 +110,13 @@ export interface ConciergeTransactionScope extends TransactionScope {
    */
   readonly visibility: ConversationVisibilityRepository;
   /**
+   * The fixed-window request budget of the explicit fixture HTTP surface: one joint per-principal and
+   * per-scoped-subject spend per request, decided and written under one principal row lock so no client
+   * and no API process is authoritative. It resolves no conversation, holds no subject and answers a
+   * missing or retired principal as a refusal.
+   */
+  readonly conversationHttp: ConversationHttpRepository;
+  /**
    * Team of Agents coordination. The namespace is the shared `CoordinationScope`
    * contract, which the workflow-engine coordinator dispatches against.
    */
@@ -157,6 +168,7 @@ function buildScope(context: RepositoryContext, startedAt: string): ConciergeTra
     issuance: createConversationIssuanceRepository(context, { cases, origin }),
     proof: createConversationProofRepository(context),
     visibility: createConversationVisibilityRepository(context),
+    conversationHttp: createConversationHttpRepository(context),
     coordination: createCoordinationRepositories(context),
     analytics: createAnalyticsRepositories(context),
   };

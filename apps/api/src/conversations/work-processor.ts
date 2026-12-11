@@ -11,9 +11,19 @@ import {
   type OccupiedTurnSlot,
 } from '@teekirol/db';
 import { webChatMessageId } from '@teekirol/integrations';
-import { CONTRACT_VERSION, type InboundMessage, type OutboundMessage } from '@teekirol/shared-types';
+import {
+  CONTRACT_VERSION,
+  type InboundMessage,
+  type OutboundMessage,
+  type ServiceCase,
+} from '@teekirol/shared-types';
 
 import { scopedDeliveryRef } from '../guardrails/content-gate.js';
+import { storedProducer } from '../guardrails/transcript-writer.js';
+import {
+  HandoffIntakeService,
+  type ConversationHandoffOutcome,
+} from '../handoffs/handoff-intake.service.js';
 import {
   CaseBindRollback,
   type ConversationCaseBindService,
@@ -22,6 +32,20 @@ import {
   type FirstCaseUnavailable,
   type LockedReceiptContext,
 } from './case-bind-service.js';
+import { readConversationCaseAuthority } from './case-read-authority.js';
+import {
+  followUpReplyMessageId,
+  type ConversationFollowUpSeam,
+  type ConversationFollowUpWithholding,
+} from './follow-up-turn.js';
+import { handoffReplyCopy } from './handoff-copy.js';
+import {
+  heldReplyMessage,
+  heldTurnSummaryCandidate,
+  HELD_REPLY_CHANNEL,
+  type HeldReplyDraft,
+  type HeldTurnView,
+} from './held-reply.js';
 import type { ConversationIssuanceService, IssuanceRefusal } from './issuance-service.js';
 import { lockedConversationRefusal, lockedGrantRefusal } from './locked-access.js';
 import { utcIso } from './outcomes.js';
@@ -69,13 +93,46 @@ import type { ConversationSessionLock } from './ports.js';
  * answered from a durable intent: a preparation that paused leaves the committed case in place, and
  * the next pass resumes it from there.
  *
- * The turn and the checkpoint stay pending: no final reply, withholding or retirement exists in this
- * phase, so nothing releases the slot or completes the intake, and nothing contacts a provider. What
- * this processor commits is preparation, and nothing starts it by itself.
+ * A *subsequent* message of the same conversation is not another proof. The first transaction reads
+ * the conversation's newest activated challenge and compares its own message id with the candidate's:
+ * the challenge's own message, and a conversation with no challenge at all, continue through the
+ * first-case preparation above exactly as they did, while a later message is an ordinary verified
+ * follow-up turn and takes the second path. That path reuses the first step's materialization and then
+ * attaches the exact inbound to the case the conversation already names — the same `linkCaseWithin`
+ * ledger entry and the same `visibility.stamp` the first-case bind records, with the case and its
+ * immutable origin untouched — so a restart replays the same rows instead of opening a second case.
+ * It is answered between short transactions over that admission exactly as the held turn's final reply
+ * is: one projection transaction that proves both halves of the current grant, the receipt window, the
+ * case under the store's lock order with automation still owning it, the shared case read authority, the
+ * stored inbound and the guard revision; the guard's own current-revision review of the inbound and of
+ * the case summary, with no transaction open; the injected model, with no lock and no transaction; and
+ * one publication transaction that proves all of it again — after the guard's slow decision as well as
+ * before it — before it writes the reply, stamps it as this conversation's automation turn and releases
+ * the exact occupied slot in one commit. With no follow-up seam composed nothing can answer such a turn
+ * and every one of them pauses with a bounded reason. A genuinely withheld inbound or reply is the
+ * guard's own durable decision, its slot is released, and neither the refused body nor a platform
+ * substitution becomes customer copy; an unreachable projection, revision or model is an outage that
+ * pauses the turn and writes nothing. A `request_handoff` draft writes the customer's own request
+ * through the ordinary handoff intake in that same fenced transaction and is answered with the app's
+ * fixed sentence about the queue item it left, and with nothing else.
+ *
+ * The turn and the checkpoint stay pending on the preparation path: no final reply, withholding or
+ * retirement exists there, so nothing releases the slot or completes the intake, and nothing contacts
+ * a provider. What that path commits is preparation, and nothing starts it by itself.
  */
 
 /** The stored member this work needs, judged on the scopes the locked rows grant. */
 const WORK_SCOPE = 'conversations_send' as const;
+
+/**
+ * The two halves a follow-up turn needs before it may reach a model or a publication.
+ *
+ * The reply is drafted from a case the caller may read and published into the same conversation, so
+ * both are demanded on the current bound kid together, exactly as the held turn's final reply demands
+ * them. Neither is borrowed from the proof path's credentials.
+ */
+const READ_SCOPE = 'conversations_read' as const;
+const SEND_SCOPE = 'conversations_send' as const;
 
 /** How many candidates one scan names, and how many passes one drain may take. */
 const DEFAULT_SCAN_LIMIT = 16;
@@ -103,6 +160,32 @@ export type ConversationWorkPause =
   | 'existing_case_unproven'
   /** The prepared intent of this `(C, M)` has already passed its own deadline. */
   | 'preparation_expired'
+  /**
+   * The attached read authority of this conversation's case is not proved on the locked rows: the
+   * origin, the owner, the exact resource or the completed proof the reply would be written under.
+   */
+  | 'case_unproven'
+  /**
+   * A current-revision re-check of the follow-up's stored text or of the case summary could not
+   * decide, or the revision in force could not be read: nothing is dispatched from text nobody could
+   * re-check, and the turn stays as it is rather than being withheld for an outage.
+   */
+  | 'transcript_unavailable'
+  /** The revision moved while the view was decided: its projection no longer stands. */
+  | 'revision_drift'
+  /** The injected model did not answer: it decided nothing, so nothing is written. */
+  | 'model_unavailable'
+  /** The guard's own case attachment ledger could not record this inbound's link. */
+  | 'guard_unavailable'
+  /** The guard refused to link this inbound to the case it is the admitted turn of. */
+  | 'attachment_refused'
+  /** The admitted inbound could not be stamped into the conversation's transcript index. */
+  | 'transcript_membership_refused'
+  /**
+   * A `request_handoff` draft could not be published, so the queue item this transaction wrote rolled
+   * back with the copy it would have answered with: nothing is claimed and the turn is left as it was.
+   */
+  | 'reply_not_published'
   | IssuanceRefusal;
 
 /** Why this attempt wrote nothing but a later pass may: the binding moved under the lock. */
@@ -118,8 +201,10 @@ export type ConversationWorkFailure = Exclude<
  * What one candidate settled.
  *
  * `awaiting_verification` is answered only from a durable prepared intent: a preparation that paused
- * leaves the committed case behind and a later pass resumes it. `paused`, `stale` and `failed` wrote
- * nothing in whichever stage they stopped.
+ * leaves the committed case behind and a later pass resumes it. `replied` and `withheld` are the two
+ * answers a subsequent message can commit — its guarded reply on the case it already belongs to, or
+ * the guard's own durable decision to omit it — and both release the exact occupied slot.
+ * `paused`, `stale` and `failed` wrote nothing in whichever stage they stopped.
  */
 export type ConversationWorkOutcome =
   | {
@@ -128,6 +213,19 @@ export type ConversationWorkOutcome =
       readonly caseId: string;
       /** True when the turn was already prepared and this call wrote nothing. */
       readonly replayed: boolean;
+    }
+  /** A subsequent message was answered: the reply, its stamp and the released slot committed. */
+  | {
+      readonly kind: 'replied';
+      readonly conversationId: string;
+      readonly caseId: string;
+      readonly messageId: string;
+    }
+  /** A subsequent message was closed without a reply, by the guard's own durable decision. */
+  | {
+      readonly kind: 'withheld';
+      readonly conversationId: string;
+      readonly reason: ConversationFollowUpWithholding;
     }
   | {
       readonly kind: 'paused';
@@ -145,10 +243,17 @@ export type ConversationWorkOutcome =
       readonly reason: ConversationWorkFailure;
     };
 
-/** An attempt that did not settle: everything one candidate can reach other than prepared work. */
+/**
+ * An attempt that did not settle: everything one candidate can reach other than committed work.
+ *
+ * A settlement is what a short stage stands for when it wrote nothing, so the committed answers — a
+ * prepared intent, a published reply and a durable withholding — are not settlements.
+ */
 type ConversationWorkSettlement = Exclude<
   ConversationWorkOutcome,
-  { readonly kind: 'awaiting_verification' }
+  | { readonly kind: 'awaiting_verification' }
+  | { readonly kind: 'replied' }
+  | { readonly kind: 'withheld' }
 >;
 
 /** A short stage that stopped having written nothing, with the outcome the attempt stands for. */
@@ -164,11 +269,74 @@ export interface ConversationWorkSummary {
   readonly prepared: number;
   /** Turns an earlier run had already prepared: nothing was written for them. */
   readonly replayed: number;
+  /** Subsequent messages whose guarded reply, stamp and released slot committed in this pass. */
+  readonly replied: number;
+  /** Subsequent messages closed without a reply by the guard's own durable decision. */
+  readonly withheld: number;
   readonly paused: number;
   readonly stale: number;
   readonly failed: number;
   readonly outcomes: readonly ConversationWorkOutcome[];
 }
+
+/**
+ * The facts one follow-up view is projected from, with the identities publication has to re-prove.
+ *
+ * `text` and `requestSummaryCandidate` are both *undecided*: they are the stored strings the
+ * projection transaction read, not materialized fields. Each one is decided afterwards, outside every
+ * transaction, by its own current-revision guard review under its own stable field key — the inbound
+ * under its message key and the case summary under its case key. Everything else is what the
+ * publication half compares against, so a draft is only ever published for the exact rows it was
+ * written for.
+ */
+interface PreparedFollowUpTurn {
+  readonly caseId: string;
+  readonly messageId: string;
+  readonly requestedAt: string;
+  readonly text: string;
+  /** The bounded stored summary text still to be reviewed, or null when the case carries none. */
+  readonly requestSummaryCandidate: string | null;
+  /** The guard revision the view is projected under; publication must still be at it. */
+  readonly revision: number;
+  /** The receipt's current bound kid, which publication demands again and never replaces. */
+  readonly kidId: string;
+  /** The subject the held case's verification established: publication re-proves exactly this one. */
+  readonly subjectActorId: string;
+  /** The verification the held case's proof completed: publication re-proves exactly this one. */
+  readonly verificationId: string;
+}
+
+/** What the projection half produced: the view to draft from, or the answer that nothing may run. */
+type PreparedFollowUp =
+  | { readonly kind: 'prepared'; readonly held: PreparedFollowUpTurn }
+  | ConversationSettled;
+
+/**
+ * The identities one ordinary follow-up turn is proved under.
+ *
+ * They are the whole of what a later stage re-proves: the case the turn belongs to, the verification
+ * its proof completed and the subject that verification established. A stage that finds another case,
+ * another verification or another subject is not finishing the turn this authority opened.
+ */
+interface ProvedFollowUpCase {
+  readonly caseId: string;
+  readonly verificationId: string;
+  readonly subjectActorId: string;
+}
+
+/**
+ * The authority of one follow-up turn, proved on the rows its stage already holds, or why it is gone.
+ *
+ * `serviceCase` is the case row read on this company's own scope in the same proof, so a caller that
+ * needs the case's public summary never reads it a second time, under a weaker check.
+ */
+type FollowUpAuthority =
+  | {
+      readonly ok: true;
+      readonly authority: ProvedFollowUpCase;
+      readonly serviceCase: ServiceCase;
+    }
+  | { readonly ok: false; readonly reason: 'grant_not_live' | 'case_unproven' };
 
 export interface ConversationWorkProcessorOptions {
   /** The composition's store: the scan, and the locked transaction of each candidate. */
@@ -187,6 +355,17 @@ export interface ConversationWorkProcessorOptions {
   readonly scanLimit?: number;
   /** At most this many passes per drain, 1–5; a pass stops early when nothing moved. */
   readonly drainPasses?: number;
+  /**
+   * The follow-up turn's seam, or nothing.
+   *
+   * Only this explicit, configured seam can answer a subsequent message of an already-proved case:
+   * the injected model port, the composition's guarded publication, the current-revision projection
+   * and the trusted directory the case authority is proved against, plus the content gate whose
+   * ledger records the inbound's attachment. Absent (or null), a follow-up turn is authorized and
+   * left exactly as it stands with a bounded reason: no model, fallback copy or placeholder outcome
+   * is reached, and the first-case preparation path is untouched.
+   */
+  readonly followUp?: ConversationFollowUpSeam | null;
   /** The injected server clock: no instant is read from a candidate. */
   readonly now?: () => Date;
 }
@@ -200,6 +379,8 @@ export class ConversationWorkProcessor {
   private readonly endpoint: string;
   private readonly scanLimit: number;
   private readonly drainPasses: number;
+  /** The follow-up turn's seam, or null: with none, a subsequent message is left exactly as it is. */
+  private readonly followUp: ConversationFollowUpSeam | null;
   private readonly now: () => Date;
   /** The pass running in this process, so two ticks of one process never overlap. */
   private inFlight: Promise<ConversationWorkSummary> | null = null;
@@ -228,6 +409,7 @@ export class ConversationWorkProcessor {
       'drain passes',
     );
     this.now = options.now ?? (() => new Date());
+    this.followUp = options.followUp ?? null;
   }
 
   /**
@@ -300,6 +482,8 @@ export class ConversationWorkProcessor {
         .length,
       replayed: outcomes.filter((outcome) => outcome.kind === 'awaiting_verification' && outcome.replayed)
         .length,
+      replied: outcomes.filter((outcome) => outcome.kind === 'replied').length,
+      withheld: outcomes.filter((outcome) => outcome.kind === 'withheld').length,
       paused: outcomes.filter((outcome) => outcome.kind === 'paused').length,
       stale: outcomes.filter((outcome) => outcome.kind === 'stale').length,
       failed: outcomes.filter((outcome) => outcome.kind === 'failed').length,
@@ -326,12 +510,19 @@ export class ConversationWorkProcessor {
     }
   }
 
-  /** The two short stages under one lock: the checked admission, then the preparation. */
+  /**
+   * The stages under one lock: the checked admission, then the answer that admission belongs to.
+   *
+   * The admission is the same for both paths. A subsequent message of an already-proved case is then
+   * answered as an ordinary verified turn, between its own short transactions; every other admitted
+   * turn continues through the first-case preparation.
+   */
   private async drainTurn(candidate: ConversationWorkCandidate): Promise<ConversationWorkOutcome> {
     const admitted = await this.store.transaction(candidate.companyId, (tx) =>
       this.commitAdmission(tx, candidate),
     );
     if (admitted.kind !== 'committed') return admitted.outcome;
+    if (admitted.followUp) return this.answerFollowUp(candidate, admitted.caseId);
     return this.store.transaction(candidate.companyId, (tx) => this.prepareTurn(tx, candidate));
   }
 
@@ -342,12 +533,17 @@ export class ConversationWorkProcessor {
    * origin, the message attachment and the conversation's link — and nothing it writes depends on
    * the trusted issuance configuration, so a preparation that cannot start yet leaves this
    * committed work for a later pass instead of unwinding it.
+   *
+   * A subsequent message of the same conversation takes the same admission and is attached to the
+   * case that conversation already names: no second case and no second origin is ever written, and a
+   * restart replays the same attachment, ledger entry and stamp instead of duplicating them.
    */
   private async commitAdmission(
     tx: ConciergeTransactionScope,
     candidate: ConversationWorkCandidate,
   ): Promise<
-    { readonly kind: 'committed'; readonly caseId: string } | ConversationSettled
+    | { readonly kind: 'committed'; readonly caseId: string; readonly followUp: boolean }
+    | ConversationSettled
   > {
     const locked = await this.lockedBinding(tx, candidate);
     if (locked.kind !== 'locked') return locked;
@@ -380,6 +576,21 @@ export class ConversationWorkProcessor {
     // its downstream outcome, so no preparation is started for it.
     if (checkpoint.status !== 'pending') return settledAs(paused(candidate, 'checkpoint_not_pending'));
 
+    // Which turn is this? The conversation's newest activated challenge names the message that opened
+    // the proof path, read here on the rows this transaction holds. A later message of the same
+    // conversation is an ordinary follow-up turn of the case that proof already established; the
+    // challenge's own message, and a conversation with no activated challenge at all, continue
+    // through the first-case preparation exactly as they did.
+    const challenge = await tx.proof.readConversationChallenge({
+      companyId: conversation.companyId,
+      conversationId: conversation.conversationId,
+    });
+    const followUp = challenge !== null && challenge.clientMessageId !== candidate.clientMessageId;
+
+    if (followUp) {
+      return this.commitFollowUp(tx, candidate, locked, admitted, checkpoint.fields.text);
+    }
+
     // Only a conversation that names no case can be the first writer of its admitted inbound. An
     // attached case means the message was durable before the case, so the bind below is what refuses
     // a missing one instead of an unattached message being inserted for it.
@@ -407,7 +618,152 @@ export class ConversationWorkProcessor {
     // replay window. An expired authority rolls the whole admission back and pauses the turn.
     const late = this.authorityRefusal({ principal, kid, conversation }, receipt, this.now());
     if (late !== null) throw new WorkRollback(paused(candidate, late));
-    return { kind: 'committed', caseId: bound.caseId };
+    return { kind: 'committed', caseId: bound.caseId, followUp: false };
+  }
+
+  /**
+   * The follow-up half of the first transaction: this inbound, attached to the case that already
+   * exists.
+   *
+   * The case and its immutable origin are the ones the proof path already wrote, so nothing here
+   * creates, rewrites or re-proves them as new. The turn's whole authority is proved first — this
+   * credential's read and send, the case under the store's lock order with automation still owning it,
+   * and the shared attached read authority — and only then is the admitted inbound materialized, the
+   * conversation's own case proved through the checked bind, and the same `linkCaseWithin` the
+   * first-case bind records made to name this delivery in the guard's ledger, with the same stamp
+   * admitting it into the conversation's transcript index. Every one of those is idempotent, so an
+   * attempt that paused later and is retried writes the same rows again and never a second attachment.
+   */
+  private async commitFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    locked: {
+      readonly principal: IntakePrincipal;
+      readonly kid: IntakeKid;
+      readonly conversation: IntakeConversation;
+      readonly receipt: IntakeReceipt;
+    },
+    admitted: {
+      readonly messageId: string;
+      readonly decisionId: string;
+      readonly acceptedAt: Date;
+    },
+    text: string,
+  ): Promise<
+    { readonly kind: 'committed'; readonly caseId: string; readonly followUp: true } | ConversationSettled
+  > {
+    const { principal, kid, conversation, receipt } = locked;
+    const caseId = conversation.caseId;
+    if (caseId === null) return settledAs(paused(candidate, 'existing_case_unproven'));
+
+    // The turn's whole authority is proved before the first write of the admission: this credential's
+    // read and send, the case under the store's lock order, automation's ownership of it and the
+    // shared read authority. A message nothing may be attached to is never materialized for it, and a
+    // case that is no longer automation's is a pause rather than a draft nobody may answer. With no
+    // follow-up seam composed there is no guard ledger to record this inbound's link, so nothing of
+    // the admission is written: the turn pauses here and a later composition proves and attaches it.
+    const seam = this.followUp;
+    if (seam === null) return settledAs(paused(candidate, 'guard_unavailable'));
+
+    const proved = await this.followUpAuthority(tx, seam, { principal, kid, conversation }, caseId, this.now());
+    if (!proved.ok) throw new WorkRollback(paused(candidate, proved.reason));
+
+    const refusal = await this.materialize(tx, candidate, conversation, {
+      clientMessageId: candidate.clientMessageId,
+      messageId: admitted.messageId,
+      acceptedAt: admitted.acceptedAt,
+      text,
+    });
+    if (refusal !== null) return settledAs(paused(candidate, refusal));
+
+    // The bind proves the receipt, the checkpoint, the durable inbound and the conversation's own
+    // case from the rows this transaction holds. A case it cannot prove is not one this message may
+    // be attached to, so it rolls the admission back rather than attaching to a case nobody proved.
+    const bound = await this.caseBind.bindInTransaction(tx, this.receiptContext(candidate, conversation, receipt));
+    if (bound.kind !== 'bound') throw new WorkRollback(settledBind(candidate.conversationId, bound));
+    if (bound.caseId !== caseId) throw new WorkRollback(paused(candidate, 'existing_case_unproven'));
+
+    const attached = await this.attachFollowUp(
+      tx,
+      candidate,
+      conversation,
+      { messageId: admitted.messageId, decisionId: admitted.decisionId },
+      caseId,
+    );
+    if (attached !== null) throw new WorkRollback(paused(candidate, attached));
+
+    const late = this.authorityRefusal({ principal, kid, conversation }, receipt, this.now());
+    if (late !== null) throw new WorkRollback(paused(candidate, late));
+    return { kind: 'committed', caseId, followUp: true };
+  }
+
+  /**
+   * Attach this admitted inbound to the case the conversation already names.
+   *
+   * The message is the one the receipt admitted, so it joins the case, the guard's ledger records the
+   * delivery that admitted it, and the conversation's transcript index receives it as this
+   * conversation's customer turn — the three writes the first-case bind makes for a first message,
+   * made here for a later one. Nothing is created for the case itself and its origin is untouched.
+   * Each write answers a replay with what already stands, so the whole attachment is idempotent.
+   *
+   * The answer is the reason nothing was attached, or `null` when all three are durable. With no
+   * follow-up seam composed there is no guard whose ledger could record the link, so nothing is
+   * attached here: the inbound stays exactly as the receipt admitted it and a later composition that
+   * has the seam attaches it then.
+   */
+  private async attachFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    conversation: IntakeConversation,
+    admitted: { readonly messageId: string; readonly decisionId: string },
+    caseId: string,
+  ): Promise<
+    | 'message_missing'
+    | 'message_mismatch'
+    | 'guard_unavailable'
+    | 'attachment_refused'
+    | 'transcript_membership_refused'
+    | null
+  > {
+    const seam = this.followUp;
+    if (seam === null) return null;
+
+    const stored = await tx.messages.findById(conversation.companyId, admitted.messageId);
+    if (stored === null || !('delivery' in stored)) return 'message_missing';
+    // A message on another case is another writing of this id, never this conversation's turn.
+    if (stored.caseId !== undefined && stored.caseId !== caseId) return 'message_mismatch';
+    if (stored.caseId === undefined) {
+      const attached = await tx.messages.attachToCase(conversation.companyId, caseId, admitted.messageId);
+      if (!attached) return 'message_mismatch';
+    }
+
+    const linked = await seam.gate.linkCaseWithin(tx.guard, {
+      companyId: conversation.companyId,
+      caseId,
+      messageId: admitted.messageId,
+      intakeDecisionId: admitted.decisionId,
+      at: utcIso(this.now()),
+      // The delivery is named by the conversation this transaction locked and the receipt this
+      // admission holds, never by anything a caller asserted.
+      delivery: {
+        sessionId: conversation.sessionId,
+        address: conversation.address,
+        clientMessageId: candidate.clientMessageId,
+      },
+    });
+    if (linked.kind === 'unavailable') return 'guard_unavailable';
+    if (linked.kind !== 'linked') return 'attachment_refused';
+
+    const stamped = await tx.visibility.stamp({
+      companyId: conversation.companyId,
+      conversationId: conversation.conversationId,
+      caseId,
+      messageId: admitted.messageId,
+      role: 'customer',
+      provenance: 'receipt_linked_inbound',
+    });
+    if (stamped.kind === 'refused') return 'transcript_membership_refused';
+    return null;
   }
 
   /**
@@ -459,6 +815,456 @@ export class ConversationWorkProcessor {
       conversationId: candidate.conversationId,
       caseId: bound.caseId,
       replayed: issuance.kind === 'already_prepared',
+    };
+  }
+
+  /**
+   * One subsequent message, answered as an ordinary verified turn of the case it belongs to.
+   *
+   * Five steps, and no row transaction is crossed between them: a short projection that proves the
+   * turn's whole authority on the rows it locks — both halves of the grant, the case under the store's
+   * lock order with automation owning it, the shared read proof and the revision in force — and reads
+   * the inbound's stored text and the case's summary as two undecided candidates; the guard's
+   * current-revision review of *each* of those fields, with its own stable field key and with no
+   * transaction open, because the gate reads the revision in force itself; a re-read of the revision in
+   * force after that projection, so a view decided under one revision is never dispatched under
+   * another; the model, with no transaction and no lock; and a last short transaction that proves all
+   * of it again — after the guard's slow publication decision as well as before it — before it
+   * publishes the reply, stamps it and releases the exact occupied slot.
+   *
+   * A genuinely withheld inbound, or a reply the guard refused, is the guard's own durable decision:
+   * the turn is closed without a reply — under the same case, proof and revision that decision was
+   * taken under — and its slot is released. An unreachable projection, revision or model is an outage:
+   * nothing is written and the turn is left exactly as it stands. A model that returned no publishable
+   * draft is that same outage in effect: no guard decision exists to be durable, so the turn pauses
+   * with its slot instead of being closed as a refusal nobody made.
+   */
+  private async answerFollowUp(
+    candidate: ConversationWorkCandidate,
+    caseId: string,
+  ): Promise<ConversationWorkOutcome> {
+    const seam = this.followUp;
+    if (seam === null) return pausedOutcome(candidate, 'transcript_unavailable');
+
+    const projected = await this.store.transaction(candidate.companyId, (tx) =>
+      this.projectFollowUp(tx, candidate, caseId),
+    );
+    if (projected.kind === 'settled') return projected.outcome;
+    const held = projected.held;
+
+    // The stored inbound's own field projection, with no row transaction open: a tightened revision
+    // ends the turn here rather than handing a model text nobody projected.
+    let verdict: Awaited<ReturnType<ConversationFollowUpSeam['projection']['reviewMessage']>>;
+    try {
+      verdict = await seam.projection.reviewMessage({
+        companyId: candidate.companyId,
+        caseId: held.caseId,
+        conversationId: candidate.conversationId,
+        messageId: held.messageId,
+        role: 'customer',
+        direction: 'inbound',
+        text: held.text,
+        at: this.now(),
+      });
+    } catch {
+      return pausedOutcome(candidate, 'transcript_unavailable');
+    }
+    if (verdict.kind === 'unavailable') return pausedOutcome(candidate, 'transcript_unavailable');
+    if (verdict.kind === 'withhold') {
+      // A terminal omission: the review recorded it, and this transaction releases the slot under the
+      // same authority. None of the stored text is carried anywhere.
+      return this.store.transaction(candidate.companyId, (tx) =>
+        this.omitFollowUp(tx, candidate, held, 'transcript_withheld'),
+      );
+    }
+
+    // The case's request summary as its *own* field, decided independently under its own stable key. A
+    // withheld optional field is omitted — the turn still runs on the text the customer wrote — while
+    // an outage pauses it, because nothing may be dispatched from a view one field of which nobody
+    // could decide.
+    let requestSummary: string | null = null;
+    if (held.requestSummaryCandidate !== null) {
+      let summaryVerdict: Awaited<
+        ReturnType<ConversationFollowUpSeam['projection']['reviewCaseRequestSummary']>
+      >;
+      try {
+        summaryVerdict = await seam.projection.reviewCaseRequestSummary({
+          companyId: candidate.companyId,
+          caseId: held.caseId,
+          conversationId: candidate.conversationId,
+          text: held.requestSummaryCandidate,
+          at: this.now(),
+        });
+      } catch {
+        return pausedOutcome(candidate, 'transcript_unavailable');
+      }
+      if (summaryVerdict.kind === 'unavailable') return pausedOutcome(candidate, 'transcript_unavailable');
+      requestSummary = summaryVerdict.kind === 'keep' ? summaryVerdict.text : null;
+    }
+
+    // The revision in force, read again after both fields were projected: a revision that moved while
+    // they were decided means the view was decided under rules that no longer stand.
+    let revisionAfterProjection: number | null;
+    try {
+      revisionAfterProjection = await seam.projection.readRevision(candidate.companyId);
+    } catch {
+      return pausedOutcome(candidate, 'transcript_unavailable');
+    }
+    if (revisionAfterProjection === null) return pausedOutcome(candidate, 'transcript_unavailable');
+    if (revisionAfterProjection !== held.revision) return pausedOutcome(candidate, 'revision_drift');
+
+    // Both fields have been projected and the revision has been read again, so the whole projected
+    // authority is demanded once more on freshly locked rows, immediately before the draft: a kid, a
+    // case, a verification, a subject or a revision that moved while the two fields were decided ends
+    // the turn here, and no model is handed a view nobody projected.
+    const reproved = await this.store.transaction(candidate.companyId, (tx) =>
+      this.reproveProjectedFollowUp(tx, candidate, held),
+    );
+    if (reproved !== null) return reproved.outcome;
+
+    // The model, with no lock and no transaction: it is handed the closed view and nothing else.
+    const view: HeldTurnView = {
+      channel: HELD_REPLY_CHANNEL,
+      caseId: held.caseId,
+      conversationId: candidate.conversationId,
+      messageId: held.messageId,
+      requestedAt: held.requestedAt,
+      text: verdict.text,
+      requestSummary,
+    };
+    let draft: HeldReplyDraft | null = null;
+    try {
+      draft = await seam.model.draft(view);
+    } catch {
+      // A model that could not answer has decided nothing: no row is written and the turn stays as it
+      // is for a later pass that reads the queue as it then stands.
+      return pausedOutcome(candidate, 'model_unavailable');
+    }
+
+    return this.store.transaction(candidate.companyId, (tx) =>
+      this.publishFollowUp(tx, candidate, held, view, draft),
+    );
+  }
+
+  /**
+   * The facts a follow-up view is built from, or the answer that nothing may be built.
+   *
+   * Everything is re-read here on the rows this transaction locks: the receipt's current bound kid,
+   * the conversation's retention and retirement, the live admission, the exact occupied turn, this
+   * credential's read and send together, the case under the store's lock order with automation still
+   * owning it, the shared attached-case read authority — origin, owner, resource, completed proof,
+   * link and audit — the inbound row the receipt itself admitted, and the case's summary as one
+   * bounded field of the row that authority was proved on. The revision in force is fenced and read
+   * here too, because it is the revision the view will be projected under. Nothing is decided about
+   * the text itself: that is the gate's own review, which runs outside every transaction.
+   */
+  private async projectFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    caseId: string,
+  ): Promise<PreparedFollowUp | ConversationSettled> {
+    const seam = this.followUp;
+    if (seam === null) return settledAs(paused(candidate, 'transcript_unavailable'));
+
+    const locked = await this.lockedBinding(tx, candidate);
+    if (locked.kind !== 'locked') return locked;
+    const { principal, kid, conversation, receipt, turn } = locked;
+    if (turn === null || turn.clientMessageId !== receipt.clientMessageId) {
+      return settledAs(stale(candidate, 'binding_changed'));
+    }
+    const admitted = admittedIdentities(receipt);
+    if (admitted === null) return settledAs(paused(candidate, 'receipt_not_live'));
+    if (conversation.caseId === null || conversation.caseId !== caseId) {
+      return settledAs(stale(candidate, 'binding_changed'));
+    }
+
+    // The turn's whole authority, at this transaction's own instant: this credential's read and send,
+    // the case under the store's lock order, automation's current ownership of it and the shared
+    // attached read authority — origin, owner, resource, completed proof, link and audit — on this
+    // conversation's own challenge and this case. Nothing is projected for a case any of that no
+    // longer proves, and the case summary below is taken from the row this same proof read.
+    const at = this.now();
+    const proved = await this.followUpAuthority(tx, seam, { principal, kid, conversation }, caseId, at);
+    if (!proved.ok) return settledAs(paused(candidate, proved.reason));
+
+    // The admitted text of this turn, read from the row the receipt's own checkpoint wrote: it has to
+    // be this conversation's inbound on this case, at this conversation's own private address.
+    const stored = await tx.messages.findById(conversation.companyId, admitted.messageId);
+    if (
+      stored === null ||
+      !('delivery' in stored) ||
+      stored.caseId !== conversation.caseId ||
+      stored.from.address !== conversation.address
+    ) {
+      return settledAs(paused(candidate, 'message_missing'));
+    }
+
+    // The case's own public request summary, taken as its own *candidate* field: no other field of the
+    // case is read, and a summary this read cannot carry safely is omitted rather than truncated.
+    const requestSummaryCandidate = heldTurnSummaryCandidate(proved.serviceCase.request.summary);
+
+    await tx.guard.settings.fence(conversation.companyId);
+    const active = await tx.guard.settings.readActive(conversation.companyId);
+
+    return {
+      kind: 'prepared',
+      held: {
+        caseId: conversation.caseId,
+        messageId: admitted.messageId,
+        requestedAt: utcIso(at),
+        text: stored.text,
+        requestSummaryCandidate,
+        revision: active?.revision ?? 0,
+        kidId: kid.kidId,
+        subjectActorId: proved.authority.subjectActorId,
+        verificationId: proved.authority.verificationId,
+      },
+    };
+  }
+
+  /**
+   * The omission transaction: the same authority, proved first, and then the release itself.
+   *
+   * It exists as a transaction of its own because the decision that ends the turn — the gate's review
+   * of the stored text — is taken outside every transaction. Nothing is released when the authority it
+   * needs is no longer there: the exact rows the view was projected from are demanded again (the bound
+   * kid, the case the conversation names, the verification and the subject), the same read and send,
+   * the same case under the store's lock order with automation still owning it and the same shared read
+   * authority are proved at this transaction's own instant, and the revision the omission was decided
+   * under is read once more under its own fence. A decision taken under rules that no longer stand
+   * closes nothing here: the turn stays exactly as it is for a pass that reads the queue again.
+   */
+  private async omitFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    held: PreparedFollowUpTurn,
+    reason: ConversationFollowUpWithholding,
+  ): Promise<ConversationWorkOutcome> {
+    const seam = this.followUp;
+    if (seam === null) return pausedOutcome(candidate, 'case_unproven');
+    // The same exact-projected check the draft is guarded by, on the rows this transaction locks:
+    // the bound kid, the case the conversation names, the verification and the subject the view was
+    // projected under, and the revision the decision was taken under. A fresh, unrelated proof of the
+    // same case does not close this turn, because it was not the authority the omission was decided
+    // on.
+    const reproved = await this.reproveProjectedFollowUp(tx, candidate, held);
+    if (reproved !== null) return reproved.outcome;
+    return this.withholdFollowUp(tx, candidate, reason);
+  }
+
+  /**
+   * Close this follow-up turn without a reply: the exact occupied slot is released and nothing is
+   * published.
+   *
+   * The omission itself is already durable: it is the guard's own recorded decision, taken under the
+   * revision in force, either about the stored inbound or about the drafted reply. Neither the refused
+   * body nor the platform's own fixed substitution becomes customer copy, and no claim, handoff,
+   * booking or proposal is written for it.
+   */
+  private async withholdFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    reason: ConversationFollowUpWithholding,
+  ): Promise<ConversationWorkOutcome> {
+    const released = await tx.issuance.releaseTurn({
+      companyId: candidate.companyId,
+      conversationId: candidate.conversationId,
+      clientMessageId: candidate.clientMessageId,
+    });
+    if (!released) throw new WorkRollback(stale(candidate, 'binding_changed'));
+    return { kind: 'withheld', conversationId: candidate.conversationId, reason };
+  }
+
+  /**
+   * The publication half: the same authority, read proof and revision, proved again after the model
+   * and again at a fresh instant after the guard's own slow decision.
+   *
+   * The transaction's own `at` re-locks the rows and re-proves the whole authority — this credential's
+   * read and send, the case under the store's lock order with automation still owning it, and the
+   * shared read authority's case, verification and subject, which have to be exactly the ones the view
+   * was projected under — beside the revision it was projected at; `writtenAt` is sampled after the
+   * guard has decided the reply and re-proves all of it once more, so a reply never commits under an
+   * authority, a proof, an owner or a revision that lapsed while the draft was written or the decision
+   * was taken. The reply, its transcript member and the released slot are one commit: a part of it that
+   * does not take throws, so the caller's transaction rolls back and the next pass reads the queue as
+   * it then stands.
+   *
+   * A `request_handoff` draft is the one outcome that writes before its copy exists, because the fixed
+   * sentence depends on the queue row the intake left. Everything the same transaction wrote is
+   * therefore part of the same unit: a refusal, an omission or a lapsed authority after that row rolls
+   * the whole transaction back, so a committed request never outlives the answer that belongs to it.
+   */
+  private async publishFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    held: PreparedFollowUpTurn,
+    view: HeldTurnView,
+    draft: HeldReplyDraft | null,
+  ): Promise<ConversationWorkOutcome> {
+    const seam = this.followUp;
+    if (seam === null) return pausedOutcome(candidate, 'transcript_unavailable');
+
+    const locked = await this.lockedBinding(tx, candidate);
+    if (locked.kind !== 'locked') return locked.outcome;
+    const { principal, kid, conversation, receipt, turn } = locked;
+    const at = this.now();
+    if (turn === null || turn.clientMessageId !== receipt.clientMessageId) {
+      return stale(candidate, 'binding_changed');
+    }
+    // The exact rows the model was handed a view of: another kid, another message, another conversation
+    // or another case means this draft is not this turn's answer, so it is discarded unread.
+    if (
+      kid.kidId !== held.kidId ||
+      receipt.messageId !== view.messageId ||
+      conversation.caseId !== held.caseId
+    ) {
+      return stale(candidate, 'binding_changed');
+    }
+    const ended = this.authorityRefusal({ principal, kid, conversation }, receipt, at);
+    if (ended !== null) return pausedOutcome(candidate, ended);
+    // The whole authority is demanded on the locked rows, and its identities have to be the ones this
+    // view was written under: a kid that lost read or send, a case automation no longer owns, another
+    // verification or another subject is a draft this turn may not publish, so it is discarded unread
+    // and no other credential of the principal is borrowed for it.
+    const proved = await this.followUpAuthority(
+      tx,
+      seam,
+      { principal, kid, conversation },
+      held.caseId,
+      at,
+    );
+    if (!proved.ok) return pausedOutcome(candidate, proved.reason);
+    if (
+      proved.authority.subjectActorId !== held.subjectActorId ||
+      proved.authority.verificationId !== held.verificationId
+    ) {
+      return pausedOutcome(candidate, 'case_unproven');
+    }
+
+    // The revision in force, taken under its own fence: a publication that landed while the model was
+    // drafting is a drift, and a drifted view is discarded rather than published under rules nobody
+    // projected it with.
+    await tx.guard.settings.fence(candidate.companyId);
+    const active = await tx.guard.settings.readActive(candidate.companyId);
+    if ((active?.revision ?? 0) !== held.revision) return pausedOutcome(candidate, 'revision_drift');
+
+    let handoff: ConversationHandoffOutcome | null = null;
+    if (draft !== null && draft.kind === 'request_handoff') {
+      handoff = await HandoffIntakeService.requestConversationHandoff(tx, {
+        companyId: candidate.companyId,
+        caseId: held.caseId,
+        actorId: proved.authority.subjectActorId,
+        at,
+      });
+    }
+
+    // Every check below runs with the request already written, so a returned pause would commit the
+    // queue item, its audit event and the case status behind a copy nobody published. A written
+    // request answers a refusal with the rollback instead, and the turn stays for a pass that can do
+    // both.
+    const stop = (reason: ConversationWorkPause): ConversationWorkOutcome => {
+      if (handoff !== null) throw new WorkRollback(paused(candidate, reason));
+      return pausedOutcome(candidate, reason);
+    };
+
+    const copy = handoff === null ? null : handoffReplyCopy(handoff);
+    // A draft that could not be built into a publishable message — none was returned at all, or its
+    // body was blank, not text, or past the bound — decided nothing durable: the guard never saw it,
+    // so there is no omission of its own to commit. The turn therefore pauses and keeps its slot,
+    // rather than being closed as a refusal nobody made, and this path never types a dummy body, a
+    // fixed substitute or a canned claim into a transcript to fill the gap.
+    const answer: HeldReplyDraft | null =
+      copy !== null ? { kind: 'reply', text: copy } : handoff === null ? draft : null;
+    const message =
+      answer === null
+        ? null
+        : heldReplyMessage({
+            companyId: candidate.companyId,
+            caseId: held.caseId,
+            address: conversation.address,
+            inReplyToMessageId: view.messageId,
+            messageId: followUpReplyMessageId({
+              companyId: candidate.companyId,
+              conversationId: candidate.conversationId,
+              clientMessageId: candidate.clientMessageId,
+            }),
+            createdAt: utcIso(at),
+            draft: answer,
+          });
+    if (message === null) {
+      if (handoff !== null) throw new WorkRollback(paused(candidate, 'reply_not_published'));
+      return pausedOutcome(candidate, 'reply_not_published');
+    }
+
+    const published = await seam.publication.publishWithOrigin(tx.guard, message);
+
+    // The guard decision is the last slow step before the row is written, so the instant and every
+    // part of the authority are judged again after it — the same read and send, the same case under
+    // the store's lock order with automation still owning it, and the same proof.
+    const writtenAt = this.now();
+    const endedLate = this.authorityRefusal({ principal, kid, conversation }, receipt, writtenAt);
+    if (endedLate !== null) return stop(endedLate);
+    const provedLate = await this.followUpAuthority(
+      tx,
+      seam,
+      { principal, kid, conversation },
+      held.caseId,
+      writtenAt,
+    );
+    if (!provedLate.ok) return stop(provedLate.reason);
+    // The reply is written under one case, one actor and one proof, and the authority that closes this
+    // turn — after the guard's slow decision as well as before it — has to be the same three: anything
+    // else is a case, a subject or a verification that moved, so nothing protected is left behind.
+    if (
+      provedLate.authority.subjectActorId !== held.subjectActorId ||
+      provedLate.authority.verificationId !== held.verificationId
+    ) {
+      return stop('case_unproven');
+    }
+    await tx.guard.settings.fence(candidate.companyId);
+    const activeLate = await tx.guard.settings.readActive(candidate.companyId);
+    if ((activeLate?.revision ?? 0) !== held.revision) return stop('revision_drift');
+
+    if (published.kind === 'omitted' || published.origin === 'fallback') {
+      // The guard refused the drafted reply. Its own fixed copy is the platform's receipt, not this
+      // conversation's model copy, and `model_reply` provenance would mislabel it as a model turn — so
+      // neither the refused body nor the substitution is stored or stamped. The turn is withheld
+      // terminally in this same transaction instead, and a request written in this transaction rolls
+      // back with the copy the guard declined to publish.
+      if (handoff !== null) throw new WorkRollback(paused(candidate, 'reply_not_published'));
+      return this.withholdFollowUp(tx, candidate, 'reply_omitted');
+    }
+
+    const reply = await tx.messages.recordOutbound(
+      published.message,
+      storedProducer(published, { authorKind: 'automation' }),
+    );
+    // The member is stamped from the row this transaction just published and from its recorded
+    // automation producer, which is what makes the turn an assistant turn no reader has to guess at.
+    const stamped = await tx.visibility.stamp({
+      companyId: candidate.companyId,
+      conversationId: candidate.conversationId,
+      caseId: held.caseId,
+      messageId: reply.messageId,
+      role: 'assistant',
+      provenance: 'model_reply',
+    });
+    if (stamped.kind === 'refused') {
+      throw new WorkRollback(paused(candidate, 'transcript_membership_refused'));
+    }
+    // The turn this message occupied is released exactly once, in the same commit as the reply it was
+    // answered with.
+    const released = await tx.issuance.releaseTurn({
+      companyId: candidate.companyId,
+      conversationId: candidate.conversationId,
+      clientMessageId: candidate.clientMessageId,
+    });
+    if (!released) throw new WorkRollback(stale(candidate, 'binding_changed'));
+    return {
+      kind: 'replied',
+      conversationId: candidate.conversationId,
+      caseId: held.caseId,
+      messageId: reply.messageId,
     };
   }
 
@@ -595,6 +1401,135 @@ export class ConversationWorkProcessor {
     const written = await tx.messages.findById(conversation.companyId, admitted.messageId);
     if (written === null || !isExactAdmittedInbound(written, conversation, admitted)) {
       throw new WorkRollback(paused(candidate, 'message_mismatch'));
+    }
+    return null;
+  }
+
+  /**
+   * The whole authority of one ordinary follow-up turn, proved on the rows its stage already locked.
+   *
+   * A follow-up turn drafts from a case and publishes into the same conversation, so it demands both
+   * halves of this credential together and never borrows another one: a kid that lost read or send
+   * pauses the turn. It then takes the store's lock order for a case — the tenant anchor first, then
+   * the immutable origin that anchor carries — so nothing about the case is decided before both are
+   * held, and reads the case on this company's own scope.
+   *
+   * The case has to be automation's: an `operator` owner, a claimed one (`ownerId`) or a paused one is
+   * a human's case, and no ordinary turn is drafted from it or published into it. The shared attached
+   * read authority is then asked for exactly this conversation and this case — origin, owner, resource,
+   * completed proof, link and identity audit — so a case, a verification or a subject that moved is a
+   * lost authority rather than a draft published under rules that no longer stand.
+   *
+   * Every caller takes it under its own locked binding and occupied turn, with the instant it judges
+   * at, and compares what it gets back with what its view was written under.
+   */
+  private async followUpAuthority(
+    tx: ConciergeTransactionScope,
+    seam: ConversationFollowUpSeam,
+    locked: {
+      readonly principal: IntakePrincipal;
+      readonly kid: IntakeKid;
+      readonly conversation: IntakeConversation;
+    },
+    caseId: string,
+    at: Date,
+  ): Promise<FollowUpAuthority> {
+    if (
+      lockedGrantRefusal(locked.principal, locked.kid, READ_SCOPE, at) !== null ||
+      lockedGrantRefusal(locked.principal, locked.kid, SEND_SCOPE, at) !== null
+    ) {
+      return { ok: false, reason: 'grant_not_live' };
+    }
+
+    const { conversation } = locked;
+    const origin = await tx.origin.lock(conversation.companyId, caseId);
+    if (origin === null) return { ok: false, reason: 'case_unproven' };
+
+    // The anchor is held, so the instant the case is described at is sampled here: a verification
+    // that lapsed while this call waited for the case lock is judged at the instant the locks
+    // returned, not at the one the caller named before them.
+    const provedAt = this.now();
+
+    const serviceCase = await tx.cases.findById(conversation.companyId, caseId);
+    if (serviceCase === null) return { ok: false, reason: 'case_unproven' };
+    const owner = serviceCase.owner;
+    if (owner.kind !== 'automation' || owner.ownerId !== undefined || owner.automationPaused) {
+      return { ok: false, reason: 'case_unproven' };
+    }
+
+    const authority = await readConversationCaseAuthority(tx, seam.directory, {
+      conversation,
+      at: provedAt,
+    });
+    if (!authority.ok) return { ok: false, reason: 'case_unproven' };
+    if (authority.caseId !== caseId) return { ok: false, reason: 'case_unproven' };
+    return {
+      ok: true,
+      authority: {
+        caseId: authority.caseId,
+        verificationId: authority.verificationId,
+        subjectActorId: authority.subjectActorId,
+      },
+      serviceCase,
+    };
+  }
+
+  /**
+   * The exact projected authority, proved again on the rows a fresh short transaction locks.
+   *
+   * A follow-up view is projected in one transaction and answered outside it — the guard's reviews,
+   * the model and the guard's publication all run between the projection and the publication — so
+   * the rows the view was written for have to be demanded again immediately before anything is
+   * decided on it. It is the *same* check every time, on the rows this transaction locks: the
+   * receipt's current bound kid, the case the conversation names, this credential's read and send,
+   * the case under the store's lock order with automation still owning it, the shared read
+   * authority's verification and subject — and it has to be exactly the ones the view carries, not
+   * merely a currently valid proof of the same case — and the revision the view was projected under,
+   * read under its own fence.
+   *
+   * `null` is the answer that the projected view still stands; anything else is the outcome this
+   * attempt stands for, having written nothing. The caller decides in which transaction it is asked,
+   * because a stage with writes of its own has to let them roll back rather than answer them.
+   */
+  private async reproveProjectedFollowUp(
+    tx: ConciergeTransactionScope,
+    candidate: ConversationWorkCandidate,
+    held: PreparedFollowUpTurn,
+  ): Promise<ConversationSettled | null> {
+    const seam = this.followUp;
+    if (seam === null) return settledAs(paused(candidate, 'transcript_unavailable'));
+    const locked = await this.lockedBinding(tx, candidate);
+    if (locked.kind !== 'locked') return locked;
+    const { principal, kid, conversation, receipt, turn } = locked;
+    if (turn === null || turn.clientMessageId !== receipt.clientMessageId) {
+      return settledAs(stale(candidate, 'binding_changed'));
+    }
+    // The receipt's current credential and the case the conversation names: another kid or another
+    // case is not the row this view was written for.
+    if (kid.kidId !== held.kidId || conversation.caseId !== held.caseId) {
+      return settledAs(stale(candidate, 'binding_changed'));
+    }
+    const at = this.now();
+    const ended = this.authorityRefusal({ principal, kid, conversation }, receipt, at);
+    if (ended !== null) return settledAs(paused(candidate, ended));
+    const proved = await this.followUpAuthority(
+      tx,
+      seam,
+      { principal, kid, conversation },
+      held.caseId,
+      at,
+    );
+    if (!proved.ok) return settledAs(paused(candidate, proved.reason));
+    if (
+      proved.authority.subjectActorId !== held.subjectActorId ||
+      proved.authority.verificationId !== held.verificationId
+    ) {
+      return settledAs(paused(candidate, 'case_unproven'));
+    }
+    await tx.guard.settings.fence(candidate.companyId);
+    const active = await tx.guard.settings.readActive(candidate.companyId);
+    if ((active?.revision ?? 0) !== held.revision) {
+      return settledAs(paused(candidate, 'revision_drift'));
     }
     return null;
   }
@@ -794,6 +1729,14 @@ function stale(
   reason: ConversationWorkStale,
 ): ConversationWorkSettlement {
   return { kind: 'stale', conversationId: candidate.conversationId, reason };
+}
+
+/** One candidate's whole answer for a turn that paused having written nothing. */
+function pausedOutcome(
+  candidate: ConversationWorkCandidate,
+  reason: ConversationWorkPause,
+): ConversationWorkOutcome {
+  return paused(candidate, reason);
 }
 
 /** A short stage's exit: the outcome it stands for, having written nothing. */

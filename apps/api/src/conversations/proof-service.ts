@@ -101,6 +101,7 @@ import type {
   FixtureProofCheckResult,
   FixtureProofConnector,
 } from './fixture-proof.js';
+import { handoffReplyCopy } from './handoff-copy.js';
 import {
   heldReplyMessage,
   heldReplyMessageId,
@@ -134,18 +135,6 @@ const SEND_SCOPE = 'conversations_send' as const;
 
 /** The one bounded `Retry-After` every 503 of this service carries, in seconds. */
 const RETRY_AFTER_SECONDS = 1;
-
-/**
- * The app's own fixed answers to a request for a person.
- *
- * A `request_handoff` draft is a typed outcome, not copy: the model's text is never an acknowledgement of
- * a transfer, so the one sentence a customer reads is this module's own and is chosen by the queue row the
- * request actually left. None of them names the item, its status, an operator, a case or an instant.
- */
-const HANDOFF_REQUESTED_REPLY = 'Your request for an adviser is in the queue.';
-const HANDOFF_ACCEPTED_REPLY = 'An adviser has your request.';
-const HANDOFF_IN_PROGRESS_REPLY = 'An adviser is reviewing your request.';
-const HANDOFF_ENDED_REPLY = 'This adviser request has ended.';
 
 /** The accepted proof: 1–200 UTF-16 units before trimming, and nonblank after it. */
 const PROOF_MAX_UNITS = 200;
@@ -3114,28 +3103,6 @@ function verdictAnswer(
     submissionId: request.submissionId,
     outcome,
   };
-}
-
-/**
- * The fixed sentence that answers the queue item this transaction holds, or null for a queue state this
- * path does not write.
- *
- * The row decides the copy and the copy states only what the row is: a request that is still waiting, one an
- * operator has taken up, or the case's one transfer already over. Nothing here reports a status, an
- * operator, a handoff identity or an instant, and no model text is ever substituted for it.
- */
-function handoffReplyCopy(handoff: ConversationHandoffOutcome): string | null {
-  if (handoff.kind === 'closed') return HANDOFF_ENDED_REPLY;
-  switch (handoff.status) {
-    case 'requested':
-      return HANDOFF_REQUESTED_REPLY;
-    case 'accepted':
-      return HANDOFF_ACCEPTED_REPLY;
-    case 'in_progress':
-      return HANDOFF_IN_PROGRESS_REPLY;
-    default:
-      return null;
-  }
 }
 
 /**

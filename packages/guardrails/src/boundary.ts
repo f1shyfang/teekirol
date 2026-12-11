@@ -71,6 +71,11 @@ export function serviceBoundaryStage(method: string, path: string): ServiceBound
   if (verb === 'GET') {
     if (/^\/v1\/turns\/[^/]+\/results$/.test(path)) return SERVICE_BOUNDARY_STAGES.resultsRead;
     if (/^\/v1\/turns\/[^/]+$/.test(path)) return SERVICE_BOUNDARY_STAGES.turnRead;
+    // The read-only readiness answer of the held-reply fixture, on the held-reply stage. It shares
+    // that stage's name rather than widening the closed set: the method and the path are signed as
+    // well, so a draft's binding can never be presented as this read, or this read as a draft, and
+    // the answer itself names no tenant, input, model or case.
+    if (path === '/v1/held-replies/readiness') return SERVICE_BOUNDARY_STAGES.heldReply;
   }
   return null;
 }

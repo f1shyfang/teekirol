@@ -148,6 +148,26 @@ export interface LockConversationAccessInput {
   readonly expectedOwnerId?: string;
 }
 
+/** The authenticated tuple a grant lock names: the principal identity and the presenting kid. */
+export interface LockConversationGrantInput {
+  readonly companyId: string;
+  readonly principalId: string;
+  readonly endpoint: string;
+  readonly kidId: string;
+}
+
+/**
+ * The grant re-read under its row locks.
+ *
+ * The two states are the two answers a caller can give before it reads any resource: the locked
+ * principal and kid, or no credential of this exact company, principal and endpoint. Nothing about
+ * expiry, revocation, retirement or scope is decided here — the rows are returned as they stand and
+ * the caller judges them at the instant it reads beside them.
+ */
+export type LockConversationGrantResult =
+  | { readonly kind: 'locked'; readonly principal: IntakePrincipal; readonly kid: IntakeKid }
+  | { readonly kind: 'credential_not_found' };
+
 /**
  * The outcome of re-reading an authenticated tuple under its locks.
  *
@@ -418,15 +438,25 @@ export type LockWorkBindingResult =
  */
 export interface ConversationIntakeRepository {
   /**
+   * Re-read the authenticated principal and kid under their row locks, and nothing else.
+   *
+   * The principal is locked before the kid, so two requests for one credential can never deadlock on
+   * the pair in opposite orders. This is the grant half of `lockAccess`, and its own caller is a route
+   * with no conversation to resolve — a start, or a refusal that names only the principal-derived
+   * scope: an expired, revoked, retired or narrowed grant is decided before anything is spent or
+   * dispatched for it.
+   */
+  lockGrant(input: LockConversationGrantInput): Promise<LockConversationGrantResult>;
+  /**
    * Re-read the authenticated tuple and its owner's conversation under their row locks.
    *
-   * The principal is locked before the kid, so two requests for one credential can never deadlock
-   * on the pair in opposite orders. The subject owner then comes from the versioned HMAC aliases of
-   * this tuple: every presented version is matched in one statement and the distinct owners are
-   * decided once, so several aliases of one owner are the same answer, two owners are refused, and
-   * no alias is missed because it is not the current key version. The conversation is locked through
-   * that owner, unretired. A caller that resolved a candidate owner outside the transaction passes
-   * it as `expectedOwnerId` and a disagreement is refused instead of silently re-pointed.
+   * The grant is locked first, exactly as `lockGrant` does. The subject owner then comes from the
+   * versioned HMAC aliases of this tuple: every presented version is matched in one statement and the
+   * distinct owners are decided once, so several aliases of one owner are the same answer, two owners
+   * are refused, and no alias is missed because it is not the current key version. The conversation is
+   * locked through that owner, unretired. A caller that resolved a candidate owner outside the
+   * transaction passes it as `expectedOwnerId` and a disagreement is refused instead of silently
+   * re-pointed.
    *
    * The principal and kid the lock read travel with every outcome that read them — the `404`s
    * included — so the caller decides the grant (expiry, revocation, scope) on the locked rows
@@ -887,9 +917,8 @@ export function createConversationIntakeRepository(
   }
 
   return {
-    async lockAccess(input) {
+    async lockGrant(input) {
       assertCompany(context, input.companyId);
-      const aliases = assertSubjectAliases(input.companyId, input.principalId, input.aliases);
 
       // Principal first, then kid: the pair is always taken in this order, so two requests for one
       // credential cannot deadlock on it.
@@ -915,6 +944,22 @@ export function createConversationIntakeRepository(
       const kidRow = kidRows[0];
       if (kidRow === undefined) return { kind: 'credential_not_found' };
 
+      return { kind: 'locked', principal: toPrincipal(principalRow), kid: toKid(kidRow) };
+    },
+
+    async lockAccess(input) {
+      assertCompany(context, input.companyId);
+      const aliases = assertSubjectAliases(input.companyId, input.principalId, input.aliases);
+
+      const grant = await this.lockGrant({
+        companyId: input.companyId,
+        principalId: input.principalId,
+        endpoint: input.endpoint,
+        kidId: input.kidId,
+      });
+      if (grant.kind === 'credential_not_found') return { kind: 'credential_not_found' };
+      const { principal, kid } = grant;
+
       // The owner comes from the retained versioned HMAC aliases of this tuple, resolved as one
       // decision: several aliases of one owner are the same answer, two owners are refused, and no
       // owner is a `404`. A caller's earlier candidate owner has to be that same owner.
@@ -927,7 +972,7 @@ export function createConversationIntakeRepository(
       if (alias === null) {
         // Nothing was created for an unresolved subject, but the grant the lock read is handed
         // back, so the caller answers an expired or revoked credential before it answers `404`.
-        return { kind: 'owner_not_found', principal: toPrincipal(principalRow), kid: toKid(kidRow) };
+        return { kind: 'owner_not_found', principal, kid };
       }
       if (input.expectedOwnerId !== undefined && input.expectedOwnerId !== alias.ownerId) {
         throw conflict('the conversation is not owned by the authenticated subject', {
@@ -944,18 +989,13 @@ export function createConversationIntakeRepository(
         conversationId: input.conversationId,
       });
       if (conversationRow === null || conversationRow.retiredAt !== null) {
-        return {
-          kind: 'conversation_not_found',
-          principal: toPrincipal(principalRow),
-          kid: toKid(kidRow),
-          ownerId: alias.ownerId,
-        };
+        return { kind: 'conversation_not_found', principal, kid, ownerId: alias.ownerId };
       }
 
       return {
         kind: 'locked',
-        principal: toPrincipal(principalRow),
-        kid: toKid(kidRow),
+        principal,
+        kid,
         ownerId: alias.ownerId,
         conversation: toConversation(conversationRow),
       };
@@ -1284,6 +1324,14 @@ export function createConversationIntakeRepository(
       // The last two joins and the filters below keep the page moving as well: prepared work belongs
       // to the next stage, and an attached case that is no longer this checkpoint's automation case is
       // not this pass's work.
+      //
+      // An attached case is worked for two statuses and under one further condition. `open` is the
+      // case a finished proof leaves; `awaiting_operator` is the same case after the customer's own
+      // request for an adviser moved it, and it is included only while automation still owns it
+      // unpaused *and* this conversation already carries an activated challenge whose message is not
+      // this one — the established follow-up path. A conversation with no such challenge is the
+      // first-case preparation's own work, and an operator-held case whose proof never opened one is
+      // not this pass's to answer.
       const rows = await tx.$queryRaw<WorkCandidateRow[]>`
         SELECT c."conversationId", c."companyId", c."principalId", c."ownerId", c."address",
                r."clientMessageId", r."admittingKidId", r."eligibleKidId"
@@ -1334,13 +1382,24 @@ export function createConversationIntakeRepository(
           AND (
             c."caseId" IS NULL
             OR (
-              sc."status" = 'open'
+              sc."status" IN ('open', 'awaiting_operator')
               AND sc."ownerKind" = 'automation'
               AND sc."ownerId" IS NULL
               AND sc."automationPaused" = false
               AND o."origin" = 'conversations_v1'
               AND o."classification" = 'proven'
               AND o."capability" = 'read_and_handoff'
+              AND (
+                sc."status" = 'open'
+                OR EXISTS (
+                  SELECT 1
+                  FROM "ConversationIssuanceIntent" f
+                  WHERE f."companyId" = c."companyId"
+                    AND f."conversationId" = c."conversationId"
+                    AND f."activatedAt" IS NOT NULL
+                    AND f."clientMessageId" <> r."clientMessageId"
+                )
+              )
             )
           )
         ORDER BY r."acceptedAt", c."conversationId", r."admissionOrdinal"

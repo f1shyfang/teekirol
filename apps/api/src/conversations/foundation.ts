@@ -112,9 +112,15 @@ export interface ConversationFoundation {
    * The local drain of this company and endpoint's admitted turns.
    *
    * It is composed with the configured tuple, the real store, the first-case bind, the prepared
-   * issuance stage and the existing session lock, and it runs only when a caller asks it to — the
-   * composition's maintenance cadence, or one direct bounded call. No boot, route or lifecycle hook
-   * starts it.
+   * issuance stage, the existing session lock and — when the composition explicitly supplied one —
+   * the follow-up turn's seam, and it runs only when a caller asks it to: the composition's
+   * maintenance cadence, or one direct bounded call. No boot, route or lifecycle hook starts it.
+   *
+   * A conversation's first admitted message drains into one prepared issuance intent. A subsequent
+   * message of an already-proved case is an ordinary verified turn instead: it is attached to the
+   * case the conversation already names and answered with one guarded reply, or with the guard's own
+   * durable omission, and its slot is released. Without the follow-up seam such a message is left
+   * exactly as it stands and no model, copy or placeholder outcome is reached.
    */
   readonly work: ConversationWorkProcessor;
   /**
@@ -394,6 +400,18 @@ export function createConversationFoundation(
     now,
   });
 
+  // The held-turn reply seam, or nothing: the same four facts answer both the proof path's held turn
+  // and an ordinary follow-up turn, so it is built once and handed to both.
+  const heldReplySeam =
+    input.heldReply === undefined || input.heldReply === null
+      ? null
+      : {
+          model: input.heldReply.model,
+          publication: input.heldReply.publication,
+          projection: input.heldReply.projection,
+          directory: input.resources,
+        };
+
   // The proof path is its own opt-in, and it is composed last because it depends on the issuance
   // service and the lifecycle's own prepared work: without the explicit fixture it does not exist.
   const proof =
@@ -410,15 +428,7 @@ export function createConversationFoundation(
           // The held-turn reply is the proof path's own optional seam: absent, the continuation pass
           // authorizes a candidate and leaves it queued; present, it publishes the reply the completion
           // earned. The directory is the composition's real one, never a caller's.
-          heldReply:
-            input.heldReply === undefined || input.heldReply === null
-              ? null
-              : {
-                  model: input.heldReply.model,
-                  publication: input.heldReply.publication,
-                  projection: input.heldReply.projection,
-                  directory: input.resources,
-                },
+          heldReply: heldReplySeam,
           now,
           ...(input.proofFixture.seams === undefined ? {} : input.proofFixture.seams),
         });
@@ -438,6 +448,11 @@ export function createConversationFoundation(
       witnessKey: input.witnessKey,
       configuredProofs: [input.config.verification.code],
       withChatSession: input.withChatSession,
+      // A new message of an attached case is new work for the worker, and the worker answers it only
+      // on the case's current proof. The intake proves the same thing before it writes the admission,
+      // and it can only do so with a directory: the one the follow-up seam is proved against. Without
+      // that seam nothing would answer such a turn, so nothing is refused for it either.
+      caseDirectory: heldReplySeam === null ? null : input.resources,
       now,
     }),
     caseBind,
@@ -477,6 +492,11 @@ export function createConversationFoundation(
       // locked re-read is judged against the same pair.
       companyId: input.conversations.companyId,
       endpoint: input.conversations.endpoint,
+      // A subsequent message of an already-proved case is answered by the same explicit seam, extended
+      // with the content gate whose ledger records the inbound's attachment. Absent it, such a turn is
+      // left exactly as it stands instead of being answered by a placeholder.
+      followUp:
+        heldReplySeam === null ? null : { ...heldReplySeam, gate: input.contentGate },
       now,
     }),
     // The lifecycle is its own opt-in: the provider port and the guarded publication come from the

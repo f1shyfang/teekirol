@@ -12,6 +12,7 @@ import {
   readFixtureProvisioningFile,
   type ConversationProvisioningOutcome,
   type ProvisionConversationAccessOptions,
+  type ProvisioningFileReadOptions,
 } from '../provisioning.js';
 import {
   COMPANY_A,
@@ -334,12 +335,14 @@ const MANIFEST = {
 function withManifestFile(
   mutate: (path: string) => void,
   document: unknown = MANIFEST,
+  readOptions: ProvisioningFileReadOptions = {},
+  now: Date = NOW,
 ): { readonly read: ReturnType<typeof readFixtureProvisioningFile>; readonly path: string } {
   const directory = mkdtempSync(join(tmpdir(), 'conversations-provisioning-'));
   const path = join(directory, 'manifest.json');
   writeFileSync(path, JSON.stringify(document), { mode: 0o600 });
   mutate(path);
-  const read = readFixtureProvisioningFile(path, NOW);
+  const read = readFixtureProvisioningFile(path, now, readOptions);
   rmSync(directory, { recursive: true, force: true });
   return { read, path };
 }
@@ -392,6 +395,42 @@ test('the manifest must be a protected file of the declared shape', () => {
     );
     assert.equal(JSON.stringify(leaked.read).includes(marker), false);
   }
+});
+
+test('a read-only manifest read tolerates an expired overlap kid a write path still refuses', () => {
+  // The approved overlap rotation leaves an earlier kid in the manifest: it was provisioned with an
+  // expiry, that expiry has passed, and a later kid carries the work. The enabled boot has to read
+  // that document as the deployment it describes; every write path keeps refusing it.
+  const overlap = {
+    ...MANIFEST,
+    kids: [
+      { ...MANIFEST.kids[0], expiresAt: LATER.toISOString() },
+      { kid: KID_B, secret: secretText('fixture-kid-secret-successor'), scopes: ['conversations:start'] },
+    ],
+  };
+
+  const tolerant = withManifestFile(() => undefined, overlap, { allowExpiredKids: true }, LATEST);
+  assert.equal(tolerant.read.ok, true);
+  if (tolerant.read.ok) {
+    assert.equal(tolerant.read.document.kids.length, 2);
+  }
+
+  const strict = withManifestFile(() => undefined, overlap, {}, LATEST);
+  assert.equal(strict.read.ok, false);
+  if (!strict.read.ok) {
+    assert.equal(strict.read.reason, 'invalid_document');
+    assert.equal(
+      strict.read.issues.some((issue) => issue.includes('kids[0].expiresAt must be in the future')),
+      true,
+    );
+  }
+
+  // Every other check of the file is untouched by the mode: a document that is not JSON, or one
+  // whose file is not protected, is refused either way.
+  const missing = withManifestFile(() => undefined, { ...overlap, posture: 'remote' }, {
+    allowExpiredKids: true,
+  });
+  assert.equal(missing.read.ok, false);
 });
 
 /* ------------------------------- entry posture ----------------------------- */

@@ -13,6 +13,7 @@ import type {
 import { webChatMessageId } from '@teekirol/integrations';
 
 import type { ConversationCaseBindService, LockedReceiptContext } from '../case-bind-service.js';
+import type { ConversationFollowUpSeam } from '../follow-up-turn.js';
 import type { ConversationIssuanceService, IssuancePreparation } from '../issuance-service.js';
 import { ConversationWorkProcessor } from '../work-processor.js';
 import { COMPANY_A, ENDPOINT, KID_A, PRINCIPAL_A } from './support.js';
@@ -40,6 +41,16 @@ const SESSION_ID = 'session-fixture-0001';
 const TEXT = 'Synthetic work message: I would like to move my appointment.';
 const RETIRE_AT = new Date('2030-01-31T00:00:00.000Z');
 const REPLAY_EXPIRES_AT = new Date('2030-01-01T00:05:00.000Z');
+const MINUTE = 60_000;
+/** The message the conversation's proof was started for: never this candidate. */
+const PROOF_MESSAGE_ID = '55555555-5555-4555-8555-5555555555aa';
+/** The completed proof of the conversation's case: its verification, its subject and its resource. */
+const VERIFICATION_ID = 'aaaaaaaa-0001-4001-8001-aaaaaaaaaaaa';
+const OTHER_VERIFICATION_ID = 'aaaaaaaa-0002-4002-8002-aaaaaaaaaaaa';
+const SUBJECT_ID = 'bbbbbbbb-0001-4001-8001-bbbbbbbbbbbb';
+const BOOKING_ID = 'cccccccc-0001-4001-8001-cccccccccccc';
+const CHALLENGE_ALIAS = 'dddddddd-0001-4001-8001-dddddddddddd';
+const SUMMARY = 'Synthetic case summary: move my appointment.';
 const MESSAGE_ID = webChatMessageId({
   companyId: COMPANY_A,
   address: ADDRESS,
@@ -152,6 +163,48 @@ class FakeWorkStore {
   readonly messages = new Map<string, Record<string, unknown>>();
   /** Completed checkpoints pause the turn before anything is written. */
   checkpointStatus: 'pending' | 'completed' = 'pending';
+  /** The activation challenge this conversation reads, as its own message id and nothing else. */
+  challenge: { readonly clientMessageId: string } | null = null;
+  /** The scopes the locked kid grants: a test can take read or send away from the one credential. */
+  kidScopes: IntakeKid['scopes'] = ['conversations_start', 'conversations_send', 'conversations_read'];
+  /** The owner of the conversation's case, as the current row reports it. */
+  caseOwner: {
+    kind: 'automation' | 'operator';
+    ownerId?: string;
+    claimVersion: number;
+    automationPaused: boolean;
+  } = { kind: 'automation', claimVersion: 1, automationPaused: false };
+  /** The verification the case's proof completed, and the subject it established. */
+  verificationId = VERIFICATION_ID;
+  subjectActorId = SUBJECT_ID;
+  /** The immutable origin of the conversation's case. */
+  origin: { origin: string; classification: string; capability: string } | null = {
+    origin: 'conversations_v1',
+    classification: 'proven',
+    capability: 'read_and_handoff',
+  };
+  /** The guard revision in force: what the projection is keyed by and what publication re-reads. */
+  revision = 1;
+  /** Whether a follow-up seam is composed at all. */
+  followUpComposed = false;
+  /**
+   * Where the proof moves after the view was projected, if it does: while the case summary is
+   * reviewed, while the model drafts, or while the guard decides the reply.
+   */
+  drift: 'none' | 'projection' | 'model' | 'publication' = 'none';
+  /** What the injected model answers: a publishable draft, or nothing at all. */
+  draftAnswer: 'reply' | null = 'reply';
+  /** The guard's review of the stored inbound: kept, or withheld as its own durable decision. */
+  reviewWithholds = false;
+  /** Whether the revision moves while the withholding is being decided, before it is committed. */
+  revisionDriftsAtReview = false;
+  /** How many case attachments the guard's ledger recorded. */
+  gateLinks = 0;
+  /** How many replies the guard's publication was handed. */
+  published = 0;
+  /** The replies this store recorded, and how many turns were released. */
+  readonly recorded: string[] = [];
+  released = 0;
   /** The durable intent of this (C, M), if an earlier pass committed one. */
   prepared: { caseId: string; expiresAt: Date } | null = null;
   /** What the next preparation answers, or null for a plain prepared intent. */
@@ -197,14 +250,103 @@ class FakeWorkStore {
           return {
             kind: 'locked',
             principal: principal(),
-            kid: kid(),
+            kid: kid({ scopes: store.kidScopes }),
             conversation: stored,
             receipt: receipt(),
             turn: { conversationId: CONVERSATION_ID, clientMessageId: CLIENT_MESSAGE_ID, reservedAt: NOW },
           } as const;
         },
       },
+      // The conversation's newest activated challenge: absent for a first turn, and the proof-origin
+      // message — with the record it names — once one was started.
+      proof: {
+        async readConversationChallenge() {
+          store.calls.push('challenge');
+          if (store.challenge === null) return null;
+          return {
+            challengeAlias: CHALLENGE_ALIAS,
+            caseId: CASE_ID,
+            clientMessageId: store.challenge.clientMessageId,
+            verificationId: store.verificationId,
+            expiresAt: new Date(NOW.getTime() + 5 * MINUTE),
+            issuanceState: 'active' as const,
+            activatedAt: new Date(NOW.getTime() - 2 * MINUTE),
+            promptedAt: new Date(NOW.getTime() - MINUTE),
+            verificationStatus: 'succeeded' as const,
+            pendingReservationId: null,
+            pendingAttemptNumber: null,
+            pendingSubmissionId: null,
+            pendingSubmissionExpiresAt: null,
+            verifiedSubmissionId: null,
+          };
+        },
+        async readCompletion() {
+          store.calls.push('completion');
+          return { state: 'completed' as const };
+        },
+      },
+      // The conversation's case, as the current row reports it: the shared read authority and the
+      // automation ownership of an ordinary turn are both decided on this one read.
+      cases: {
+        async findById() {
+          store.calls.push('case');
+          if (!store.conversations.has(CONVERSATION_ID)) return null;
+          return {
+            companyId: COMPANY_A,
+            caseId: CASE_ID,
+            workflow: 'update_booking',
+            status: 'open',
+            request: { summary: SUMMARY },
+            owner: store.caseOwner,
+            linkedChannels: [
+              {
+                channelAddress: { channel: 'web_chat', address: ADDRESS },
+                linkedAt: NOW.toISOString(),
+                verificationId: store.verificationId,
+              },
+            ],
+          };
+        },
+      },
+      // The store's lock order for a case: the tenant anchor first, then the origin it carries.
+      origin: {
+        async lock(_companyId: string, caseId: string) {
+          store.calls.push(`origin-lock:${caseId === CASE_ID ? 'case' : 'other'}`);
+          return store.origin;
+        },
+        async read() {
+          return store.origin;
+        },
+      },
+      verifications: {
+        async findById() {
+          store.calls.push('verification');
+          return {
+            contractVersion: '1.0',
+            verificationId: store.verificationId,
+            companyId: COMPANY_A,
+            caseId: CASE_ID,
+            subjectActorId: store.subjectActorId,
+            workflow: 'update_booking',
+            scope: { resourceType: 'booking', resourceId: BOOKING_ID, actions: ['booking.update'] },
+            level: 'challenge',
+            status: 'succeeded',
+            attempts: { used: 0, limit: 5 },
+            startedAt: new Date(NOW.getTime() - 5 * MINUTE).toISOString(),
+            expiresAt: new Date(NOW.getTime() + 10 * MINUTE).toISOString(),
+            secretsRecorded: false,
+          };
+        },
+      },
       guard: {
+        settings: {
+          async fence() {
+            store.calls.push('fence');
+          },
+          async readActive() {
+            return { companyId: COMPANY_A, revision: store.revision };
+          },
+        },
         inbox: {
           async find() {
             store.calls.push('checkpoint');
@@ -229,6 +371,13 @@ class FakeWorkStore {
         async findById(_companyId: string, messageId: string) {
           return store.messages.get(messageId) ?? null;
         },
+        async attachToCase(_companyId: string, caseId: string, messageId: string) {
+          store.calls.push('attach');
+          const stored = store.messages.get(messageId);
+          if (stored === undefined) return false;
+          store.messages.set(messageId, { ...stored, caseId });
+          return true;
+        },
         async recordInbound(input: { readonly messageId: string }) {
           store.calls.push('inbound');
           store.materialized.push(input.messageId);
@@ -249,9 +398,99 @@ class FakeWorkStore {
           });
           return { messageId: input.messageId };
         },
+        async recordOutbound(message: { readonly messageId: string }) {
+          store.calls.push('reply');
+          store.recorded.push(message.messageId);
+          return message;
+        },
+      },
+      visibility: {
+        async stamp() {
+          store.calls.push('stamp');
+          return { kind: 'stamped' as const, sequence: 3n };
+        },
+      },
+      issuance: {
+        async releaseTurn() {
+          store.calls.push('release');
+          store.released += 1;
+          return true;
+        },
       },
     };
     return tx as unknown as ConciergeTransactionScope;
+  }
+
+  /**
+   * The follow-up seam, as a composition injects it.
+   *
+   * Every port answers from this fake's own world, and the two slow steps — the model and the guard's
+   * publication — are where a test can let the proof move after the view was projected.
+   */
+  seam(): ConversationFollowUpSeam {
+    const store = this;
+    const seam = {
+      model: {
+        async draft() {
+          store.calls.push('model');
+          if (store.drift === 'model') store.verificationId = OTHER_VERIFICATION_ID;
+          if (store.draftAnswer === null) return null;
+          return { kind: 'reply' as const, text: 'Synthetic reply from the local fixture.' };
+        },
+      },
+      publication: {
+        async publish(_scope: unknown, message: unknown) {
+          return message;
+        },
+        async publishWithOrigin(_scope: unknown, message: unknown) {
+          store.calls.push('publish');
+          store.published += 1;
+          if (store.drift === 'publication') store.verificationId = OTHER_VERIFICATION_ID;
+          return { kind: 'admitted' as const, origin: 'original' as const, message };
+        },
+      },
+      projection: {
+        async readRevision() {
+          store.calls.push('revision');
+          return store.revision;
+        },
+        async reviewMessage(input: { readonly text: string }) {
+          store.calls.push('review-message');
+          if (!store.reviewWithholds) return { kind: 'keep' as const, text: input.text };
+          if (store.revisionDriftsAtReview) store.revision += 1;
+          return { kind: 'withhold' as const };
+        },
+        async reviewCaseRequestSummary(input: { readonly text: string }) {
+          store.calls.push('review-summary');
+          if (store.drift === 'projection') store.verificationId = OTHER_VERIFICATION_ID;
+          return { kind: 'keep' as const, text: input.text };
+        },
+      },
+      directory: {
+        async describe() {
+          return {
+            kind: 'found' as const,
+            ownership: {
+              companyId: COMPANY_A,
+              resourceType: 'booking' as const,
+              resourceId: BOOKING_ID,
+              ownerActorIds: [store.subjectActorId],
+              registeredContacts: [],
+            },
+          };
+        },
+        async subjectsForContact() {
+          return [store.subjectActorId];
+        },
+      },
+      gate: {
+        async linkCaseWithin() {
+          store.gateLinks += 1;
+          return { kind: 'linked' as const };
+        },
+      },
+    };
+    return seam as unknown as ConversationFollowUpSeam;
   }
 
   caseBind(): ConversationCaseBindService {
@@ -308,6 +547,7 @@ class FakeWorkStore {
       companyId: COMPANY_A,
       endpoint: ENDPOINT,
       drainPasses: 1,
+      followUp: this.followUpComposed ? this.seam() : null,
       now: typeof clock === 'function' ? clock : () => clock,
     });
   }
@@ -337,11 +577,14 @@ test('one lock wraps two committed stages, and the preparation is handed a bound
   assert.equal(store.locks.length, 1);
   assert.deepEqual(store.locks[0], { companyId: COMPANY_A, address: ADDRESS });
   // The page is read before the lock, the two stages inside it, each opened as its own transaction.
+  // The first stage reads the conversation's newest activated challenge before it decides which turn
+  // this is; a conversation with none continues through the first-case preparation.
   assert.deepEqual(store.calls, [
     'scan',
     'lock-enter',
     'lock',
     'checkpoint',
+    'challenge',
     'inbound',
     `bind:${CONVERSATION_ID}`,
     'lock',
@@ -468,4 +711,227 @@ test('a receipt whose replay window has closed pauses the turn before the case i
   ]);
   assert.equal(store.materialized.length, 0);
   assert.equal(store.binds.length, 0);
+});
+
+/**
+ * A subsequent message of an already-proved case is a different turn from the one that opened it.
+ *
+ * The conversation's newest activated challenge names the message the proof path was started for.
+ * The challenge's own message continues through the first-case preparation exactly as before, while a
+ * later message of the same conversation is an ordinary follow-up turn: it is attached to the case the
+ * conversation already names and never prepares a second issuance intent.
+ */
+test('a challenge for another message makes the turn a follow-up, not a second preparation', async () => {
+  const store = new FakeWorkStore();
+  store.seedBound();
+  // The conversation's proof was started for an earlier message; this candidate is a later one.
+  store.challenge = { clientMessageId: '55555555-5555-4555-8555-5555555555aa' };
+
+  const summary = await store.processor().tick();
+
+  // With no follow-up seam composed there is no guard ledger to record the inbound's link, so the
+  // second transaction pauses before it writes anything of the admission: the turn is left exactly
+  // as it stands, nothing is drafted, withheld or sent, and no post-proof materialization is made.
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'guard_unavailable' },
+  ]);
+  assert.equal(summary?.replied, 0);
+  assert.equal(summary?.prepared, 0);
+  assert.equal(store.materialized.length, 0, 'the admission writes no inbound without its seam');
+  assert.equal(store.calls.includes('prepare'), false, 'no second issuance intent is prepared');
+  assert.equal(store.issuances.length, 0);
+  // The case it belongs to is the one the conversation already named: no second case is opened.
+  assert.equal(store.conversations.get(CONVERSATION_ID)?.caseId, CASE_ID);
+  // One stage only: the admission pauses before it materializes or binds.
+  assert.equal(store.binds.length, 0);
+});
+
+test('the challenge that names this message keeps the first-case preparation', async () => {
+  const store = new FakeWorkStore();
+  store.seedBound();
+  store.challenge = { clientMessageId: CLIENT_MESSAGE_ID };
+
+  const summary = await store.processor().tick();
+
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'awaiting_verification', conversationId: CONVERSATION_ID, caseId: CASE_ID, replayed: false },
+  ]);
+  assert.equal(summary?.prepared, 1);
+  assert.equal(summary?.replied, 0);
+  assert.equal(store.calls.includes('prepare'), true);
+});
+
+/**
+ * A composed follow-up turn is proved before anything of it is written.
+ *
+ * The seam is the composition's real one, and with it an ordinary turn demands both halves of its
+ * credential, the case under the store's lock order, automation's current ownership of that case and
+ * the shared attached read authority — before the admitted inbound is materialized or attached, and
+ * again at the projection and at publication.
+ */
+
+/** The one world a composed follow-up is proved against: a bound case with a completed proof. */
+function seededFollowUp(overrides: Partial<FakeWorkStore> = {}): FakeWorkStore {
+  const store = new FakeWorkStore();
+  store.seedBound();
+  // The proof was started for an earlier message, so this candidate is an ordinary follow-up.
+  store.challenge = { clientMessageId: PROOF_MESSAGE_ID };
+  store.followUpComposed = true;
+  Object.assign(store, overrides);
+  return store;
+}
+
+test('a case automation no longer owns pauses the turn before the inbound is attached', async () => {
+  const owners: readonly { readonly kind: 'operator' | 'automation'; readonly ownerId?: string; readonly automationPaused: boolean }[] = [
+    { kind: 'operator', automationPaused: false },
+    { kind: 'automation', ownerId: OWNER_ID, automationPaused: false },
+    { kind: 'automation', automationPaused: true },
+  ];
+
+  for (const owner of owners) {
+    const store = seededFollowUp();
+    store.caseOwner = { ...owner, claimVersion: 1 };
+
+    const summary = await store.processor().tick();
+
+    assert.deepEqual(
+      summary?.outcomes,
+      [{ kind: 'paused', conversationId: CONVERSATION_ID, reason: 'case_unproven' }],
+      `a case that is not automation's own pauses the turn (${JSON.stringify(owner)})`,
+    );
+    // Nothing of the turn was written: no inbound, no attachment, no guard ledger entry, no answer.
+    assert.equal(store.materialized.length, 0);
+    assert.equal(store.gateLinks, 0);
+    assert.equal(store.published, 0);
+    assert.equal(store.recorded.length, 0);
+    assert.equal(store.released, 0);
+    // The case was reached through the store's lock order, anchor first, and only then read.
+    const originLock = store.calls.indexOf(`origin-lock:case`);
+    assert.notEqual(originLock, -1);
+    assert.ok(originLock < store.calls.indexOf('case'), 'the case anchor is locked before it is read');
+  }
+});
+
+test('a credential that lost read pauses the follow-up before the inbound is attached', async () => {
+  const store = seededFollowUp({ kidScopes: ['conversations_send'] });
+
+  const summary = await store.processor().tick();
+
+  // Both halves are demanded together on the one credential the receipt bound: the send it still has
+  // does not carry a turn whose reply the customer may no longer read.
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'grant_not_live' },
+  ]);
+  assert.equal(store.materialized.length, 0);
+  assert.equal(store.gateLinks, 0);
+  assert.equal(store.binds.length, 0);
+});
+
+test('a composed follow-up drafts, publishes and releases its exact slot', async () => {
+  const store = seededFollowUp();
+
+  const summary = await store.processor().tick();
+
+  assert.equal(summary?.outcomes[0]?.kind, 'replied');
+  assert.equal(summary?.replied, 1);
+  assert.equal(summary?.withheld, 0);
+  // The admitted inbound is materialized once, attached once and answered once.
+  assert.equal(store.materialized.length, 1);
+  assert.equal(store.gateLinks, 1);
+  assert.equal(store.published, 1);
+  assert.equal(store.recorded.length, 1);
+  assert.equal(store.released, 1);
+  // The case, its link and its origin are the proof path's: no second case is opened and no second
+  // issuance intent is prepared for an ordinary turn.
+  assert.equal(store.conversations.get(CONVERSATION_ID)?.caseId, CASE_ID);
+  assert.equal(store.calls.includes('prepare'), false);
+  assert.equal(store.issuances.length, 0);
+});
+
+test('a proof that moves while the reply is drafted or decided publishes nothing', async () => {
+  for (const drift of ['model', 'publication'] as const) {
+    const store = seededFollowUp({ drift });
+
+    const summary = await store.processor().tick();
+
+    // The verification this turn was projected under is not the one publication re-proves, so the
+    // turn pauses with no new effect: no reply row, no stamped member and no released slot.
+    assert.deepEqual(
+      summary?.outcomes,
+      [{ kind: 'paused', conversationId: CONVERSATION_ID, reason: 'case_unproven' }],
+      `a moved proof pauses the turn (${drift})`,
+    );
+    assert.equal(store.recorded.length, 0, 'no reply is recorded');
+    assert.equal(store.released, 0, 'the occupied slot is not released');
+    if (drift === 'model') assert.equal(store.published, 0, 'nothing reaches the guard');
+    if (drift === 'publication') {
+      assert.equal(store.published, 1, 'the guard decided the reply, which is then discarded');
+    }
+  }
+});
+
+test('a withheld inbound closes the turn and releases its exact slot', async () => {
+  const store = seededFollowUp({ reviewWithholds: true });
+
+  const summary = await store.processor().tick();
+
+  // The guard's own durable decision closes the turn: no draft, no reply and no copy of the text, and
+  // the exact occupied slot is released in the same transaction.
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'withheld', conversationId: CONVERSATION_ID, reason: 'transcript_withheld' },
+  ]);
+  assert.equal(summary?.withheld, 1);
+  assert.equal(summary?.replied, 0);
+  assert.equal(store.calls.includes('model'), false);
+  assert.equal(store.published, 0);
+  assert.equal(store.recorded.length, 0);
+  assert.equal(store.released, 1);
+});
+
+test('a withholding decided under a revision that moved releases nothing', async () => {
+  const store = seededFollowUp({ reviewWithholds: true, revisionDriftsAtReview: true });
+
+  const summary = await store.processor().tick();
+
+  // The omission was decided under one revision and would be committed under another, so the turn is
+  // left exactly as it stands: nothing is released and no later pass can read a closed turn.
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'revision_drift' },
+  ]);
+  assert.equal(store.released, 0);
+  assert.equal(summary?.withheld, 0);
+});
+
+test('a proof that moves while the projection fields are decided never reaches the model', async () => {
+  // The proof moves after both stored fields were reviewed but before the draft: the exact projected
+  // authority is re-proved immediately before the model, so the turn pauses there and the model is
+  // never handed a view that no longer stands.
+  const store = seededFollowUp({ drift: 'projection' });
+
+  const summary = await store.processor().tick();
+
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'case_unproven' },
+  ]);
+  assert.equal(store.calls.includes('model'), false, 'the model is not called');
+  assert.equal(store.published, 0);
+  assert.equal(store.recorded.length, 0);
+  assert.equal(store.released, 0, 'the occupied slot stays with the turn');
+});
+
+test('a model that drafts nothing pauses the turn instead of closing it as an omission', async () => {
+  // The port answered null: no draft, so no guard decision exists to be durable. The turn keeps its
+  // slot and pauses, rather than being withheld for a refusal nobody made.
+  const store = seededFollowUp({ draftAnswer: null });
+
+  const summary = await store.processor().tick();
+
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'reply_not_published' },
+  ]);
+  assert.equal(summary?.withheld, 0);
+  assert.equal(summary?.replied, 0);
+  assert.equal(store.published, 0);
+  assert.equal(store.recorded.length, 0);
+  assert.equal(store.released, 0);
 });

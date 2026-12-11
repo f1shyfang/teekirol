@@ -456,6 +456,11 @@ _TURN_ITEM_PATH = re.compile(r"^/v1/turns/[^/]+$")
 _RESULTS_PATH = re.compile(r"^/v1/turns/[^/]+/results$")
 _HELD_REPLY_PATH = re.compile(r"^/v1/held-replies$")
 
+# The read-only readiness answer of the same fixture. It is a `GET` on a different path, so it
+# shares `held_reply`'s stage without sharing its signature: the method and the path are signed,
+# so a draft's binding can never be presented as this read, or this read as a draft.
+_HELD_REPLY_READINESS_PATH = re.compile(r"^/v1/held-replies/readiness$")
+
 
 def request_stage(method: str, path: str) -> str | None:
     """The logical stage a route performs, or `None` when this service has no such route.
@@ -478,6 +483,10 @@ def request_stage(method: str, path: str) -> str | None:
             return STAGE_RESULTS_READ
         if _TURN_ITEM_PATH.match(path):
             return STAGE_TURN_READ
+        if _HELD_REPLY_READINESS_PATH.match(path):
+            # The readiness read of the held-reply fixture: same stage name, its own signed method
+            # and path, and a bodiless request.
+            return STAGE_HELD_REPLY
     return None
 
 

@@ -145,13 +145,35 @@ export type ProvisioningFileResult =
     };
 
 /**
+ * How one protected manifest is read.
+ *
+ * `allowExpiredKids` is the read-only compatibility mode of the enabled boot and nothing else. A
+ * manifest that still names a kid of an earlier overlap rotation — one whose expiry has since
+ * passed while later kids carry the work — describes a deployment that is legitimately running, and
+ * refusing the file would refuse that deployment at every restart. The boot therefore reads such a
+ * manifest as the document it is, and the *live* authentication it performs afterwards decides which
+ * of those kids are usable: a persisted kid's own expiry stays authoritative, so an expired kid
+ * authenticates nothing.
+ *
+ * Provisioning never reads in this mode. A write path keeps the strict parse, where an expiry that
+ * has already passed is a malformed input rather than a rotation that completed.
+ */
+export interface ProvisioningFileReadOptions {
+  readonly allowExpiredKids?: boolean;
+}
+
+/**
  * Read the fixture provisioning document.
  *
  * The file holds raw bearer secrets for the offline provisioner only, so it is required to be a
  * regular file of bounded size with no group or world permission, and every validation message
  * names a field rather than a value.
  */
-export function readFixtureProvisioningFile(path: string, now: Date = new Date()): ProvisioningFileResult {
+export function readFixtureProvisioningFile(
+  path: string,
+  now: Date = new Date(),
+  options: ProvisioningFileReadOptions = {},
+): ProvisioningFileResult {
   let declaredSize: number;
   let mode: number;
   try {
@@ -181,10 +203,15 @@ export function readFixtureProvisioningFile(path: string, now: Date = new Date()
   } catch {
     return { ok: false, reason: 'invalid_document', issues: ['the provisioning file is not JSON'] };
   }
-  return parseProvisioningDocument(parsed, now);
+  return parseProvisioningDocument(parsed, now, options);
 }
 
-function parseProvisioningDocument(value: unknown, now: Date): ProvisioningFileResult {
+function parseProvisioningDocument(
+  value: unknown,
+  now: Date,
+  options: ProvisioningFileReadOptions,
+): ProvisioningFileResult {
+  const allowExpiredKids = options.allowExpiredKids === true;
   const issues: string[] = [];
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return { ok: false, reason: 'invalid_document', issues: ['the document must be a JSON object'] };
@@ -223,7 +250,7 @@ function parseProvisioningDocument(value: unknown, now: Date): ProvisioningFileR
     issues.push('kids must be a non-empty array');
   } else {
     for (const [index, rawKid] of rawKids.entries()) {
-      const spec = parseKid(rawKid, index, now, issues);
+      const spec = parseKid(rawKid, index, now, allowExpiredKids, issues);
       if (spec !== null) kids.push(spec);
     }
   }
@@ -253,6 +280,7 @@ function parseKid(
   value: unknown,
   index: number,
   now: Date,
+  allowExpired: boolean,
   issues: string[],
 ): FixtureKidSpec | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -282,7 +310,7 @@ function parseKid(
     issues.push(`kids[${index}].scopes must name at least one scope`);
     valid = false;
   }
-  const expiresAt = readExpiry(kid, 'expiresAt', `kids[${index}].expiresAt`, now, issues);
+  const expiresAt = readExpiry(kid, 'expiresAt', `kids[${index}].expiresAt`, now, allowExpired, issues);
   if (!valid || kidId === null || secret === null || scopes === null) return null;
   return { kid: kidId, secret, scopes, expiresAt };
 }
@@ -331,6 +359,7 @@ function readExpiry(
   field: string,
   name: string,
   now: Date,
+  allowExpired: boolean,
   issues: string[],
 ): Date | null {
   const value = document[field];
@@ -340,7 +369,10 @@ function readExpiry(
     return null;
   }
   const parsed = new Date(value);
-  if (parsed.getTime() <= now.getTime()) {
+  // An expiry that has already passed is a rotation that completed, not a document this read can
+  // judge: the read-only boot honours it and leaves the liveness decision to authentication, while
+  // every write path keeps refusing it here.
+  if (!allowExpired && parsed.getTime() <= now.getTime()) {
     issues.push(`${name} must be in the future`);
     return null;
   }

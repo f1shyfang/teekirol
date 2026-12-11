@@ -2829,6 +2829,8 @@ model ConversationPrincipal {
   kids           ConversationKid[]
   owners         ConversationOwner[]
   subjectAliases ConversationSubjectAlias[]
+  /// The fixed-window request budgets of this exact scope.
+  httpBudgets    ConversationHttpBudget[]
 
   /// Tenant-scoped principal identity for the owner and kid foreign keys.
   @@unique([companyId, principalId], map: "ConversationPrincipal_company_key")
@@ -3483,4 +3485,56 @@ enum ConversationTranscriptProvenance {
   model_reply
   /// An authenticated operator's reply, stamped by the adviser path that recorded the actor.
   operator_reply
+}
+
+// ---------------------------------------------------------------------------
+// The Conversations request budget: one fixed-window counter per exact principal
+// scope and request group.
+//
+// No text, subject, credential, request id or request content has a column here.
+// The row is a count, a group, a window and the scope it belongs to.
+// ---------------------------------------------------------------------------
+
+/// One fixed-window request budget of one exact Conversations principal scope.
+///
+/// A bucket is identified by the tenant, the principal, the endpoint, the request group, the subject
+/// digest and the window. The empty `subjectDigest` is the principal's own bucket, and a retained
+/// lowercase hex SHA-256 HMAC of a subject is that subject's bucket, so one subject is spent under
+/// every alias it still has rather than only the version that authenticated the request. A subject,
+/// a token or any request content in that column is refused by the migration's check.
+///
+/// `windowStart` is exactly one whole minute of the UTC epoch — the migration's check refuses any
+/// fractional second — so every process derives the same bucket from the same instant. `count` only moves forward, and the primary key is the bucket identity an increment
+/// conflicts on. The relation is written by one repository under the principal row lock, which is what
+/// keeps two API processes from both seeing room for the last unit.
+model ConversationHttpBudget {
+  companyId     String                      @db.Uuid
+  principalId   String                      @db.Uuid
+  /// The fixture composition this budget belongs to, exactly as the principal names it.
+  endpoint      String                      @db.VarChar(120)
+  principal     ConversationPrincipal       @relation(fields: [companyId, principalId, endpoint], references: [companyId, principalId, endpoint], onDelete: Restrict, map: "ConversationHttpBudget_principal_fkey")
+  bucketGroup   ConversationHttpBucketGroup
+  /// `''` for the principal's own bucket, otherwise one retained HMAC of one subject. Never a subject.
+  subjectDigest String                      @db.VarChar(80)
+  /// The fixed 60-second window, aligned to the epoch minute.
+  windowStart   DateTime                    @db.Timestamptz(3)
+  /// Consumed requests of this group in this window. Monotonic; never negative.
+  count         Int                         @default(0)
+  updatedAt     DateTime                    @updatedAt @db.Timestamptz(3)
+
+  /// The bucket identity, and exactly what an increment conflicts on.
+  @@id([companyId, principalId, endpoint, bucketGroup, subjectDigest, windowStart], map: "ConversationHttpBudget_key")
+  /// The path that prunes windows older than the one retained, per principal scope and group.
+  @@index([companyId, principalId, endpoint, bucketGroup, windowStart], map: "ConversationHttpBudget_window_idx")
+}
+
+/// The fixed groups one budget is spent from. A closed set, so a route cannot arrive with a group of
+/// its own or borrow another group's ceiling.
+enum ConversationHttpBucketGroup {
+  /// A conversation start: the principal-and-subject scope without a conversation id.
+  start
+  /// A proof submission or read: the abuse path that would otherwise span new conversations.
+  proof
+  /// Everything else the explicit fixture surface answers.
+  general
 }

@@ -21,7 +21,9 @@ import { webChatMessageId } from '@teekirol/integrations';
 import { CODE_CEILINGS, type GuardReasonCode } from '@teekirol/shared-types';
 
 import type { WebContentGate } from '../guardrails/content-gate.js';
+import type { ResourceDirectoryPort } from '../cases/ports.js';
 import type { AuthenticatedConversationAccess, ConversationAuthenticator } from './authenticator.js';
+import { readConversationCaseAuthority } from './case-read-authority.js';
 import type { ConversationBearerCredential } from './credential.js';
 import { isCanonicalUuidV4 } from './identifiers.js';
 import type { SubjectBinding } from './keyring.js';
@@ -60,6 +62,16 @@ import { intersectScopes } from './scopes.js';
  * The guard decision, its sanitized checkpoint, the restricted witness, the receipt and the sole
  * turn commit together, so a crash leaves no half-admitted message id behind. Nothing private
  * leaves the transaction: the outcome carries only the receipt.
+ *
+ * A genuinely new message of a conversation that already names a case is new *work*, and the worker
+ * answers that work only on the case's current proof. Under the same session, principal, kid, owner
+ * and conversation locks, and before the guard's admission or any receipt, this service therefore
+ * proves the same case: its immutable Conversations origin, automation's ownership, the exact
+ * resource and the one subject whose completed verification may read this conversation's private
+ * address. A case whose proof no longer stands is answered with the contract's one `403
+ * verification_required` and one owned refusal, and nothing is created for it — no receipt, no spent
+ * message id, no occupied turn and no intent. Only the case is judged; the credential is never asked
+ * for a read scope it does not have, because sending is its own grant.
  *
  * The bodyless retry answers the same receipt without a body. It decides the same credential,
  * route scope, subject and path identifiers — C and M, both refused before any ownership lookup, so
@@ -174,6 +186,17 @@ export interface ConversationSendServiceOptions {
    * not an authorized binding at all.
    */
   readonly withChatSession: ConversationSessionLock;
+  /**
+   * The trusted directory an already-attached case is proved against, or nothing.
+   *
+   * A new message of a conversation whose case is already open is new work: the turn it occupies is
+   * answered by the worker as an ordinary verified turn of that case, which demands the case's
+   * current proof. This directory is what lets the intake prove the same thing before it writes the
+   * admission, so nothing is admitted that no later stage could support. It is composed only beside
+   * the follow-up seam — the composition that will answer such a turn — and absent here the intake
+   * admits exactly as it always did and contacts no directory.
+   */
+  readonly caseDirectory?: ResourceDirectoryPort | null;
   /** Attempts one send or retry may take, 1–5. Nothing is retried beyond this bound. */
   readonly retryLimit?: number;
   /** The injected server clock: callers never supply an instant. */
@@ -261,6 +284,7 @@ export class ConversationSendService {
   private readonly witnessKeys: ReadonlyMap<string, GuardFingerprintKey>;
   private readonly proofs: readonly string[];
   private readonly sessionLock: ConversationSessionLock;
+  private readonly caseDirectory: ResourceDirectoryPort | null;
   private readonly retryLimit: number;
   private readonly now: () => Date;
 
@@ -293,6 +317,7 @@ export class ConversationSendService {
     this.witnessKeys = keys;
     this.proofs = options.configuredProofs ?? [];
     this.sessionLock = options.withChatSession;
+    this.caseDirectory = options.caseDirectory ?? null;
     this.retryLimit = retryLimit;
     this.now = options.now ?? (() => new Date());
   }
@@ -746,6 +771,9 @@ export class ConversationSendService {
       return conversationFailure('turn_pending', 'turn_occupied');
     }
 
+    const refusedCase = await this.newCaseRefusal(tx, conversation);
+    if (refusedCase !== null) return refusedCase;
+
     const verdict = await this.gate.admitInboundWithin(tx.guard, {
       companyId: access.companyId,
       sessionId: conversation.sessionId,
@@ -870,6 +898,52 @@ export class ConversationSendService {
       hmac.update('\u0000', 'utf8');
     }
     return hmac.digest();
+  }
+
+  /**
+   * The refusal a genuinely new message of an already-attached case owes, or `null` when the case
+   * still carries it.
+   *
+   * A message admitted here becomes the conversation's new held turn, and the worker answers that
+   * turn only on the case's *current* proof: the immutable `conversations_v1` origin, automation's
+   * ownership of the case, the exact resource the completed verification was scoped to and the one
+   * subject the directory names for this conversation's own private address. A case whose proof is
+   * no longer live therefore cannot carry the turn, so the admission is refused here rather than
+   * written and paused later: one owned refusal is recorded under this transaction's own guard
+   * writer, no receipt is committed, no message id is spent and no turn slot is taken. The refusal is
+   * named by a server-generated opaque reference, not by the caller's message id, because that id is
+   * deliberately still unspent: the same delivery can be admitted once the case is proved again.
+   *
+   * Only a conversation that names a case is judged: a first message, an exact replay and a message
+   * whose turn is still occupied never reach this check. A composition without the follow-up seam
+   * has no directory, and then nothing is asked and nothing is refused. A directory that did not
+   * answer is an outage rather than a decision about the case, so it rolls the whole intake back and
+   * is answered retryably.
+   */
+  private async newCaseRefusal(
+    tx: ConciergeTransactionScope,
+    conversation: IntakeConversation,
+  ): Promise<ConversationFailure | null> {
+    const directory = this.caseDirectory;
+    if (conversation.caseId === null || directory === null) return null;
+
+    const checkedAt = this.now();
+    const authority = await readConversationCaseAuthority(tx, directory, {
+      conversation,
+      at: checkedAt,
+    });
+    if (authority.ok) return null;
+    if (authority.reason === 'directory_unavailable') {
+      throw new IntakeUnavailableError('persistence_unavailable');
+    }
+    await this.auditRefusal(
+      tx,
+      conversation,
+      { submissionRef: randomUUID() },
+      'verification_required',
+      checkedAt,
+    );
+    return conversationFailure('verification_required', 'case_unproven');
   }
 
   /**
