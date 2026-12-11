@@ -220,7 +220,9 @@ export const VERIFY_PAGE_PAIR: CodePair = {
     label: 'Node.js · async function',
     caption:
       'The code and the stored IDs come from callbacks you supply. The challenge comes from state, never from a guess.',
-    text: String.raw`/**
+    text: String.raw`import { randomUUID } from 'node:crypto';
+
+/**
  * Verify one conversation, then read only a verified transcript.
  *
  * readProtectedCode() returns the proof code from a protected, non-echo source:
@@ -273,7 +275,10 @@ export async function verifyAndRead(client, conversationId, readProtectedCode, r
     label: 'Python · async function',
     caption:
       'The code and the stored IDs come from callables you supply. Lists use next_cursor and stay keyword-only.',
-    text: String.raw`async def verify_and_read(client, conversation_id, read_protected_code, retain_submission):
+    text: String.raw`import uuid
+
+
+async def verify_and_read(client, conversation_id, read_protected_code, retain_submission):
     """Verify one conversation, then read only a verified transcript.
 
     read_protected_code() returns the proof code from a protected, non-echo

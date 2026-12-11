@@ -250,8 +250,13 @@ export default function ConversationsDocs() {
                 only while the challenge is still answerable.
               </li>
               <li>
-                409 <code>replay_unavailable</code>: the start key is spent. Continue with new work on a new
-                attempt instead of reusing it.
+                409 <code>replay_unavailable</code> on start: the key is retired or spent, and it cannot return
+                a conversation. A fresh key is only for a genuinely new customer session, never for recovery of
+                an ambiguous start. On send or a bodyless message retry, the original conversation and message
+                pair has no recoverable replay, because the preview replay window expired or, on send, replay
+                evidence is unusable. Stop automatic recovery for those IDs and keep them for investigation: do
+                not resend the text under either the same or a new message ID, and do not open a replacement
+                conversation.
               </li>
               <li>
                 429 <code>rate_limited</code> and 503 <code>temporarily_unavailable</code>: honor the
@@ -370,7 +375,8 @@ export default function ConversationsDocs() {
               <code>request_id</code>, <code>retry_after_seconds</code> and <code>commit_unknown</code>, and
               reports <code>operation</code> as the wire <code>operationId</code>, so a Python failure names{' '}
               <code>sendMessage</code> rather than <code>send_message</code>. A status of <code>0</code> means no
-              usable response arrived: local input, an abort, a transport failure or a contract failure. A code
+              usable response arrived: local input, an abort or a transport failure. For an out-of-contract HTTP
+              response, both clients report <code>invalid_response</code> with the actual HTTP status. A code
               that arrives with an unexpected status, an envelope that is not exactly{' '}
               <code>{'{error:{code,requestId}}'}</code>, or a request ID that disagrees with{' '}
               <code>X-Request-Id</code> is reported as <code>invalid_response</code> and is never treated as a
@@ -471,8 +477,10 @@ export default function ConversationsDocs() {
                 and encode it for you.
               </li>
               <li>
-                Every Node.js call accepts an optional <code>signal</code>. Python bounds each call with the
-                client <code>timeout</code>; both report a caller or deadline abort as <code>aborted</code>.
+                Every Node.js call accepts an optional <code>AbortSignal</code> through <code>signal</code> and
+                reports an abort as <code>aborted</code>. Python's client <code>timeout</code> produces the typed
+                <code>aborted</code> as well, while cancelling the task externally propagates{' '}
+                <code>asyncio.CancelledError</code> after cleanup.
               </li>
               <li>
                 429 and 503 responses carry an integer <code>Retry-After</code> in seconds when the server

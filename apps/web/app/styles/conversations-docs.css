@@ -10,6 +10,7 @@
 
 .docs {
   padding-block: var(--teekirol-space-6) var(--teekirol-space-16);
+  overflow-wrap: anywhere;
 }
 
 .docs-intro {
@@ -164,7 +165,7 @@
 .docs-article {
   grid-area: article;
   min-inline-size: 0;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 
 .docs-article a {
