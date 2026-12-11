@@ -807,27 +807,43 @@ async function runOfflineProvisioning() {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 
 /**
- * One v1 answer's transport facts, and its contract envelope when the surface decided it.
+ * One v1 answer from this driver's own Fetch, judged by the response its own operation declares.
  *
- * `code` is the contract code a decided failure must carry. `null` says this driver asserts no
- * envelope for the answer — a path outside the eight declared operations is answered by the
- * framework's own router, past the closed table — and then only the transport facts are checked,
- * together with the fact that the answer claims no conversation state.
+ * `status` names the success a lane expects, `code` the refusal it exercises; the artifact answers
+ * which status, which required headers and which body that is. The transport facts every answer of
+ * this surface carries are asserted beside them.
  */
-function checkWire(label, answer, { status, code }) {
-  check(`${label} answers ${status}`, answer.status === status, `status=${answer.status}`);
+function checkWire(label, answer, { operation, status = null, code = null }) {
+  const declared = checkDeclaredAnswer(label, answer, {
+    operation,
+    status,
+    code,
+    readHeader: (name) => answer.headers.get(name),
+  });
+  if (declared === null) return;
   const requestId = answer.headers.get('x-request-id');
   check(`${label} carries a canonical request id`, requestId !== null && UUID.test(requestId));
   check(`${label} is never cached`, answer.headers.get('cache-control') === 'no-store');
   check(`${label} is JSON`, (answer.headers.get('content-type') ?? '').startsWith('application/json'));
   if (code !== null) {
     check(`${label} answers the contract code ${code}`, answer.body?.error?.code === code, answer.body?.error?.code ?? 'no_body');
-    check(
-      `${label} repeats that request id in its envelope`,
-      answer.body?.error?.requestId === requestId,
-    );
-    check(`${label} carries only the error envelope`, JSON.stringify(Object.keys(answer.body ?? {})) === '["error"]');
+    check(`${label} repeats that request id in its envelope`, answer.body?.error?.requestId === requestId);
   }
+}
+
+/**
+ * One answer that is not one of the eight operations at all, so no operation contract applies.
+ *
+ * A path under the base path that the surface does not route on is answered by the framework's own
+ * router, past the closed table. What is asserted is the transport half — status, request id, no
+ * caching, JSON — and the caller adds that the answer claims no conversation state.
+ */
+function checkUnrouted(label, answer) {
+  check(`${label} answers 404`, answer.status === 404, `status=${answer.status}`);
+  const requestId = answer.headers.get('x-request-id');
+  check(`${label} carries a canonical request id`, requestId !== null && UUID.test(requestId));
+  check(`${label} is never cached`, answer.headers.get('cache-control') === 'no-store');
+  check(`${label} is JSON`, (answer.headers.get('content-type') ?? '').startsWith('application/json'));
 }
 
 /** The start receipt's own `Location`, built from the published base path and the id. */
@@ -861,6 +877,143 @@ const TEMPLATE_SLOTS = new Set(['C', 'M', 'H', 'S']);
 /** The one success status each operation answers with, read from that same table. */
 const CONTRACT_STATUS = Object.fromEntries(WIRE_OPERATIONS.map((entry) => [entry.operation, entry.status]));
 
+// ---------------------------------------------------------------------- cursor query components
+
+/** The bytes one component leaves unescaped: ASCII unreserved only. */
+const UNRESERVED_COMPONENT = /^[A-Za-z0-9._~-]$/u;
+
+/** One `%`-escape of the query component grammar. */
+const HEX_ESCAPE = /^[0-9A-Fa-f]{2}$/u;
+
+/** The UTF-8 bytes of one Unicode scalar value. */
+function utf8ScalarBytes(code) {
+  if (code < 0x80) return [code];
+  if (code < 0x800) return [0xc0 | (code >> 6), 0x80 | (code & 0x3f)];
+  if (code < 0x10000) return [0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f)];
+  return [0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f)];
+}
+
+/**
+ * One escape run's strict UTF-8 decoding, or null when the bytes are not one scalar sequence.
+ *
+ * Overlong forms, surrogate code points and code points above U+10FFFF are refused, so an escape is
+ * never replaced rather than read, and a string a second decode would change can never pass here.
+ */
+function decodeUtf8Scalars(bytes) {
+  let out = '';
+  let index = 0;
+  while (index < bytes.length) {
+    const lead = bytes[index];
+    let width;
+    let code;
+    if (lead < 0x80) {
+      width = 1;
+      code = lead;
+    } else if (lead >= 0xc2 && lead <= 0xdf) {
+      width = 2;
+      code = lead & 0x1f;
+    } else if (lead >= 0xe0 && lead <= 0xef) {
+      width = 3;
+      code = lead & 0x0f;
+    } else if (lead >= 0xf0 && lead <= 0xf4) {
+      width = 4;
+      code = lead & 0x07;
+    } else {
+      return null;
+    }
+    if (index + width > bytes.length) return null;
+    for (let offset = 1; offset < width; offset += 1) {
+      const next = bytes[index + offset];
+      if (next === undefined || next < 0x80 || next > 0xbf) return null;
+      code = (code << 6) | (next & 0x3f);
+    }
+    if (width === 3 && (code < 0x800 || (code >= 0xd800 && code <= 0xdfff))) return null;
+    if (width === 4 && (code < 0x10000 || code > 0x10ffff)) return null;
+    out += String.fromCodePoint(code);
+    index += width;
+  }
+  return out;
+}
+
+/**
+ * The query-component grammar this driver reads, spelled here rather than borrowed.
+ *
+ * It is deliberately independent of both clients and of the surface's own module: exactly one
+ * percent-decode, every escape a two-digit hexadecimal UTF-8 byte, and `+` the literal character it
+ * is. This surface declares no form encoding, so translating a plus into a space would change a
+ * cursor's alphabet; a truncated, non-hexadecimal or non-UTF-8 escape is refused, never replaced.
+ */
+function parseQueryComponent(raw) {
+  if (typeof raw !== 'string') return null;
+  let out = '';
+  let index = 0;
+  while (index < raw.length) {
+    const character = raw[index];
+    if (character !== '%') {
+      out += character;
+      index += 1;
+      continue;
+    }
+    const bytes = [];
+    while (raw[index] === '%') {
+      const escape = raw.slice(index + 1, index + 3);
+      if (!HEX_ESCAPE.test(escape)) return null;
+      bytes.push(Number.parseInt(escape, 16));
+      index += 3;
+    }
+    const decoded = decodeUtf8Scalars(bytes);
+    if (decoded === null) return null;
+    out += decoded;
+  }
+  return out;
+}
+
+/**
+ * The same grammar written out: every byte outside ASCII unreserved escaped, uppercase `%HH`.
+ *
+ * A lone surrogate is not a Unicode scalar value, so it is refused instead of being replaced — the
+ * formatter only ever writes values this surface would accept.
+ */
+function formatQueryComponent(value) {
+  if (typeof value !== 'string' || value === '') return null;
+  let out = '';
+  for (const character of value) {
+    const code = character.codePointAt(0);
+    if (code >= 0xd800 && code <= 0xdfff) return null;
+    if (UNRESERVED_COMPONENT.test(character)) {
+      out += character;
+      continue;
+    }
+    for (const byte of utf8ScalarBytes(code)) {
+      out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+    }
+  }
+  return out;
+}
+
+/**
+ * The independent component grammar, checked on its own before a request depends on it.
+ *
+ * These are the ordinary distinctions the wire's one decode makes — a literal plus, a `%2B` plus, a
+ * `%20` space and a double-escaped `%252B` that decodes once only — plus the identity of the form this
+ * driver compares a prepared Fetch target against. A rich synthetic cursor string is deliberately not
+ * used here: the mounted surface only ever issues and receives tokens of its own, and the encoding
+ * cases that need such a string stay in the SDK package's transport tests.
+ */
+function checkQueryComponentGrammar() {
+  check('the independent parser keeps a literal plus', parseQueryComponent('ab+cd') === 'ab+cd');
+  check('the independent parser decodes %2B once to a plus', parseQueryComponent('ab%2Bcd') === 'ab+cd');
+  check('the independent parser decodes %20 once to a space', parseQueryComponent('ab%20cd') === 'ab cd');
+  check('the independent parser decodes %252B exactly once', parseQueryComponent('ab%252Bcd') === 'ab%2Bcd');
+  check('the independent formatter writes a plus as %2B', formatQueryComponent('ab+cd') === 'ab%2Bcd');
+  check('the independent formatter writes a space as %20', formatQueryComponent('ab cd') === 'ab%20cd');
+  const token = 'v1.k7Qm2c9Rw1sT4bY8nH0pLzXe5VgA3dF6jU';
+  check(
+    'the formatter leaves a token alphabet untouched and the parser reads it back',
+    formatQueryComponent(token) === token && parseQueryComponent(token) === token,
+  );
+}
+
 // ------------------------------------------------------------------------- contract parity
 
 /** The published `operationId` of each of the eight operations this driver names. */
@@ -875,18 +1028,49 @@ const CONTRACT_OPERATION = {
   handoff: 'requestHandoff',
 };
 
-/** The failure codes this run asserts, with the status the artifact maps each one to. */
-const WIRE_FAILURES = {
-  invalid_request: 400,
-  invalid_credential: 401,
-  insufficient_scope: 403,
-  verification_required: 403,
-  not_found: 404,
-  unsupported_media_type: 415,
-};
+/**
+ * Every failure this run asserts, by the operation that answers it and its own contract code.
+ *
+ * No status is attached here: a refusal's status is the status of the response whose own inline code
+ * enum names that code *for that operation*, read from the artifact when it is needed. A code one
+ * operation does not declare — `invalid_cursor` on a start, say — is therefore a finding about this
+ * file or the artifact, never a lookup answered by the artifact's global code map.
+ */
+const WIRE_FAILURES = Object.freeze([
+  { operation: 'start', code: 'invalid_request' },
+  { operation: 'start', code: 'invalid_credential' },
+  { operation: 'start', code: 'insufficient_scope' },
+  { operation: 'start', code: 'unsupported_media_type' },
+  { operation: 'send', code: 'intake_not_committed' },
+  { operation: 'send', code: 'verification_unavailable' },
+  { operation: 'send_retry', code: 'invalid_request' },
+  { operation: 'send_retry', code: 'intake_not_committed' },
+  { operation: 'read', code: 'invalid_request' },
+  { operation: 'read', code: 'invalid_credential' },
+  { operation: 'read', code: 'not_found' },
+  { operation: 'read_messages', code: 'invalid_request' },
+  { operation: 'read_messages', code: 'invalid_cursor' },
+  { operation: 'read_messages', code: 'verification_required' },
+  { operation: 'read_messages', code: 'not_found' },
+  { operation: 'verify', code: 'verification_unavailable' },
+  { operation: 'handoff', code: 'not_found' },
+]);
 
 function isContractObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The declared answer of one operation for one status, or for the status of one contract code.
+ *
+ * The status of a refusal is the status of the response whose own inline code enum names that code
+ * for that operation; nothing here falls back to the artifact's global code map, because a code an
+ * operation does not declare is a finding about the route rather than a lookup that can be answered.
+ */
+function declaredResponse(operation, { status = null, code = null } = {}) {
+  const operationId = CONTRACT_OPERATION[operation];
+  if (operationId === undefined) return null;
+  return code === null ? CONTRACT.response(operationId, status) : CONTRACT.responseForCode(operationId, code);
 }
 
 /** Whether the artifact's own path template is the method-and-suffixes shape this driver routes on. */
@@ -905,9 +1089,11 @@ function pathMatchesTemplate(path, suffixes) {
  *
  * The driver spells the eight operations out for its own routing and observation; the artifact
  * spells the published contract out for a partner. These checks are where the two have to agree —
- * method, success status, path template, the two headers every answer carries, the `Location` of the
- * start receipt, one declared DTO per body, and the status every failure code maps to. A divergence
- * is a finding about the artifact or about this file, and it is reported before a listener exists.
+ * method, success status, path template, the two headers every declared answer requires, the
+ * `Location` of the start receipt, one declared DTO per body, and the response each asserted refusal
+ * is declared by. The artifact's global code map is compared too, but only as a consistency check
+ * beside the route-local answer each refusal already owes. A divergence is a finding about the
+ * artifact or about this file, and it is reported before a listener exists.
  */
 function checkContractParity() {
   const declared = WIRE_OPERATIONS.filter(
@@ -962,13 +1148,34 @@ function checkContractParity() {
     bodiless.length === 0,
     bodiless.map((entry) => entry.operation).join(','),
   );
-  const unmapped = Object.entries(WIRE_FAILURES).filter(
-    ([code, status]) => CONTRACT.errorCodeStatus[code] !== status,
-  );
+  const unrequiring = WIRE_OPERATIONS.flatMap((entry) => {
+    const operation = CONTRACT.operations[CONTRACT_OPERATION[entry.operation]];
+    if (operation === undefined) return [`${entry.operation}:absent`];
+    return Object.values(operation.responses)
+      .filter((response) => !response.requiredHeaders.includes('Cache-Control')
+        || !response.requiredHeaders.includes('X-Request-Id'))
+      .map((response) => `${entry.operation}:${response.status}`);
+  });
   check(
-    'the artifact maps every failure code this run asserts to the same status',
-    unmapped.length === 0,
-    unmapped.map(([code]) => code).join(','),
+    'every declared answer of the eight operations requires the two headers this driver reads',
+    unrequiring.length === 0,
+    unrequiring.join(','),
+  );
+  const unlocalized = WIRE_FAILURES.filter(({ operation, code }) => declaredResponse(operation, { code }) === null);
+  check(
+    'every failure this run asserts is declared by its own operation, with its own status',
+    unlocalized.length === 0,
+    unlocalized.map(({ operation, code }) => `${operation}:${code}`).join(','),
+  );
+  // The global map is only a consistency check now: what each answer owes is its own operation's
+  // declared response, and the map has to agree with that rather than stand in for it.
+  const inconsistent = WIRE_FAILURES
+    .map(({ operation, code }) => ({ operation, code, declared: declaredResponse(operation, { code }) }))
+    .filter(({ code, declared }) => declared !== null && CONTRACT.errorCodeStatus[code] !== declared.status);
+  check(
+    'the artifact maps every asserted refusal to the same status its own operation declares',
+    inconsistent.length === 0,
+    inconsistent.map(({ operation, code }) => `${operation}:${code}`).join(','),
   );
 }
 
@@ -977,10 +1184,16 @@ function checkContractParity() {
  *
  * A required name must be there, no name may appear that the artifact does not declare for the DTO
  * (a compatible optional addition has to be published first), and every value is walked through its
- * own `$ref`, `anyOf` branch, array item, `enum`, `const` and `pattern`. The walk answers the
- * findings as bounded text; the caller decides which check reports them.
+ * own `$ref`, `allOf` intersection, `anyOf` branch, array item, `enum`, `const` and `pattern`.
+ *
+ * The first branch of an intersection is the schema the answer really is, so it is walked as the
+ * closed shape it declares. A later branch only adds constraints — the refusal responses intersect
+ * the closed error envelope with the codes that response allows — so it may name fewer members than
+ * the answer carries and is walked as the constraint it is. Nothing is loosened: the envelope's own
+ * closure is still enforced by the branch that states it. The walk answers the findings as bounded
+ * text; the caller decides which check reports them.
  */
-function contractShapeIssues(value, node, where = 'body') {
+function contractShapeIssues(value, node, where = 'body', { closed = true } = {}) {
   if (!isContractObject(node)) return [`${where} has no declared schema`];
   let resolved;
   try {
@@ -989,8 +1202,13 @@ function contractShapeIssues(value, node, where = 'body') {
     return [`${where} names a schema the artifact does not declare`];
   }
   if (!isContractObject(resolved)) return [`${where} names no schema object`];
+  if (Array.isArray(resolved.allOf)) {
+    return resolved.allOf.flatMap((branch, index) =>
+      contractShapeIssues(value, branch, where, { closed: closed && index === 0 }),
+    );
+  }
   if (Array.isArray(resolved.anyOf)) {
-    const branches = resolved.anyOf.map((branch) => contractShapeIssues(value, branch, where));
+    const branches = resolved.anyOf.map((branch) => contractShapeIssues(value, branch, where, { closed }));
     return branches.some((issues) => issues.length === 0) ? [] : branches[0];
   }
   const types = Array.isArray(resolved.type)
@@ -1010,17 +1228,18 @@ function contractShapeIssues(value, node, where = 'body') {
       if (!Object.hasOwn(value, name)) issues.push(`${where} misses ${name}`);
     }
     for (const name of Object.keys(value)) {
-      if (!declaredNames.includes(name)) issues.push(`${where} declares no ${name}`);
+      if (closed && !declaredNames.includes(name)) issues.push(`${where} declares no ${name}`);
     }
     for (const name of declaredNames) {
       if (!Object.hasOwn(value, name)) continue;
-      issues.push(...contractShapeIssues(value[name], resolved.properties[name], `${where}.${name}`));
+      issues.push(...contractShapeIssues(value[name], resolved.properties[name], `${where}.${name}`, { closed }));
     }
     return issues;
   }
   if (types.includes('array')) {
     if (!Array.isArray(value)) return [`${where} is not an array`];
-    return value.flatMap((item, index) => contractShapeIssues(item, resolved.items, `${where}[${index}]`));
+    return value.flatMap((item, index) =>
+      contractShapeIssues(item, resolved.items, `${where}[${index}]`, { closed }));
   }
   const issues = [];
   if (types.includes('string') && typeof value !== 'string') issues.push(`${where} is not a string`);
@@ -1042,6 +1261,15 @@ function contractShapeIssues(value, node, where = 'body') {
       return [`${where} declares a pattern that cannot be read`];
     }
     if (!pattern.test(value)) issues.push(`${where} does not match the declared pattern`);
+  }
+  if (
+    typeof value === 'string'
+    && typeof resolved.minLength === 'number'
+    && [...value].length < resolved.minLength
+  ) {
+    // `minLength` counts Unicode code points, so it is measured over the string's scalars rather
+    // than its UTF-16 units. This is how the artifact's own nonempty `Cursor` is held.
+    issues.push(`${where} is shorter than the declared ${resolved.minLength} characters`);
   }
   return issues;
 }
@@ -1148,10 +1376,43 @@ async function curlRequest({ label, method, path, headers = [], body = null }) {
 }
 
 /**
- * One `curl` success, judged against the operation the artifact declares for it.
+ * One answer, held against the response its own operation declares for it.
  *
- * The status is the artifact's own success status for that operation, the headers are the two every
- * answer carries, and the body is walked through the DTO the artifact names for it.
+ * The status, the required header names, the body schema — its `$ref`s and `allOf` intersections
+ * included — and every inline code enum come from that operation's declared response. The caller
+ * names the operation and either the status a success lane expects or the code a refusal exercises,
+ * and reads headers the way its own transport carries them.
+ */
+function checkDeclaredAnswer(label, answer, { operation, status = null, code = null, readHeader }) {
+  const declared = declaredResponse(operation, { status, code });
+  if (declared === null) {
+    check(`${label} names an answer the artifact declares for ${operation}`, false, String(status ?? code));
+    return null;
+  }
+  check(
+    `${label} answers the ${declared.status} ${operation} declares`,
+    answer.status === declared.status,
+    `status=${answer.status}`,
+  );
+  const required = declared.headers.filter((header) => header.required);
+  const missing = required.filter((header) => (readHeader(header.name) ?? '') === '');
+  check(
+    `${label} carries every header ${operation} requires of that answer`,
+    missing.length === 0,
+    missing.map((header) => header.name).join(','),
+  );
+  const issues = declared.schema === null
+    ? [`${operation} declares no body for its ${declared.status}`]
+    : contractShapeIssues(answer.body, declared.schema);
+  check(`${label} answers exactly the body ${operation} declares`, issues.length === 0, issues.join(';'));
+  return declared;
+}
+
+/**
+ * One `curl` success, judged against the success answer the artifact declares for it.
+ *
+ * The status, the required response headers and the body are the operation's own declared success
+ * response; the transport facts this driver also asserts stay beside them.
  */
 function checkCurlSuccess(label, answer, operation) {
   const declared = CONTRACT.operations[CONTRACT_OPERATION[operation]];
@@ -1159,43 +1420,39 @@ function checkCurlSuccess(label, answer, operation) {
     check(`${label} names an operation the artifact declares`, false, operation);
     return;
   }
-  check(
-    `${label} answers the ${declared.successStatus} the artifact declares`,
-    answer.status === declared.successStatus,
-    `status=${answer.status}`,
-  );
+  const answerContract = checkDeclaredAnswer(label, answer, {
+    operation,
+    status: declared.successStatus,
+    readHeader: (name) => answer.headers[String(name).toLowerCase()] ?? null,
+  });
+  if (answerContract === null) return;
   check(`${label} is JSON`, (answer.headers['content-type'] ?? '').startsWith('application/json'));
   check(`${label} is never cached`, answer.headers['cache-control'] === 'no-store');
   const requestId = answer.headers['x-request-id'];
   check(`${label} carries a canonical request id`, typeof requestId === 'string' && UUID.test(requestId));
-  const schema = declared.bodySchema === null ? null : CONTRACT.schema(declared.bodySchema);
-  const issues = schema === null
-    ? [`the artifact declares no schema for this operation`]
-    : contractShapeIssues(answer.body, schema);
-  check(`${label} answers exactly the DTO the artifact declares`, issues.length === 0, issues.join(';'));
 }
 
 /**
- * One `curl` failure, judged against the artifact's own code map and closed envelope.
+ * One `curl` failure, judged against the answer its own operation declares for that code.
  *
- * The status is the one the artifact maps the code to, the envelope is closed at both levels, and
- * the request id in the body has to be the same server-generated value as the response header.
+ * The status and the allowed code are the response whose inline enum names the code for this
+ * operation; the artifact's global map is not consulted. The envelope is closed at both levels by
+ * that response's own schema, and the request id in the body has to be the same server-generated
+ * value as the response header.
  */
-function checkCurlFailure(label, answer, { code }) {
-  const status = CONTRACT.errorCodeStatus[code];
-  check(
-    `${label} answers the ${status} the artifact maps to ${code}`,
-    answer.status === status,
-    `status=${answer.status}`,
-  );
+function checkCurlFailure(label, answer, { operation, code }) {
+  const declared = checkDeclaredAnswer(label, answer, {
+    operation,
+    code,
+    readHeader: (name) => answer.headers[String(name).toLowerCase()] ?? null,
+  });
+  if (declared === null) return;
   check(`${label} answers the contract code ${code}`, answer.body?.error?.code === code, answer.body?.error?.code ?? 'no_body');
   const requestId = answer.headers['x-request-id'];
   check(`${label} carries a canonical request id`, typeof requestId === 'string' && UUID.test(requestId));
   check(`${label} repeats that exact request id in its envelope`, answer.body?.error?.requestId === requestId);
   check(`${label} is never cached`, answer.headers['cache-control'] === 'no-store');
   check(`${label} is JSON`, (answer.headers['content-type'] ?? '').startsWith('application/json'));
-  const issues = contractShapeIssues(answer.body, CONTRACT.schema('ErrorEnvelope'));
-  check(`${label} carries exactly the artifact's error envelope`, issues.length === 0, issues.join(';'));
 }
 
 /**
@@ -1300,7 +1557,7 @@ async function runCurlWireLane() {
     path: `${BASE_PATH}/${conversationId}/messages?limit=10`,
     headers: [authorization, subject],
   });
-  checkCurlFailure('the page before the proof', refusedPage, { code: 'verification_required' });
+  checkCurlFailure('the page before the proof', refusedPage, { operation: 'read_messages', code: 'verification_required' });
 
   // ---- one ordinary correct proof, and its exact zero-byte retry.
   const proof = await curlRequest({
@@ -1402,7 +1659,7 @@ async function runCurlWireLane() {
     path: `${BASE_PATH}/${conversationId}`,
     headers: [subject],
   });
-  checkCurlFailure('a request with no credential', unauthenticated, { code: 'invalid_credential' });
+  checkCurlFailure('a request with no credential', unauthenticated, { operation: 'read', code: 'invalid_credential' });
   check(
     'a refused credential carries the bare Bearer challenge',
     unauthenticated.headers['www-authenticate'] === 'Bearer',
@@ -1416,7 +1673,7 @@ async function runCurlWireLane() {
     headers: [['authorization', `Bearer ${READ_ONLY_BEARER}`], subject, media, ['idempotency-key', randomUUID()]],
     body: '{}',
   });
-  checkCurlFailure('a read-only credential asking to start', unscoped, { code: 'insufficient_scope' });
+  checkCurlFailure('a read-only credential asking to start', unscoped, { operation: 'start', code: 'insufficient_scope' });
 
   const noSubject = await curlRequest({
     label: 'no-subject',
@@ -1424,7 +1681,7 @@ async function runCurlWireLane() {
     path: `${BASE_PATH}/${conversationId}`,
     headers: [authorization],
   });
-  checkCurlFailure('a request with no subject', noSubject, { code: 'invalid_request' });
+  checkCurlFailure('a request with no subject', noSubject, { operation: 'read', code: 'invalid_request' });
 
   const wrongMedia = await curlRequest({
     label: 'wrong-media',
@@ -1433,7 +1690,7 @@ async function runCurlWireLane() {
     headers: [authorization, subject, ['content-type', 'text/plain'], ['idempotency-key', randomUUID()]],
     body: '{}',
   });
-  checkCurlFailure('a start with a wrong media type', wrongMedia, { code: 'unsupported_media_type' });
+  checkCurlFailure('a start with a wrong media type', wrongMedia, { operation: 'start', code: 'unsupported_media_type' });
 
   const malformed = await curlRequest({
     label: 'malformed-json',
@@ -1442,7 +1699,7 @@ async function runCurlWireLane() {
     headers: [authorization, subject, media, ['idempotency-key', randomUUID()]],
     body: '{"text":',
   });
-  checkCurlFailure('a start with malformed JSON', malformed, { code: 'invalid_request' });
+  checkCurlFailure('a start with malformed JSON', malformed, { operation: 'start', code: 'invalid_request' });
 
   const undeclared = await curlRequest({
     label: 'undeclared-field',
@@ -1451,7 +1708,7 @@ async function runCurlWireLane() {
     headers: [authorization, subject, media, ['idempotency-key', randomUUID()]],
     body: '{"limit":1}',
   });
-  checkCurlFailure('a start with an undeclared field', undeclared, { code: 'invalid_request' });
+  checkCurlFailure('a start with an undeclared field', undeclared, { operation: 'start', code: 'invalid_request' });
 
   const bytesOnRead = await curlRequest({
     label: 'bytes-on-read',
@@ -1460,7 +1717,7 @@ async function runCurlWireLane() {
     headers: [authorization, subject],
     body: '{}',
   });
-  checkCurlFailure('a page request that carries bytes', bytesOnRead, { code: 'invalid_request' });
+  checkCurlFailure('a page request that carries bytes', bytesOnRead, { operation: 'read_messages', code: 'invalid_request' });
 
   const bytesOnRetry = await curlRequest({
     label: 'bytes-on-retry',
@@ -1469,7 +1726,7 @@ async function runCurlWireLane() {
     headers: [authorization, subject, media],
     body: '{}',
   });
-  checkCurlFailure('a body on a bodyless retry', bytesOnRetry, { code: 'invalid_request' });
+  checkCurlFailure('a body on a bodyless retry', bytesOnRetry, { operation: 'send_retry', code: 'invalid_request' });
 
   const absent = await curlRequest({
     label: 'absent-conversation',
@@ -1477,7 +1734,7 @@ async function runCurlWireLane() {
     path: `${BASE_PATH}/${randomUUID()}`,
     headers: [authorization, subject],
   });
-  checkCurlFailure('a conversation this caller never started', absent, { code: 'not_found' });
+  checkCurlFailure('a conversation this caller never started', absent, { operation: 'read', code: 'not_found' });
 
   return { conversationId };
 }
@@ -1485,21 +1742,34 @@ async function runCurlWireLane() {
 // ------------------------------------------------------------------------------ SDK observation
 
 /**
+ * What each operation owes on an ordinary lane: its declared success status, and no failure code.
+ *
+ * A lane that deliberately observes a refusal declares that answer for the operation instead, before
+ * any answer exists, so an expectation is never read back off the response it judges.
+ */
+const DEFAULT_EXPECTED = Object.freeze(
+  Object.fromEntries(Object.entries(CONTRACT_STATUS).map(([operation, status]) => [operation, { status, code: null }])),
+);
+
+/**
  * The observing Fetch this driver gives the real installed SDK.
  *
- * Two jobs, both in the caller's lane and neither of them a server behaviour:
+ * Three jobs, all in the caller's lane and none of them a server behaviour:
  *
  *  * every request is addressed to the one literal loopback origin this run checked, and is then
  *    handed to the runtime's real native Fetch, so the wire is genuinely travelled;
  *  * one chosen normal answer may be *dropped*: the response the server already committed is read
  *    into this process's memory and the caller sees a transport failure, exactly as a lost answer
- *    looks. What the drop kept is returned only for an equality assertion against the recovery.
+ *    looks. What the drop kept is returned only for an equality assertion against the recovery;
+ *  * the exact request target is kept, so the bytes the installed SDK prepared are compared with
+ *    fixed bytes this driver computes itself rather than with the SDK's own encoding.
  *
- * Each record also carries the operation the request's own method and suffixes name, the status that
- * operation owes on *this* lane (declared here, before any answer exists) and whether the request
- * travelled bodyless, so attribution and the expected status are never read back off the answer.
+ * Each record also carries the operation the request's own method and suffixes name, the answer that
+ * operation owes on *this* lane (declared here, before any answer exists), whether the request
+ * travelled bodyless and the response headers themselves, so attribution, the expected answer and
+ * the required headers are all facts rather than readings of the body.
  */
-function createObservingFetch({ dropOperation = null, expectedStatus = CONTRACT_STATUS } = {}) {
+function createObservingFetch({ dropOperation = null, expectedResponses = DEFAULT_EXPECTED } = {}) {
   const records = [];
   let dropped = null;
   const observing = async (input, init) => {
@@ -1521,11 +1791,13 @@ function createObservingFetch({ dropOperation = null, expectedStatus = CONTRACT_
       operation,
       method,
       status: response.status,
-      expected: expectedStatus[operation],
+      expected: expectedResponses[operation],
       bodyless: init?.body === undefined || init?.body === null,
       requestId: response.headers.get('x-request-id'),
       location: response.headers.get('location'),
       cacheControl: response.headers.get('cache-control'),
+      headers: response.headers,
+      target: String(input),
       body,
     };
     records.push(record);
@@ -1536,6 +1808,38 @@ function createObservingFetch({ dropOperation = null, expectedStatus = CONTRACT_
     return response;
   };
   return { fetch: observing, records, takeDropped: () => dropped };
+}
+
+/**
+ * Every way one observed SDK answer departs from the response its own operation declares for it.
+ *
+ * The status, the required header names and the body — `$ref`s, `allOf` intersections and inline
+ * code enums included — are the artifact's answer for that operation; the lane's own declaration
+ * says only which answer this request was expected to receive.
+ */
+function sdkContractIssues(record) {
+  const declared = declaredResponse(record.operation, record.expected ?? {});
+  if (declared === null) return [`${record.operation}: no declared answer`];
+  const issues = [];
+  if (record.status !== declared.status) issues.push(`status=${record.status}`);
+  for (const header of declared.headers) {
+    if (!header.required) continue;
+    if ((record.headers.get(header.name) ?? '') === '') issues.push(`header=${header.name}`);
+  }
+  issues.push(...contractShapeIssues(record.body, declared.schema));
+  return issues.map((issue) => `${record.method}:${record.operation}: ${issue}`);
+}
+
+/** One lane's observed answers, each held against its own operation's declared response. */
+function checkSdkLaneContract(label, records) {
+  const failing = records
+    .map((record) => ({ record, issues: sdkContractIssues(record) }))
+    .filter((entry) => entry.issues.length > 0);
+  check(
+    `${label} satisfies the response its own operation declares`,
+    failing.length === 0,
+    failing.map((entry) => entry.issues[0]).join(','),
+  );
 }
 
 /**
@@ -1844,7 +2148,9 @@ async function runSdkJourney({ sdk, firstApplication }) {
   // not a pre-proof transcript — is what this driver asserts before submitting anything. A lane of its
   // own declares the 403 in advance, so the record is compared against an expectation and never
   // against itself.
-  const lockedLane = createObservingFetch({ expectedStatus: { read_messages: 403 } });
+  const lockedLane = createObservingFetch({
+    expectedResponses: { ...DEFAULT_EXPECTED, read_messages: { status: 403, code: 'verification_required' } },
+  });
   const lockedClient = new sdk.ConversationsClient({
     baseUrl: APP_ORIGIN,
     token: BEARER,
@@ -1954,7 +2260,24 @@ async function runSdkJourney({ sdk, firstApplication }) {
   const firstPage = await client.listMessages({ conversationId, limit: 1 });
   check('a bounded first page answers exactly its bound', firstPage.messages.length === 1, `messages=${firstPage.messages.length}`);
   check('a bounded first page offers the continuation', typeof firstPage.nextCursor === 'string');
+  const cursorBytes = typeof firstPage.nextCursor === 'string' ? formatQueryComponent(firstPage.nextCursor) : null;
+  check(
+    'the issued token needs no escaping, and the independent formatter leaves it as it is',
+    cursorBytes !== null,
+    'unformattable_token',
+  );
+  const beforeContinuation = startLane.records.length;
   const continuation = await client.listMessages({ conversationId, cursor: firstPage.nextCursor });
+  const continuationRecord = startLane.records[beforeContinuation];
+  check(
+    'the inheritance prepared the exact target bytes, with no limit added',
+    continuationRecord?.target === `${APP_ORIGIN}${BASE_PATH}/${conversationId}/messages?cursor=${cursorBytes}`,
+    continuationRecord?.target === undefined ? 'no_request' : digest(continuationRecord.target),
+  );
+  check(
+    'the independent parser reads the prepared cursor back as the issued token',
+    parseQueryComponent(String(continuationRecord?.target ?? '').split('cursor=')[1] ?? '') === firstPage.nextCursor,
+  );
   check(
     'the continuation inherits the bound size it continues',
     continuation.messages.length === 1,
@@ -1967,6 +2290,54 @@ async function runSdkJourney({ sdk, firstApplication }) {
   check(
     'the inherited page still reports what remains',
     beforeSecond.length > 2 ? typeof continuation.nextCursor === 'string' : continuation.nextCursor === null,
+  );
+
+  // ---- a page that names both: the prepared bytes keep limit before cursor, and the same tuple
+  // answers the same page as the continuation that omitted it.
+  const beforePaired = startLane.records.length;
+  const paired = await client.listMessages({ conversationId, limit: 1, cursor: firstPage.nextCursor });
+  const pairedRecord = startLane.records[beforePaired];
+  check(
+    'a page naming both prepared limit before cursor',
+    pairedRecord?.target === `${APP_ORIGIN}${BASE_PATH}/${conversationId}/messages?limit=1&cursor=${cursorBytes}`,
+    pairedRecord?.target === undefined ? 'no_request' : digest(pairedRecord.target),
+  );
+  check(
+    'the named continuation answers the page the inherited one did',
+    JSON.stringify(paired.messages.map((message) => message.messageId))
+      === JSON.stringify(continuation.messages.map((message) => message.messageId)),
+  );
+
+  // ---- the genuine token walk: the token this surface issued, followed until it answers null.
+  const walked = [];
+  let walkToken = firstPage.nextCursor;
+  let walkSteps = 0;
+  let walkTargetMismatches = 0;
+  while (typeof walkToken === 'string' && walkSteps < 8) {
+    const before = startLane.records.length;
+    const page = await client.listMessages({ conversationId, cursor: walkToken });
+    const record = startLane.records[before];
+    const expected = `${APP_ORIGIN}${BASE_PATH}/${conversationId}/messages?cursor=${formatQueryComponent(walkToken)}`;
+    if (record?.target !== expected) walkTargetMismatches += 1;
+    walked.push(...page.messages);
+    walkToken = page.nextCursor;
+    walkSteps += 1;
+  }
+  check(
+    'every continued page prepared its own token bytes',
+    walkTargetMismatches === 0,
+    `mismatches=${walkTargetMismatches}`,
+  );
+  check(
+    'the genuine token walk reaches its null end',
+    walkToken === null,
+    `end=${walkToken === undefined ? 'absent' : typeof walkToken}`,
+  );
+  check(
+    'the walk reports exactly the transcript the single page reports',
+    JSON.stringify([...firstPage.messages, ...walked].map((message) => message.messageId))
+      === JSON.stringify(beforeSecond.map((message) => message.messageId)),
+    `walked=${walked.length + firstPage.messages.length} page=${beforeSecond.length}`,
   );
 
   // ---- the second admitted message: its guarded reply is the request it decided.
@@ -2015,7 +2386,12 @@ async function runSdkJourney({ sdk, firstApplication }) {
   // Its own lane, so the absence of a conversation is never confused with the answers of the subject
   // that owns it, and the three refusals are attributed and expected where they are made.
   const absenceLane = createObservingFetch({
-    expectedStatus: { read: 404, read_messages: 404, handoff: 404 },
+    expectedResponses: {
+      ...DEFAULT_EXPECTED,
+      read: { status: 404, code: 'not_found' },
+      read_messages: { status: 404, code: 'not_found' },
+      handoff: { status: 404, code: 'not_found' },
+    },
   });
   const otherClient = new sdk.ConversationsClient({
     baseUrl: APP_ORIGIN,
@@ -2075,18 +2451,23 @@ async function runSdkJourney({ sdk, firstApplication }) {
     cacheable.length === 0,
     `answers=${observedLane.length} failing=${cacheable.length}`,
   );
-  const mistimed = successLane.filter((record) => record.status !== record.expected);
+  const mistimed = successLane.filter((record) => record.status !== record.expected?.status);
   check(
-    'every answered operation reports the status its contract names',
+    'every answered operation reports the status its own contract declares',
     mistimed.length === 0,
-    mistimed.map((record) => `${record.method}:${record.operation}:${record.status}:${record.expected}`).join(','),
+    mistimed.map((record) => `${record.method}:${record.operation}:${record.status}:${record.expected?.status}`).join(','),
   );
-  const misrefused = refusalLane.filter((record) => record.status !== record.expected);
+  const misrefused = refusalLane.filter((record) => record.status !== record.expected?.status);
   check(
     'every refused read answers the status its own lane declared',
     misrefused.length === 0,
-    misrefused.map((record) => `${record.method}:${record.operation}:${record.status}:${record.expected}`).join(','),
+    misrefused.map((record) => `${record.method}:${record.operation}:${record.status}:${record.expected?.status}`).join(','),
   );
+  // Every answer is also held against its own operation's declared response — the required headers,
+  // the body schema with its intersections, and the codes that response allows — so a refusal is
+  // never judged by its status alone.
+  checkSdkLaneContract('the ordinary SDK lane', successLane);
+  checkSdkLaneContract('the refused SDK lane', refusalLane);
 
   return { conversationId, beforeSecond, requested, verified, observedLane };
 }
@@ -2101,7 +2482,7 @@ async function runWireChecks(client) {
   const conversationId = client.conversationId;
 
   const valid = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}`, { headers: authorized });
-  checkWire('an authorized read', valid, { status: 200, code: null });
+  checkWire('an authorized read', valid, { operation: 'read', status: 200 });
   check('the authorized read reports the verified projection', valid.body?.access === 'verified');
 
   const media = await httpJson(`${APP_ORIGIN}${BASE_PATH}`, {
@@ -2109,40 +2490,40 @@ async function runWireChecks(client) {
     headers: { ...authorized, 'idempotency-key': randomUUID(), 'content-type': 'text/plain' },
     body: '{}',
   });
-  checkWire('a wrong media type', media, { status: 415, code: 'unsupported_media_type' });
+  checkWire('a wrong media type', media, { operation: 'start', code: 'unsupported_media_type' });
 
   const syntax = await httpJson(`${APP_ORIGIN}${BASE_PATH}`, {
     method: 'POST',
     headers: { ...authorized, 'idempotency-key': randomUUID(), 'content-type': 'application/json' },
     body: '{"text":',
   });
-  checkWire('a malformed JSON body', syntax, { status: 400, code: 'invalid_request' });
+  checkWire('a malformed JSON body', syntax, { operation: 'start', code: 'invalid_request' });
 
   const unknownField = await httpJson(`${APP_ORIGIN}${BASE_PATH}`, {
     method: 'POST',
     headers: { ...authorized, 'idempotency-key': randomUUID(), 'content-type': 'application/json' },
     body: '{"limit":1}',
   });
-  checkWire('an undeclared body field', unknownField, { status: 400, code: 'invalid_request' });
+  checkWire('an undeclared body field', unknownField, { operation: 'start', code: 'invalid_request' });
 
   const notBodyless = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}/messages/${M1}/retry`, {
     method: 'POST',
     headers: { ...authorized, 'content-type': 'application/json' },
     body: '{}',
   });
-  checkWire('a body on a bodyless retry', notBodyless, { status: 400, code: 'invalid_request' });
+  checkWire('a body on a bodyless retry', notBodyless, { operation: 'send_retry', code: 'invalid_request' });
 
   const unauthenticated = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}`, {
     headers: { 'x-teekirol-subject': SUBJECT },
   });
-  checkWire('a request with no credential', unauthenticated, { status: 401, code: 'invalid_credential' });
+  checkWire('a request with no credential', unauthenticated, { operation: 'read', code: 'invalid_credential' });
   check('a refused credential carries the bare challenge', unauthenticated.headers.get('www-authenticate') === 'Bearer');
 
   // A path under the base path that is not one of the eight: the pre-parser adapter stamps this
   // request before any route decision, and the framework's router is what answers it, so what is
   // asserted is the transport half and the absence of any state.
   const unrouted = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}/transfers`, { headers: authorized });
-  checkWire('a path outside the eight operations', unrouted, { status: 404, code: null });
+  checkUnrouted('a path outside the eight operations', unrouted);
   check(
     'a path outside the eight operations claims no conversation state',
     unrouted.body?.conversationId === undefined && unrouted.body?.access === undefined
@@ -2150,7 +2531,7 @@ async function runWireChecks(client) {
   );
 
   const absent = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${randomUUID()}`, { headers: authorized });
-  checkWire('a conversation this caller never started', absent, { status: 404, code: 'not_found' });
+  checkWire('a conversation this caller never started', absent, { operation: 'read', code: 'not_found' });
   check('an absent conversation answers no state fields', absent.body?.error !== undefined && absent.body?.conversationId === undefined);
 }
 

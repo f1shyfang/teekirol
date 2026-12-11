@@ -16,11 +16,13 @@
  * JSON document to stdout. It prints no other line, imports nothing of this repository and echoes no
  * artifact text back.
  *
- * What comes back is facts only — the operations with their success status and declared response
- * headers, the error code map, the named schemas and a `$ref` resolver — so a caller can walk a real
- * body through the artifact's own required names, declared names, enums, constants and patterns.
- * Nothing here prints anything or knows about HTTP: the caller names the artifact and what it wants
- * to compare.
+ * What comes back is facts only — the operations with their declared answers, the error code map,
+ * the named schemas and a `$ref` resolver — so a caller can walk a real body through the artifact's
+ * own required names, declared names, enums, constants and patterns. One declared answer is resolved
+ * per operation and status: the response `$ref` it reached, the body schema node with the schema
+ * `$ref`s and `allOf` intersections it names, the error codes an inline branch constrains, and every
+ * response header with whether the artifact requires it. Nothing here prints anything or knows about
+ * HTTP: the caller names the artifact and what it wants to compare.
  */
 import { spawnSync } from 'node:child_process';
 
@@ -165,15 +167,88 @@ function dereference(node, root) {
 }
 
 /**
+ * One response's declared headers: exact names, and whether the artifact requires each of them.
+ *
+ * A header node is the artifact's own `$ref` to a component header, so the requirement is read where
+ * the artifact states it rather than assumed from the header's name.
+ */
+function responseHeaderFacts(answer, root) {
+  const declared = isRecord(answer.headers) ? answer.headers : {};
+  return Object.entries(declared).map(([name, node]) => {
+    const header = dereference(node, root);
+    if (!isRecord(header)) throw artifactRefusal(`the response header ${name} resolves to no declaration`);
+    return { name, required: header.required === true };
+  });
+}
+
+/** The `error.code` enum one inline intersection branch constrains, or null when it constrains none. */
+function inlineErrorCodeEnum(branch) {
+  if (!isRecord(branch)) return null;
+  const properties = isRecord(branch.properties) ? branch.properties : null;
+  const error = isRecord(properties?.error) ? properties.error : null;
+  const errorProperties = isRecord(error?.properties) ? error.properties : null;
+  const code = isRecord(errorProperties?.code) ? errorProperties.code : null;
+  if (code === null) return null;
+  const values = code.enum;
+  if (!Array.isArray(values) || values.length === 0 || !values.every((value) => typeof value === 'string')) {
+    throw artifactRefusal('an inline error code constraint is not a non-empty enum of strings');
+  }
+  return values;
+}
+
+/**
+ * One response body schema's own facts.
+ *
+ * A body is either one schema `$ref` or an `allOf` intersection: the first branch is the schema it
+ * extends and a later inline branch adds constraints to it — the closed error envelope intersect its
+ * own allowed codes, here — so the refs and the constrained codes are reported separately.
+ */
+function responseBodyFacts(schema) {
+  if (!isRecord(schema)) return { names: [], intersection: false, codes: [] };
+  if (Array.isArray(schema.allOf)) {
+    if (schema.allOf.length === 0) throw artifactRefusal('an intersection declares no branch');
+    const names = [];
+    const codes = [];
+    for (const branch of schema.allOf) {
+      const name = refName(branch);
+      if (name !== null) {
+        names.push(name);
+        continue;
+      }
+      const branchCodes = inlineErrorCodeEnum(branch);
+      if (branchCodes === null) {
+        throw artifactRefusal('an intersection branch names no schema and constrains no error code');
+      }
+      codes.push(...branchCodes);
+    }
+    return { names, intersection: true, codes: [...new Set(codes)] };
+  }
+  const name = refName(schema);
+  return { names: name === null ? [] : [name], intersection: false, codes: [] };
+}
+
+/**
  * Read one already-loaded artifact document into the facts the acceptance driver compares against.
  *
  * @param {unknown} root one artifact's parsed document
  * @returns {{
  *   operations: Record<string, {operationId: string, method: string, path: string,
- *     successStatus: number, statuses: number[], headers: string[], bodySchema: string | null}>,
+ *     successStatus: number, statuses: number[], headers: string[], bodySchema: string | null,
+ *     responses: Record<number, {
+ *       status: number,
+ *       responseRef: string | null,
+ *       schema: Record<string, unknown> | null,
+ *       schemaNames: string[],
+ *       intersection: boolean,
+ *       inlineCodes: string[],
+ *       headers: {name: string, required: boolean}[],
+ *       requiredHeaders: string[],
+ *     }>}>,
  *   errorCodeStatus: Record<string, number>,
  *   schema: (name: string) => Record<string, unknown> | null,
  *   resolve: (node: unknown) => unknown,
+ *   response: (operationId: string, status: number) => Record<string, unknown> | null,
+ *   responseForCode: (operationId: string, code: string) => Record<string, unknown> | null,
  * }}
  */
 export function extractContractFacts(root) {
@@ -198,8 +273,8 @@ export function extractContractFacts(root) {
     for (const method of METHODS) {
       const operation = item[method];
       if (!isRecord(operation) || typeof operation.operationId !== 'string') continue;
-      const responses = isRecord(operation.responses) ? operation.responses : {};
-      const statuses = Object.keys(responses)
+      const declaredResponses = isRecord(operation.responses) ? operation.responses : {};
+      const statuses = Object.keys(declaredResponses)
         .filter((key) => /^\d{3}$/u.test(key))
         .map(Number)
         .sort((left, right) => left - right);
@@ -207,18 +282,42 @@ export function extractContractFacts(root) {
       if (successStatus === undefined) {
         throw artifactRefusal(`the operation ${operation.operationId} declares no success answer`);
       }
-      const answer = dereference(responses[String(successStatus)], root);
-      const schema = isRecord(answer) && isRecord(answer.content)
-        ? answer.content['application/json']?.schema
-        : undefined;
+      // Every declared status is resolved here, not only the success: a refusal's own status, header
+      // set, schema and allowed codes are what a caller has to hold a real answer against.
+      const responses = {};
+      for (const status of statuses) {
+        const node = declaredResponses[String(status)];
+        const answer = dereference(node, root);
+        if (!isRecord(answer)) {
+          throw artifactRefusal(`the response ${status} of ${operation.operationId} resolves to no declaration`);
+        }
+        const content = isRecord(answer.content) && isRecord(answer.content['application/json'])
+          ? answer.content['application/json']
+          : null;
+        const schema = content !== null && isRecord(content.schema) ? content.schema : null;
+        const body = responseBodyFacts(schema);
+        const headers = responseHeaderFacts(answer, root);
+        responses[status] = {
+          status,
+          responseRef: refName(node),
+          schema,
+          schemaNames: body.names,
+          intersection: body.intersection,
+          inlineCodes: body.codes,
+          headers,
+          requiredHeaders: headers.filter((header) => header.required).map((header) => header.name),
+        };
+      }
+      const success = responses[successStatus];
       operations[operation.operationId] = {
         operationId: operation.operationId,
         method: method.toUpperCase(),
         path,
         successStatus,
         statuses,
-        headers: isRecord(answer) && isRecord(answer.headers) ? Object.keys(answer.headers) : [],
-        bodySchema: refName(schema),
+        headers: success.headers.map((header) => header.name),
+        bodySchema: success.schemaNames[0] ?? null,
+        responses,
       };
     }
   }
@@ -234,6 +333,29 @@ export function extractContractFacts(root) {
     /** One node with its `$ref` chain followed inside the artifact. */
     resolve(node) {
       return dereference(node, root);
+    },
+    /**
+     * One operation's declared answer for one status, or null when it declares none.
+     *
+     * A status is never inferred from a code map here: the caller names the status its lane expects.
+     */
+    response(operationId, status) {
+      const declared = operations[operationId];
+      if (declared === undefined || !Number.isInteger(status)) return null;
+      return declared.responses[status] ?? null;
+    },
+    /**
+     * One operation's declared answer for one contract code, or null.
+     *
+     * The answer is the status whose own inline code enum names that code for that operation, so a
+     * code the operation does not declare for any status is a finding rather than a lookup that falls
+     * back to the artifact's global code map.
+     */
+    responseForCode(operationId, code) {
+      const declared = operations[operationId];
+      if (declared === undefined || typeof code !== 'string') return null;
+      return Object.values(declared.responses)
+        .find((response) => response.inlineCodes.includes(code)) ?? null;
     },
   };
 }

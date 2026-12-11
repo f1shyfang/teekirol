@@ -291,8 +291,12 @@ const PERCENT_ESCAPE = /%[0-9A-Fa-f]{2}/g;
  * makes the whole query malformed rather than being replaced or dropped, so two different request
  * lines can never resolve to the same parameter. `+` is not translated: this surface declares no
  * form-encoded value, and treating it as a space would change a cursor's alphabet.
+ *
+ * Exported only so the wire-shape tests can state that one decode in isolation: it is internal to this
+ * module's own query parsing and is not part of any package's public surface. The gate below still
+ * decides what a decoded component may become, so an exported decode widens nothing.
  */
-function decodeQueryComponent(raw: string): string | null {
+export function decodeQueryComponent(raw: string): string | null {
   if (!raw.includes('%')) return raw;
   if (/%/.test(raw.replace(PERCENT_ESCAPE, ''))) return null;
   try {

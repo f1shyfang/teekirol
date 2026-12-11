@@ -7,6 +7,7 @@ import {
   CONVERSATION_SEND_TEXT_MAX_UNITS,
   CONVERSATION_WIRE_CURSOR_MAX_CHARACTERS,
   decodeConversationBody,
+  decodeQueryComponent,
   parseConversationBody,
   parseConversationNoQuery,
   parseConversationPageQuery,
@@ -269,6 +270,27 @@ test('the paging query leaves an omitted limit unset and inherits it from the cu
     assert.equal(refused.ok === false ? refused.code : null, entry.code, entry.url);
     assert.equal(refused.ok === false ? refused.field : 'x', entry.field, entry.url);
     assert.equal(refused.ok === false ? refused.status : null, 400, entry.url);
+  }
+});
+
+test('one query component is decoded exactly once, and only a percent escape is translated', () => {
+  // The four pairs a caller can write against one component, each with the one value it must decode
+  // to: `+` is a literal plus and never a form-encoded space, `%2B` is that same plus once encoded,
+  // `%20` is the space, and `%252B` is a doubled escape that decodes to `a%2Bb` and stops there.
+  assert.equal(decodeQueryComponent('a+b'), 'a+b');
+  assert.equal(decodeQueryComponent('a%2Bb'), 'a+b');
+  assert.equal(decodeQueryComponent('a%20b'), 'a b');
+  assert.equal(decodeQueryComponent('a%252Bb'), 'a%2Bb');
+
+  // The full query's cursor gate is unchanged by that: every one of those decoded components is
+  // outside the cursor alphabet, so it is refused as a malformed cursor rather than accepted as a
+  // token a guess might call valid.
+  for (const component of ['a+b', 'a%2Bb', 'a%20b', 'a%252Bb']) {
+    const refused = parseConversationPageQuery(`/v1/conversations/${C}/messages?cursor=${component}`);
+    assert.equal(refused.ok, false, component);
+    assert.equal(refused.ok === false ? refused.code : null, 'invalid_cursor', component);
+    assert.equal(refused.ok === false ? refused.reason : null, 'query_cursor_malformed', component);
+    assert.equal(refused.ok === false ? refused.field : 'x', 'cursor', component);
   }
 });
 
