@@ -50,7 +50,7 @@ QUERY_KEYS: Final[tuple[str, ...]] = ("limit", "cursor")
 _UUID_V4: Final[re.Pattern[str]] = re.compile(
     r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z"
 )
-_HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789ABCDEF")
+_HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789ABCDEFabcdef")
 _ASCII_PRINTABLE: Final[range] = range(0x20, 0x7F)
 
 
@@ -78,10 +78,14 @@ def decode_query_component(escaped: str) -> str:
     """Percent-decode one component exactly once, then decode strict UTF-8.
 
     This is a reference reading of the wire form, written from the contract's own
-    description: uppercase or lowercase ``%HH`` escapes are read once, a literal
+    description: an uppercase *or* lowercase ``%HH`` escape is read once, a literal
     ``+`` is a plus rather than a space, and every unescaped character must be
     printable ASCII. A malformed escape or a byte string that is not valid UTF-8
     is refused instead of replaced.
+
+    Only this reference reading accepts both cases. The SDK's own emitted wire form
+    is fixed separately: the four prepared targets above spell their escapes in
+    uppercase, and nothing here may relax that.
     """
 
     if not isinstance(escaped, str):
