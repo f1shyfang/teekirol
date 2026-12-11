@@ -5,7 +5,8 @@ Standalone ESM Fetch client for the Teekirol Conversations HTTP API, version 1.
 **Preview artifact.** The checked-in [`openapi/v1.yaml`](openapi/v1.yaml) is the
 authoritative wire contract: paths, methods, headers, bodies, statuses, error
 codes and payload shapes. This package contains a client, declarations, the
-contract file and an example; it ships no server, route, fixture or deployment.
+contract file, an example and an executable quickstart; it ships no server,
+route, fixture or deployment.
 Nothing here asserts that a route is mounted, available or supported by any
 running service, and it makes no release-parity claim against any deployed or
 external endpoint.
@@ -38,8 +39,8 @@ node --input-type=module -e "import { ConversationsClient } from '@teekirol/conv
 ```
 
 `--offline` is enough because the package has no dependencies. The tarball
-contains `dist/` (JavaScript and declarations), `openapi/v1.yaml`, this README
-and `examples/`.
+contains `dist/` (JavaScript and declarations, including the executable),
+`openapi/v1.yaml`, this README and `examples/`.
 
 ## Quick start
 
@@ -59,6 +60,105 @@ const started = await client.startConversation({ idempotencyKey: K });
 [`examples/support-conversation.mjs`](examples/support-conversation.mjs) is an
 ordinary caller-managed flow across all eight operations. It prints public
 identifiers and statuses only, never message text, the token or a proof code.
+
+## Executable quickstart
+
+`teekirol-conversations-quickstart` is the packed executable. It runs one step of
+the documented flow per invocation and journals its position so an interrupted
+run continues where it stopped. Run the installed binary directly; it needs no
+runtime dependency beyond Node.js 22 and the package itself.
+
+```sh
+export TEEKIROL_URL=https://partner.example
+export TEEKIROL_TOKEN=tkc_<kid>.<secret>
+export TEEKIROL_SUBJECT=<stable-pseudonym>
+
+./node_modules/.bin/teekirol-conversations-quickstart --state ./attempt.json
+# After a lost start response, resume replays the K already saved in attempt.json.
+./node_modules/.bin/teekirol-conversations-quickstart --resume ./attempt.json
+```
+
+`--state PATH` starts new work and creates the journal exclusively. `--resume
+PATH` continues an existing journal after an interruption; it reads the same
+`TEEKIROL_URL`, `TEEKIROL_TOKEN` and `TEEKIROL_SUBJECT` from the environment and
+refuses a journal whose origin no longer matches. `TEEKIROL_URL` is an origin
+only, with no path, query or fragment, and it must be HTTPS unless it is an
+explicit loopback address.
+
+### The journal
+
+The journal is the only file the quickstart writes, and it is private:
+
+- mode `0600`, created exclusively for new work, replaced atomically at each
+  step (temporary file, `fsync`, `rename`, then a parent-directory `fsync`)
+  before every outbound state-changing request;
+- it holds only the origin, the phase (`start`, `send`, `proof`, `read`) and the
+  opaque identifiers the contract publishes — the start key K, the conversation
+  C, the client message M, the challenge H and the submission S — each recorded
+  only once it is known. Those are the only keys the file ever has; there is no
+  version field, because no published journal needs migrating;
+- `--resume` checks the mode and reads the content through one opened descriptor
+  and one bounded read, so the file that is checked is exactly the file that is
+  read;
+- it never holds message text, the proof code, the bearer token or the raw
+  subject, and an existing journal with a wider mode, an unknown field, a
+  mismatched origin or a phase with the wrong identifiers is refused with exit
+  1 rather than repaired.
+
+### Recovery
+
+Recovery never invents a new identifier and never retransmits a request body:
+
+| Interruption or verdict | What the run does |
+| --- | --- |
+| Start not acknowledged | exits 75 with K saved and no conversation bound; the next `--resume` repeats `startConversation` with the identical K |
+| Send response lost | calls only `POST /C/messages/M/retry` (zero body bytes) |
+| Proof response lost | calls only `POST /C/verification/H/submissions/S/retry` |
+| `409 intake_not_committed` | checks State, retires M, then asks for fresh text under a fresh M |
+| `409 verification_unavailable` | checks State, retires H/S, then asks for a fresh code under a fresh S |
+| Adviser request already open | reports the durable `requested` or `accepted` handoff and exits 0 |
+
+The start is attempted under K before any message text is requested, so a lost
+start response is recoverable without retyping anything, and C is journaled
+before the first message is prepared. An ambiguous or temporarily unavailable
+start is never retransmitted in the same invocation: it exits 75 and the next
+`--resume` repeats the identical K. An unavailable replay verdict never causes a
+second code-bearing call under the retired S, and a fresh message or submission
+is minted only after the state check and the recorded transition.
+
+The quickstart never opens an adviser request of its own: a verified page is a
+complete success, and a handoff is reported only when it already exists.
+
+### Input, output and exit codes
+
+Message text is read from standard input; the verification code is read from the
+same protected stream, or from a hidden raw-mode prompt when standard input is a
+terminal, and is never echoed, logged or persisted. With a piped fixture the
+queued lines survive across prompts. Prompts and bounded diagnostics go to
+standard error. Standard output carries only counts, public receipt identifiers
+and statuses:
+
+```
+conversation <C>
+receipt <messageId> accepted
+verification <outcome>
+messages <count>[ more]
+handoff <status>
+status <slug>
+```
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | a verified page was read, or a durable adviser request was already open (`requested` or `accepted`) |
+| 2 | fresh input or assisted recovery is required |
+| 75 | the response was ambiguous or work is paused; the saved state is resumable |
+| 1 | configuration, authorization or unexpected failure |
+
+Each invocation polls for at most 60 seconds with bounded backoff. The same
+budget bounds a prompt: waiting for text or a code cannot outlive it. When the
+budget ends, the reader is closed, an interactive terminal is restored to its
+previous mode and the run exits 75 with resumable state. `--resume` preserves
+the exact phase and never starts a new conversation implicitly.
 
 ## Operations
 
@@ -226,6 +326,15 @@ exact URL, method, headers and body bytes against the contract, zero body bytes
 on GET and retries, local closure and limits, typed non-success responses
 (status, code, request ID, retry seconds), optional response additions,
 abort/network differences and explicit caller-managed retries.
+
+The same command also runs `test/cli.test.mjs`, which drives the built
+executable through a scripted transport and a protected input fixture: the exact
+bodyless retries, the start repeated under one K before any text is requested,
+the preserved journal across a restart, the closed journal schema, the exit
+codes, the absence of any text, code, token or subject on disk, a verified page
+that opens no adviser request, a prompt bounded by the budget with the terminal
+restored, and the rule that a spent submission ID is never presented again. No
+server, network or credential is involved.
 
 Two external consumer fixtures live in `test/` and import only the public
 package name. They are repository files, not tarball contents; run them from a

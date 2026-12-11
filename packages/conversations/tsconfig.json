@@ -8,5 +8,5 @@
     "verbatimModuleSyntax": true
   },
   "include": ["src"],
-  "exclude": ["dist", "openapi", "examples"]
+  "exclude": ["dist", "openapi", "examples", "src/cli"]
 }
