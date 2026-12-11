@@ -17,6 +17,11 @@ export default function Index() {
       <main className="app-frame">
         <div className="home-cover">
           <h1>Customer experience administration</h1>
+          <p>
+            <Link to="/docs/conversations" style={{ color: 'var(--teekirol-color-focus)' }}>
+              Conversations SDK docs
+            </Link>
+          </p>
         </div>
       </main>
     </>
