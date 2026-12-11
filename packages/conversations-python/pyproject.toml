@@ -30,8 +30,10 @@ teekirol-conversations-quickstart = "teekirol_conversations.cli:main"
 include = [
   "src/teekirol_conversations/__init__.py",
   "src/teekirol_conversations/_contract.py",
+  "src/teekirol_conversations/cli.py",
   "src/teekirol_conversations/client.py",
   "src/teekirol_conversations/errors.py",
+  "src/teekirol_conversations/journal.py",
   "src/teekirol_conversations/models.py",
   "src/teekirol_conversations/validation.py",
   "src/teekirol_conversations/py.typed",
@@ -56,4 +58,13 @@ include = [
   "/examples/support_conversation.py",
   "/README.md",
   "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+# The real 60-second invocation-budget gate is separately selectable: it is
+# deselected by default and selected with `-m real_deadline`. Every other test
+# here is accelerated and deterministic.
+addopts = "-m 'not real_deadline'"
+markers = [
+  "real_deadline: the installed console under the real 60-second invocation budget",
 ]
