@@ -2900,15 +2900,18 @@ const DEFAULT_EXPECTED = Object.freeze(
 /**
  * One bounded, in-process arrival barrier for a predetermined pair of requests.
  *
- * The two requests of one race are prepared separately and must both be in flight before either is
- * forwarded, so this is a rendezvous in the caller lane rather than a delay: each request records its
- * own arrival and then waits for the other, and only the last arrival releases every waiter. The wait
- * is bounded, so a request that never arrives fails the lane's own assertion instead of hanging the
- * run, and the outcome is carried on each record so a timeout can never be read back as an overlap.
+ * The two requests of one race are prepared separately and must both reach this local checkpoint
+ * before either is forwarded, so this is a rendezvous in the caller lane rather than a delay: each
+ * request records its own arrival and then waits for the other, and only the last arrival releases
+ * every waiter. The wait is bounded, so a request that never arrives fails the lane's own assertion
+ * instead of hanging the run, and the outcome is carried on each record so a timeout can never be
+ * read back as a release.
  *
- * What this proves is concurrent dispatch: both ordinary requests were on the wire together. It says
- * nothing about how the two transactions overlap inside the database, which is the server's own
- * ordering and is observed afterwards through the committed rows.
+ * What this measures is exactly that checkpoint, which sits in this driver ahead of native Fetch:
+ * both prepared SDK calls reached it and were released there, and each then received its own real
+ * answer from its own listener. It measures no simultaneous socket arrival and no interleaving of
+ * the two transactions inside the database, which is the server's own ordering and is observed
+ * afterwards through the committed rows.
  */
 function createArrivalBarrier({ parties, timeoutMs = ARRIVAL_BOUND_MS }) {
   const arrivals = [];
@@ -2947,16 +2950,16 @@ function createArrivalBarrier({ parties, timeoutMs = ARRIVAL_BOUND_MS }) {
  *    into this process's memory and the caller sees a transport failure, exactly as a lost answer
  *    looks. What the drop kept is returned only for an equality assertion against the recovery;
  *  * when the lane gives it an arrival barrier, the request records that arrival and waits there for
- *    the other request of its pair before it is forwarded at all, so a racing pair is dispatched
- *    together rather than one after the other;
+ *    the other request of its pair before it is forwarded at all, so a racing pair is released
+ *    together at that one checkpoint rather than one after the other;
  *  * the exact request target is kept, so the bytes the installed SDK prepared are compared with
  *    fixed bytes this driver computes itself rather than with the SDK's own encoding.
  *
  * Each record also carries the operation the request's own method and suffixes name, the answer that
  * operation owes on *this* lane (declared here, before any answer exists), whether the request
  * travelled bodyless, the barrier's own answer for this request and the response headers themselves,
- * so attribution, the expected answer, the overlap and the required headers are all facts rather than
- * readings of the body.
+ * so attribution, the expected answer, the release and the required headers are all facts rather
+ * than readings of the body.
  */
 function createObservingFetch({
   dropOperation = null,
@@ -5617,25 +5620,29 @@ async function runMountedSingleTurnLane({ sdk }) {
  * `--mounted-first-writer`: the first contention of new rows, on two real compiled listeners.
  *
  * What this lane exercises, in order: a fresh pair on which the conversation the first race contends
- * for does not exist at all; one start key presented twice at once, each request reaching its own
- * listener's Fetch after preparation and neither forwarded until both had arrived, so the two
- * deliveries are genuinely dispatched together — two `201` answers naming one conversation and one
- * created instant, and exactly one committed start; that conversation's first message id presented
- * twice at once the same way — two `202` answers, one receipt, one acceptance instant, one admission,
- * one witness/checkpoint binding and one occupied turn in the committed rows, with nothing published;
- * a second first conversation of the same tenant, whose own first turn is then contended by two
- * distinct valid first messages dispatched together — exactly one ordinary `202` receipt and exactly
- * one contract-typed `409 turn_pending`, one owned intake block of this company, and no receipt, turn
- * or replay fingerprint for the refused message; both listeners then proved closed and replaced by one
- * ordinary compiled process, after which both start keys replay their own conversation and instant and
- * both admitted messages are recovered by the exact bodyless receipt retry, with the committed receipt
- * identities, witness, decision, checkpoint bindings and reservation instants unchanged.
+ * for does not exist at all; one start key presented twice at once, each prepared SDK call reaching
+ * this driver's pre-Fetch checkpoint and neither forwarded until both had arrived, so the two
+ * deliveries are released together there and each then travels to its own listener — two `201`
+ * answers naming one conversation and one created instant, and exactly one committed start; that
+ * conversation's first message id presented twice at once the same way — two `202` answers, one
+ * receipt, one acceptance instant, one admission, one witness/checkpoint binding and one occupied
+ * turn in the committed rows, with nothing published; a second first conversation of the same
+ * tenant, whose own first turn is then contended by two distinct valid first messages released
+ * together from that checkpoint — exactly one ordinary `202` receipt and exactly one contract-typed
+ * `409 turn_pending`, one owned intake block of this company, and no receipt, turn or replay
+ * fingerprint for the refused message; both listeners then proved closed and replaced by one
+ * ordinary compiled process, after which both start keys replay their own conversation and instant
+ * and both admitted messages are recovered by the exact bodyless receipt retry, with the committed
+ * receipt identities, witness, decision, checkpoint bindings and reservation instants unchanged.
  *
- * The arrival barrier is a rendezvous in this process: both requests are in flight before either is
- * forwarded, which is concurrent dispatch. It is not a proof that the two transactions overlap inside
- * the database — that ordering is the server's own and is observed afterwards in the committed rows.
- * Nothing here drops a response, kills a process, sends a proof or publishes a reply: each lane ends
- * at its own held first turn, awaiting verification.
+ * The arrival barrier is one local checkpoint in this driver, ahead of native Fetch: both prepared
+ * SDK calls reach it, the last arrival releases both, and each then receives its own real answer
+ * from its own listener. That is what this lane measures — a deterministic pre-Fetch dispatch
+ * checkpoint and two real distinct deliveries. It measures no simultaneous socket arrival and no
+ * interleaving of the two transactions inside the database; that ordering is the server's own and
+ * is observed afterwards in the committed rows. Nothing here drops a response, kills a process,
+ * sends a proof or publishes a reply: each lane ends at its own held first turn, awaiting
+ * verification.
  */
 async function runMountedFirstWriterLane({ sdk }) {
   const prefix = 'mounted first writer';
@@ -5656,9 +5663,10 @@ async function runMountedFirstWriterLane({ sdk }) {
    *
    * `request` is handed one lane client per listener and its index, so a pair of equal requests and a
    * pair of different ones are the same mechanism. The two assertions here are the mechanism's own:
-   * both requests reached a Fetch before either was forwarded, and each is its own request on its own
-   * listener with its own canonical id — an answer that carried no id, or the same id twice, could not
-   * be attributed to a request at all, so this lane requires both ids to be canonical and distinct.
+   * both prepared calls reached this Fetch's checkpoint and were released there before either was
+   * forwarded to native Fetch, and each is its own request on its own listener with its own
+   * canonical id — an answer that carried no id, or the same id twice, could not be attributed to a
+   * request at all, so this lane requires both ids to be canonical and distinct.
    */
   const raceOnBothListeners = async (label, request) => {
     const barrier = createArrivalBarrier({ parties: 2 });
@@ -5728,7 +5736,7 @@ async function runMountedFirstWriterLane({ sdk }) {
     live.push(first, second);
     const client = laneClient({ sdk, origin: APP_ORIGIN, lane: createObservingFetch() });
 
-    // ---- 1. one start key, two first writers, both in flight before either is forwarded.
+    // ---- 1. one start key, two first writers, both held at the checkpoint before forwarding.
     const startRace = await raceOnBothListeners('start', (lane) =>
       lane.startConversation({ idempotencyKey: FIRST_WRITER_START_KEY }));
     const startAnswers = startRace.outcomes
@@ -5963,6 +5971,8 @@ async function runMountedFirstWriterLane({ sdk }) {
         && attachedSecond.checkpoints.length === 1
         && attachedSecond.turns.length === 1
         && attachedSecond.turn?.clientMessageId === winnerMessage
+        && winnerReceipt.conversationId === secondConversationId
+        && winnerReceipt.clientMessageId === winnerMessage
         && secondReceipt?.messageId === winnerReceipt.messageId
         && secondReceipt?.acceptedAt === instantOf(winnerReceipt.acceptedAt)
         && (secondReceipt?.witness ?? '') !== '',
@@ -6001,6 +6011,8 @@ async function runMountedFirstWriterLane({ sdk }) {
     check(
       `${prefix}: the exact bodyless receipt retry answers the same message and acceptance instant`,
       restartReceipt.status === 'accepted'
+        && restartReceipt.conversationId === conversationId
+        && restartReceipt.clientMessageId === FIRST_WRITER_MESSAGE
         && restartReceipt.messageId === receipt.messageId
         && restartReceipt.acceptedAt === receipt.acceptedAt,
     );
@@ -6019,6 +6031,8 @@ async function runMountedFirstWriterLane({ sdk }) {
     check(
       `${prefix}: its bodyless receipt retry answers that winner's own message and instant`,
       secondReceiptReplay.status === 'accepted'
+        && secondReceiptReplay.conversationId === secondConversationId
+        && secondReceiptReplay.clientMessageId === winnerMessage
         && secondReceiptReplay.messageId === winnerReceipt.messageId
         && secondReceiptReplay.acceptedAt === winnerReceipt.acceptedAt,
     );
@@ -6126,9 +6140,11 @@ async function runMountedFirstWriterLane({ sdk }) {
         + 'released, so a publication, a final reply and a checkpoint rollback stay owed here. Two '
         + 'distinct start keys racing for one new conversation, unequal first messages racing where a '
         + 'committed predecessor already holds the turn, a process killed inside the intake transaction '
-        + 'and a lost final reply are not run either. What the barrier proves is concurrent dispatch — '
-        + 'both requests in flight before either was forwarded — not an overlap inside the database '
-        + 'transactions, which this lane reads back from the committed rows instead.',
+        + 'and a lost final reply are not run either. What the barrier measures is one local '
+        + 'checkpoint ahead of native Fetch: both prepared calls reached it, both were released by '
+        + 'the last arrival and each then received its own real answer from its own listener — no '
+        + 'simultaneous socket arrival and no interleaving inside the database transactions, which '
+        + 'this lane reads back from the committed rows instead.',
     );
     return summary;
   } finally {
