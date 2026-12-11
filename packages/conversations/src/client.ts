@@ -140,6 +140,20 @@ function readRequestId(response: Response): string | null {
 }
 
 /**
+ * Percent-encode one query scalar as UTF-8 with uppercase `%HH` escapes. Only
+ * the unreserved bytes `[A-Za-z0-9._~-]` stay literal: `encodeURIComponent`
+ * already keeps those and encodes every other byte, so the five characters it
+ * would otherwise leave alone (`!'()*`) are escaped here too. Scalars are
+ * validated before dispatch, so this never receives an isolated UTF-16 unit.
+ */
+function encodeQueryScalar(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/**
  * Client for the Conversations HTTP API, version 1.
  *
  * One instance holds one immutable bearer credential and subject, sends only to
@@ -365,7 +379,9 @@ export class ConversationsClient {
     if (query === undefined || query.length === 0) {
       return `${this.#origin}${spec.path}`;
     }
-    const search = new URLSearchParams(query.map((entry) => [entry[0], entry[1]])).toString();
+    const search = query
+      .map(([name, value]) => `${encodeQueryScalar(name)}=${encodeQueryScalar(value)}`)
+      .join('&');
     return `${this.#origin}${spec.path}?${search}`;
   }
 

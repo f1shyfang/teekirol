@@ -36,9 +36,21 @@ function fail(message: string): never {
   throw new ConversationsInputError(message);
 }
 
+/**
+ * True when a string carries an isolated UTF-16 surrogate, i.e. a code unit with
+ * no partner. In Unicode mode a valid surrogate pair is one ordinary code point,
+ * so only an unpaired unit falls inside this range.
+ */
+const UNPAIRED_SURROGATE = /[\uD800-\uDFFF]/u;
+
 /** True for a hyphenated UUID of any version in either hex case. */
 export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value);
+}
+
+/** True when `value` contains an isolated UTF-16 unit rather than a scalar. */
+export function hasUnpairedSurrogate(value: string): boolean {
+  return UNPAIRED_SURROGATE.test(value);
 }
 
 /** True for a canonical lowercase UUIDv4. */
@@ -164,7 +176,8 @@ export function requireBaseUrl(value: unknown): string {
 /**
  * Accept the optional page query for `listMessages`. The cursor is an opaque
  * string published by the server, so the client imposes no length or character
- * restriction on it.
+ * restriction on it. It must be one non-empty Unicode scalar string, because a
+ * lone UTF-16 unit has no UTF-8 encoding to send.
  */
 export function requireListQuery(limit: unknown, cursor: unknown): { limit?: number; cursor?: string } {
   const query: { limit?: number; cursor?: string } = {};
@@ -177,6 +190,9 @@ export function requireListQuery(limit: unknown, cursor: unknown): { limit?: num
   if (cursor !== undefined) {
     if (typeof cursor !== 'string' || cursor.length === 0) {
       fail('"cursor" must be the non-empty opaque string from a previous page.');
+    }
+    if (hasUnpairedSurrogate(cursor)) {
+      fail('"cursor" must not contain an isolated UTF-16 unit.');
     }
     query.cursor = cursor;
   }

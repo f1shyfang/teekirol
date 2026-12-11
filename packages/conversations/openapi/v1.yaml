@@ -213,6 +213,15 @@ paths:
         receipt, checkpoint or queued work. An expired, retired or locked
         challenge cannot issue again through a new send and returns 409
         `verification_unavailable` when the new turn needs fresh proof.
+
+        A live credential can still receive 403. `insufficient_scope` means the
+        effective grant lacks `conversations:send`. `verification_required` means
+        the conversation's named case no longer proves current access, so this
+        new work is refused before guard admission or any receipt and creates no
+        receipt, spent message ID, occupied turn or intent. That proof or
+        authority loss is a typed refusal of the current case, distinct from
+        `insufficient_scope` and from the terminal 409
+        `verification_unavailable`.
       tags: [Messages]
       x-teekirol-scopes: [conversations:send]
       x-teekirol-request-body: application/json
@@ -251,7 +260,7 @@ paths:
                 status: accepted
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/InvalidCredential'}
-        '403': {$ref: '#/components/responses/InsufficientScope'}
+        '403': {$ref: '#/components/responses/InsufficientScopeOrVerification'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/ConflictSend'}
         '413': {$ref: '#/components/responses/PayloadTooLarge'}
@@ -722,6 +731,13 @@ components:
       required: false
       description: |
         Optional opaque continuation cursor previously returned as `nextCursor`.
+        On the request target the parameters appear as `limit` first and `cursor`
+        second, and a field that is absent is omitted rather than sent empty, so
+        the target carries no bare `?`. Every byte outside ASCII unreserved
+        `[A-Za-z0-9._~-]` is percent-encoded as UTF-8 with uppercase `%HH`: a
+        space is `%20` and a literal plus is `%2B`, never `+`. The server decodes
+        the value exactly once, after which `+` is a literal plus and not a space.
+
         Do not parse, construct, extend, truncate or compare it, and do not assume
         any numeric offset or character-length cap: no such cap is specified. The
         cursor is authenticated and encrypted, and binds the owner tuple, C, page
@@ -822,10 +838,14 @@ components:
       type: string
       minLength: 1
       description: |
-        Opaque server-issued pagination cursor. It is authenticated and encrypted,
-        and its alphabet, length and lifetime are server-defined; this contract
-        deliberately specifies no numeric offset, no character-length cap and no
-        parseable structure. Never construct or inspect one.
+        Opaque server-issued pagination cursor. Its value is a nonempty sequence
+        of Unicode scalar values: an isolated surrogate is not permitted, while a
+        genuine U+FFFD replacement character is itself an ordinary scalar value
+        and is allowed. Beyond that nonemptiness rule this contract imposes no
+        additional public charset and no length cap; the alphabet, length and
+        lifetime are server-defined. It is authenticated and encrypted, this
+        contract deliberately specifies no numeric offset and no parseable
+        structure, and a caller must never construct or inspect one.
       examples:
         - 'v1.k7Qm2c9Rw1sT4bY8nH0pLzXe5VgA3dF6jU'
     EmptyObjectRequest:
@@ -1081,7 +1101,9 @@ components:
           items:
             $ref: '#/components/schemas/Message'
         nextCursor:
-          type: [string, 'null']
+          anyOf:
+            - $ref: '#/components/schemas/Cursor'
+            - type: 'null'
           description: |
             Opaque bounded cursor for the next page, or null when this is the last
             page. Its alphabet, length and lifetime are server-defined; see

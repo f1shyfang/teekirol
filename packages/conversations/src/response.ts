@@ -14,7 +14,7 @@ import type {
   VerificationResult,
   VerificationState,
 } from './types.js';
-import { isUuid, isUuidV4 } from './validation.js';
+import { hasUnpairedSurrogate, isUuid, isUuidV4 } from './validation.js';
 
 /** Internal marker for a payload outside the published contract. */
 export class ResponseShapeError extends Error {
@@ -100,11 +100,20 @@ function asTimestamp(record: JsonObject, key: string, label: string): string {
   return value;
 }
 
-function asNullableString(record: JsonObject, key: string, label: string): string | null {
+/**
+ * `nextCursor` is the published opaque scalar string, or null for the last page.
+ * Its characters are kept exactly; it must be a scalar because an isolated
+ * UTF-16 unit is not a cursor the server can have issued.
+ */
+function asNullableCursor(record: JsonObject, key: string, label: string): string | null {
   if (record[key] === null) {
     return null;
   }
-  return asString(record, key, label);
+  const value = asString(record, key, label);
+  if (hasUnpairedSurrogate(value)) {
+    invalid(`${label}.${key} must not contain an isolated UTF-16 unit.`);
+  }
+  return value;
 }
 
 function asNullableUuid(record: JsonObject, key: string, label: string, v4: boolean): string | null {
@@ -234,7 +243,7 @@ export function parseMessagePage(raw: unknown): MessagePage {
   const record = asObject(raw, 'page');
   return {
     messages: asArray(record, 'messages', 'page').map(parseMessage),
-    nextCursor: asNullableString(record, 'nextCursor', 'page'),
+    nextCursor: asNullableCursor(record, 'nextCursor', 'page'),
   };
 }
 

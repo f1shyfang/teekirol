@@ -256,6 +256,83 @@ describe('operation requests', () => {
     assert.deepEqual(read, page);
   });
 
+  test('listMessages prepares the exact strict-encoded page query bytes', async () => {
+    const cursor = 'A +%&=#?/é😀~!*';
+    const transport = createTransport(() => jsonResponse(200, { messages: [], nextCursor: null }));
+    const client = createClient(transport.fetch);
+
+    const page = await client.listMessages({ conversationId: CONVERSATION_ID, limit: 1, cursor });
+
+    assert.deepEqual(page, { messages: [], nextCursor: null });
+    const [call] = transport.calls;
+    // Fixed bytes: limit first, cursor second, every non-unreserved byte escaped
+    // as uppercase %HH, with `!'()*` escaped rather than left literal.
+    assert.equal(
+      call.url,
+      `${ORIGIN}/v1/conversations/${CONVERSATION_ID}/messages?limit=1&cursor=A%20%2B%25%26%3D%23%3F%2F%C3%A9%F0%9F%98%80~%21%2A`,
+    );
+    assert.equal(call.url.includes('+'), false, 'the literal plus must be %2B');
+  });
+
+  test('listMessages sends a scalar cursor pair and a genuine replacement character', async () => {
+    const cursor = 'v1.\uFFFD.😀';
+    const transport = createTransport(() => jsonResponse(200, { messages: [], nextCursor: null }));
+
+    await createClient(transport.fetch).listMessages({ conversationId: CONVERSATION_ID, cursor });
+
+    assert.equal(
+      transport.calls[0].url,
+      `${ORIGIN}/v1/conversations/${CONVERSATION_ID}/messages?cursor=v1.%EF%BF%BD.%F0%9F%98%80`,
+    );
+  });
+
+  test('a supplied cursor that is not one non-empty scalar string is refused before dispatch', async () => {
+    const transport = createTransport(() => {
+      throw new Error('the transport must not be called');
+    });
+    const client = createClient(transport.fetch);
+
+    for (const cursor of [null, 42, '', '\uD800', '\uDE00', 'v1.\uD83D', 'v1.\uDE00x']) {
+      await expectInputError(() => client.listMessages({ conversationId: CONVERSATION_ID, cursor }));
+    }
+
+    assert.equal(transport.calls.length, 0);
+  });
+
+  test('a page keeps its exact cursor token and its explicit null end', async () => {
+    const cursor = 'v1.\uFFFD.😀+%25';
+    const transport = createTransport(
+      () => jsonResponse(200, { messages: [], nextCursor: cursor }),
+      () => jsonResponse(200, { messages: [], nextCursor: null }),
+    );
+    const client = createClient(transport.fetch);
+
+    assert.deepEqual(await client.listMessages({ conversationId: CONVERSATION_ID }), {
+      messages: [],
+      nextCursor: cursor,
+    });
+    assert.deepEqual(await client.listMessages({ conversationId: CONVERSATION_ID }), {
+      messages: [],
+      nextCursor: null,
+    });
+  });
+
+  test('a page cursor that is empty or not one scalar string is an invalid response', async () => {
+    for (const nextCursor of ['', '\uD800', 'v1.\uDE00', 42, undefined]) {
+      const transport = createTransport(() => jsonResponse(200, { messages: [], nextCursor }));
+      await assert.rejects(
+        createClient(transport.fetch).listMessages({ conversationId: CONVERSATION_ID }),
+        (error) => {
+          assert.ok(error instanceof ConversationsResponseError);
+          assert.equal(error.code, 'invalid_response');
+          assert.equal(error.status, 200);
+          assert.equal(error.operation, 'listMessages');
+          return true;
+        },
+      );
+    }
+  });
+
   test('submitVerification posts exactly the challenge, submission and code', async () => {
     const code = '482913';
     const transport = createTransport(() => jsonResponse(200, { outcome: 'verified' }));
@@ -439,6 +516,20 @@ describe('typed non-success responses', () => {
       assert.equal(error.commitUnknown, false);
       assert.equal(error.operation, 'getConversation');
       assert.match(error.message, /401/);
+      return true;
+    });
+  });
+
+  test('sendMessage keeps verification_required as a typed current-case refusal', async () => {
+    const transport = createTransport(() => errorResponse(403, 'verification_required'));
+
+    await assert.rejects(createClient(transport.fetch).sendMessage(send('Hello')), (error) => {
+      assert.ok(error instanceof ConversationsError);
+      assert.equal(error.status, 403);
+      assert.equal(error.code, 'verification_required');
+      assert.equal(error.requestId, REQUEST_ID);
+      assert.equal(error.commitUnknown, false);
+      assert.equal(error.operation, 'sendMessage');
       return true;
     });
   });
