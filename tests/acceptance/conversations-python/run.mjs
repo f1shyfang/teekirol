@@ -46,6 +46,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -181,6 +182,17 @@ function resolveOptions(options) {
       311: requiredPath(options.python311, "python-311"),
     },
   };
+  //: The helper and the consumer sources are read and staged from `--repo`, so a
+  //: different worktree could attest bytes this checkout never produced. The
+  //: selected repository must therefore be the physical worktree holding this
+  //: script; symlink aliases to it stay supported because both sides are
+  //: canonicalized before they are compared.
+  const physicalRepo = realpathSync(resolved.repo);
+  const scriptRepo = realpathSync(REPO_FROM_SCRIPT);
+  assert(
+    physicalRepo === scriptRepo,
+    `--repo must be the worktree containing this script (${scriptRepo}), got ${physicalRepo}`,
+  );
   assert(
     /^[0-9a-f]{40}$/.test(resolved.sha ?? ""),
     `--sha must be one full 40-character commit id, got ${resolved.sha ?? "nothing"}`,
