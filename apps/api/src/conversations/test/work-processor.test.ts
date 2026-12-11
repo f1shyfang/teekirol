@@ -20,7 +20,7 @@ import type { ConversationCaseBindService, LockedReceiptContext } from '../case-
 import type { HeldReplyDraft } from '../held-reply.js';
 import type { ConversationFollowUpSeam } from '../follow-up-turn.js';
 import type { ConversationIssuanceService, IssuancePreparation } from '../issuance-service.js';
-import { ConversationWorkProcessor } from '../work-processor.js';
+import { ConversationWorkProcessor, type ConversationWorkPause } from '../work-processor.js';
 import { COMPANY_A, ENDPOINT, KID_A, PRINCIPAL_A } from './support.js';
 
 /**
@@ -143,6 +143,18 @@ const CANDIDATE: ConversationWorkCandidate = {
   eligibleKidId: null,
 };
 
+/** What one acquisition of the policy fence does to the rows the next judgement of the turn reads. */
+interface FenceEffect {
+  /** The acquisition this happens at, counted in the order the pass waits for the fence. */
+  readonly at: number;
+  /** The trusted clock the transaction ends at, when it moves. */
+  readonly to?: Date;
+  /** The scopes the locked credential is left with, when they are taken away or granted. */
+  readonly kidScopes?: IntakeKid['scopes'];
+  /** The effective deadline the challenge read that follows this fence answers, when it changes. */
+  readonly proofExpiresAt?: Date;
+}
+
 /** What one preparation was asked for, so the bounded deadline can be asserted. */
 interface PreparationCall {
   readonly caseId: string;
@@ -190,6 +202,30 @@ class FakeWorkStore {
   };
   /** The guard revision in force: what the projection is keyed by and what publication re-reads. */
   revision = 1;
+  /**
+   * The effective deadline the conversation's own activated challenge committed.
+   *
+   * The store's challenge is the one row that carries it, exactly as `readConversationChallenge`
+   * answers the canonical `LEAST` of the issuer's, the record's and the proof scope's windows.
+   */
+  proofExpiresAt: Date = new Date(NOW.getTime() + 5 * MINUTE);
+  /** The locked receipt's own replay window, so one test can let the conversation expire first. */
+  receiptReplayExpiresAt: Date = REPLAY_EXPIRES_AT;
+  /** The trusted clock in force: advanced only by the policy fence below. */
+  clock: Date = NOW;
+  /** How many settings fences were waited for, so a test can name the one it advances at. */
+  private fences = 0;
+  /**
+   * What waiting for the policy fence does to the trusted clock and, optionally, to the rows it is
+   * waited on, keyed by the acquisition it happens at.
+   *
+   * A valid dispatch path only ever waits for the settings fence between its two checks, so that is
+   * exactly where a window can close: the n-th fence acquisition moves the trusted clock to `to`,
+   * leaves the locked credential with `kidScopes` when it is named, and answers the challenge read that
+   * follows with `proofExpiresAt` when it is named. Nothing else in this fake moves the clock of a
+   * dispatch path.
+   */
+  fenceEffects: readonly FenceEffect[] = [];
   /** Whether a follow-up seam is composed at all. */
   followUpComposed = false;
   /**
@@ -265,9 +301,17 @@ class FakeWorkStore {
           return {
             kind: 'locked',
             principal: principal(),
-            kid: kid({ scopes: store.kidScopes }),
+            // The one credential this binding grants. Its scopes are the live set the fake holds, so a
+            // test can take a half away while a fence is waited for and the judgement taken after that
+            // fence is the one that sees it; every other field is the row the lock read.
+            kid: {
+              ...kid(),
+              get scopes(): IntakeKid['scopes'] {
+                return store.kidScopes;
+              },
+            },
             conversation: stored,
-            receipt: receipt(),
+            receipt: receipt({ replayExpiresAt: store.receiptReplayExpiresAt }),
             turn: { conversationId: CONVERSATION_ID, clientMessageId: CLIENT_MESSAGE_ID, reservedAt: NOW },
           } as const;
         },
@@ -283,7 +327,7 @@ class FakeWorkStore {
             caseId: CASE_ID,
             clientMessageId: store.challenge.clientMessageId,
             verificationId: store.verificationId,
-            expiresAt: new Date(NOW.getTime() + 5 * MINUTE),
+            expiresAt: store.proofExpiresAt,
             issuanceState: 'active' as const,
             activatedAt: new Date(NOW.getTime() - 2 * MINUTE),
             promptedAt: new Date(NOW.getTime() - MINUTE),
@@ -357,6 +401,17 @@ class FakeWorkStore {
         settings: {
           async fence() {
             store.calls.push('fence');
+            store.fences += 1;
+            // The one place a valid dispatch path waits: the rows it locked are exactly as they were
+            // read, and only the clock, the credential's scopes and the challenge's effective deadline
+            // move while the fence is being acquired — and only when a test says so, at the acquisition
+            // it names.
+            const effect = store.fenceEffects.find((row) => row.at === store.fences);
+            if (effect !== undefined) {
+              if (effect.to !== undefined) store.clock = effect.to;
+              if (effect.kidScopes !== undefined) store.kidScopes = effect.kidScopes;
+              if (effect.proofExpiresAt !== undefined) store.proofExpiresAt = effect.proofExpiresAt;
+            }
           },
           async readActive() {
             return { companyId: COMPANY_A, revision: store.revision };
@@ -1014,4 +1069,183 @@ test('a model that drafts nothing pauses the turn instead of closing it as an om
   assert.equal(store.published, 0);
   assert.equal(store.recorded.length, 0);
   assert.equal(store.released, 0);
+});
+
+/** The effective proof deadline the activated rows committed, earlier than every other window. */
+const PROOF_DEADLINE = new Date(NOW.getTime() + 2 * MINUTE);
+
+/**
+ * Both external calls of an ordinary follow-up are gated by the same reproof, taken immediately
+ * before each of them on freshly locked rows.
+ *
+ * The projection is written in one transaction and answered outside it, so the rows the view was
+ * written for are demanded again before the model and — for a status answer — once more before the
+ * appointment fact. The guard's settings fence is the one slow step of each of those checks, which
+ * makes it exactly where a window closes between the projection and the step it gates: the trusted
+ * clock is sampled once more after the fence, and the receipt's replay, the conversation's
+ * retirement, both halves of the locked credential and the effective deadline of the exact proof the
+ * view carries are all judged at that final instant, with an inclusive cutoff.
+ */
+test('a window that closes while the policy fence is waited for never reaches the model', async () => {
+  const rows: readonly {
+    readonly label: string;
+    readonly effect: FenceEffect;
+    /** The pause this row stands for, or null when the turn is still answered. */
+    readonly reason: ConversationWorkPause | null;
+    readonly proofExpiresAt?: Date;
+    readonly receiptReplayExpiresAt?: Date;
+  }[] = [
+    {
+      // The ordinary control: a window one millisecond short of its deadline still drafts, because the
+      // check is an inclusive cutoff rather than a refusal of everything near it.
+      label: 'one millisecond before the proof deadline',
+      effect: { at: 2, to: new Date(PROOF_DEADLINE.getTime() - 1) },
+      reason: null,
+    },
+    {
+      // The cutoff itself: a proof exactly at its deadline is over.
+      label: 'at the proof deadline',
+      effect: { at: 2, to: PROOF_DEADLINE },
+      reason: 'case_unproven',
+    },
+    {
+      label: 'at the receipt replay deadline',
+      effect: { at: 2, to: REPLAY_EXPIRES_AT },
+      reason: 'receipt_not_live',
+      proofExpiresAt: new Date(REPLAY_EXPIRES_AT.getTime() + MINUTE),
+    },
+    {
+      label: 'at the conversation retirement',
+      effect: { at: 2, to: RETIRE_AT },
+      reason: 'conversation_not_live',
+      proofExpiresAt: new Date(RETIRE_AT.getTime() + MINUTE),
+      receiptReplayExpiresAt: new Date(RETIRE_AT.getTime() + MINUTE),
+    },
+    {
+      // The send half is still granted, so only the explicit read a dispatch needs can refuse here.
+      label: 'having lost read while the fence was waited for',
+      effect: { at: 2, kidScopes: ['conversations_send'] },
+      reason: 'grant_not_live',
+    },
+  ];
+
+  for (const row of rows) {
+    const store = seededFollowUp({ draftKind: 'booking_status' });
+    store.proofExpiresAt = row.proofExpiresAt ?? PROOF_DEADLINE;
+    if (row.receiptReplayExpiresAt !== undefined) {
+      store.receiptReplayExpiresAt = row.receiptReplayExpiresAt;
+    }
+    store.fenceEffects = [row.effect];
+
+    const summary = await store.processor(() => store.clock).tick();
+    const outcome = summary?.outcomes[0];
+    const answered = row.reason === null;
+
+    if (row.reason === null) {
+      assert.equal(outcome?.kind, 'replied', `${row.label}: the turn is still answered`);
+    } else {
+      assert.deepEqual(
+        outcome,
+        { kind: 'paused', conversationId: CONVERSATION_ID, reason: row.reason },
+        row.label,
+      );
+    }
+    // Nothing the closed window gates runs: no draft, no appointment fact and no publication, and
+    // nothing of the turn is written or released.
+    assert.equal(store.calls.includes('model'), answered, `${row.label}: the model`);
+    assert.equal(store.calls.includes('appointment'), answered, `${row.label}: the appointment read`);
+    assert.equal(
+      store.appointmentReads.length,
+      answered ? 1 : 0,
+      `${row.label}: the appointment facts read`,
+    );
+    assert.equal(store.published, answered ? 1 : 0, `${row.label}: the guard's publication`);
+    assert.equal(store.recorded.length, answered ? 1 : 0, `${row.label}: the reply row`);
+    assert.equal(store.released, answered ? 1 : 0, `${row.label}: the occupied slot`);
+    // The projection's fence and the dispatch's own are all a paused row ever waited for: the fact and
+    // the publication are never reached. An answered turn waits for the fact's in addition, and for the
+    // publication's own two — before and after the guard's decision.
+    assert.equal(
+      store.calls.filter((call) => call === 'fence').length,
+      answered ? 5 : 2,
+      `${row.label}: the fences waited for`,
+    );
+    // The admission's own link is the only handoff-shaped write either way: no request, no booking and
+    // no transfer is written for a turn that was never answered.
+    assert.equal(store.gateLinks, 1, `${row.label}: the guard ledger`);
+  }
+});
+
+test('a window that closes while the fact fence is waited for reads and publishes nothing', async () => {
+  const store = seededFollowUp({ draftKind: 'booking_status' });
+  store.proofExpiresAt = PROOF_DEADLINE;
+  // The third fence is the appointment fact's own reproof: the draft already ran under the second one,
+  // on a window that was still open when the dispatch was allowed.
+  store.fenceEffects = [{ at: 3, to: PROOF_DEADLINE }];
+
+  const summary = await store.processor(() => store.clock).tick();
+
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'case_unproven' },
+  ]);
+  assert.equal(summary?.paused, 1);
+  assert.equal(summary?.replied, 0);
+  // The draft was allowed once, before the window closed, and is discarded unread: the fact the answer
+  // would have been rendered from is never read and no copy of it is published.
+  assert.equal(store.calls.filter((call) => call === 'model').length, 1);
+  assert.equal(store.calls.includes('appointment'), false);
+  assert.deepEqual(store.appointmentReads, []);
+  assert.deepEqual(store.publishedTexts, []);
+  assert.equal(store.published, 0);
+  // Nothing of the answer is written, published or released, and the publication's own fence is never
+  // waited for: the dispatch check ended the turn before it.
+  assert.equal(store.recorded.length, 0);
+  assert.equal(store.released, 0);
+  assert.equal(store.calls.filter((call) => call === 'fence').length, 3);
+  // The admission's own link is the only guard ledger entry: no handoff, no booking and no transfer.
+  assert.equal(store.gateLinks, 1);
+});
+
+/**
+ * The deadline a dispatch judges is the earlier of the two it holds, not only the one the view was
+ * prepared under.
+ *
+ * A view is written under the window the activated rows committed at the projection, and the challenge
+ * the dispatch re-proves can answer an earlier effective deadline — a scope or record window that
+ * shortened since. Waiting for the dispatch's own fence is exactly where such a window closes, so a
+ * check that only re-read the prepared deadline would draft on a proof that has since expired. The
+ * earlier of the two ends the turn instead, and the longer prepared window it discards is never
+ * expanded by the re-proof either.
+ */
+test('a deadline that shortens after the view was prepared ends the turn at the dispatch fence', async () => {
+  /** The window the projection's own authority read answers: still open when the turn is ended. */
+  const preparedDeadline = new Date(NOW.getTime() + 5 * MINUTE);
+  const store = seededFollowUp({ draftKind: 'booking_status' });
+  store.proofExpiresAt = preparedDeadline;
+  store.fenceEffects = [
+    // The challenge is re-read with the earlier deadline before the dispatch judges anything, while the
+    // view keeps the longer window it was written under.
+    { at: 1, proofExpiresAt: PROOF_DEADLINE },
+    // The fence the dispatch waits for is where that shorter window closes: the clock reaches exactly
+    // the re-proved deadline, still short of the prepared view's own.
+    { at: 2, to: PROOF_DEADLINE },
+  ];
+
+  const summary = await store.processor(() => store.clock).tick();
+
+  assert.deepEqual(summary?.outcomes, [
+    { kind: 'paused', conversationId: CONVERSATION_ID, reason: 'case_unproven' },
+  ]);
+  // The deadline the view was prepared under was still open at the instant the turn ended: only the
+  // earlier, re-proved window refused it.
+  assert.ok(store.clock.getTime() < preparedDeadline.getTime(), 'the prepared window was still open');
+  // Nothing the closed window gates runs: no draft, no appointment fact and no publication, and nothing
+  // of the turn is written or released.
+  assert.equal(store.calls.includes('model'), false);
+  assert.equal(store.calls.includes('appointment'), false);
+  assert.equal(store.published, 0);
+  assert.equal(store.recorded.length, 0);
+  assert.equal(store.released, 0);
+  // The projection's fence and the dispatch's own are the two that were waited for.
+  assert.equal(store.calls.filter((call) => call === 'fence').length, 2);
 });

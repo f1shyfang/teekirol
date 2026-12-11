@@ -164,7 +164,9 @@ export type ConversationWorkPause =
   | 'preparation_expired'
   /**
    * The attached read authority of this conversation's case is not proved on the locked rows: the
-   * origin, the owner, the exact resource or the completed proof the reply would be written under.
+   * origin, the owner, the exact resource or the completed proof the reply would be written under, or
+   * the effective deadline of that exact proof has passed. Nothing a proof no longer covers is drafted
+   * from, read under or published.
    */
   | 'case_unproven'
   /**
@@ -308,6 +310,17 @@ interface PreparedFollowUpTurn {
   readonly verificationId: string;
   /** The exact internal resource reference that proof was scoped to. Never projected. */
   readonly resourceId: string;
+  /**
+   * The effective deadline the exact proof was granted under, carried from the rows it was proved on.
+   *
+   * It is the canonical earliest window the issuance, its verification record and its proof scope were
+   * committed with — the same `LEAST` the shared read authority's own challenge carries — so it is never
+   * re-derived from a configuration here. The dispatch check judges it again after the policy fence, with
+   * an inclusive cutoff, because the two live scopes say nothing about the window the proof was granted in;
+   * it is judged as the earlier of this prepared deadline and the one the authority re-proved at that check
+   * carries, so a window that shortened since the projection is never outlived. Never projected.
+   */
+  readonly proofExpiresAt: Date;
 }
 
 /** What the projection half produced: the view to draft from, or the answer that nothing may run. */
@@ -334,6 +347,15 @@ interface ProvedFollowUpCase {
    * moved to another resource since the view was projected.
    */
   readonly resourceId: string;
+  /**
+   * The effective proof deadline, as the authority's own challenge committed it.
+   *
+   * `readConversationCaseAuthority` answers it from the activated rows, where it is the canonical
+   * `LEAST` of the issuer's, the verification record's and the proof scope's windows. It travels with the
+   * authority so a stage that judges the proof again at a later instant — the dispatch check, after the
+   * policy fence — never has to guess, re-read or re-derive the deadline it was granted under.
+   */
+  readonly proofExpiresAt: Date;
 }
 
 /**
@@ -1088,6 +1110,7 @@ export class ConversationWorkProcessor {
         subjectActorId: proved.authority.subjectActorId,
         verificationId: proved.authority.verificationId,
         resourceId: proved.authority.resourceId,
+        proofExpiresAt: proved.authority.proofExpiresAt,
       },
     };
   }
@@ -1553,6 +1576,9 @@ export class ConversationWorkProcessor {
         verificationId: authority.verificationId,
         subjectActorId: authority.subjectActorId,
         resourceId: authority.resourceId,
+        // The deadline the exact proof was granted under, carried from the activated rows this authority
+        // was just decided on: the earliest of the issuer's, the record's and the proof scope's windows.
+        proofExpiresAt: authority.challenge.expiresAt,
       },
       serviceCase,
     };
@@ -1570,6 +1596,16 @@ export class ConversationWorkProcessor {
    * authority's verification and subject — and it has to be exactly the ones the view carries, not
    * merely a currently valid proof of the same case — and the revision the view was projected under,
    * read under its own fence.
+   *
+   * The fence is the one slow step of that check, so the clock is sampled once more after it: the
+   * receipt's replay, the conversation's retirement, the send and the explicit read of this credential,
+   * and the effective deadline the proof was granted under are all judged again at the instant the
+   * transaction ends. That deadline is the earlier of the one the view was prepared under and the one
+   * the authority re-proved above now carries, because a scope or record window can shorten while the
+   * fence is waited for. Waiting for the fence is exactly how a window closes between the two
+   * checks of a valid dispatch, and the steps this gates — the model and the appointment read — are
+   * taken after this transaction has ended, so nothing they would disclose can run on a window that
+   * closed while it was waited for.
    *
    * `null` is the answer that the projected view still stands; anything else is the outcome this
    * attempt stands for, having written nothing. The caller decides in which transaction it is asked,
@@ -1617,6 +1653,35 @@ export class ConversationWorkProcessor {
     const active = await tx.guard.settings.readActive(candidate.companyId);
     if ((active?.revision ?? 0) !== held.revision) {
       return settledAs(paused(candidate, 'revision_drift'));
+    }
+
+    // Acquiring the fence above and reading the revision took time of its own, so the clock is sampled
+    // once more at the end of the transaction and every window is judged again at the instant this
+    // transaction ends: the receipt's own replay and spend, the conversation's retirement, both halves of
+    // this credential — the send through the shared judgement and the read explicitly beside it — and the
+    // effective deadline of the exact proof, which the two live scopes say nothing about and which is
+    // taken as the earlier of the one the view carries and the one just re-proved. The cutoff is
+    // inclusive, and a deadline this process cannot read is not an open window: a proof at or past its
+    // deadline is over, and nothing gated on this check may run afterwards.
+    const finalAt = this.now();
+    const endedFinal = this.authorityRefusal({ principal, kid, conversation }, receipt, finalAt);
+    if (endedFinal !== null) return settledAs(paused(candidate, endedFinal));
+    if (lockedGrantRefusal(principal, kid, READ_SCOPE, finalAt) !== null) {
+      return settledAs(paused(candidate, 'grant_not_live'));
+    }
+    // Both deadlines are judged, not only the one the view was prepared under: the effective window is
+    // the earlier of this view's own and the one the authority re-proved just above now carries, so a
+    // scope or record window that shortened since the projection cannot be waited out at the fence while
+    // the longer prepared view keeps the turn alive. The earlier of the two is never later than the
+    // prepared grant, so a re-proof never expands it either. The exact subject, verification and resource
+    // were demanded above already, so a window that moved is judged here as the window it is rather than
+    // as another binding.
+    const proofDeadline = Math.min(
+      held.proofExpiresAt.getTime(),
+      proved.authority.proofExpiresAt.getTime(),
+    );
+    if (!Number.isFinite(proofDeadline) || proofDeadline <= finalAt.getTime()) {
+      return settledAs(paused(candidate, 'case_unproven'));
     }
     return null;
   }
