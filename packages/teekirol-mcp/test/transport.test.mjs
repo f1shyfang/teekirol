@@ -833,6 +833,59 @@ test('discards corrupt frames, keeps serving and rejects a trailing partial line
   assert.equal(harness.transport.snapshot().inputBytes, 0, 'no raw remainder is retained');
 });
 
+test('discards queued and retained complete requests at a clean EOF', async () => {
+  const harness = createHarness();
+  await harness.transport.start();
+
+  const frames = Array.from({ length: 10 }, (_, index) =>
+    request(index + 1, 'tools/list', envelope()),
+  );
+  harness.stdin.push(encode(...frames));
+  await flush();
+
+  assert.deepEqual(harness.delivered.map((message) => message.id), [1]);
+  const capacity = harness.transport.snapshot();
+  assert.equal(capacity.active, 1, 'one request is dispatched');
+  assert.equal(capacity.queued, 8, 'eight requests fill the queue');
+  assert.equal(capacity.inputBytes, lineLength(frames[9]), 'the tenth line is retained whole');
+  assert.equal(capacity.paused, true);
+
+  harness.stdin.push(null);
+  await flush();
+  assert.equal(
+    harness.transport.isClosed,
+    false,
+    'a capacity pause leaves the end of the stream unread',
+  );
+
+  // The peer closed its write end; a paused stream surfaces that end only once
+  // it is read, exactly as the pipe's own EOF does.
+  harness.stdin.read(0);
+  await flush();
+
+  assert.equal(harness.transport.isClosed, true);
+  assert.deepEqual(harness.diagnostics, [], 'complete retained requests are not a framing error');
+  assert.equal(harness.stdout.writes.length, 0, 'discarded requests are never answered');
+  assert.deepEqual(
+    harness.delivered.map((message) => message.id),
+    [1],
+    'retained requests are not decoded on shutdown',
+  );
+  assert.deepEqual(harness.transport.snapshot(), {
+    era: 'modern',
+    queued: 0,
+    active: null,
+    outstandingBytes: 0,
+    reservedBytes: 0,
+    inputBytes: 0,
+    initialized: false,
+    paused: false,
+    closed: true,
+  });
+  assert.equal(harness.closedCount(), 1);
+  assert.equal(harness.pendingTimers(), 0);
+});
+
 // --- legacy era gates -------------------------------------------------------
 
 test('refuses legacy application calls until initialized, including ping', async () => {

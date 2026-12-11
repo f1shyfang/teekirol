@@ -698,12 +698,17 @@ export class PipeTransport implements Transport {
     this.pull();
   }
 
+  /**
+   * A capacity pause can leave complete lines in the raw remainder at a clean
+   * EOF: those requests were never queued and are discarded silently, without
+   * being decoded. Only a trailing line that never saw its `LF` is a framing
+   * error.
+   */
   private finishInput(): void {
     if (this.closed) return;
-    if (this.raw.length > 0) {
-      this.raw = EMPTY;
-      this.diagnose('INVALID_FRAME');
-    }
+    const unterminated = this.raw.length > 0 && this.raw[this.raw.length - 1] !== 0x0a;
+    this.raw = EMPTY;
+    if (unterminated) this.diagnose('INVALID_FRAME');
     this.teardown();
   }
 
