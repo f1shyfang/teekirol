@@ -270,6 +270,41 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Lower bound of the UTF-8 length `JSON.stringify` produces for `value`.
+ *
+ * Strings are measured in raw bytes, because every escape JSON adds is at
+ * least as long as the bytes it replaces, and members JSON would skip count as
+ * zero, so this is never above the real encoding. A payload that cannot fit
+ * even at its floor is refused before the minified frame and its Buffer are
+ * assembled; the exact size is still measured and enforced after
+ * serialization, so the budget itself does not move.
+ */
+function minimumEncodedLength(value: unknown, depth = 0): number {
+  if (depth > 32) return 0;
+  if (typeof value === 'string') return Buffer.byteLength(value, 'utf8') + 2;
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value).length : 4;
+  if (typeof value === 'boolean') return value ? 4 : 5;
+  if (value === null) return 4;
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (let index = 0; index < value.length; index += 1) {
+      total += (index === 0 ? 0 : 1) + minimumEncodedLength(value[index], depth + 1);
+    }
+    return total;
+  }
+  if (!isPlainObject(value)) return 0;
+  let total = 2;
+  let first = true;
+  for (const [key, member] of Object.entries(value)) {
+    if (member === undefined || typeof member === 'function' || typeof member === 'symbol') continue;
+    const keyBytes = Buffer.byteLength(key, 'utf8');
+    total += (first ? 0 : 1) + keyBytes + 4 + minimumEncodedLength(member, depth + 1);
+    first = false;
+  }
+  return total;
+}
+
 /** Mirrors the public SDK `RequestIdSchema`: a string or an integer number. */
 function isRequestId(value: unknown): value is RequestId {
   return typeof value === 'string' || (typeof value === 'number' && Number.isInteger(value));
@@ -312,11 +347,11 @@ function methodNotFound(): LocalReply {
   return { code: METHOD_NOT_FOUND, message: 'Method not found' };
 }
 
-function unsupportedRevision(requested: string | null): LocalReply {
+function unsupportedRevision(requested: string): LocalReply {
   return {
     code: UNSUPPORTED_PROTOCOL_VERSION,
     message: 'Unsupported protocol version',
-    data: { requested: requested ?? 'unknown', supported: [...SUPPORTED_REVISIONS] },
+    data: { requested, supported: [...SUPPORTED_REVISIONS] },
   };
 }
 
@@ -814,9 +849,12 @@ export class PipeTransport implements Transport {
     }
     if (envelope.kind === 'modern') {
       // Cross-era framing: a legacy connection is already pinned, and a
-      // modern-envelope initialize is not this handshake.
+      // modern-envelope initialize is not this handshake. The claimed revision
+      // is one this server serves, so the refusal is a fixed invalid request
+      // with no data: an unsupported-version reply would quote a revision that
+      // is in fact supported, and every one of those values would be wrong.
       if (this.era === 'legacy' || request.method === 'initialize') {
-        return { kind: 'reply', reply: unsupportedRevision(envelope.version) };
+        return { kind: 'reply', reply: invalidRequest() };
       }
       this.era = 'modern';
       return this.routeModern(request, params);
@@ -858,7 +896,9 @@ export class PipeTransport implements Transport {
    * (`2025-11-25`), while a modern claim never enters a legacy handshake.
    */
   private planLegacyInitialize(params: Record<string, unknown> | undefined): RequestPlan {
-    if (this.era === 'modern') return { kind: 'reply', reply: unsupportedRevision(null) };
+    // A pinned modern connection takes no handshake, and no revision metadata
+    // was claimed here, so the refusal carries no data at all.
+    if (this.era === 'modern') return { kind: 'reply', reply: invalidParams() };
     const requested = params?.['protocolVersion'];
     if (!isRevisionClaim(requested)) return { kind: 'reply', reply: invalidParams() };
     if (requested >= MODERN_REVISION) {
@@ -1032,6 +1072,16 @@ export class PipeTransport implements Transport {
         reject(CANCELLED_FRAME);
         return;
       }
+      // Preflight the floor of the encoding before `JSON.stringify` builds the
+      // whole minified frame. The escaped ID and the SDK payload body are both
+      // measured here, so a frame that cannot fit even at its smallest possible
+      // size closes without that string and its Buffer ever existing.
+      const floor = minimumEncodedLength(message) + 1;
+      if (this.reservedBytes + this.stdout.writableLength + floor >= MAX_OUTPUT_BYTES) {
+        reject(new Error('output budget exceeded'));
+        this.fail('TRANSPORT_FAILURE');
+        return;
+      }
       let text: string;
       try {
         text = JSON.stringify(message);
@@ -1040,13 +1090,14 @@ export class PipeTransport implements Transport {
         this.fail('TRANSPORT_FAILURE');
         return;
       }
-      // Preflight the UTF-8 size before the frame buffer exists, then reserve
-      // the whole frame against the outstanding budget. That reservation stays
-      // whole while the writer hands the stream one slice, and those slice
-      // bytes are counted again in Node's own buffer, so the budget must keep
-      // real room above the whole frame: a frame with no room even for one
-      // byte closes the transport. The writer trims each slice to the credit
-      // that is left, which keeps a maximum-size frame writable.
+      // The exact UTF-8 size is measured and enforced here, before the frame
+      // buffer exists, then the whole frame is reserved against the outstanding
+      // budget. That reservation stays whole while the writer hands the stream
+      // one slice, and those slice bytes are counted again in Node's own
+      // buffer, so the budget must keep real room above the whole frame: a
+      // frame with no room even for one byte closes the transport. The writer
+      // trims each slice to the credit that is left, which keeps a
+      // maximum-size frame writable.
       const size = Buffer.byteLength(text, 'utf8') + 1;
       if (this.reservedBytes + this.stdout.writableLength + size >= MAX_OUTPUT_BYTES) {
         reject(new Error('output budget exceeded'));
@@ -1132,7 +1183,11 @@ export class PipeTransport implements Transport {
     if (slice === null || this.closed) return;
     slice.called = true;
     if (error !== undefined && error !== null) {
-      // A failed write must not advance the frame or release its credit.
+      // A failed write must not advance the frame or release its credit. Node
+      // runs this callback before it emits the stream's own 'error' event for
+      // the same write, so one guarded listener has to outlive the teardown
+      // that follows and take that single event.
+      this.stdout.once('error', this.swallowSliceError);
       this.fail('TRANSPORT_FAILURE');
       return;
     }
@@ -1200,6 +1255,22 @@ export class PipeTransport implements Transport {
     this.clock.clearTimer(this.watchdog);
     this.watchdog = undefined;
   }
+
+  /**
+   * Consumes the one stream error that follows a failed write callback.
+   *
+   * The callback reports the failed write before Node emits the stream's own
+   * `'error'` for it, and the teardown that follows removes the listener which
+   * would otherwise receive it, so Node would raise that event as an unhandled
+   * exception: a stack on stderr and a nonzero exit instead of the one fixed
+   * diagnostic. This one-shot guard outlives the teardown by exactly that
+   * pending event, and `once` removes it when the event arrives. The failure
+   * itself, its single diagnostic and the close are unchanged: still one turn,
+   * still bounded, still no listener or timer left behind.
+   */
+  private readonly swallowSliceError = (): void => {
+    // The transport has already reported this failure and closed.
+  };
 
   // --- teardown -------------------------------------------------------------
 

@@ -157,6 +157,16 @@ class ControlledOutput extends EventEmitter {
       this.trace.push('drain');
       this.emit('drain');
     };
+    entry.fail = (error) => {
+      if (entry.completed) return;
+      entry.completed = true;
+      if (this.trackBuffer) this.writableLength -= entry.chunk.length;
+      this.trace.push('failure');
+      if (typeof callback === 'function') callback(error);
+      // Node reports the failed write to the callback first and emits the
+      // stream's own 'error' event on its next tick.
+      process.nextTick(() => this.emit('error', error));
+    };
     this.trace.push('write');
     this.writes.push(entry);
     this.inWrite = true;
@@ -467,6 +477,55 @@ test('trims slices to the credit above the whole frame and closes a frame with n
   await refused(max, 'a frame above the budget is refused');
 });
 
+test('refuses an oversized payload before serializing it and keeps bounded frames exact', async () => {
+  const max = transportSource.MAX_OUTPUT_BYTES;
+  const harness = createHarness();
+  await harness.transport.start();
+  harness.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+
+  // `toJSON` runs only when a frame is actually serialized, so an untouched
+  // counter proves the size preflight refused the payload before the minified
+  // frame and its Buffer were built.
+  let serialized = 0;
+  const oversized = {
+    jsonrpc: '2.0',
+    id: 1,
+    result: { tools: [], pad: 'x'.repeat(max) },
+    toJSON() {
+      serialized += 1;
+      return { jsonrpc: '2.0', id: 1, result: { tools: [] } };
+    },
+  };
+  const refused = settleWrite(harness.transport.send(oversized));
+  await flush();
+  assert.equal(refused.state, 'rejected');
+  assert.equal(serialized, 0, 'no oversized frame is assembled');
+  assert.equal(harness.stdout.writes.length, 0);
+  assert.equal(harness.transport.isClosed, true);
+  assert.deepEqual(harness.diagnostics, ['TRANSPORT_FAILURE']);
+
+  // A large ordinary ID and a catalog-sized reply still travel as one bounded
+  // frame, with every protocol byte unchanged.
+  const large = createHarness();
+  await large.transport.start();
+  const id = 'i'.repeat(100000);
+  large.stdin.push(encode(request(id, 'tools/list', envelope())));
+  await flush();
+  assert.equal(large.transport.snapshot().active, id, 'the large ordinary id is dispatched');
+  const message = result(id, { tools: TOOL_NAMES.map((name) => ({ name })) });
+  const written = settleWrite(large.transport.send(message));
+  await flush();
+  assert.equal(written.state, 'resolved');
+  const frame = Buffer.concat(large.stdout.frames);
+  assert.equal(frame.length, Buffer.byteLength(JSON.stringify(message)) + 1);
+  assert.equal(frame.toString('utf8'), `${JSON.stringify(message)}\n`);
+  assert.deepEqual(large.stdout.messages.at(-1), message);
+  assert.equal(large.stdout.reentered, 0);
+  assert.equal(large.transport.snapshot().reservedBytes, 0);
+  await large.transport.close();
+});
+
 test('waits for the callback and a required drain in both orders', async () => {
   const callbackFirst = createHarness({ accepted: false, synchronous: false });
   await callbackFirst.transport.start();
@@ -626,6 +685,46 @@ test('a post-EOF write callback cannot revive work', async () => {
     closed: true,
   });
   assert.equal(harness.pendingTimers(), 0);
+});
+
+test('a failed slice waits for the stream error event before teardown', async () => {
+  const harness = createHarness({ synchronous: false });
+  await harness.transport.start();
+  harness.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+  const write = settleWrite(harness.transport.send(result(1, { tools: [] })));
+  await flush();
+  assert.equal(harness.stdout.writes.length, 1);
+
+  const failure = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+  harness.stdout.writes[0].fail(failure);
+  await flush();
+
+  // A teardown from inside the callback would have removed the only 'error'
+  // listener before Node emitted the event, which a real stdout raises as an
+  // unhandled exception. The deferred close leaves the listener in place for
+  // that one event and still settles everything else the same turn.
+  assert.equal(harness.transport.isClosed, true);
+  assert.equal(write.state, 'rejected', 'the pending frame genuinely rejects');
+  assert.ok(write.value instanceof Error);
+  assert.deepEqual(harness.diagnostics, ['TRANSPORT_FAILURE'], 'one fixed diagnostic');
+  assert.equal(harness.closedCount(), 1);
+  assert.equal(harness.stdout.listenerCount('error'), 0, 'the error listener is gone');
+  assert.equal(harness.stdout.listenerCount('drain'), 0, 'the drain listener is gone');
+  assert.equal(harness.stdin.listenerCount('readable'), 0);
+  assert.equal(harness.pendingTimers(), 0);
+  assert.deepEqual(harness.transport.snapshot(), {
+    era: 'modern',
+    queued: 0,
+    active: null,
+    outstandingBytes: 0,
+    reservedBytes: 0,
+    inputBytes: 0,
+    initialized: false,
+    paused: false,
+    closed: true,
+  });
+  assert.equal(harness.stdout.writes.length, 1, 'no slice is issued after the failure');
 });
 
 // --- cancellation -----------------------------------------------------------
@@ -986,6 +1085,48 @@ test('a refused initialize never marks the connection ready', async () => {
     'notifications/initialized',
   ]);
   assert.equal(harness.transport.snapshot().initialized, true, 'a corrected retry opens the era');
+});
+
+test('a pinned connection refuses a cross-era handshake without version data', async () => {
+  const harness = createHarness();
+  await harness.transport.start();
+  harness.stdin.push(encode(request(1, 'tools/list', envelope())));
+  await flush();
+  settleWrite(harness.transport.send(result(1, { tools: [] })));
+  await flush();
+  assert.equal(harness.transport.snapshot().era, 'modern');
+
+  // A legacy-shaped handshake after the modern pin claims no revision
+  // metadata, so the refusal carries no data at all.
+  harness.stdin.push(encode(legacyInitialize(2)));
+  await flush();
+  assert.deepEqual(harness.stdout.messages.at(-1), {
+    jsonrpc: '2.0',
+    id: 2,
+    error: { code: -32602, message: 'Invalid params' },
+  });
+
+  // A modern claim on the handshake names a revision this server serves, so
+  // the refusal is a fixed invalid request and never an unsupported version.
+  harness.stdin.push(
+    encode(
+      request(3, 'initialize', {
+        ...envelope(),
+        protocolVersion: MODERN_REVISION,
+        capabilities: {},
+        clientInfo: { name: 'transport-test', version: '1.0.0' },
+      }),
+    ),
+  );
+  await flush();
+  assert.deepEqual(harness.stdout.messages.at(-1), {
+    jsonrpc: '2.0',
+    id: 3,
+    error: { code: -32600, message: 'Invalid Request' },
+  });
+  assert.equal(harness.transport.snapshot().era, 'modern', 'the pinned era is unchanged');
+  assert.equal(harness.transport.snapshot().initialized, false);
+  await harness.transport.close();
 });
 
 // --- CLI seams --------------------------------------------------------------

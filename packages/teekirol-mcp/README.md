@@ -29,8 +29,9 @@ The records are reviewed constants, not a live API. The two operation records pr
 contracts (`bodyRule: "zero-bytes"`, `scopes: ["conversations:read"]`); the server never sends the
 request. The fixture is a package-authored empty conversation, id
 `00000000-0000-4000-8000-000000000001` created at `2025-01-01T00:00:00.000Z`, with `access: "empty"`,
-`verificationState: "none"` and null `challenge`, `retrySubmissionId` and `handoff`. `source` in every
-result repeats the pinned contract identity that ships in `data/provenance.json`.
+`verificationState: "none"` and null `challenge`, `retrySubmissionId` and `handoff`. A `mode` of
+`synthetic` marks the body as package-authored data rather than a captured conversation, and `source` in
+every result repeats the pinned contract identity that ships in `data/provenance.json`.
 
 ## Install the artifact
 
@@ -47,10 +48,12 @@ npm install --offline --ignore-scripts --no-audit --no-fund \
 ls -l /abs/scratch/consumer/node_modules/@teekirol/mcp/dist/main.mjs
 ```
 
-The tarball packs four files: the executable `dist/main.mjs`, `data/provenance.json`, this README and
-`THIRD_PARTY_NOTICES.txt`. The installed entry is mode 0755 with a `#!/usr/bin/env node` shebang, its
-`bin` link is `node_modules/.bin/teekirol-mcp`, and the package declares no runtime dependency, no
-workspace link, no postinstall step and no download.
+The tarball packs five paths: the manifest `package.json`, the executable `dist/main.mjs`,
+`data/provenance.json`, this README and `THIRD_PARTY_NOTICES.txt`. The installed entry keeps its
+`#!/usr/bin/env node` shebang, its `bin` link is `node_modules/.bin/teekirol-mcp`, and the package
+declares no runtime dependency, no workspace link, no postinstall step and no download. `0.1.0` is the
+declared version of this preview: it is the manifest version and the identity the handshake and
+discovery report, and the package is neither published nor hosted anywhere.
 
 ## Guarded local usage
 
@@ -63,20 +66,21 @@ data path, credential or working-directory input:
 ```
 
 It speaks one UTF-8 JSON-RPC 2.0 message per LF-delimited line on stdin, writes protocol frames on
-stdout, and keeps stderr silent unless it emits one fixed diagnostic line. A hand check that exercises
-the legacy opening and one tool call:
+stdout, and keeps stderr silent unless it emits one fixed diagnostic line.
+
+A hand check keeps both pipes open until the replies arrive: write the `initialize` request, await its
+reply, then write `notifications/initialized` followed by the tool call, and read that reply before
+closing stdin. A shell pipeline cannot do this, because `printf` closes stdin before the process has
+answered. The first reply is the initialize result with revision `2025-11-25`,
+`tools.listChanged: false` and server identity `@teekirol/mcp` 0.1.0; the second is the `tools/call`
+result whose `structuredContent` and text item hold the fixture above.
+
+`test/installed.py` runs that sequence, and the ordered catalog, listen, retry, backpressure and
+lifecycle lanes, against whatever launcher it is given:
 
 ```sh
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"local-check","version":"1"}}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"teekirol_read_fixture","arguments":{"fixtureId":"empty-conversation"}}}' \
-  | /usr/bin/env -i /abs/node /abs/scratch/consumer/node_modules/@teekirol/mcp/dist/main.mjs
+python3 -B packages/teekirol-mcp/test/installed.py --launcher /abs/acceptance/observe-and-launch --openapi /abs/verified/v1.yaml --evidence /abs/scratch/evidence
 ```
-
-The reply is two frames: the initialize result with revision `2025-11-25`, `tools.listChanged: false`
-and server identity `@teekirol/mcp` 0.1.0, then the `id: 2` result whose `structuredContent` and text
-item hold the fixture above. Closing stdin ends the process with status 0 and no stderr output.
 
 ## Protocol and rejection limits
 
@@ -101,6 +105,8 @@ Two revisions are served, in this order: `2026-07-28` (modern, per-request `_met
 | Reviewed record missing or invalid | tool result `isError: true`, `CATALOG_UNAVAILABLE` |
 | Unexpected handler failure | tool result `isError: true`, `INTERNAL_ERROR` |
 | Well-formed modern request for an unserved revision | error `-32022`, `Unsupported protocol version`, data `{requested, supported: ["2026-07-28","2025-11-25"]}` |
+| Modern metadata on a method the active era refuses (a second handshake, a legacy-era connection) | error `-32600`, message `Invalid Request`, no data |
+| Legacy-shaped `initialize` after the modern pin | error `-32602`, message `Invalid params`, no data |
 | Malformed modern metadata | error `-32602`, message `Invalid params`, no data |
 | Undecodable frame | discarded, at most one `INVALID_FRAME` line on stderr |
 | Corrupt bundle before serving | exit nonzero with one `STARTUP_FAILURE` line |
@@ -117,15 +123,22 @@ execution on behalf of a client, and it serves no resources, prompts, sampling, 
 
 Use one disposable OS profile per client, each with its own fresh home and scratch project, and keep the
 owner's settings and tokens outside it. Do not sign in to a client inside a copied or shared profile;
-registration alone needs no account. Register the same absolute artifact in both:
+registration alone needs no account. Register one fixed launcher, not the bare entry, so a client
+cannot hand its environment, working directory or extra descriptors to the child:
 
 ```sh
 # Disposable Codex profile
-codex mcp add teekirol -- /usr/bin/env -i /abs/node /abs/scratch/consumer/node_modules/@teekirol/mcp/dist/main.mjs
+codex mcp add teekirol -- /abs/acceptance/observe-and-launch
 
 # Separate disposable Claude Code profile and project
-claude mcp add --scope local --transport stdio teekirol -- /usr/bin/env -i /abs/node /abs/scratch/consumer/node_modules/@teekirol/mcp/dist/main.mjs
+claude mcp add --scope local --transport stdio teekirol -- /abs/acceptance/observe-and-launch
 ```
+
+`/abs/acceptance/observe-and-launch` takes no arguments and execs the same installed entry by absolute
+path. It clears the environment, runs the child on an empty read-only filesystem with no network
+namespace, drops capabilities, holds memory and pid ceilings, and relays stdin, stdout, EOF,
+cancellation and termination only. Clearing the environment alone is not that boundary: a registration
+is accepted once the launcher has been provisioned and observed, not before.
 
 Check the recognized version and `mcp add --help` of the client you are using before registering, and
 treat a configuration listing as proof of registration only.
@@ -143,7 +156,8 @@ pnpm --filter @teekirol/mcp test
 `scripts/build.mjs` bundles `src/main.ts` into `dist/main.mjs` with the pinned esbuild: Node 22 ESM,
 executable mode 0755, `TEEKIROL_CLI_ENTRY=true` compiled in, the four reviewed records and the SDK's
 Node shim inlined, and no runtime dependency. It writes `dist/main.meta.json` next to the entry; the
-manifest packs the entry only, so the metafile and every build input stay out of the tarball.
+manifest packs those four paths and itself only, so the metafile and every build input stay out of the
+tarball.
 
 The build fails instead of shipping something it cannot account for. It requires every bundled input to
 map to an audited package identity and license, refuses any external except a Node built-in, reviews
@@ -155,5 +169,5 @@ build verifies those texts against audited digests.
 
 ## Out of scope
 
-API access, remote transports, authentication, persisted state, additional tools, packaging, publishing
-and real-host acceptance belong to later, separately authorized work.
+API access, remote transports, authentication, persisted state, additional tools, publishing to a
+registry and real-host acceptance belong to later, separately authorized work.

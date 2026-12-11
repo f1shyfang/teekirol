@@ -9,6 +9,8 @@
  * override.
  */
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +28,8 @@ const TOOL_NAMES = [
   'teekirol_get_operation',
   'teekirol_read_fixture',
 ];
+const PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion';
+const CLIENT_CAPABILITIES_KEY = 'io.modelcontextprotocol/clientCapabilities';
 const ANNOTATIONS = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -166,4 +170,44 @@ test('modern stdio session pins 2026-07-28 and serves the same catalog', { timeo
   } finally {
     await client.close().catch(() => {});
   }
+});
+
+test('a closed stdout reader gets one fixed diagnostic and a clean exit', { timeout: 30000 }, async () => {
+  const child = spawn(process.execPath, [entry], {
+    cwd: packageRoot,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const chunks = [];
+  child.stderr.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+  child.stdin.on('error', () => {});
+  const closed = once(child, 'close');
+
+  // Nothing is written yet, so the first protocol write is the one that fails,
+  // and it fails the way real Node reports it: the write callback sees EPIPE
+  // before the stream emits its own 'error' event.
+  child.stdout.destroy();
+  await once(child.stdout, 'close');
+
+  child.stdin.write(
+    `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: {
+        _meta: {
+          [PROTOCOL_VERSION_KEY]: MODERN_REVISION,
+          [CLIENT_CAPABILITIES_KEY]: {},
+        },
+      },
+    })}\n`,
+  );
+
+  const [code, signal] = await closed;
+  assert.equal(signal, null, 'no signal ends the process');
+  assert.equal(code, 0, 'a broken stdout is one clean shutdown, not an unhandled error');
+  assert.equal(
+    Buffer.concat(chunks).toString('utf8'),
+    'TRANSPORT_FAILURE\n',
+    'exactly one fixed diagnostic line and no stack',
+  );
 });
