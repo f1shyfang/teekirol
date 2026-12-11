@@ -4369,7 +4369,7 @@ async function readMountedState(conversationId) {
         conversationId,
       ),
       db.$queryRawUnsafe(
-        `SELECT "messageId"::text AS message_id
+        `SELECT "messageId"::text AS message_id, role::text AS role, provenance::text AS provenance
            FROM "ConversationMessageVisibility"
           WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
           ORDER BY sequence ASC`,
@@ -4505,6 +4505,16 @@ async function readMountedState(conversationId) {
         count: Number(row.count),
       })),
       members: members.map((row) => row.message_id),
+      /**
+       * The same ordered members, each with the role and provenance it was stamped with. This is a
+       * second array rather than a wider `members`, so every existing caller keeps the identity-only
+       * shape it reads and only a caller that compares roles asks for them.
+       */
+      memberRows: members.map((row) => ({
+        messageId: row.message_id,
+        role: row.role,
+        provenance: row.provenance,
+      })),
       checkpoints: checkpoints.map((row) => ({
         checkpointId: row.checkpoint_id,
         status: row.status,
@@ -7145,6 +7155,22 @@ async function stopHandoff(state) {
   };
 }
 
+/**
+ * Whether one handoff child left on the signal this lane sent it, and nothing else.
+ *
+ * This is the one predicate the gated handoffs, the last scored stop and the observation's own
+ * `exitedNormally` answer all read, so a run cannot state an ordinary exit it did not earn: the child
+ * was still running when it was signalled, it left on that signal, it needed no escalation and its code
+ * is not a killed one.
+ */
+function ordinaryHandoffExit(exit) {
+  return exit.exited
+    && exit.preExited === false
+    && exit.signalled === true
+    && exit.escalated === false
+    && (exit.code === 0 || exit.signal === 'SIGTERM');
+}
+
 /** The first transport code on a failed request's own cause chain, and nothing else about it. */
 function transportCode(error) {
   for (let current = error; current !== null && current !== undefined; current = current.cause) {
@@ -7184,11 +7210,7 @@ async function observePortClosure(origin) {
 async function requireHandoffGate(prefix, stage, state) {
   const exit = await stopHandoff(state);
   untrackApplication(state);
-  const ordinary = exit.exited
-    && exit.preExited === false
-    && exit.signalled === true
-    && exit.escalated === false
-    && (exit.code === 0 || exit.signal === 'SIGTERM');
+  const ordinary = ordinaryHandoffExit(exit);
   check(
     `${prefix}: the ${stage} process leaves on the SIGTERM this lane sent it, having still been running`,
     ordinary,
@@ -7268,8 +7290,11 @@ async function readLegacyConversation(origin, sessionId) {
  *
  * The phases are a prerequisite chain rather than a scoreboard. Each writer is signalled while it is
  * still running, has to leave on that signal without escalation, and the port it bound has to refuse
- * connections before the next one is started; each of the four is read from `/proc` and has to be a
- * distinct process of the entry it should be before any request of this lane is put through it. A
+ * connections before the next one is started; each of the four is read from `/proc` — after its own
+ * readiness answer, and for the handed-over writer after it has published the predecessor policy
+ * revision — and has to be a distinct process of the entry it should be before any scored legacy or
+ * SDK request of this lane is put through it. No claim is made about the readiness and policy requests
+ * that reach a process before that check. A
  * missing prerequisite stops the lane with one fixed diagnostic and claims nothing after it. The
  * lane's own credentials are provisioned with no listener of this lane alive — after the old process
  * is gone and before the enabled candidate exists, never beside a writer.
@@ -7352,13 +7377,21 @@ async function runMountedOriginRolloutLane({ sdk }) {
         && legacyResumeBefore.transcriptEntries === 0,
       `status=${legacyResumeBefore.status}`,
     );
-    const previousV1 = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${randomUUID()}`, {
-      headers: { authorization: `Bearer ${BEARER}` },
+    // A conversation this process could not own even if it routed the surface, asked before the lane's
+    // own conversation exists. It is the same framework shape the rollback is held to, and it claims
+    // nothing about ownership: no conversation of this lane is named here.
+    const unownedPath = `${BASE_PATH}/${randomUUID()}`;
+    const previousV1 = await httpJson(`${APP_ORIGIN}${unownedPath}`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${BEARER}`, 'x-teekirol-subject': SUBJECT },
     });
     check(
-      `${prefix}: the previous process answers no v1 route`,
-      previousV1.status === 404,
-      `status=${previousV1.status}`,
+      `${prefix}: the previous process answers no v1 route, with the framework's own 404 shape`,
+      previousV1.status === 404
+        && previousV1.body?.statusCode === 404
+        && previousV1.body?.error === 'Not Found'
+        && previousV1.body?.message === `Cannot GET ${unownedPath}`,
+      `status=${previousV1.status} error=${previousV1.body?.error ?? 'none'}`,
     );
 
     // ---- phase 2: the ordinary handoff, as a prerequisite. The old child has to still be running when
@@ -7392,7 +7425,10 @@ async function runMountedOriginRolloutLane({ sdk }) {
     });
     check(
       `${prefix}: the candidate admits one ordinary first message`,
-      admitted.status === 'accepted' && admitted.clientMessageId === ROLLOUT_MESSAGE && UUID.test(admitted.messageId ?? ''),
+      admitted.status === 'accepted'
+        && admitted.conversationId === conversationId
+        && admitted.clientMessageId === ROLLOUT_MESSAGE
+        && UUID.test(admitted.messageId ?? ''),
     );
     const heldChallenge = await waitFor(`${prefix}: the held challenge`, async () => {
       const state = await client.getConversation({ conversationId });
@@ -7407,6 +7443,18 @@ async function runMountedOriginRolloutLane({ sdk }) {
     check(`${prefix}: the candidate's committed rows are readable`, held !== null, 'observation_unavailable');
     if (held === null) return null;
     const heldReceipt = receiptFor(held, ROLLOUT_MESSAGE);
+    // The answer the SDK gave is held against the receipt this driver read for this exact C and M on
+    // its own connection, not against another SDK answer: the acceptance the caller was told is the
+    // one the candidate committed, down to the server message id and the acceptance instant.
+    check(
+      `${prefix}: the accepted receipt echoes the requested C and M and is exactly the persisted receipt`,
+      heldReceipt !== null
+        && admitted.conversationId === conversationId
+        && admitted.clientMessageId === ROLLOUT_MESSAGE
+        && admitted.messageId === heldReceipt.messageId
+        && admitted.acceptedAt === heldReceipt.acceptedAt,
+      heldReceipt === null ? 'receipt_absent' : `ordinal=${heldReceipt.ordinal ?? 'none'}`,
+    );
     check(
       `${prefix}: the candidate committed one admitted turn and no proof, verdict or reply`,
       held.turns.length === 1
@@ -7430,6 +7478,33 @@ async function runMountedOriginRolloutLane({ sdk }) {
         + ` proof=${heldProvider.proofInvocations} results=${heldProvider.results}`,
     );
 
+    // One exact request, built once and asked of two processes: `GET` on this conversation's own path
+    // with the credential and the subject header this surface reads. The enabled candidate answers it
+    // as its own contract's `read` for the conversation it owns, at the awaiting-verification state the
+    // held turn really is in; the rollback below can only answer the framework's own 404, because a
+    // path it never routes reaches no handler of the surface at all.
+    const ownedReadPath = `${BASE_PATH}/${conversationId}`;
+    const ownedReadHeaders = {
+      authorization: `Bearer ${BEARER}`,
+      'x-teekirol-subject': SUBJECT,
+    };
+    const candidateRead = await httpJson(`${APP_ORIGIN}${ownedReadPath}`, {
+      method: 'GET',
+      headers: ownedReadHeaders,
+    });
+    checkWire(`${prefix}: the candidate's read of the conversation it owns`, candidateRead, {
+      operation: 'read',
+      status: 200,
+    });
+    check(
+      `${prefix}: the owning candidate's read is the held awaiting-verification state`,
+      candidateRead.body?.conversationId === conversationId
+        && candidateRead.body?.verificationState === 'answerable'
+        && candidateRead.body?.challenge?.challengeId === heldChallenge.challengeId
+        && candidateRead.body?.challenge?.expiresAt === heldChallenge.expiresAt,
+      `state=${candidateRead.body?.verificationState ?? 'no_state'}`,
+    );
+
     const candidateStop = await requireHandoffGate(prefix, 'candidate', candidate.state);
     if (!candidateStop.ok) return null;
 
@@ -7450,13 +7525,24 @@ async function runMountedOriginRolloutLane({ sdk }) {
       rollbackHealth.status === 200 && rollbackHealth.body?.status === 'ok',
       `status=${rollbackHealth.status}`,
     );
-    const rollbackV1 = await httpJson(`${APP_ORIGIN}${BASE_PATH}/${conversationId}`, {
-      headers: { authorization: `Bearer ${BEARER}` },
+    const rollbackV1 = await httpJson(`${APP_ORIGIN}${ownedReadPath}`, {
+      method: 'GET',
+      headers: ownedReadHeaders,
     });
+    // The same request the owning candidate answered `200`, and a status alone buys nothing here: what
+    // is required is the framework's own answer for a route this tree does not have — a `404` whose
+    // body is its `statusCode`/`Not Found`/`Cannot GET` triple for this exact path. This surface's own
+    // envelope carries a code and a request id, so its absence is what tells the two apart.
+    const v1RouteAbsentUnderRollback = rollbackV1.status === 404
+      && rollbackV1.body?.statusCode === 404
+      && rollbackV1.body?.error === 'Not Found'
+      && rollbackV1.body?.message === `Cannot GET ${ownedReadPath}`
+      && rollbackV1.body?.code === undefined
+      && rollbackV1.body?.requestId === undefined;
     check(
-      `${prefix}: the rollback process answers no v1 route at all`,
-      rollbackV1.status === 404,
-      `status=${rollbackV1.status}`,
+      `${prefix}: the rollback process answers no v1 route, with the framework's own 404 shape`,
+      v1RouteAbsentUnderRollback,
+      `status=${rollbackV1.status} error=${rollbackV1.body?.error ?? 'none'}`,
     );
     const resumed = await readLegacyConversation(APP_ORIGIN, legacySessionId);
     check(
@@ -7472,18 +7558,22 @@ async function runMountedOriginRolloutLane({ sdk }) {
     );
     const heldUnderRollback = await readMountedState(conversationId);
     const providerUnderRollback = await readProviderLedgerCounts();
+    // The two predicates below are the scored claims themselves, named once and read twice: by the
+    // checks that score them and by the bounded observation, so the file cannot state a different
+    // comparison from the one that passed.
+    const heldUnchangedUnderRollback = heldUnderRollback !== null
+      && heldUnderRollback.receipts.length === held.receipts.length
+      && heldUnderRollback.turns.length === 1
+      && heldUnderRollback.turn?.clientMessageId === ROLLOUT_MESSAGE
+      && heldUnderRollback.turn?.reservedAt === held.turn?.reservedAt
+      && heldUnderRollback.admissions === held.admissions
+      && heldUnderRollback.fingerprints === held.fingerprints
+      && heldUnderRollback.cases === held.cases
+      && heldUnderRollback.verdicts.length === 0
+      && transcriptCount(heldUnderRollback, 'assistant', 'model_reply') === 0;
     check(
       `${prefix}: the disabled process left the held Conversations identity exactly as it stood`,
-      heldUnderRollback !== null
-        && heldUnderRollback.receipts.length === held.receipts.length
-        && heldUnderRollback.turns.length === 1
-        && heldUnderRollback.turn?.clientMessageId === ROLLOUT_MESSAGE
-        && heldUnderRollback.turn?.reservedAt === held.turn?.reservedAt
-        && heldUnderRollback.admissions === held.admissions
-        && heldUnderRollback.fingerprints === held.fingerprints
-        && heldUnderRollback.cases === held.cases
-        && heldUnderRollback.verdicts.length === 0
-        && transcriptCount(heldUnderRollback, 'assistant', 'model_reply') === 0,
+      heldUnchangedUnderRollback,
       heldUnderRollback === null
         ? 'observation_unavailable'
         : `receipts=${heldUnderRollback.receipts.length} turns=${heldUnderRollback.turns.length}`
@@ -7497,15 +7587,18 @@ async function runMountedOriginRolloutLane({ sdk }) {
         && rollbackReceipt.acceptedAt === heldReceipt?.acceptedAt
         && rollbackReceipt.witness === heldReceipt?.witness,
     );
+    const providerUnchangedUnderRollback = providerUnderRollback !== null
+      && heldProvider !== null
+      && providerUnderRollback.issuanceInvocations === heldProvider.issuanceInvocations
+      && providerUnderRollback.issuanceAcceptances === heldProvider.issuanceAcceptances
+      && providerUnderRollback.issuanceKeys === heldProvider.issuanceKeys
+      && providerUnderRollback.proofInvocations === heldProvider.proofInvocations
+      && providerUnderRollback.proofCorrelations === heldProvider.proofCorrelations
+      && providerUnderRollback.results === heldProvider.results
+      && providerUnderRollback.matchedResults === heldProvider.matchedResults;
     check(
       `${prefix}: the disabled process invoked no provider and published nothing`,
-      providerUnderRollback !== null
-        && heldProvider !== null
-        && providerUnderRollback.issuanceInvocations === heldProvider.issuanceInvocations
-        && providerUnderRollback.issuanceAcceptances === heldProvider.issuanceAcceptances
-        && providerUnderRollback.proofInvocations === heldProvider.proofInvocations
-        && providerUnderRollback.proofCorrelations === heldProvider.proofCorrelations
-        && providerUnderRollback.results === heldProvider.results,
+      providerUnchangedUnderRollback,
       providerUnderRollback === null ? 'ledger_unavailable' : `issuance=${providerUnderRollback.issuanceInvocations}`
         + ` proof=${providerUnderRollback.proofInvocations}`,
     );
@@ -7529,11 +7622,10 @@ async function runMountedOriginRolloutLane({ sdk }) {
     );
     const receiptReplay = await replayClient.retryMessage({ conversationId, clientMessageId: ROLLOUT_MESSAGE });
     check(
-      `${prefix}: the exact bodyless receipt retry answers the receipt the candidate committed`,
+      `${prefix}: the exact bodyless receipt retry echoes the requested C and M`,
       receiptReplay.status === 'accepted'
-        && receiptReplay.clientMessageId === ROLLOUT_MESSAGE
-        && receiptReplay.messageId === admitted.messageId
-        && receiptReplay.acceptedAt === admitted.acceptedAt,
+        && receiptReplay.conversationId === conversationId
+        && receiptReplay.clientMessageId === ROLLOUT_MESSAGE,
     );
     const restoredProvider = await readProviderLedgerCounts();
     check(
@@ -7560,6 +7652,18 @@ async function runMountedOriginRolloutLane({ sdk }) {
         && transcriptCount(restoredState, 'assistant', 'model_reply') === 0,
       restoredState === null ? 'observation_unavailable' : `receipts=${restoredState.receipts.length}`
         + ` turns=${restoredState.turns.length}`,
+    );
+    // The retry's answer is held against the receipt the restored candidate persisted, read here for
+    // this exact C and M, and that receipt is the one the earlier candidate committed.
+    const restoredReceipt = receiptFor(restoredState, ROLLOUT_MESSAGE);
+    check(
+      `${prefix}: the retried receipt is exactly the restored persisted receipt of the same admission`,
+      restoredReceipt !== null
+        && restoredReceipt.messageId === heldReceipt?.messageId
+        && restoredReceipt.acceptedAt === heldReceipt?.acceptedAt
+        && receiptReplay.messageId === restoredReceipt.messageId
+        && receiptReplay.acceptedAt === restoredReceipt.acceptedAt,
+      restoredReceipt === null ? 'receipt_absent' : `ordinal=${restoredReceipt.ordinal ?? 'none'}`,
     );
 
     // ---- the held turn finished: the exact challenge the earlier candidate issued, answered by one
@@ -7620,6 +7724,37 @@ async function runMountedOriginRolloutLane({ sdk }) {
     const completed = await readMountedState(conversationId);
     check(`${prefix}: the proved turn can be read back`, completed !== null, 'observation_unavailable');
     if (completed === null) return null;
+    // The ordered page and the committed index are the same list: every public member id of the final
+    // page, in its own order, against the exact committed sequence `readMountedState` read here.
+    const publicMembers = (finalized?.messages ?? []).map((message) => message.messageId);
+    const committedMembers = completed.memberRows;
+    check(
+      `${prefix}: the final ordered page is the committed transcript order, member for member`,
+      finalized !== null
+        && JSON.stringify(publicMembers) === JSON.stringify(completed.members)
+        && JSON.stringify((finalized?.messages ?? []).map((message) => message.role))
+          === JSON.stringify(committedMembers.map((member) => member.role)),
+      `page=${publicMembers.length} committed=${completed.members.length}`,
+    );
+    // Three members and one meaning each: the inbound of the held receipt, the one prompt the issuance
+    // published, and the one model reply the page shows last. The inbound is the held receipt's own
+    // server message id, and exactly one member carries a reply's provenance, with the published reply's
+    // id. Nothing here is printed but enum members and counts.
+    check(
+      `${prefix}: the three members are the inbound, the issued prompt and the one reply, in that order`,
+      committedMembers.length === 3
+        && committedMembers[0]?.role === 'customer'
+        && committedMembers[0]?.provenance === 'receipt_linked_inbound'
+        && committedMembers[0]?.messageId === heldReceipt?.messageId
+        && committedMembers[1]?.role === 'assistant'
+        && committedMembers[1]?.provenance === 'issued_prompt'
+        && committedMembers[2]?.role === 'assistant'
+        && committedMembers[2]?.provenance === 'model_reply'
+        && committedMembers.filter((member) => member.provenance === 'model_reply').length === 1
+        && committedMembers[2]?.messageId === publishedReply?.messageId
+        && committedMembers[2]?.messageId === publicMembers.at(-1),
+      `members=${committedMembers.map((member) => member.provenance).join('|')}`,
+    );
     check(
       `${prefix}: the proof is one persisted verified verdict with one completed continuation`,
       completed.verdicts.length === 1
@@ -7666,15 +7801,18 @@ async function runMountedOriginRolloutLane({ sdk }) {
     untrackApplication(restored.state);
     check(
       `${prefix}: the restored candidate stops on its own termination signal`,
-      restoredExit.exited
-        && restoredExit.preExited === false
-        && restoredExit.signalled === true
-        && restoredExit.escalated === false
-        && (restoredExit.code === 0 || restoredExit.signal === 'SIGTERM'),
+      ordinaryHandoffExit(restoredExit),
       `code=${restoredExit.code ?? 'none'} signal=${restoredExit.signal ?? 'none'}`
         + ` escalated=${restoredExit.escalated}`,
     );
 
+    // The lane's whole evidence hangs on one gate: this file is written, and the success line printed,
+    // only when every contributing check of the run passed — the artifact and preparation checks above,
+    // the four kernel identities, every scored answer and the last writer's own stop. `failed` is the
+    // driver's count of exactly those checks, so a single failure leaves any earlier observation file
+    // where it is rather than replacing it with a summary of a run that did not hold.
+    const earned = failed === 0;
+    const exits = [handoff.exit, candidateStop.exit, rollbackStop.exit, restoredExit];
     const summary = {
       label: 'conversations-mounted-origin-rollout',
       phases: {
@@ -7693,23 +7831,23 @@ async function runMountedOriginRolloutLane({ sdk }) {
         rollbackPid: rollbackIdentity.pid,
         restoredPid: restoredIdentity.pid,
         distinct: seenPids.size === 4,
-        exitedNormally: handoff.exit.code === 0 || handoff.exit.signal === 'SIGTERM',
-        escalated: handoff.exit.escalated
-          || candidateStop.exit.escalated
-          || rollbackStop.exit.escalated
-          || restoredExit.escalated,
+        exitedNormally: exits.every(ordinaryHandoffExit),
+        escalated: exits.some((exit) => exit.escalated),
       },
       mounted: {
         legacyStart: legacyFirst.status,
         legacyResumeBefore: legacyResumeBefore.sessionId === legacySessionId,
         legacyResumeUnderRollback: resumed.sessionId === legacySessionId,
         freshLegacyUnderRollback: freshLegacy.status === 201,
-        v1AbsentUnderRollback: rollbackV1.status === 404,
-        heldUnchangedUnderRollback: heldUnderRollback?.turns.length === 1
-          && heldUnderRollback?.admissions === held.admissions,
-        providerUnchangedUnderRollback: providerUnderRollback?.issuanceInvocations === heldProvider?.issuanceInvocations,
+        v1AbsentUnderRollback: v1RouteAbsentUnderRollback,
+        heldUnchangedUnderRollback,
+        providerUnchangedUnderRollback,
         startKeyReplayed: startReplay.conversationId === conversationId,
-        receiptReplayed: receiptReplay.messageId === admitted.messageId,
+        receiptReplayed: receiptReplay.messageId === restoredReceipt?.messageId
+          && receiptReplay.acceptedAt === restoredReceipt?.acceptedAt,
+        // The admission instant of the receipt the lane verified, as the receipt itself carries it.
+        // It is a timestamp, not an identity, so it is stated here rather than reduced to a digest.
+        receiptAcceptedAt: restoredReceipt?.acceptedAt ?? null,
         challengeRecovered: restoredChallenge.challengeId === heldChallenge.challengeId,
         heldTurnVerified: verdict.outcome === 'verified',
         visibleReplyPublished: UUID.test(publishedReply?.messageId ?? ''),
@@ -7722,6 +7860,11 @@ async function runMountedOriginRolloutLane({ sdk }) {
         startKey: digest(ROLLOUT_START_KEY),
         submission: digest(ROLLOUT_SUBMISSION),
         challenge: digest(heldChallenge.challengeId),
+        // The public reply and the public page are stated as bounded digests in their own order, so a
+        // SQL oracle can compare them against an independent record of the same members without this
+        // ever printing a message id.
+        reply: digest(publishedReply?.messageId ?? ''),
+        members: publicMembers.map((messageId) => digest(messageId ?? '')),
       },
       counts: {
         receipts: held.receipts.length,
@@ -7737,12 +7880,14 @@ async function runMountedOriginRolloutLane({ sdk }) {
       },
       listeners: { port: APP_PORT },
     };
-    const path = writeMountedObservationFile('mounted-origin-rollout-observation.json', summary);
+    const path = earned ? writeMountedObservationFile('mounted-origin-rollout-observation.json', summary) : null;
     console.log(
-      path === null
-        ? `observation mounted-origin-rollout receipts=${summary.counts.receipts} turns=${summary.counts.turns}`
-          + ` verdicts=${summary.counts.verdicts}`
-        : `observation mounted-origin-rollout written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+      !earned
+        ? `observation mounted-origin-rollout written=false contributing_checks_failed=${failed}`
+        : path === null
+          ? `observation mounted-origin-rollout receipts=${summary.counts.receipts} turns=${summary.counts.turns}`
+            + ` verdicts=${summary.counts.verdicts}`
+          : `observation mounted-origin-rollout written=true digest=${digest(readFileSync(path, 'utf8'))}`,
     );
     console.log(
       `${prefix}: phases — sql rehearsal=separate command, unchanged and not run here;`
