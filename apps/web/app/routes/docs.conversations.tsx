@@ -478,7 +478,7 @@ export default function ConversationsDocs() {
               </li>
               <li>
                 Every Node.js call accepts an optional <code>AbortSignal</code> through <code>signal</code> and
-                reports an abort as <code>aborted</code>. Python's client <code>timeout</code> produces the typed
+                reports an abort as <code>aborted</code>. Python's client <code>timeout</code> produces the typed{' '}
                 <code>aborted</code> as well, while cancelling the task externally propagates{' '}
                 <code>asyncio.CancelledError</code> after cleanup.
               </li>
