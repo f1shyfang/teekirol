@@ -37,10 +37,24 @@
  *
  * The single-turn lane. `single-turn` is no longer unmapped: one ordinary command runs the plan's
  * pre-drain concurrent-distinct-message case — one `202`, one audited `409 turn_pending`, no losing
- * `M` rows and an unchanged occupied turn across a restart — on its own pair of slots. It is not a
- * group pass: the race during held proof, the interrupted proof resumed twice, the one final reply,
- * the single release and the losing ID's fresh admission are all still owed, so the group is mapped
- * PARTIAL and nothing of those is invoked.
+ * `M` rows and an unchanged occupied turn across a restart — on its own pair of slots. A second
+ * command, the HTTP driver's `--mounted-single-turn` mode on its own fresh pair, runs the same race
+ * during held proof over the compiled listener and then the interrupted proof: a dropped committed
+ * proof answer, the exact bodyless proof retry twice across a restart of that listener, exactly one
+ * finalized reply and release, and the previously refused `M` admitted for fresh input. It is still
+ * not a group pass: a process killed inside the proof transaction (the only seam here is a dropped
+ * committed answer), a genuine pre-publication model or connector pause and every adversarial or
+ * malformed delivery stay owed, so the group is mapped PARTIAL and nothing of those is invoked.
+ *
+ * The intake-crashes lane. That group's second command is the HTTP driver's `--mounted-intake` mode
+ * on its own fresh pair: a genuine admitted `202` dropped after its body with its committed receipt,
+ * checkpoint and turn read back across a fresh compiled process, that start key and that message id
+ * each answered as an equal pair of concurrent replays — one call per real compiled listener, on the
+ * rows the lane had already committed rather than as a first contention on new rows — during held
+ * proof, the exact bodyless receipt retry, one proof with exactly one durable held publication, and
+ * the dropped ordinary read of that finalized transcript. A killed intake transaction, two equal or
+ * two different keys racing for a row no caller has committed yet, the pretrim, conflict and
+ * proof-in-text refusals and a lost final reply stay owed, so the group stays PARTIAL.
  *
  * The sequential lane. Each unit's commands run one child at a time, in the listed order, and the
  * next command starts only after the previous child exited, so no two units and no two commands of
@@ -138,6 +152,13 @@ const MOUNTED_CLI_PASSTHROUGH = [
   'CONVERSATIONS_CLI_AI_PORT',
   'CONVERSATIONS_CLI_OBSERVER_PORT',
 ];
+
+/**
+ * The mounted intake mode's own optional, non-secret listener ports: the ordinary pair above plus the
+ * second compiled listener's port. The two listeners are what each equal replay pair has to reach, so
+ * the third value is passed to that command only, and the driver refuses a repeated port.
+ */
+const MOUNTED_INTAKE_PASSTHROUGH = [...HTTP_PASSTHROUGH, 'CONVERSATIONS_HTTP_SECOND_APP_PORT'];
 
 const USAGE = [
   'usage: node tests/acceptance/conversations/run.mjs [--group <name>] [--subset <name>] [--list] [--quiet]',
@@ -278,9 +299,9 @@ const GROUPS = [
     name: 'intake-crashes',
     status: 'partial',
     scope:
-      "The admitted turn's decision, sanitized checkpoint, receipt witness, replay fingerprints and occupied turn across a fresh worker process and a second one after it, with no rewrite, no case-linked grant, no outbound message, no operation and no local booking effect — rewritten from the driver's own connections.",
+      "The admitted turn's decision, sanitized checkpoint, receipt witness, replay fingerprints and occupied turn across a fresh worker process and a second one after it, with no rewrite, no case-linked grant, no outbound message, no operation and no local booking effect — rewritten from the driver's own connections. Separately, the mounted intake mode on its own fresh pair: one conversation over the compiled listeners, whose genuine admitted `202` is read and dropped in the observing Fetch after its body while the committed receipt, its immutable witness, its checkpoint and its occupied turn are read back from the driver's own connection; that same start key answered as an equal pair of concurrent calls, one per real compiled listener, and that same message id answered as a second equal pair, one per listener, both pairs during held proof and both replays of rows already committed rather than first contentions on new rows, answering the same conversation, the same instant and the same receipt as four requests with four distinct ids and no added admission, receipt, member or fingerprint; both old listeners proved closed and a fresh compiled process started against the same fixture authority after which those rows are the same; the identical start key replaying the same conversation and instant and the exact bodyless receipt retry answering the same message; one ordinary proof with exactly one persisted verified verdict, one completed continuation, one identity audit and one durable held publication with the turn released; and the ordinary read of that finalized transcript dropped and retried, answering the same message identities. Its provider ledger is counted on its own connection — one realized acceptance under one issue key and one matched result, with the invocation rows reported separately — and its booking ledger is reported absent.",
     remaining:
-      'no equal or different K/M races, pretrim length, equal-redaction conflict or proof-in-text refusal, and no post-commit response loss or lost final reply; the dropped-answer lanes live in the HTTP driver.',
+      'two equal or two different keys racing for a row no caller has committed yet, pretrim length, the equal-redaction conflict, a proof-in-text refusal and a checkpoint rollback stay owed, and no process is killed inside the intake transaction: every response loss this group observes is a committed answer dropped in the caller lane, which proves the recovery of committed work and not the rollback of an unfinished one. No final reply is lost.',
     commands: [
       {
         label: 'durable worker driver',
@@ -288,20 +309,42 @@ const GROUPS = [
         dsn: { DATABASE_URL: 'app' },
         consumer: 'offline',
       },
+      {
+        label: 'mounted intake mode (dropped 202, two listeners, restart and the exact receipt retry)',
+        argv: [HTTP_DRIVER, '--mounted-intake'],
+        dsn: {
+          CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN: 'mounted-intake-app',
+          CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN: 'mounted-intake-ledger',
+        },
+        consumer: 'http',
+        python: true,
+        passthrough: MOUNTED_INTAKE_PASSTHROUGH,
+      },
     ],
   },
   {
     name: 'single-turn',
     status: 'partial',
     scope:
-      'One ordinary pre-drain concurrency lane on its own migrated application database and its own provider ledger. A trustworthy fixture principal starts one conversation; then two genuine separate short-lived compiled application processes, each composing the preparation-only foundation (no issuance lifecycle, proof repair or attached read) and writing through the real intake and the conversation’s own session lock, present, each after announcing readiness and being released together by the driver in one pass, two independently valid predetermined distinct `M` of the same owner while no drain runs. Exactly one answers `202` with the ordinary receipt and exactly one answers the contract’s `409 turn_pending`, which is recorded as one intake block audit of this company; the independent readback finds only the winning `M`’s receipt, its exact occupied `ConversationTurn` and its one pending checkpoint, no receipt, turn or fingerprint for the loser, one advanced admission counter and nothing else, and the fixture provider’s own ledger holds no invocation or acceptance. A further fresh process replays the exact winner through the same send path and receives the identical receipt, and the independent readback after it is identical to the one before: no added admission, the same occupied turn and the same pending checkpoint.',
+      'One ordinary pre-drain concurrency lane on its own migrated application database and its own provider ledger; separately, the mounted single-turn mode on its own fresh pair. A trustworthy fixture principal starts one conversation; then two genuine separate short-lived compiled application processes, each composing the preparation-only foundation (no issuance lifecycle, proof repair or attached read) and writing through the real intake and the conversation’s own session lock, present, each after announcing readiness and being released together by the driver in one pass, two independently valid predetermined distinct `M` of the same owner while no drain runs. Exactly one answers `202` with the ordinary receipt and exactly one answers the contract’s `409 turn_pending`, which is recorded as one intake block audit of this company; the independent readback finds only the winning `M`’s receipt, its exact occupied `ConversationTurn` and its one pending checkpoint, no receipt, turn or fingerprint for the loser, one advanced admission counter and nothing else, and the fixture provider’s own ledger holds no invocation or acceptance. A further fresh process replays the exact winner through the same send path and receives the identical receipt, and the independent readback after it is identical to the one before: no added admission, the same occupied turn and the same pending checkpoint. The mounted mode holds one ordinary turn at its own naturally stable awaiting-verification state through the compiled listener — the challenge active and no proof sent — and then delivers a distinct authorized valid `M` of the same principal together with the exact winner replay: exactly one ordinary accepted receipt, the contract’s typed `409 turn_pending`, exactly one owned `turn_pending` intake audit, no receipt, turn or replay fingerprint for the refused `M` and the winner still the sole occupied turn. One valid proof is then submitted and its committed `200` is dropped in the observing Fetch; the persisted verdict, completion, decision and slot are read back before the actual compiled listener is restarted, the exact bodyless proof retry is issued twice, and the independent readback shows the same verdict, one completed grant and continuation, exactly one finalized reply and the slot released. Finally the previously refused `M` is presented with explicit ordinary text and is admitted exactly once with its own receipt, the admission counter advancing by one, its own ordinary publication following with the slot released again — and the provider’s separate ledger still holds one realized acceptance and one matched result, unchanged by that message.',
     remaining:
-      'the group’s matrix stays owed: the same concurrent-distinct-message race during held proof (which needs a mounted provider and the proof seams this lane deliberately does not compose), an interrupted proof resumed twice, one final reply, the winner released exactly once, and the losing ID admitted for fresh input after that release. None of those is claimed here, and the group stays partial.',
+      'a process killed inside the proof transaction stays owed and is deliberately not claimed: the mounted lane’s only controlled seam is a dropped committed answer, which proves a committed verdict is recoverable and says nothing about an unfinished settlement. A genuine pre-publication model or connector pause, and a negative retry raced against a delayed original, are owed too, and nothing here touches another owner’s records, malformed metadata or a vulnerability.',
     commands: [
       {
         label: 'ordinary pre-drain concurrent intake lane',
         argv: [SINGLE_TURN_DRIVER],
         dsn: { DATABASE_URL: 'app', CONVERSATIONS_FIXTURE_LEDGER_DSN: 'ledger' },
+      },
+      {
+        label: 'mounted single-turn mode (held proof refusal, dropped proof answer, restart and the exact retries)',
+        argv: [HTTP_DRIVER, '--mounted-single-turn'],
+        dsn: {
+          CONVERSATIONS_HTTP_TURN_APPLICATION_DSN: 'mounted-turn-app',
+          CONVERSATIONS_HTTP_TURN_LEDGER_DSN: 'mounted-turn-ledger',
+        },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
       },
     ],
   },

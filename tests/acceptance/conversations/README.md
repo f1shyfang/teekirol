@@ -29,8 +29,8 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 | `origin-cutover` | partial | `bash rehearse-cutover.sh` | no process supervision, no live traffic move, no queued-workload replay |
 | `booking-fence` | partial | `http-fixture-acceptance.mjs`: the ordinary held appointment and its follow-up, the change decline, the explicit handoff and the zero-booking observation | the broader invocation, operator, recovery and legacy matrix stays owed; legacy Pilot/Team/Coach commands are separate lanes and no external or production provider is provisioned |
 | `scope-and-bootstrap` | **paused** | — (never invoked) | its matrix needs the interrupted session-namespace and cross-owner adversarial verification steps, which are stopped: guessed private session ids both ways, duplicate K/M/S across subjects, two tenants and endpoints, rotated/revoked/expired kids and their foreign SQL and audit effects. The ordinary startup journeys live in the `bootstrap` subset, never here |
-| `intake-crashes` | partial | `durable-worker-acceptance.mjs` | no K/M races, pretrim or conflict lanes, no post-commit response loss |
-| `single-turn` | partial | `single-turn-acceptance.mjs`: two separate short-lived compiled processes, each on the preparation-only foundation, present two distinct valid `M` of one owner with no drain running — one `202`, one audited `409 turn_pending`, only the winner's receipt and exact occupied turn, no losing `M` rows and zero provider calls — then a fresh process replays the exact winner and changes no durable fact | the same race during held proof, an interrupted proof resumed twice, one final reply, the winner released exactly once and the losing ID admitted for fresh input after that release all stay owed |
+| `intake-crashes` | partial | `durable-worker-acceptance.mjs`, plus `http-fixture-acceptance.mjs --mounted-intake` on its own fresh pair: the genuine admitted `202` dropped after its body with its committed receipt, immutable witness, checkpoint and occupied turn read back from the driver's own connection, the same `K` answered as an equal pair of concurrent replays and the same `M` as a second equal pair, one call per **real compiled listener** each, during held proof — replays of rows the lane had already committed, not first contentions on new rows (same conversation, same instant, same receipt, four distinct request ids, nothing added) — both old listeners proved closed before a fresh compiled process starts against the same fixture authority, the identical start key and the exact bodyless receipt retry, one proof with exactly one durable held publication and one completed continuation, and the ordinary read of that finalized transcript dropped and retried to the same message identities; provider counts on its own ledger connection and zero booking writes | two equal or two different keys racing for a row no caller has committed yet, pretrim length, the equal-redaction conflict, a proof-in-text refusal, a checkpoint rollback and a killed intake transaction stay owed; a dropped answer proves a committed write is recoverable, not that an unfinished one rolls back, and no final reply is lost |
+| `single-turn` | partial | `single-turn-acceptance.mjs`: two separate short-lived compiled processes, each on the preparation-only foundation, present two distinct valid `M` of one owner with no drain running — one `202`, one audited `409 turn_pending`, only the winner's receipt and exact occupied turn, no losing `M` rows and zero provider calls — then a fresh process replays the exact winner and changes no durable fact. Separately `http-fixture-acceptance.mjs --mounted-single-turn` on its own fresh pair: one ordinary turn held at its stable awaiting-verification state (challenge active, no proof sent), a distinct valid `M` and the exact winner replay delivered together — one ordinary receipt, the typed `409 turn_pending`, exactly one owned `turn_pending` audit, no receipt/turn/fingerprint for the refused `M`, winner still sole occupant — then a valid proof whose committed `200` is dropped, the persisted verdict/completion/slot read back before and after a real restart of the compiled listener, the exact bodyless proof retry twice, exactly one finalized reply with one completed grant and the slot released, and finally the previously refused `M` admitted exactly once with its own ordinary publication and unchanged provider effects | a process killed inside the proof transaction is **not** claimed: the only seam is a dropped committed answer, which proves recoverability of a committed verdict and says nothing about an unfinished settlement. A genuine pre-publication model or connector pause, a negative retry raced against a delayed original, cross-owner and malformed deliveries stay owed |
 | `issue-and-proof` | partial | `fixture-issuance-acceptance.mjs`: the accepted-restart journey with its read-only unknown lookup, and `--expiry` on its own pair for the contacting intent at its immutable deadline | no definitive rejection, no no-slot or unknown settlement, no pending or matched verdict, no challenge tightening, mismatch or final lock, no stale `H`, wrong tuple or refusal to renew, and no mounted State-versus-SQL comparison across a restart |
 | `proof-race` | **missing** | — (no mapped command) | the plan's full delayed S1/S2 matrix in both orders with concurrent arrival and inverted A/B identities is deliberately not run, and no approved scope records which part of it the existing standalone proof fixture would stand for here |
 | `success-audit-and-authority` | partial | `fixture-proof-acceptance.mjs` (mapped independently of `proof-race`): matched settlement and its repaired completion, plus the `--pending`, `--expiry` and `--historical` lanes, each on its own app+ledger pair | no admitter revocation, no verify-only authority schedule, no read+send receipt retry and no kill-after-settlement, during-link/audit or after-commit repeat; the `proof-race` concurrent-arrival matrix is never claimed here |
@@ -43,7 +43,8 @@ TSC=/abs/path/to/tsc pnpm test:conversations --subset fresh-sdk   # the standalo
 No group is **FULL** in this tree. `scope-and-bootstrap` is **PAUSED** on the stopped
 session-namespace and cross-owner adversarial checks — never invoked, even when their inputs are
 exported — and `proof-race` is **MISSING**. `single-turn` is mapped **PARTIAL**: one ordinary
-pre-drain concurrency command is wired, and the rest of its matrix is listed as unfinished. The
+pre-drain concurrency command and the mounted single-turn mode are wired, and the rest of its matrix
+is listed as unfinished. The
 intentionally partial full release gate therefore exits nonzero on every run by construction. That is
 the intended report, not a defect. Nothing here calls a paused or missing check, and no prior
 suspended scenario is replayed.
@@ -398,6 +399,42 @@ every unit that needs an installed SDK. The plan requires that install to run in
 that permits only loopback (or an equivalent enforced egress denial); `run.mjs` neither creates such
 an environment nor adds configuration for one, and it is an operator or CI responsibility. The HTTP
 driver binds the literal loopback ports it checks and starts nothing external.
+
+## The mounted intake and single-turn modes
+
+`http-fixture-acceptance.mjs` also carries two explicit opt-in modes of its own. Each is selected by
+naming exactly one of them on the command line, each writes into a fresh pair of its own, and neither
+runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes the ordinary journey runs:
+
+| Mode | What it exercises |
+| --- | --- |
+| `--mounted-intake` | one conversation over the compiled listener: a genuine admitted `202` read and dropped in the observing Fetch after its body; the committed receipt (server message id, acceptance instant, immutable witness digest), its checkpoint and its occupied turn read back from the driver's own connection before anything is restarted; that same `K` answered as an equal pair of concurrent calls and that same `M` as a second equal pair, one call per **real compiled listener** each, while the case is held at its challenge with no proof sent — four requests that replay rows the lane had already committed, answering the same conversation, the same instant and the same receipt with four distinct request ids and no added admission, receipt, member or fingerprint; both old listeners confirmed closed (the child exited and nothing answers on its port) before a fresh compiled process starts against the same fixture authority, after which those rows are unchanged; the identical start key replaying the same conversation and instant and the exact bodyless receipt retry answering the same message; one ordinary proof with one persisted verified verdict, one completed continuation and exactly one durable held publication with the turn released; and the ordinary read of that finalized transcript dropped and retried to the same message identities. Its provider ledger is counted on its own connection (one realized acceptance under one issue key, one matched result, invocation rows reported separately) and its booking ledger is reported absent |
+| `--mounted-single-turn` | one ordinary turn held at its own stable awaiting-verification state (challenge active, no proof sent), then a distinct valid `M` of the same principal and the exact winner replay delivered together: exactly one ordinary accepted receipt, the typed `409 turn_pending`, exactly one owned `turn_pending` intake audit, no receipt, turn or fingerprint for the refused `M`, winner still the sole occupied turn; one valid proof whose committed `200` is dropped; the persisted verdict, completion, identity audit and slot read back before the actual compiled listener is restarted and again after; the exact bodyless proof retry issued twice; exactly one finalized reply, one completed grant and continuation, the slot released; and finally the previously refused `M` presented with explicit ordinary text, admitted exactly once with its own receipt and its own ordinary publication, with the provider's realized acceptance, matched result and invocation counts unchanged |
+
+The modes need the driver's usual prerequisites — `pnpm build`'s compiled artifacts, an
+`@teekirol/conversations` installed outside the repository and named by
+`CONVERSATIONS_HTTP_CONSUMER_DIR`, and the assistant/contract interpreter named by
+`CONVERSATIONS_HTTP_PYTHON` — plus the pair of the selected mode, each half named together and never a
+database of the journeys or of the negative lane:
+
+| Mode | Application database | Provider ledger | Optional ports |
+| --- | --- | --- | --- |
+| `--mounted-intake` | `CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN` | `CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN` | `CONVERSATIONS_HTTP_APP_PORT`, `CONVERSATIONS_HTTP_AI_PORT`, `CONVERSATIONS_HTTP_SECOND_APP_PORT` |
+| `--mounted-single-turn` | `CONVERSATIONS_HTTP_TURN_APPLICATION_DSN` | `CONVERSATIONS_HTTP_TURN_LEDGER_DSN` | `CONVERSATIONS_HTTP_APP_PORT`, `CONVERSATIONS_HTTP_AI_PORT` |
+
+Under `run.mjs` those slots are exported as `CONVERSATIONS_ACCEPTANCE_INTAKE_CRASHES_MOUNTED_INTAKE_APP_DSN`
+with `…_MOUNTED_INTAKE_LEDGER_DSN`, and `CONVERSATIONS_ACCEPTANCE_SINGLE_TURN_MOUNTED_TURN_APP_DSN`
+with `…_MOUNTED_TURN_LEDGER_DSN`; the two application databases are migrated and the two ledgers carry
+`fixture-issuance-ledger.sql`, exactly like every other pair. A private `CONVERSATIONS_HTTP_FIXTURE_ROOT`
+records each mode's bounded observation file (`mounted-intake-observation.json`,
+`mounted-single-turn-observation.json`).
+
+Both groups stay **PARTIAL**. Neither mode claims a process killed inside an intake or proof
+transaction, a lost final reply, an equal or different `K`/`M` race, the pretrim, conflict or
+proof-in-text refusals, a checkpoint rollback, a genuine pre-publication model or connector pause, a
+negative retry raced against a delayed original, or any cross-owner, adversarial or malformed
+delivery. A dropped committed answer shows only that committed work is recoverable through the
+documented retry; each mode prints that distinction and lists what it leaves unproven.
 
 ## Exit codes
 

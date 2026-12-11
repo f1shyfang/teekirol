@@ -151,6 +151,31 @@
  *                                      ledger with its DDL applied. They are named together or not
  *                                      at all, and they are never either database above, so the two
  *                                      journeys keep their own counts untouched.
+ *   CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN, CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN
+ *   CONVERSATIONS_HTTP_TURN_APPLICATION_DSN, CONVERSATIONS_HTTP_TURN_LEDGER_DSN
+ *                                      the two mounted modes' own fresh pairs, each one migrated
+ *                                      application database and one empty provider ledger, named
+ *                                      together and never a database of the journeys or of the
+ *                                      negative lane. The selected mode's pair is required and the
+ *                                      other one is simply unused
+ *   CONVERSATIONS_HTTP_SECOND_APP_PORT  the second compiled listener's own literal loopback port
+ *                                      (16473), bound by `--mounted-intake`'s replay lane only,
+ *                                      and refused if it repeats another port of this run
+ *
+ * Two explicit modes replace the journey below, each selected by naming exactly one of them on the
+ * command line, each on its own pair, each with its own fixed identities and its own deterministic
+ * assistant. `--mounted-intake` exercises the admitted send's dropped `202` and its committed
+ * receipt, checkpoint and turn across a fresh compiled process, that start key and that message id
+ * each answered as an equal pair of concurrent replays — one call per real compiled listener, on
+ * rows this lane had already committed — during held proof, the exact bodyless receipt retry, one
+ * proof with exactly one durable held publication, and the dropped ordinary read of that finalized
+ * transcript. `--mounted-single-turn` exercises the held first turn with a distinct valid
+ * `M` and the exact winner replay arriving together — one ordinary receipt, one audited `409
+ * turn_pending` and nothing written for the refused `M` — then a valid proof whose committed `200` is
+ * dropped, the exact bodyless proof retry twice across a restart of the compiled listener, exactly
+ * one finalized reply and release, and the previously refused `M` admitted for fresh input. Neither
+ * mode runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes, and each reports the
+ * cases it deliberately leaves unproven.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -403,6 +428,42 @@ function sparePort(base) {
 }
 const AI_MISMATCH_PORT = sparePort(AI_PORT);
 
+/**
+ * The two selectable modes of this file, and the one this run selected.
+ *
+ * With no argument this driver is the ordinary journey documented above: flag off, provisioning, the
+ * two startup refusals, the SDK journey, the wire, size and `curl` lanes and the observation. A mode
+ * is named explicitly on the command line and replaces all of that with one narrow mounted lane of its
+ * own, so nothing of the parser, wire, size or `curl` lanes is ever invoked in a mode run:
+ *
+ *   --mounted-intake       one conversation over two real compiled listeners: a genuine admitted
+ *                          `202` dropped after its body, its committed receipt/checkpoint/turn read
+ *                          back before and after a fresh compiled process, that start key answered as
+ *                          an equal pair of concurrent replays and that message id answered as a
+ *                          second equal pair, one call per listener — replays of rows already
+ *                          committed, not a first contention — the exact bodyless receipt retry, one
+ *                          ordinary proof, exactly one durable held publication and one recoverable
+ *                          ordinary read of it;
+ *   --mounted-single-turn  the held first turn of one conversation: a distinct valid `M` and the
+ *                          exact winner replay arriving together (one ordinary receipt and one audited
+ *                          `409 turn_pending`, nothing written for the refused `M`), then a valid proof
+ *                          whose committed `200` is dropped, the exact bodyless proof retry twice across
+ *                          a restart of the compiled listener, exactly one finalized reply and release,
+ *                          and finally the previously refused `M` admitted for fresh input.
+ *
+ * Each mode writes into a fresh pair of its own, named together, and neither is a database of the
+ * journeys or of the negative lane.
+ */
+const MOUNTED_MODE_FLAGS = ['--mounted-intake', '--mounted-single-turn'];
+const MODE = (() => {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0) return null;
+  if (argv.length !== 1 || !MOUNTED_MODE_FLAGS.includes(argv[0])) {
+    fatal(`pass no argument for the full journey, or exactly one of ${MOUNTED_MODE_FLAGS.join(', ')}.`);
+  }
+  return argv[0];
+})();
+
 const APP_ORIGIN = `http://${HOST}:${APP_PORT}`;
 const AI_ORIGIN = `http://${HOST}:${AI_PORT}`;
 const AI_MISMATCH_ORIGIN = `http://${HOST}:${AI_MISMATCH_PORT}`;
@@ -588,10 +649,49 @@ function checkedDsn(variable) {
   return checked;
 }
 
-const APPLICATION = checkedDsn('DATABASE_URL');
-const LEDGER = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
-if (APPLICATION.database === LEDGER.database) {
-  fatal('DATABASE_URL and CONVERSATIONS_FIXTURE_LEDGER_DSN must name two different databases.');
+/** One configured DSN, checked by the rule the compiled process applies, or null when it is unset. */
+function optionalDsn(variable) {
+  const raw = process.env[variable]?.trim() ?? '';
+  return raw === '' ? null : checkedDsn(variable);
+}
+
+/**
+ * One lane's application database and its provider ledger: two stores, named together or not at all.
+ *
+ * The variable each half was named by travels with it, because a precondition refusal has to name the
+ * variable an operator exported and never one this file happens to use internally.
+ */
+function namedPair(applicationVariable, ledgerVariable) {
+  const application = optionalDsn(applicationVariable);
+  const ledger = optionalDsn(ledgerVariable);
+  if ((application === null) !== (ledger === null)) {
+    fatal(`${applicationVariable} and ${ledgerVariable} must be named together.`);
+  }
+  if (application === null) return null;
+  if (application.database === ledger.database) {
+    fatal(`${applicationVariable} and ${ledgerVariable} must name two different databases.`);
+  }
+  return {
+    application: { ...application, variable: applicationVariable },
+    ledger: { ...ledger, variable: ledgerVariable },
+  };
+}
+
+/**
+ * The journeys' own pair, and the pair the running unit writes into.
+ *
+ * The full journey and the opt-in negative lane are always `DATABASE_URL` and its provider ledger. A
+ * mounted mode writes conversations of its own into *its* pair instead, so it replaces `activePair`
+ * before any fixture environment is built: everything below reads the pair of the unit that is
+ * really running, and no count of one unit is ever read from another's store.
+ */
+const JOURNEY_PAIR = namedPair('DATABASE_URL', 'CONVERSATIONS_FIXTURE_LEDGER_DSN');
+let activePair = JOURNEY_PAIR;
+
+/** The pair of the unit that is running, or a refusal naming what is missing. */
+function pair() {
+  if (activePair === null) fatal('this lane needs an application database and a provider ledger.');
+  return activePair;
 }
 
 /**
@@ -615,21 +715,96 @@ const EXTRA = (() => {
   if (new Set(named).size !== 2) {
     fatal('CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN and CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN must name two different databases.');
   }
-  if (named.includes(APPLICATION.database) || named.includes(LEDGER.database)) {
+  if (JOURNEY_PAIR !== null
+    && (named.includes(JOURNEY_PAIR.application.database) || named.includes(JOURNEY_PAIR.ledger.database))) {
     fatal('the extra lane must name two fresh databases of its own, not DATABASE_URL or the provider ledger.');
   }
   return { application: extraApplication, ledger: extraLedger };
 })();
 
+// ------------------------------------------------------- the opt-in mounted intake and single-turn lanes
+
 /**
- * The three literal loopback ports this run binds are checked to be free before anything starts.
+ * The mounted intake lane's own fresh pair, and the single-turn lane's.
+ *
+ * Both are resolved here, after the preconditions that own the compiled artifacts and the installed
+ * contract, and both are refused if they name a database of the journeys or of the negative lane. The
+ * selection itself is read before any precondition, so a misspelled argument is a usage refusal and
+ * not a report about a missing artifact.
+ */
+const INTAKE_PAIR = namedPair('CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', 'CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN');
+const TURN_PAIR = namedPair('CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', 'CONVERSATIONS_HTTP_TURN_LEDGER_DSN');
+
+/** The selected mode's pair, or null when no mode was named. */
+const SELECTED_PAIR = MODE === '--mounted-intake' ? INTAKE_PAIR : MODE === '--mounted-single-turn' ? TURN_PAIR : null;
+
+if (MODE !== null && SELECTED_PAIR === null) {
+  const variables = MODE === '--mounted-intake'
+    ? ['CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', 'CONVERSATIONS_HTTP_INTAKE_LEDGER_DSN']
+    : ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', 'CONVERSATIONS_HTTP_TURN_LEDGER_DSN'];
+  fatal(`${MODE} needs its own fresh pair: name ${variables.join(' and ')}.`);
+}
+
+// A mode pair is a fresh store of its own: it may be neither database of the journeys nor either of
+// the negative lane's, so its counts are its own and never move another unit's evidence.
+for (const [flag, candidate] of [
+  ['CONVERSATIONS_HTTP_INTAKE_APPLICATION_DSN', INTAKE_PAIR],
+  ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', TURN_PAIR],
+]) {
+  if (candidate === null) continue;
+  const claimed = [
+    JOURNEY_PAIR?.application.database,
+    JOURNEY_PAIR?.ledger.database,
+    EXTRA?.application.database,
+    EXTRA?.ledger.database,
+  ];
+  if (claimed.includes(candidate.application.database) || claimed.includes(candidate.ledger.database)) {
+    fatal(`${flag} must name two fresh databases of its own, not the journeys' pair or the negative lane's.`);
+  }
+}
+
+/**
+ * The second compiled listener's own port, bound only by `--mounted-intake`'s replay lane.
+ *
+ * Two real processes are what each equal replay pair has to reach — one call per listener — so this
+ * is a listener of its own and never one of the ports above. It is taken from the environment when
+ * the operator names it and otherwise from the first free neighbour of the documented defaults, and
+ * a named value that is one of the other ports is refused rather than silently replaced.
+ */
+const SECOND_APP_PORT = (() => {
+  const taken = new Set([APP_PORT, AI_PORT, AI_MISMATCH_PORT]);
+  const raw = process.env.CONVERSATIONS_HTTP_SECOND_APP_PORT?.trim() ?? '';
+  if (raw !== '') {
+    const named = literalPort('CONVERSATIONS_HTTP_SECOND_APP_PORT', APP_PORT);
+    if (taken.has(named)) {
+      fatal('CONVERSATIONS_HTTP_SECOND_APP_PORT must differ from every other port this run binds.');
+    }
+    return named;
+  }
+  for (const candidate of [16_473, 16_474, 16_475, 16_470]) {
+    if (!taken.has(candidate)) return candidate;
+  }
+  return fatal('no spare loopback port is available for the second compiled listener.');
+})();
+const SECOND_APP_ORIGIN = `http://${HOST}:${SECOND_APP_PORT}`;
+
+/**
+ * The literal loopback ports this run binds are checked to be free before anything starts.
  *
  * A port that already answers belongs to another process — an earlier run's listener, for one — and
  * this driver would otherwise be observing that process's state instead of its own, so it refuses
- * rather than guesses.
+ * rather than guesses. `extra` is how a lane adds a listener of its own, and `includeRefusal` is how
+ * a mounted mode drops the port only the journey's refused boot binds; the journey itself names
+ * neither, so its own three ports are exactly what it checks.
  */
-async function requireFreePorts() {
-  for (const [label, port] of [['application', APP_PORT], ['assistant', AI_PORT], ['refusal assistant', AI_MISMATCH_PORT]]) {
+async function requireFreePorts({ extra = [], includeRefusal = true } = {}) {
+  const ports = [
+    ['application', APP_PORT],
+    ['assistant', AI_PORT],
+    ...(includeRefusal ? [['refusal assistant', AI_MISMATCH_PORT]] : []),
+    ...extra,
+  ];
+  for (const [label, port] of ports) {
     let listening = false;
     try {
       await fetch(`http://${HOST}:${port}/health`, { signal: AbortSignal.timeout(1_000) });
@@ -648,7 +823,7 @@ async function requireFreePorts() {
  * company can only answer a *new* run's manifest with a refusal. That is a precondition, not a
  * finding: the operator's dedicated, migrated database is expected to be fresh.
  */
-async function requireFreshApplicationDatabase({ variable = 'DATABASE_URL', url = APPLICATION.url } = {}) {
+async function requireFreshApplicationDatabase({ variable = 'DATABASE_URL', url = pair().application.url } = {}) {
   const client = new PrismaClient({ datasourceUrl: url });
   try {
     const rows = await client.$queryRawUnsafe(
@@ -676,7 +851,7 @@ async function requireFreshApplicationDatabase({ variable = 'DATABASE_URL', url 
  */
 async function requireProviderLedgerTables({
   variable = 'CONVERSATIONS_FIXTURE_LEDGER_DSN',
-  url = LEDGER.url,
+  url = pair().ledger.url,
   label = 'the provider ledger',
 } = {}) {
   const client = new PrismaClient({ datasourceUrl: url });
@@ -969,8 +1144,8 @@ function conversationFixtureEnv() {
     CONCIERGE_VERIFICATION_CODE: VERIFICATION_CODE,
     CONCIERGE_VERIFICATION_CONTACT: '+61412345678',
     CONCIERGE_RECOVERY_INTERVAL_MS: '1000',
-    DATABASE_URL: APPLICATION.url,
-    CONVERSATIONS_FIXTURE_LEDGER_DSN: LEDGER.url,
+    DATABASE_URL: pair().application.url,
+    CONVERSATIONS_FIXTURE_LEDGER_DSN: pair().ledger.url,
     CONVERSATIONS_FIXTURE_POSTURE: 'local_fixture',
     CONVERSATIONS_FIXTURE_ENDPOINT: ENDPOINT,
     CONVERSATIONS_FIXTURE_COMPANY_ID: COMPANY_ID,
@@ -995,13 +1170,17 @@ function conversationFixtureEnv() {
  *
  * Each process gets its own trusted private fixture directory, and nothing of this process's
  * environment beyond the interpreter search path and a temporary directory is carried into it.
+ * `port` is how a lane starts the same fixture composition as a second, independent listener; every
+ * identity of the fixture — the tenant, the keyrings, the manifest and the assistant — stays the one
+ * this run generated, so a second listener is another process of one authority and not another
+ * fixture.
  */
-function appEnv({ flag, overrides = {} }) {
+function appEnv({ flag, port = APP_PORT, overrides = {} }) {
   const fixtureDir = privateDir('fixture-');
   return {
     PATH: process.env.PATH ?? '/usr/bin:/bin',
     TMPDIR: tmpdir(),
-    PORT: String(APP_PORT),
+    PORT: String(port),
     CONCIERGE_FIXTURE_DIR: fixtureDir,
     CONCIERGE_CONVERSATIONS_API_ENABLED: flag,
     ...conversationFixtureEnv(),
@@ -1017,7 +1196,7 @@ function appEnv({ flag, overrides = {} }) {
  * boot that never becomes ready keeps its documented refusal exit; what is registered here is what a
  * later failure, or the ordinary end of the run, still closes.
  */
-async function startApplication({ label, env }) {
+async function startApplication({ label, env, origin = APP_ORIGIN }) {
   const state = captureProcess({
     label,
     command: process.execPath,
@@ -1026,7 +1205,7 @@ async function startApplication({ label, env }) {
     cwd: ROOT,
   });
   started.applications.push(state);
-  await waitForHealth(state, APP_ORIGIN);
+  await waitForHealth(state, origin);
   return state;
 }
 
@@ -1074,7 +1253,7 @@ async function runOfflineProvisioning({ prefix = '', processLabel = 'provision',
     env: {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       TMPDIR: tmpdir(),
-      DATABASE_URL: APPLICATION.url,
+      DATABASE_URL: pair().application.url,
       ...conversationFixtureEnv(),
       ...overrides,
     },
@@ -2671,8 +2850,9 @@ const DEFAULT_EXPECTED = Object.freeze(
  *
  * Three jobs, all in the caller's lane and none of them a server behaviour:
  *
- *  * every request is addressed to the one literal loopback origin this run checked, and is then
- *    handed to the runtime's real native Fetch, so the wire is genuinely travelled;
+ *  * every request is addressed to the one literal loopback origin this lane checked — the
+ *    application's own port, or the second listener's when a lane binds one — and is then handed to
+ *    the runtime's real native Fetch, so the wire is genuinely travelled;
  *  * one chosen normal answer may be *dropped*: the response the server already committed is read
  *    into this process's memory and the caller sees a transport failure, exactly as a lost answer
  *    looks. What the drop kept is returned only for an equality assertion against the recovery;
@@ -2684,12 +2864,12 @@ const DEFAULT_EXPECTED = Object.freeze(
  * travelled bodyless and the response headers themselves, so attribution, the expected answer and
  * the required headers are all facts rather than readings of the body.
  */
-function createObservingFetch({ dropOperation = null, expectedResponses = DEFAULT_EXPECTED } = {}) {
+function createObservingFetch({ dropOperation = null, expectedResponses = DEFAULT_EXPECTED, port = APP_PORT } = {}) {
   const records = [];
   let dropped = null;
   const observing = async (input, init) => {
     const url = new URL(input);
-    if (url.protocol !== 'http:' || url.hostname !== HOST || Number(url.port) !== APP_PORT) {
+    if (url.protocol !== 'http:' || url.hostname !== HOST || Number(url.port) !== port) {
       throw new TypeError('the SDK addressed an origin outside the checked loopback surface');
     }
     const method = String(init?.method ?? 'GET').toUpperCase();
@@ -2793,7 +2973,7 @@ function classifyOperation(method, url) {
  * identifier leaves this function.
  */
 async function readObservation(conversationId) {
-  const client = new PrismaClient({ datasourceUrl: APPLICATION.url });
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
   try {
     const transcript = await client.$queryRawUnsafe(
       `SELECT role, provenance, count(*)::int AS count
@@ -2844,7 +3024,7 @@ async function readObservation(conversationId) {
  * identifier leaves this function.
  */
 async function readAdmissionState(conversationId) {
-  const client = new PrismaClient({ datasourceUrl: APPLICATION.url });
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
   try {
     const rows = await client.$queryRawUnsafe(
       `SELECT "admissionCounter"::int AS admissions, "visibilityCounter"::int AS visibility
@@ -2886,7 +3066,7 @@ async function readAdmissionState(conversationId) {
  * no row value, identifier or instant leaves this function.
  */
 async function readRefusalAudit() {
-  const client = new PrismaClient({ datasourceUrl: APPLICATION.url });
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
   try {
     const total = await client.guardDecisionRecord.count({
       where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block' },
@@ -3818,6 +3998,1323 @@ async function runSizeBoundaryLane(start) {
   );
 }
 
+// ------------------------------------------- the opt-in mounted intake and single-turn lanes
+
+/**
+ * The caller-chosen identities of the two mounted lanes.
+ *
+ * Each lane starts conversations of its own on its own pair, so its start key, message ids and
+ * submission id are fixed identities of its own rather than the journeys'. No lane can replay, retry
+ * or prove anything another lane wrote, and the same held turn is addressed by the same `M` on every
+ * request of its own lane — including the exact replay and the exact bodyless retries.
+ */
+const INTAKE_START_KEY = 'aaaa0001-0001-4001-8001-000000000001';
+const INTAKE_MESSAGE = 'aaaa0002-0002-4002-8002-000000000002';
+const INTAKE_SUBMISSION = 'aaaa0003-0003-4003-8003-000000000003';
+const TURN_START_KEY = 'bbbb0001-0001-4001-8001-000000000001';
+const TURN_WINNER = 'bbbb0002-0002-4002-8002-000000000002';
+const TURN_LOSER = 'bbbb0003-0003-4003-8003-000000000003';
+const TURN_SUBMISSION = 'bbbb0004-0004-4004-8004-000000000004';
+
+/** One stored instant as this driver compares it, and null when the row holds none. */
+function instantOf(value) {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/** The receipt of one exact caller identity in a snapshot, or null when the conversation holds none. */
+function receiptFor(state, clientMessageId) {
+  return state?.receipts.find((row) => row.clientMessageId === clientMessageId) ?? null;
+}
+
+/**
+ * The committed identity of every receipt in one read, and nothing a cadence may advance.
+ *
+ * The receipt's own `state` and replay instant are left out on purpose: what a mounted lane compares
+ * across two reads is the identity an answer replays, not the status some later pass may rewrite.
+ */
+function receiptIdentities(state) {
+  return (state?.receipts ?? []).map((row) => [
+    row.clientMessageId,
+    row.messageId,
+    row.acceptedAt,
+    row.witness,
+    row.checkpointId,
+    row.decisionId,
+  ]);
+}
+
+/** The bound checkpoint identities of one read, again without the sanitized intake status. */
+function checkpointIdentities(state) {
+  return (state?.checkpoints ?? []).map((row) => [row.checkpointId, row.decisionId]);
+}
+
+/** One role and provenance count of a bounded transcript snapshot. */
+function transcriptCount(state, role, provenance) {
+  return (state?.transcript ?? [])
+    .filter((row) => row.role === role && row.provenance === provenance)
+    .reduce((total, row) => total + row.count, 0);
+}
+
+/**
+ * The durable facts one conversation of a mounted lane holds, read on this driver's own connection.
+ *
+ * It is one read-only snapshot of scoped rows and nothing else — every statement below is a SELECT
+ * issued inside a single `RepeatableRead` transaction, so the groups it returns are of one instant
+ * rather than of as many instants as there are statements: the receipts of this conversation with
+ * their server message ids, acceptance instants, immutable witness digests and checkpoint/decision
+ * bindings; the committed admission and visibility counters; the one turn slot and the message that
+ * holds it; the transcript membership by role and provenance beside the exact member identities; the
+ * sanitized checkpoints those receipts name; the proof scopes, verdicts, completions and
+ * continuations; the intake replay fingerprints; the guard decisions by stage, outcome and rule; the
+ * case's audit events by kind; and how many conversations and cases this tenant holds at all.
+ *
+ * A read that fails is reported as `null` rather than as a zero, so an unavailable observation is
+ * never mistaken for a satisfied expectation. Identifiers leave this function only as values this
+ * driver compares against each other and never as an output line.
+ */
+async function readMountedState(conversationId) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  /**
+   * The fifteen grouped or identity reads of one instant.
+   *
+   * Every statement is a plain SELECT, and the batch is issued inside one read-only
+   * `RepeatableRead` transaction below, so the groups cannot disagree with each other. That is a
+   * property of one call of this function: two calls are still two instants, so a caller compares
+   * only fields a held case cannot change, or asserts its expectation at a stable point it waits for.
+   */
+  const readAll = (db) =>
+    Promise.all([
+      db.$queryRawUnsafe(
+        `SELECT "admissionCounter"::int AS admissions, "visibilityCounter"::int AS visibility,
+                "caseId"::text AS case_id, "createdAt" AS created_at
+           FROM "Conversation"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT "clientMessageId"::text AS client_message_id, state::text AS state,
+                "messageId"::text AS message_id, "acceptedAt" AS accepted_at,
+                "admissionOrdinal"::int AS ordinal, "witnessDigest" AS witness,
+                "checkpointId"::text AS checkpoint_id, "decisionId"::text AS decision_id,
+                "replayExpiresAt" AS replay_expires_at
+           FROM "ConversationReceipt"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+          ORDER BY "admissionOrdinal" ASC NULLS LAST, "clientMessageId" ASC`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT "clientMessageId"::text AS client_message_id, "reservedAt" AS reserved_at
+           FROM "ConversationTurn"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT role::text AS role, provenance::text AS provenance, count(*)::int AS count
+           FROM "ConversationMessageVisibility"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+          GROUP BY 1, 2 ORDER BY 1, 2`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT "messageId"::text AS message_id
+           FROM "ConversationMessageVisibility"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+          ORDER BY sequence ASC`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT cp."checkpointId"::text AS checkpoint_id, cp."intakeStatus"::text AS status,
+                cp."decisionId"::text AS decision_id
+           FROM "GuardInboxCheckpoint" cp
+           JOIN "ConversationReceipt" r
+             ON r."companyId" = cp."companyId" AND r."checkpointId" = cp."checkpointId"
+          WHERE r."companyId" = $1::uuid AND r."conversationId" = $2::uuid
+          ORDER BY cp."checkpointId" ASC`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT count(*)::int AS count FROM "ConversationProofScope"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT result::text AS result, "settledAt" AS settled_at,
+                "attemptNumber"::int AS attempt_number, "submissionRef"::text AS submission_ref
+           FROM "ConversationProofVerdict"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid
+          ORDER BY "attemptNumber" ASC`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT state::text AS state, "grantedAt" AS granted_at, "completedAt" AS completed_at
+           FROM "ConversationProofCompletion"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT state::text AS state, "queuedAt" AS queued_at, "completedAt" AS completed_at,
+                "attemptCount"::int AS attempt_count
+           FROM "ConversationContinuation"
+          WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT count(*)::int AS count FROM "GuardReplayFingerprint"
+          WHERE "companyId" = $1::uuid AND stage = 'intake'`,
+        COMPANY_ID,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT stage::text AS stage, outcome::text AS outcome,
+                COALESCE("winningRule"::text, '') AS rule, count(*)::int AS count
+           FROM "GuardDecisionRecord"
+          WHERE "companyId" = $1::uuid
+          GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`,
+        COMPANY_ID,
+      ),
+      db.$queryRawUnsafe(
+        `SELECT a.kind::text AS kind, count(*)::int AS count
+           FROM "AuditEventRecord" a
+           JOIN "Conversation" c
+             ON c."companyId" = a."companyId" AND c."caseId" = a."caseId"
+          WHERE c."companyId" = $1::uuid AND c."conversationId" = $2::uuid
+          GROUP BY 1 ORDER BY 1`,
+        COMPANY_ID,
+        conversationId,
+      ),
+      db.$queryRawUnsafe(
+        'SELECT count(*)::int AS count FROM "ServiceCase" WHERE "companyId" = $1::uuid',
+        COMPANY_ID,
+      ),
+      db.$queryRawUnsafe(
+        'SELECT count(*)::int AS count FROM "Conversation" WHERE "companyId" = $1::uuid',
+        COMPANY_ID,
+      ),
+    ]);
+  try {
+    const [
+      conversations,
+      receipts,
+      turns,
+      transcript,
+      members,
+      checkpoints,
+      scopes,
+      verdicts,
+      completions,
+      continuations,
+      fingerprints,
+      decisions,
+      audits,
+      cases,
+      tenant,
+    ] = await client.$transaction(readAll, {
+      isolationLevel: 'RepeatableRead',
+      maxWait: 10_000,
+      timeout: 20_000,
+    });
+    if (conversations.length !== 1) return null;
+    return {
+      admissions: Number(conversations[0].admissions ?? 0),
+      visibility: Number(conversations[0].visibility ?? 0),
+      caseId: conversations[0].case_id ?? null,
+      receipts: receipts.map((row) => ({
+        clientMessageId: row.client_message_id,
+        state: row.state,
+        messageId: row.message_id,
+        acceptedAt: instantOf(row.accepted_at),
+        ordinal: row.ordinal === null ? null : Number(row.ordinal),
+        witness: row.witness ?? null,
+        checkpointId: row.checkpoint_id ?? null,
+        decisionId: row.decision_id ?? null,
+        replayExpiresAt: instantOf(row.replay_expires_at),
+      })),
+      turns: turns.map((row) => ({
+        clientMessageId: row.client_message_id,
+        reservedAt: instantOf(row.reserved_at),
+      })),
+      turn:
+        turns.length === 1
+          ? { clientMessageId: turns[0].client_message_id, reservedAt: instantOf(turns[0].reserved_at) }
+          : null,
+      transcript: transcript.map((row) => ({
+        role: row.role,
+        provenance: row.provenance,
+        count: Number(row.count),
+      })),
+      members: members.map((row) => row.message_id),
+      checkpoints: checkpoints.map((row) => ({
+        checkpointId: row.checkpoint_id,
+        status: row.status,
+        decisionId: row.decision_id,
+      })),
+      proofScopes: Number(scopes[0]?.count ?? 0),
+      verdicts: verdicts.map((row) => ({
+        result: row.result,
+        settledAt: instantOf(row.settled_at),
+        attemptNumber: Number(row.attempt_number),
+        submissionRef: row.submission_ref,
+      })),
+      completions: completions.map((row) => ({
+        state: row.state,
+        grantedAt: instantOf(row.granted_at),
+        completedAt: instantOf(row.completed_at),
+      })),
+      continuations: continuations.map((row) => ({
+        state: row.state,
+        queuedAt: instantOf(row.queued_at),
+        completedAt: instantOf(row.completed_at),
+        attempts: Number(row.attempt_count),
+      })),
+      fingerprints: Number(fingerprints[0]?.count ?? 0),
+      decisions: decisions.map((row) => ({
+        stage: row.stage,
+        outcome: row.outcome,
+        rule: row.rule,
+        count: Number(row.count),
+      })),
+      audits: audits.map((row) => ({ kind: row.kind, count: Number(row.count) })),
+      cases: Number(cases[0]?.count ?? 0),
+      conversations: Number(tenant[0]?.count ?? 0),
+    };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/** How many scoped intake refusals this tenant recorded under one reason, or null when unreadable. */
+async function readIntakeRefusalCount(rule) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    return await client.guardDecisionRecord.count({
+      where: { companyId: COMPANY_ID, stage: 'intake', outcome: 'block', winningRule: rule },
+    });
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The provider's own counts, read on its separate ledger database.
+ *
+ * `issuance_acceptance` and `proof_check_result` are the realized effects — one immutable row per
+ * scoped key and per correlation — while `issuance_invocation` and `proof_check_invocation` count
+ * every actual entry, committed before anything was validated, so an invocation count is independent
+ * of the outcome and of a duplicate observation. The two kinds are reported separately for exactly
+ * that reason: a retry may enter more than once under one key, and only one realization exists.
+ */
+async function readProviderLedgerCounts() {
+  const client = new PrismaClient({ datasourceUrl: pair().ledger.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `SELECT
+         (SELECT count(*)::int FROM conversations_fixture.issuance_invocation
+           WHERE company_id = $1::uuid) AS issuance_invocations,
+         (SELECT count(*)::int FROM conversations_fixture.issuance_acceptance
+           WHERE company_id = $1::uuid) AS issuance_acceptances,
+         (SELECT count(DISTINCT issue_key)::int FROM conversations_fixture.issuance_acceptance
+           WHERE company_id = $1::uuid) AS issuance_keys,
+         (SELECT count(*)::int FROM conversations_fixture.proof_check_invocation
+           WHERE company_id = $1::uuid) AS proof_invocations,
+         (SELECT count(DISTINCT correlation)::int FROM conversations_fixture.proof_check_invocation
+           WHERE company_id = $1::uuid) AS proof_correlations,
+         (SELECT count(*)::int FROM conversations_fixture.proof_check_result
+           WHERE company_id = $1::uuid) AS results,
+         (SELECT count(*)::int FROM conversations_fixture.proof_check_result
+           WHERE company_id = $1::uuid AND outcome = 'matched') AS matched_results`,
+      COMPANY_ID,
+    );
+    const row = rows[0] ?? {};
+    return {
+      issuanceInvocations: Number(row.issuance_invocations ?? 0),
+      issuanceAcceptances: Number(row.issuance_acceptances ?? 0),
+      issuanceKeys: Number(row.issuance_keys ?? 0),
+      proofInvocations: Number(row.proof_invocations ?? 0),
+      proofCorrelations: Number(row.proof_correlations ?? 0),
+      results: Number(row.results ?? 0),
+      matchedResults: Number(row.matched_results ?? 0),
+    };
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * One mounted lane's ordinary compiled fixture, prepared exactly as the journeys' own is.
+ *
+ * The lane's pair is selected first, so every environment below names the lane's stores rather than
+ * the journeys'. Then: the application database has to be this fixture's own fresh migrated one and
+ * the ledger has to carry its four tables already; the deterministic assistant starts with its
+ * held-reply fixture and answers health; a flag-off compiled process answers health and publishes the
+ * real Guardrails default revision under the local operator session; the compiled offline provisioner
+ * provisions this run's principal and both kids from the private manifest; and the caller starts the
+ * enabled listeners.
+ */
+async function prepareMountedLane({ prefix, lanePair }) {
+  activePair = lanePair;
+  await requireFreshApplicationDatabase({
+    variable: lanePair.application.variable,
+    url: lanePair.application.url,
+  });
+  await requireProviderLedgerTables({
+    variable: lanePair.ledger.variable,
+    url: lanePair.ledger.url,
+    label: `${prefix}: its provider ledger`,
+  });
+
+  const assistant = startAssistant({ label: `${prefix}-assistant`, port: AI_PORT, heldReply: true });
+  started.assistants.push(assistant);
+  await waitForHealth(assistant, AI_ORIGIN);
+  check(`${prefix}: the deterministic assistant answers health`, true);
+
+  const flagOff = await startApplication({ label: `${prefix}-flag-off`, env: appEnv({ flag: 'false' }) });
+  const health = await httpJson(`${APP_ORIGIN}/health`);
+  check(`${prefix}: health answers ok`, health.status === 200 && health.body?.status === 'ok', `status=${health.status}`);
+  const published = await httpJson(`${APP_ORIGIN}/guard-settings/versions`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, 'content-type': 'application/json' },
+    body: JSON.stringify(defaultRevisionBody()),
+  });
+  check(
+    `${prefix}: the Guardrails default revision publishes`,
+    published.status === 200 && published.body?.revision?.revision === 1,
+    `status=${published.status}`,
+  );
+  await stopProcess(flagOff);
+  untrackApplication(flagOff);
+
+  await runOfflineProvisioning({ prefix: `${prefix}: `, processLabel: `${prefix}-provision` });
+}
+
+/**
+ * One enabled compiled listener of this run's fixture authority, on its own literal loopback port.
+ *
+ * A second listener is the same composition against the same databases — the tenant, the keyrings,
+ * the manifest and the assistant are unchanged — and it is registered for the lifecycle close the
+ * moment it exists, so a concurrency lane never leaves a process behind.
+ */
+async function startMountedListener({ prefix, port = APP_PORT }) {
+  const origin = port === APP_PORT ? APP_ORIGIN : SECOND_APP_ORIGIN;
+  const state = await startApplication({
+    label: port === APP_PORT ? `${prefix}-listener` : `${prefix}-listener-${port}`,
+    env: appEnv({ flag: 'true', port }),
+    origin,
+  });
+  check(
+    `${prefix}: the enabled surface reported its readiness line on port ${port}`,
+    state.stdout.includes('conversations api: listening'),
+    `stdout_digest=${digest(state.stdout)}`,
+  );
+  return { state, origin };
+}
+
+/**
+ * Stop one compiled listener of a mounted lane and prove it left before anything replaces it.
+ *
+ * `stopProcess` already waits for the exit and escalates once; what this adds are the two facts a
+ * restart depends on: the child the lane started is the one that closed, and nothing answers on the
+ * loopback port a fresh listener is about to bind. Without both, "restarted" could describe a second
+ * process beside a listener that never left, or the old one still holding the port.
+ */
+async function closeMountedListener(prefix, listener) {
+  await stopProcess(listener.state);
+  untrackApplication(listener.state);
+  check(
+    `${prefix}: the old compiled listener closed before a fresh one starts`,
+    listener.state.code !== undefined,
+    `code=${listener.state.code ?? 'none'} signal=${listener.state.signal ?? 'none'}`,
+  );
+  let listening = false;
+  try {
+    await fetch(`${listener.origin}/health`, { signal: AbortSignal.timeout(1_000) });
+    listening = true;
+  } catch {
+    listening = false;
+  }
+  check(`${prefix}: nothing answers on the port that listener bound`, listening === false);
+}
+
+/**
+ * One installed-SDK client of this fixture, over one observing Fetch and one checked origin.
+ *
+ * A lane names one origin and one recording Fetch, so two listeners are two clients and neither can
+ * answer through the other's connection; the application and provider-ledger reads below open their
+ * own clients on their own DSNs for the same reason.
+ */
+function laneClient({ sdk, origin, lane }) {
+  return new sdk.ConversationsClient({ baseUrl: origin, token: BEARER, subject: SUBJECT, fetch: lane.fetch });
+}
+
+/** Write one mounted lane's bounded observation when a private root was named, never creating it. */
+function writeMountedObservationFile(name, observation) {
+  if (RETAINED_ROOT === null) return null;
+  const path = join(RETAINED_ROOT, name);
+  writeFileSync(path, `${JSON.stringify(observation, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return path;
+}
+
+/** Report what a mounted lane proved and what it deliberately leaves unproven, in static words. */
+function reportMountedLaneRemaining(prefix, remaining) {
+  console.log(`${prefix}: PARTIAL — remaining: ${remaining}`);
+}
+
+/**
+ * `--mounted-intake`: one admitted turn across two compiled listeners and one restart.
+ *
+ * What this lane exercises, in order: a genuine admitted `202` whose body the observing Fetch reads
+ * and then drops, so the caller sees an ordinary transport failure while the receipt is committed;
+ * the committed receipt, checkpoint and occupied turn read back independently before anything is
+ * restarted; that same start key answered as an equal pair of concurrent replays — one call per real
+ * compiled listener — and that same message id answered as a second equal pair, one call per listener,
+ * to two real compiled listeners of one fixture authority while the case is held at its challenge and
+ * no proof has been sent, both pairs being replays of rows this lane already committed rather than a
+ * first contention on new rows; the receipt identities, checkpoint bindings, turn, admissions,
+ * members and fingerprints unchanged by those four requests; both old listeners proved closed and a
+ * fresh compiled process started against the same fixture authority, after which the receipt, its
+ * immutable witness and the turn are the same rows; the same start key replaying the same
+ * conversation and instant and the exact bodyless receipt retry answering the same message; one
+ * ordinary proof, its verified authority and exactly one durable held publication with the turn
+ * released; and the ordinary read of that finalized transcript dropped and retried, which is the
+ * documented read a caller repeats and which has to answer the same message identities.
+ */
+async function runMountedIntakeLane({ sdk }) {
+  const prefix = 'mounted intake';
+  await prepareMountedLane({ prefix, lanePair: SELECTED_PAIR });
+
+  const live = [];
+  const closeLive = async () => {
+    for (const listener of live) {
+      await stopProcess(listener.state);
+      untrackApplication(listener.state);
+    }
+  };
+
+  try {
+    const first = await startMountedListener({ prefix: `${prefix} first` });
+    live.push(first);
+
+    const startLane = createObservingFetch();
+    const client = laneClient({ sdk, origin: APP_ORIGIN, lane: startLane });
+    const startAnswer = await client.startConversation({ idempotencyKey: INTAKE_START_KEY });
+    const conversationId = startAnswer.conversationId;
+    check(
+      `${prefix}: the SDK start names a canonical conversation`,
+      typeof conversationId === 'string' && UUID.test(conversationId),
+    );
+    if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+    check(`${prefix}: the start answer is never cached`, startLane.records.at(-1)?.cacheControl === 'no-store');
+    check(
+      `${prefix}: the start receipt carries its canonical Location`,
+      startLane.records.at(-1)?.location === startLocation(conversationId),
+    );
+
+    // ---- the genuine admitted send: its own 202 is read out of the observing Fetch and dropped.
+    const sendLane = createObservingFetch({ dropOperation: 'send' });
+    const sendClient = laneClient({ sdk, origin: APP_ORIGIN, lane: sendLane });
+    let sendFailure = null;
+    try {
+      await sendClient.sendMessage({ conversationId, clientMessageId: INTAKE_MESSAGE, text: M1_TEXT });
+    } catch (error) {
+      sendFailure = error;
+    }
+    const droppedSend = sendLane.takeDropped();
+    check(
+      `${prefix}: a dropped admitted answer is a network failure with a possibly committed write`,
+      sendFailure?.name === 'ConversationsNetworkError' && sendFailure.commitUnknown === true,
+      sendFailure?.name ?? 'no_failure',
+    );
+    check(
+      `${prefix}: the dropped send answer had already served 202`,
+      droppedSend?.status === 202,
+      `status=${droppedSend?.status ?? 'none'}`,
+    );
+    check(
+      `${prefix}: the send lane is that one body-carrying request`,
+      sendLane.records.length === 1
+        && sendLane.records[0].operation === 'send'
+        && sendLane.records[0].bodyless === false,
+      sendLane.records.map((record) => `${record.method}:${record.operation}:${record.bodyless}`).join(','),
+    );
+    const receipt = droppedSend?.body ?? {};
+    check(
+      `${prefix}: the receipt names the message this caller sent`,
+      receipt.clientMessageId === INTAKE_MESSAGE && receipt.conversationId === conversationId,
+    );
+    check(
+      `${prefix}: the receipt carries a server message id and an RFC 3339 instant`,
+      UUID.test(receipt.messageId ?? '') && Number.isFinite(Date.parse(receipt.acceptedAt ?? '')),
+    );
+
+    // ---- the committed facts before the restart: one receipt, its checkpoint and its turn.
+    const beforeRestart = await readMountedState(conversationId);
+    check(`${prefix}: the lane database can be read back`, beforeRestart !== null, 'observation_unavailable');
+    if (beforeRestart === null) return null;
+    const receiptNow = receiptFor(beforeRestart, INTAKE_MESSAGE);
+    check(
+      `${prefix}: before the restart the receipt carries the committed identity the 202 named`,
+      receiptNow?.messageId === receipt.messageId
+        && receiptNow?.acceptedAt === receipt.acceptedAt
+        && (receiptNow?.witness ?? '') !== ''
+        && (receiptNow?.checkpointId ?? '') !== '',
+      receiptNow === null ? 'no_receipt' : `witness=${receiptNow.witness === null ? 'none' : 'named'}`,
+    );
+    check(
+      `${prefix}: before the restart exactly one admission and one receipt were committed`,
+      beforeRestart.admissions === 1 && beforeRestart.receipts.length === 1,
+      `admissions=${beforeRestart.admissions} receipts=${beforeRestart.receipts.length}`,
+    );
+    check(
+      `${prefix}: before the restart the admitted message holds the one turn`,
+      beforeRestart.turns.length === 1
+        && beforeRestart.turn?.clientMessageId === INTAKE_MESSAGE
+        && Number.isFinite(Date.parse(beforeRestart.turn?.reservedAt ?? '')),
+      `turns=${beforeRestart.turns.length}`,
+    );
+    check(
+      `${prefix}: before the restart one checkpoint is bound to that receipt's identity`,
+      beforeRestart.checkpoints.length === 1
+        && beforeRestart.checkpoints[0].checkpointId === receiptNow?.checkpointId
+        && beforeRestart.checkpoints[0].decisionId === receiptNow?.decisionId,
+      `checkpoints=${beforeRestart.checkpoints.length}`,
+    );
+    // What this one instant holds and the answer already committed, and nothing the cadence owns.
+    // The checkpoint's sanitized intake status and the presence or absence of a proof scope are
+    // exactly what the listener's normal maintenance pass may advance between the answer and this
+    // read, so neither is asserted; the committed receipt, checkpoint binding and occupied turn are,
+    // beside the two facts nothing but a proof and a publication could have written.
+    check(
+      `${prefix}: before the restart no proof was settled and no reply was published`,
+      beforeRestart.verdicts.length === 0
+        && beforeRestart.completions.length === 0
+        && transcriptCount(beforeRestart, 'assistant', 'model_reply') === 0
+        && transcriptCount(beforeRestart, 'customer', 'receipt_linked_inbound') === 1,
+      `verdicts=${beforeRestart.verdicts.length}`
+        + ` replies=${transcriptCount(beforeRestart, 'assistant', 'model_reply')}`,
+    );
+
+    // ---- the challenge, so both replay pairs below arrive during held proof.
+    const challenge = await waitFor(`${prefix}: the case's challenge`, async () => {
+      const state = await client.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    check(
+      `${prefix}: the challenge is exposed while the turn is held and unproved`,
+      UUID.test(challenge.challengeId) && Number.isFinite(Date.parse(challenge.expiresAt ?? '')),
+    );
+
+    // ---- a second real compiled listener of the same fixture authority, on its own port.
+    const second = await startMountedListener({ prefix: `${prefix} second`, port: SECOND_APP_PORT });
+    live.push(second);
+
+    // ---- the two replays: the equal `K` pair, then the equal `M` pair, one request per listener.
+    //
+    // Neither pair is a first contention on new rows. The conversation of `K` and the receipt of `M`
+    // were committed by the answered send above, so these four requests are replays of prior commits:
+    // what they can prove is that each listener answers the identical committed identity for its own
+    // equal ordinary input, as its own request with its own id, and adds nothing. A pair of equal or
+    // different keys racing for a row no caller has committed yet is not what this lane runs.
+    const beforeDuplicates = await readMountedState(conversationId);
+    const replayLanes = {
+      startFirst: createObservingFetch(),
+      startSecond: createObservingFetch({ port: SECOND_APP_PORT }),
+      sendFirst: createObservingFetch(),
+      sendSecond: createObservingFetch({ port: SECOND_APP_PORT }),
+    };
+    const startReplays = await Promise.all([
+      laneClient({ sdk, origin: APP_ORIGIN, lane: replayLanes.startFirst })
+        .startConversation({ idempotencyKey: INTAKE_START_KEY }),
+      laneClient({ sdk, origin: SECOND_APP_ORIGIN, lane: replayLanes.startSecond })
+        .startConversation({ idempotencyKey: INTAKE_START_KEY }),
+    ]);
+    check(
+      `${prefix}: both equal start calls answer the one committed conversation and instant`,
+      startReplays.every((answer) =>
+        answer.conversationId === conversationId && answer.createdAt === startAnswer.createdAt),
+      startReplays
+        .map((answer) => `${answer.conversationId === conversationId}:${answer.createdAt === startAnswer.createdAt}`)
+        .join(','),
+    );
+    const sendReplays = await Promise.all([
+      laneClient({ sdk, origin: APP_ORIGIN, lane: replayLanes.sendFirst })
+        .sendMessage({ conversationId, clientMessageId: INTAKE_MESSAGE, text: M1_TEXT }),
+      laneClient({ sdk, origin: SECOND_APP_ORIGIN, lane: replayLanes.sendSecond })
+        .sendMessage({ conversationId, clientMessageId: INTAKE_MESSAGE, text: M1_TEXT }),
+    ]);
+    check(
+      `${prefix}: both equal send calls answer the one committed receipt`,
+      sendReplays.every((answer) =>
+        answer.status === 'accepted'
+          && answer.messageId === receipt.messageId
+          && answer.acceptedAt === receipt.acceptedAt),
+      sendReplays.map((answer) => `${answer.status}:${answer.messageId === receipt.messageId}`).join(','),
+    );
+    const replayRequests = [
+      [APP_ORIGIN, 'start', CONTRACT_STATUS.start, replayLanes.startFirst, 'first'],
+      [SECOND_APP_ORIGIN, 'start', CONTRACT_STATUS.start, replayLanes.startSecond, 'second'],
+      [APP_ORIGIN, 'send', CONTRACT_STATUS.send, replayLanes.sendFirst, 'first'],
+      [SECOND_APP_ORIGIN, 'send', CONTRACT_STATUS.send, replayLanes.sendSecond, 'second'],
+    ];
+    check(
+      `${prefix}: each replay is its own declared request on its own listener`,
+      replayRequests.every(([listenerOrigin, operation, status, lane]) =>
+        lane.records.length === 1
+          && lane.records[0].operation === operation
+          && lane.records[0].status === status
+          && lane.records[0].target.startsWith(`${listenerOrigin}/`)),
+      replayRequests
+        .map(([, operation, status, lane, side]) =>
+          `${operation}:${side}:${lane.records[0]?.operation ?? 'none'}/${status}`)
+        .join(','),
+    );
+    const replayIds = replayRequests.map(([, , , lane]) => lane.records[0]?.requestId ?? '');
+    check(
+      `${prefix}: the four replays are four requests, each with its own request id`,
+      replayIds.every((id) => id !== '') && new Set(replayIds).size === replayIds.length,
+      `distinct=${new Set(replayIds).size}`,
+    );
+    check(
+      `${prefix}: each equal start replay keeps the receipt's canonical Location and no-store answer`,
+      [replayLanes.startFirst, replayLanes.startSecond].every((lane) =>
+        lane.records[0]?.location === startLocation(conversationId)
+          && lane.records[0]?.cacheControl === 'no-store'),
+    );
+    // Both listeners served those replays and both are still live, so each read below is one
+    // read-only snapshot and the comparison is limited to what a held case keeps: the committed
+    // receipt identities, their checkpoint bindings, the occupied turn, the admission and replay
+    // counters and the transcript members. The checkpoint's sanitized status and the proof scope are
+    // the cadence's, so they are not compared; a settled verdict or a published reply would be a
+    // failure of the replays rather than of the read.
+    const afterDuplicates = await readMountedState(conversationId);
+    check(
+      `${prefix}: the two replay pairs admitted, rewrote and published nothing`,
+      afterDuplicates !== null
+        && beforeDuplicates !== null
+        && afterDuplicates.admissions === beforeDuplicates.admissions
+        && JSON.stringify(receiptIdentities(afterDuplicates))
+          === JSON.stringify(receiptIdentities(beforeDuplicates))
+        && JSON.stringify(checkpointIdentities(afterDuplicates))
+          === JSON.stringify(checkpointIdentities(beforeDuplicates))
+        && afterDuplicates.fingerprints === beforeDuplicates.fingerprints
+        && afterDuplicates.turns.length === beforeDuplicates.turns.length
+        && afterDuplicates.turn?.clientMessageId === beforeDuplicates.turn?.clientMessageId
+        && afterDuplicates.turn?.reservedAt === beforeDuplicates.turn?.reservedAt
+        && JSON.stringify(afterDuplicates.members) === JSON.stringify(beforeDuplicates.members)
+        && transcriptCount(afterDuplicates, 'customer', 'receipt_linked_inbound')
+          === transcriptCount(beforeDuplicates, 'customer', 'receipt_linked_inbound')
+        && transcriptCount(afterDuplicates, 'assistant', 'model_reply') === 0
+        && afterDuplicates.verdicts.length === 0,
+      afterDuplicates === null
+        ? 'observation_unavailable'
+        : `admissions=${afterDuplicates.admissions} receipts=${afterDuplicates.receipts.length}`
+          + ` members=${afterDuplicates.members.length} fingerprints=${afterDuplicates.fingerprints}`,
+    );
+
+    // ---- the restart: both old processes closed, then a fresh compiled process on that authority.
+    await closeMountedListener(`${prefix} second`, second);
+    await closeMountedListener(`${prefix} first`, first);
+    live.length = 0;
+    const restarted = await startMountedListener({ prefix: `${prefix} restarted` });
+    live.push(restarted);
+
+    const afterRestart = await readMountedState(conversationId);
+    const restartReceipt = afterRestart === null ? null : receiptFor(afterRestart, INTAKE_MESSAGE);
+    check(
+      `${prefix}: the receipt keeps the identity and instant it was admitted with`,
+      restartReceipt?.messageId === receipt.messageId
+        && restartReceipt?.acceptedAt === receipt.acceptedAt,
+    );
+    check(
+      `${prefix}: the immutable witness, decision and checkpoint of the receipt are unchanged`,
+      restartReceipt?.witness === receiptNow?.witness
+        && restartReceipt?.decisionId === receiptNow?.decisionId
+        && restartReceipt?.checkpointId === receiptNow?.checkpointId,
+    );
+    check(
+      `${prefix}: the same one occupied turn and the same checkpoint bindings are what it finds`,
+      afterRestart?.turns.length === 1
+        && afterRestart.turn?.clientMessageId === INTAKE_MESSAGE
+        && afterRestart.turn?.reservedAt === beforeRestart.turn?.reservedAt
+        && JSON.stringify(checkpointIdentities(afterRestart))
+          === JSON.stringify(checkpointIdentities(beforeRestart)),
+      afterRestart === null ? 'observation_unavailable' : `turns=${afterRestart.turns.length}`,
+    );
+    check(
+      `${prefix}: the restart admitted nothing of its own and published nothing`,
+      afterRestart?.admissions === beforeRestart.admissions
+        && afterRestart?.receipts.length === beforeRestart.receipts.length
+        && afterRestart?.conversations === 1
+        && afterRestart?.verdicts.length === 0
+        && transcriptCount(afterRestart, 'assistant', 'model_reply') === 0,
+      afterRestart === null
+        ? 'observation_unavailable'
+        : `admissions=${afterRestart.admissions} replies=${transcriptCount(afterRestart, 'assistant', 'model_reply')}`,
+    );
+
+    // ---- the same K and the exact bodyless receipt retry, on the restarted process.
+    const restartStart = await client.startConversation({ idempotencyKey: INTAKE_START_KEY });
+    check(
+      `${prefix}: the same start key replays the same conversation and instant`,
+      restartStart.conversationId === conversationId && restartStart.createdAt === startAnswer.createdAt,
+    );
+    const retried = await client.retryMessage({ conversationId, clientMessageId: INTAKE_MESSAGE });
+    check(
+      `${prefix}: the bodyless receipt retry answers the same message and instant`,
+      retried.status === 'accepted'
+        && retried.messageId === receipt.messageId
+        && retried.acceptedAt === receipt.acceptedAt,
+    );
+
+    // ---- one ordinary proof, its verified authority and its one durable held publication.
+    const proofLane = createObservingFetch();
+    const proofClient = laneClient({ sdk, origin: APP_ORIGIN, lane: proofLane });
+    const verdict = await proofClient.submitVerification({
+      conversationId,
+      challengeId: challenge.challengeId,
+      submissionId: INTAKE_SUBMISSION,
+      code: VERIFICATION_CODE,
+    });
+    check(
+      `${prefix}: the ordinary valid proof settles as verified`,
+      verdict.outcome === 'verified',
+      `outcome=${verdict.outcome}`,
+    );
+    await waitFor(`${prefix}: the case authority to be proved`, async () => {
+      const state = await proofClient.getConversation({ conversationId });
+      return state.access === 'verified' ? state : null;
+    });
+    const finalized = await waitFor(`${prefix}: the held turn's finalized reply`, async () => {
+      const page = await proofClient.listMessages({ conversationId, limit: 100 });
+      return page.messages.filter((message) => message.role !== 'customer').length >= 2 ? page : null;
+    });
+    check(
+      `${prefix}: the held turn still holds its one admitted inbound`,
+      finalized.messages.filter((message) => message.role === 'customer').length === 1,
+      `messages=${finalized.messages.length}`,
+    );
+    const publishedReply = finalized.messages.filter((message) => message.role !== 'customer').at(-1) ?? null;
+    check(`${prefix}: the finalized reply is a server message of its own`, UUID.test(publishedReply?.messageId ?? ''));
+
+    // ---- the ordinary read of the finalized transcript, dropped after its body and then repeated.
+    const readLane = createObservingFetch({ dropOperation: 'read_messages' });
+    const readClient = laneClient({ sdk, origin: APP_ORIGIN, lane: readLane });
+    let readFailure = null;
+    try {
+      await readClient.listMessages({ conversationId, limit: 100 });
+    } catch (error) {
+      readFailure = error;
+    }
+    const droppedRead = readLane.takeDropped();
+    check(
+      `${prefix}: a dropped ordinary read is a transport failure with no committed write`,
+      readFailure?.name === 'ConversationsNetworkError' && readFailure.commitUnknown === false,
+      readFailure?.name ?? 'no_failure',
+    );
+    check(
+      `${prefix}: the dropped read had already served the finalized transcript`,
+      droppedRead?.status === 200
+        && (droppedRead?.body?.messages ?? []).some((message) => message.messageId === publishedReply?.messageId),
+      `status=${droppedRead?.status ?? 'none'}`,
+    );
+    const reread = await readClient.listMessages({ conversationId, limit: 100 });
+    check(
+      `${prefix}: the ordinary read retry answers the same finalized message identities`,
+      JSON.stringify(reread.messages.map((message) => message.messageId))
+        === JSON.stringify((droppedRead?.body?.messages ?? []).map((message) => message.messageId)),
+    );
+    check(
+      `${prefix}: the retried read is a second request with its own id`,
+      readLane.records.length === 2
+        && (readLane.records[0].requestId ?? '') !== ''
+        && readLane.records[0].requestId !== readLane.records[1].requestId,
+      `requests=${readLane.records.length}`,
+    );
+
+    // ---- the durable outcome, read independently of every answer above.
+    const settled = await readMountedState(conversationId);
+    check(`${prefix}: the settled lane can be read back`, settled !== null, 'observation_unavailable');
+    if (settled === null) return null;
+    check(
+      `${prefix}: exactly one durable held publication was realized`,
+      transcriptCount(settled, 'assistant', 'model_reply') === 1 && settled.members.length === 3,
+      `replies=${transcriptCount(settled, 'assistant', 'model_reply')} members=${settled.members.length}`,
+    );
+    check(
+      `${prefix}: the proof is one persisted verified verdict with one completed grant`,
+      settled.verdicts.length === 1
+        && settled.verdicts[0].result === 'verified'
+        && settled.completions.length === 1
+        && settled.completions[0].state === 'completed'
+        && settled.continuations.length === 1
+        && settled.continuations[0].state === 'completed',
+    );
+    check(
+      `${prefix}: the one turn was released and nothing was admitted by the proof`,
+      settled.turns.length === 0 && settled.admissions === beforeRestart.admissions,
+      `turns=${settled.turns.length} admissions=${settled.admissions}`,
+    );
+    check(
+      `${prefix}: the case holds its one identity audit`,
+      (settled.audits.find((row) => row.kind === 'identity_verified')?.count ?? 0) === 1,
+    );
+
+    const ledger = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the provider realized one acceptance and one matched proof for this tenant`,
+      ledger !== null
+        && ledger.issuanceAcceptances === 1
+        && ledger.issuanceKeys === 1
+        && ledger.results === 1
+        && ledger.matchedResults === 1,
+      ledger === null
+        ? 'unavailable'
+        : `acceptances=${ledger.issuanceAcceptances} results=${ledger.matchedResults}`,
+    );
+    check(
+      `${prefix}: the provider's invocation rows are counted independently of its realized effects`,
+      ledger !== null
+        && ledger.issuanceInvocations >= 1
+        && ledger.proofInvocations >= 1
+        && ledger.proofCorrelations === 1,
+      ledger === null ? 'unavailable' : `issuance=${ledger.issuanceInvocations} proof=${ledger.proofInvocations}`,
+    );
+
+    const booking = readBookingLedger();
+    check(
+      `${prefix}: the ordinary lane realized no booking write`,
+      booking.present === false,
+      booking.present ? `digest=${booking.digest}` : '',
+    );
+
+    const summary = {
+      label: 'conversations-mounted-intake',
+      conversation: digest(conversationId),
+      statuses: { start: 201, send: 202, retry: 202, proof: 200, page: 200 },
+      counts: {
+        admissions: settled.admissions,
+        receipts: settled.receipts.length,
+        turns: settled.turns.length,
+        members: settled.members.length,
+        modelReplies: transcriptCount(settled, 'assistant', 'model_reply'),
+        checkpoints: settled.checkpoints.length,
+        fingerprints: settled.fingerprints,
+        conversations: settled.conversations,
+      },
+      provider: ledger,
+      effects: { bookingLedger: booking.named ? (booking.present ? 'present' : 'absent') : 'not_named' },
+      listeners: { first: APP_PORT, second: SECOND_APP_PORT },
+    };
+    const path = writeMountedObservationFile('mounted-intake-observation.json', summary);
+    console.log(
+      path === null
+        ? `observation mounted-intake replies=${summary.counts.modelReplies} turns=${summary.counts.turns}`
+        : `observation mounted-intake written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+    );
+    reportMountedLaneRemaining(
+      prefix,
+      'a crash inside the intake transaction or between the provider call and the activation, a lost final '
+        + 'reply, two equal or two different keys racing for a row no caller has committed yet, the pretrim '
+        + 'length and equal-redaction conflict, a proof-in-text refusal and a checkpoint rollback stay owed: '
+        + 'none of them is implemented or exercised here.',
+    );
+    return summary;
+  } finally {
+    await closeLive();
+  }
+}
+
+/**
+ * `--mounted-single-turn`: one held turn, a concurrent refusal, an interrupted proof and the winner's release.
+ *
+ * What this lane exercises, in order: one conversation whose first message is admitted, waited for at
+ * its own stable awaiting-verification state — the challenge active and no proof sent; a distinct valid
+ * `M` of the same principal and the exact winner replay delivered together, of which exactly one is an
+ * ordinary accepted receipt and the other the contract's typed `409 turn_pending`, recorded as one
+ * owned intake refusal, leaving no receipt, turn or replay fingerprint for the refused `M`; one valid
+ * proof whose committed `200` is dropped, with the persisted verdict, completion, refusal record and
+ * slot read back before the restart; a fresh compiled listener against the same fixture authority and
+ * the exact bodyless proof retry issued twice; exactly one finalized reply, one completed continuation
+ * and the one turn released; and finally the previously refused `M` presented with explicit ordinary
+ * text, admitted exactly once, with its own ordinary publication and no further provider effect.
+ *
+ * The only controlled seam here is a dropped committed response. That proves a committed answer is
+ * recoverable; it says nothing about a process killed inside the proof transaction, which this lane
+ * reports as unproven rather than as passed.
+ */
+async function runMountedSingleTurnLane({ sdk }) {
+  const prefix = 'mounted single turn';
+  await prepareMountedLane({ prefix, lanePair: SELECTED_PAIR });
+
+  const live = [];
+  const closeLive = async () => {
+    for (const listener of live) {
+      await stopProcess(listener.state);
+      untrackApplication(listener.state);
+    }
+  };
+
+  try {
+    const first = await startMountedListener({ prefix: `${prefix} first` });
+    live.push(first);
+
+    const lane = createObservingFetch();
+    const client = laneClient({ sdk, origin: APP_ORIGIN, lane });
+    const startAnswer = await client.startConversation({ idempotencyKey: TURN_START_KEY });
+    const conversationId = startAnswer.conversationId;
+    check(
+      `${prefix}: the SDK start names a canonical conversation`,
+      typeof conversationId === 'string' && UUID.test(conversationId),
+    );
+    if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+
+    const winner = await client.sendMessage({
+      conversationId,
+      clientMessageId: TURN_WINNER,
+      text: M1_TEXT,
+    });
+    check(
+      `${prefix}: the first message of the case is admitted`,
+      winner.status === 'accepted' && winner.clientMessageId === TURN_WINNER && UUID.test(winner.messageId ?? ''),
+    );
+
+    // ---- the held first turn at its naturally stable awaiting-verification state.
+    const challenge = await waitFor(`${prefix}: the held challenge`, async () => {
+      const state = await client.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    const held = await readMountedState(conversationId);
+    check(`${prefix}: the held lane can be read back`, held !== null, 'observation_unavailable');
+    if (held === null) return null;
+    check(
+      `${prefix}: the held turn is the admitted winner and no proof was settled`,
+      held.turns.length === 1
+        && held.turn?.clientMessageId === TURN_WINNER
+        && held.admissions === 1
+        && held.verdicts.length === 0
+        && held.proofScopes === 1,
+      `turns=${held.turns.length} admissions=${held.admissions} verdicts=${held.verdicts.length}`,
+    );
+    const turnPendingAudit = await readIntakeRefusalCount('turn_pending');
+    check(`${prefix}: no occupied-turn refusal was recorded before this lane's own`, turnPendingAudit === 0);
+
+    // ---- a distinct valid M and the exact winner replay, delivered together.
+    const loserLane = createObservingFetch();
+    const replayLane = createObservingFetch();
+    const loserClient = laneClient({ sdk, origin: APP_ORIGIN, lane: loserLane });
+    const replayClient = laneClient({ sdk, origin: APP_ORIGIN, lane: replayLane });
+    const [loserOutcome, replayOutcome] = await Promise.allSettled([
+      loserClient.sendMessage({ conversationId, clientMessageId: TURN_LOSER, text: M1_TEXT }),
+      replayClient.sendMessage({ conversationId, clientMessageId: TURN_WINNER, text: M1_TEXT }),
+    ]);
+    const refused = loserOutcome.status === 'rejected' ? loserOutcome.reason : null;
+    check(
+      `${prefix}: exactly one of the two concurrent deliveries answers an ordinary receipt`,
+      replayOutcome.status === 'fulfilled'
+        && replayOutcome.value.status === 'accepted'
+        && replayOutcome.value.messageId === winner.messageId
+        && replayOutcome.value.acceptedAt === winner.acceptedAt,
+      replayOutcome.status === 'fulfilled' ? 'receipt_mismatch' : (replayOutcome.reason?.name ?? 'rejected'),
+    );
+    check(
+      `${prefix}: the distinct message is refused with the contract's typed 409 turn_pending`,
+      refused?.name === 'ConversationsError' && refused?.status === 409 && refused?.code === 'turn_pending',
+      refused === null ? 'no_refusal' : `${refused.name}:${refused.code}:${refused.status}`,
+    );
+    check(
+      `${prefix}: the two deliveries are two requests with distinct request ids`,
+      loserLane.records.length === 1
+        && replayLane.records.length === 1
+        && (replayLane.records[0].requestId ?? '') !== ''
+        && replayLane.records[0].requestId !== loserLane.records[0].requestId,
+    );
+
+    const afterRefusal = await readMountedState(conversationId);
+    const turnPendingAfter = await readIntakeRefusalCount('turn_pending');
+    check(
+      `${prefix}: the refusal is exactly one owned intake audit of this company`,
+      turnPendingAudit !== null && turnPendingAfter === turnPendingAudit + 1,
+      turnPendingAudit === null ? 'unavailable' : `before=${turnPendingAudit} after=${turnPendingAfter}`,
+    );
+    check(
+      `${prefix}: the refused message left no receipt, turn or fingerprint of its own`,
+      afterRefusal !== null
+        && receiptFor(afterRefusal, TURN_LOSER) === null
+        && afterRefusal.receipts.length === held.receipts.length
+        && afterRefusal.turns.length === 1
+        && afterRefusal.turn?.clientMessageId === TURN_WINNER
+        && afterRefusal.fingerprints === held.fingerprints
+        && afterRefusal.admissions === held.admissions,
+      afterRefusal === null
+        ? 'observation_unavailable'
+        : `receipts=${afterRefusal.receipts.length} fingerprints=${afterRefusal.fingerprints}`
+          + ` admissions=${afterRefusal.admissions}`,
+    );
+    check(
+      `${prefix}: the winner is still the sole occupied turn and nothing was published`,
+      afterRefusal !== null
+        && transcriptCount(afterRefusal, 'assistant', 'model_reply') === 0,
+    );
+
+    const ledgerBeforeProof = await readProviderLedgerCounts();
+
+    // ---- one valid proof, whose committed answer is dropped in the observing Fetch.
+    const proofLane = createObservingFetch({ dropOperation: 'verify' });
+    const proofClient = laneClient({ sdk, origin: APP_ORIGIN, lane: proofLane });
+    let proofFailure = null;
+    try {
+      await proofClient.submitVerification({
+        conversationId,
+        challengeId: challenge.challengeId,
+        submissionId: TURN_SUBMISSION,
+        code: VERIFICATION_CODE,
+      });
+    } catch (error) {
+      proofFailure = error;
+    }
+    const droppedProof = proofLane.takeDropped();
+    check(
+      `${prefix}: a dropped proof answer is a network failure with a possibly committed write`,
+      proofFailure?.name === 'ConversationsNetworkError' && proofFailure.commitUnknown === true,
+      proofFailure?.name ?? 'no_failure',
+    );
+    check(
+      `${prefix}: the dropped proof answer had already served a verified 200`,
+      droppedProof?.status === 200 && droppedProof?.body?.outcome === 'verified',
+      `status=${droppedProof?.status ?? 'none'}`,
+    );
+
+    const afterProof = await readMountedState(conversationId);
+    check(
+      `${prefix}: the committed proof is one persisted verified verdict before the restart`,
+      afterProof !== null
+        && afterProof.verdicts.length === 1
+        && afterProof.verdicts[0].result === 'verified'
+        && afterProof.completions.length === 1
+        && afterProof.continuations.length === 1
+        && afterProof.admissions === held.admissions,
+      afterProof === null ? 'observation_unavailable' : `verdicts=${afterProof.verdicts.length}`,
+    );
+
+    // ---- the old listener proved closed, then the exact bodyless proof retry twice on the restart.
+    await closeMountedListener(`${prefix} first`, first);
+    live.length = 0;
+    const restarted = await startMountedListener({ prefix: `${prefix} restarted` });
+    live.push(restarted);
+
+    const retried = [];
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      retried.push(await proofClient.retryVerification({
+        conversationId,
+        challengeId: challenge.challengeId,
+        submissionId: TURN_SUBMISSION,
+      }));
+    }
+    check(
+      `${prefix}: the exact bodyless proof retry answers the same verdict twice across the restart`,
+      retried.length === 2 && retried.every((answer) => answer.outcome === 'verified'),
+      retried.map((answer) => answer.outcome).join(','),
+    );
+    const retryRecords = proofLane.records.filter((record) => record.operation === 'verify_retry');
+    check(
+      `${prefix}: each retry is the exact bodyless request, and its own request`,
+      retryRecords.length === 2
+        && retryRecords.every((record) => record.bodyless === true && (record.requestId ?? '') !== '')
+        && retryRecords[0].requestId !== retryRecords[1].requestId,
+      `retries=${retryRecords.length}`,
+    );
+
+    // ---- exactly one finalized reply, one completed continuation and the one turn released.
+    const finalized = await waitFor(`${prefix}: the finalized held reply`, async () => {
+      const page = await client.listMessages({ conversationId, limit: 100 });
+      return page.messages.filter((message) => message.role !== 'customer').length >= 2 ? page : null;
+    });
+    const publishedReply = finalized.messages.filter((message) => message.role !== 'customer').at(-1) ?? null;
+    check(`${prefix}: the finalized reply is a server message of its own`, UUID.test(publishedReply?.messageId ?? ''));
+
+    const settled = await readMountedState(conversationId);
+    check(
+      `${prefix}: the restart kept the persisted proof and settled it exactly once`,
+      settled !== null
+        && settled.verdicts.length === 1
+        && settled.verdicts[0].result === 'verified'
+        && settled.verdicts[0].settledAt === afterProof?.verdicts[0]?.settledAt
+        && settled.completions.length === 1
+        && settled.completions[0].state === 'completed'
+        && settled.continuations.length === 1
+        && settled.continuations[0].state === 'completed',
+      settled === null ? 'observation_unavailable' : `completions=${settled.completions.length}`,
+    );
+    check(
+      `${prefix}: exactly one final reply was published and the one turn released`,
+      settled !== null
+        && transcriptCount(settled, 'assistant', 'model_reply') === 1
+        && settled.turns.length === 0
+        && settled.admissions === held.admissions,
+      settled === null
+        ? 'observation_unavailable'
+        : `replies=${transcriptCount(settled, 'assistant', 'model_reply')} turns=${settled.turns.length}`,
+    );
+    check(
+      `${prefix}: the case holds its one identity audit`,
+      (settled?.audits.find((row) => row.kind === 'identity_verified')?.count ?? 0) === 1,
+    );
+
+    // The provider's own counts after the proof settled: what the fresh message below must not move.
+    const ledgerAfterProof = await readProviderLedgerCounts();
+
+    // ---- the previously refused M, presented again with explicit ordinary input.
+    const loserAccepted = await loserClient.sendMessage({
+      conversationId,
+      clientMessageId: TURN_LOSER,
+      text: M1_TEXT,
+    });
+    check(
+      `${prefix}: the previously refused message is admitted exactly once with its own receipt`,
+      loserAccepted.status === 'accepted'
+        && loserAccepted.clientMessageId === TURN_LOSER
+        && UUID.test(loserAccepted.messageId ?? '')
+        && loserAccepted.messageId !== winner.messageId,
+    );
+    const afterFresh = await readMountedState(conversationId);
+    check(
+      `${prefix}: that admission advanced the committed counter by exactly one`,
+      afterFresh !== null
+        && afterFresh.admissions === held.admissions + 1
+        && afterFresh.receipts.length === held.receipts.length + 1
+        && afterFresh.turns.length === 1
+        && afterFresh.turn?.clientMessageId === TURN_LOSER,
+      afterFresh === null ? 'observation_unavailable' : `admissions=${afterFresh.admissions}`,
+    );
+    const secondPublication = await waitFor(`${prefix}: the fresh message's own reply`, async () => {
+      const page = await client.listMessages({ conversationId, limit: 100 });
+      return page.messages.filter((message) => message.role !== 'customer').length >= 3 ? page : null;
+    });
+    check(
+      `${prefix}: the fresh message is published ordinarily and the turn is released again`,
+      secondPublication.messages.filter((message) => message.role === 'customer').length === 2,
+      `messages=${secondPublication.messages.length}`,
+    );
+    const final = await readMountedState(conversationId);
+    check(
+      `${prefix}: the fresh turn published one more reply and released its slot`,
+      final !== null
+        && transcriptCount(final, 'assistant', 'model_reply') === 2
+        && final.turns.length === 0
+        && final.verdicts.length === 1
+        && final.completions.length === 1,
+      final === null
+        ? 'observation_unavailable'
+        : `replies=${transcriptCount(final, 'assistant', 'model_reply')} turns=${final.turns.length}`,
+    );
+
+    // ---- the provider's own ledger, counted separately from what the application committed.
+    const ledgerAfter = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the case realized one acceptance and one matched proof, and the fresh message added none`,
+      ledgerBeforeProof !== null
+        && ledgerAfterProof !== null
+        && ledgerAfter !== null
+        && ledgerAfter.issuanceAcceptances === 1
+        && ledgerAfter.issuanceKeys === 1
+        && ledgerAfter.results === 1
+        && ledgerAfter.matchedResults === 1
+        && ledgerAfter.proofCorrelations === 1
+        && ledgerAfter.results === ledgerAfterProof.results
+        && ledgerAfter.matchedResults === ledgerAfterProof.matchedResults
+        && ledgerAfter.proofInvocations === ledgerAfterProof.proofInvocations
+        && ledgerAfter.proofCorrelations === ledgerAfterProof.proofCorrelations
+        && ledgerAfter.issuanceAcceptances === ledgerAfterProof.issuanceAcceptances
+        && ledgerAfter.issuanceInvocations === ledgerAfterProof.issuanceInvocations,
+      ledgerAfter === null
+        ? 'unavailable'
+        : `results=${ledgerAfter.results} proof=${ledgerAfter.proofInvocations}`,
+    );
+    check(
+      `${prefix}: the proof itself is the case's one provider check, entered after nothing was entered`,
+      ledgerBeforeProof !== null
+        && ledgerAfterProof !== null
+        && ledgerBeforeProof.results === 0
+        && ledgerBeforeProof.proofInvocations === 0
+        && ledgerAfterProof.results === 1
+        && ledgerAfterProof.proofInvocations >= 1,
+      ledgerAfterProof === null
+        ? 'unavailable'
+        : `before=${ledgerBeforeProof?.proofInvocations ?? 'unavailable'} after=${ledgerAfterProof.proofInvocations}`,
+    );
+    const booking = readBookingLedger();
+    check(
+      `${prefix}: the ordinary lane realized no booking write`,
+      booking.present === false,
+      booking.present ? `digest=${booking.digest}` : '',
+    );
+
+    const summary = {
+      label: 'conversations-mounted-single-turn',
+      conversation: digest(conversationId),
+      statuses: { start: 201, winner: 202, replay: 202, refused: 409, proof: 200, retry: 200, page: 200 },
+      counts: {
+        admissions: final?.admissions ?? null,
+        receipts: final?.receipts.length ?? null,
+        turns: final?.turns.length ?? null,
+        modelReplies: final === null ? null : transcriptCount(final, 'assistant', 'model_reply'),
+        verdicts: final?.verdicts.length ?? null,
+        completions: final?.completions.length ?? null,
+        fingerprints: final?.fingerprints ?? null,
+        identities: (final?.audits.find((row) => row.kind === 'identity_verified')?.count ?? 0),
+      },
+      provider: ledgerAfter,
+      effects: { bookingLedger: booking.named ? (booking.present ? 'present' : 'absent') : 'not_named' },
+      unproven: 'a process killed inside the proof transaction (this lane only drops a committed answer)',
+    };
+    const path = writeMountedObservationFile('mounted-single-turn-observation.json', summary);
+    console.log(
+      path === null
+        ? `observation mounted-single-turn replies=${summary.counts.modelReplies} turns=${summary.counts.turns}`
+        : `observation mounted-single-turn written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+    );
+    reportMountedLaneRemaining(
+      prefix,
+      'a process killed inside the proof transaction is not exercised — the only controlled seam here is a '
+        + 'dropped committed answer, which proves recovery of a committed verdict and says nothing about an '
+        + 'unfinished settlement. The pre-publication model/connector pause, a negative retry raced against a '
+        + 'delayed original, cross-owner and malformed deliveries are not run here either.',
+    );
+    return summary;
+  } finally {
+    await closeLive();
+  }
+}
+
+/** Dispatch the one selected mounted mode, on its own pair and with its own ports. */
+async function runMountedMode({ sdk }) {
+  if (MODE === '--mounted-intake') {
+    await requireFreePorts({
+      includeRefusal: false,
+      extra: [['second compiled listener', SECOND_APP_PORT]],
+    });
+    return runMountedIntakeLane({ sdk });
+  }
+  await requireFreePorts({ includeRefusal: false });
+  return runMountedSingleTurnLane({ sdk });
+}
+
 // ------------------------------------------------------------------------------------- lifecycle
 
 /** Everything this run started, so a failure at any point still closes it. */
@@ -3871,10 +5368,6 @@ async function main() {
       + ` candidate_sha256=${INSTALLATION.candidateDigest}`,
   );
 
-  // The artifact is the expectation of the lane below, so it is compared with this file before a
-  // listener exists rather than after a request has been made.
-  checkContractParity();
-
   // The interpreter runs the assistant and loads the artifact, so its assistant service and its own
   // PyYAML (`yaml`, which the repository's `uvicorn[standard]` requirement supplies) are both proved
   // here, before a listener exists.
@@ -3887,6 +5380,14 @@ async function main() {
   });
   const pythonExit = await pythonProbe.exited;
   check('the configured interpreter can run the assistant', pythonExit.code === 0, `code=${pythonExit.code ?? 'signal'}`);
+
+  // A mounted mode is selected by itself on its own pair: it runs its one narrow lane and none of the
+  // parser, wire, size or `curl` extras below, which stay the ordinary journey's own evidence.
+  if (MODE !== null) return runMountedMode({ sdk });
+
+  // The artifact is the expectation of the lane below, so it is compared with this file before a
+  // listener exists rather than after a request has been made.
+  checkContractParity();
 
   // The ordinary command an operator's shell would use, proved present before it is relied on. A
   // missing `curl` is a missing precondition, not a failure of the surface.
@@ -3901,7 +5402,11 @@ async function main() {
   if (curlExit.code !== 0) fatal('curl is required by the wire lane of this driver and is not installed.');
   check('curl is installed for the wire lane', curlExit.code === 0);
 
-  check('the application DSN and the provider ledger are two databases', APPLICATION.database !== LEDGER.database);
+  if (JOURNEY_PAIR === null) fatal('DATABASE_URL and CONVERSATIONS_FIXTURE_LEDGER_DSN are required.');
+  check(
+    'the application DSN and the provider ledger are two databases',
+    JOURNEY_PAIR.application.database !== JOURNEY_PAIR.ledger.database,
+  );
   await requireFreePorts();
   await requireFreshApplicationDatabase();
   await requireProviderLedgerTables();
