@@ -829,11 +829,24 @@ export function createConciergeRepositories(
       return rows[0] ?? null;
     },
     listForCase: (companyId, caseId) => readOperations(companyId, { caseId }),
+    // Filter before the page limit so permanently ineligible history cannot crowd out
+    // legacy booking work. Recovery still checks the durable origin under lock.
     async findRecoverable(input) {
       const staleBefore = new Date(input.staleBefore);
       const rows = await prisma.operation.findMany({
         where: {
           companyId: input.companyId,
+          serviceCase: {
+            is: {
+              origin: {
+                is: {
+                  origin: { in: ['legacy_web_chat', 'legacy_channel'] },
+                  classification: 'proven',
+                  capability: 'legacy_booking',
+                },
+              },
+            },
+          },
           OR: [
             { status: 'unknown' },
             { requiresReconciliation: true },
