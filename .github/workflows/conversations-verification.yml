@@ -1,0 +1,162 @@
+name: Conversations hosted verification
+
+# Narrow verification lane for the Conversations integration branch: no deployment, no
+# environment, no provider credential and no external service. Selections this hosted runner
+# cannot honestly score are named BLOCKED and exit 2, so nothing turns green by absence.
+on:
+  push:
+    branches:
+      - MichaelF/conversations-local-integration
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conversations-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: 'true'
+  TURBO_TELEMETRY_DISABLED: '1'
+  TURBO_CACHE: local:rw
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-postgres:
+    name: Build, repository regression and both PostgreSQL lanes
+    if: ${{ github.event.deleted == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Attest the checkout, the runner, git and the architecture
+        run: bash .github/ci/conversations-ci.sh assert-head
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+          package-manager-cache: false
+      - name: Install pnpm 10.12.1 from the public registry into the runner temp
+        run: bash .github/ci/conversations-ci.sh setup-tools
+      - name: Install the workspace from the frozen lockfile
+        run: pnpm install --frozen-lockfile
+      - name: Generate the Prisma client
+        run: bash .github/ci/conversations-ci.sh run build-generate -- pnpm db:generate
+      - id: build
+        name: Build, typecheck and repository regression (DB-gated suites report skips)
+        run: |
+          unset DATABASE_URL TEST_DATABASE_URL CONVERSATIONS_FIXTURE_LEDGER_DSN
+          bash .github/ci/conversations-ci.sh run verify -- pnpm verify
+      - name: Existing seeded postgres:16-alpine verification, unchanged
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash .github/ci/conversations-ci.sh db-seeded
+      - name: Pinned linux/amd64 container, migrate deploy and the API suite
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash .github/ci/conversations-ci.sh db-api
+      - name: Keep the single safe manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conversations-manifest-build-postgres
+          path: ${{ runner.temp }}/conversations-ci-evidence-k7q2/manifest.tsv
+          if-no-files-found: warn
+          retention-days: 5
+
+  sdk-and-contract:
+    name: SDK artifact, confined installed consumer and independent contract lint
+    if: ${{ github.event.deleted == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Attest the checkout, the runner, git and the architecture
+        run: bash .github/ci/conversations-ci.sh assert-head
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: 3.12.16
+      - name: Install pnpm 10.12.1 and standalone TypeScript 5.8.3 outside the checkout
+        run: bash .github/ci/conversations-ci.sh setup-tools --tsc
+      - name: Install the workspace from the frozen lockfile
+        run: pnpm install --frozen-lockfile
+      - name: Acquire hashed wheels and install them offline into a dedicated venv
+        run: bash .github/ci/conversations-ci.sh venv-lint .github/ci/requirements-lint-py312.txt
+      - name: Test, pack and inventory the SDK, then lint the packed contract
+        run: bash .github/ci/conversations-ci.sh sdk-pack
+      - name: Offline install, parity, matcher, CLI journey and contract lint in a namespace
+        run: bash .github/ci/conversations-ci.sh isolated
+      - name: Keep the single safe manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conversations-manifest-sdk-and-contract
+          path: ${{ runner.temp }}/conversations-ci-evidence-k7q2/manifest.tsv
+          if-no-files-found: warn
+          retention-days: 5
+
+  mounted-selections:
+    name: Ordinary mounted selections (named BLOCKED)
+    if: ${{ github.event.deleted == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Attest the checkout, the runner, git and the architecture
+        run: bash .github/ci/conversations-ci.sh assert-head
+      - name: Name every mounted selection this run cannot score
+        run: |
+          bash .github/ci/conversations-ci.sh blocked \
+            '--subset prepared-recovery=needs a migrated app/ledger pair, a provisioned tenant key and egress-isolated mounted HTTP work, none of which exists here' \
+            '--subset mounted-cli-operator=needs the compiled listener with the AI wheels and the signed loopback assistant over a fresh isolated app/ledger pair' \
+            '--subset pages=guarded pagination is present here, but it is blocked without a fresh fixture DB pair and verified egress isolation' \
+            '--group parser-and-contract (mounted portion)=needs the compiled listener with synthetic fixture data and its own namespace, which this run does not provision' \
+            'booking-independent-counts=those counts are required only with the booking fixture, which is not provisioned here'
+      - name: Keep the single safe manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conversations-manifest-mounted
+          path: ${{ runner.temp }}/conversations-ci-evidence-k7q2/manifest.tsv
+          if-no-files-found: warn
+          retention-days: 5
+
+  aggregate:
+    name: Aggregate Conversations gate (named BLOCKED)
+    if: ${{ github.event.deleted == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Attest the checkout, the runner, git and the architecture
+        run: bash .github/ci/conversations-ci.sh assert-head
+      - name: Report the aggregate standing
+        run: bash .github/ci/conversations-ci.sh aggregate
+      - name: Keep the single safe manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conversations-manifest-aggregate
+          path: ${{ runner.temp }}/conversations-ci-evidence-k7q2/manifest.tsv
+          if-no-files-found: warn
+          retention-days: 5
