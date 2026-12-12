@@ -103,7 +103,7 @@ up() {
   # shellcheck disable=SC2329 # reached only through the EXIT trap below
   cleanup() {
     rc=$?
-    if [ "$rc" != 0 ]; then stop || true; fi
+    if [ "$rc" != 0 ]; then stop_pair || true; fi
     exit "$rc"
   }
   trap cleanup EXIT
@@ -206,7 +206,7 @@ unverified() {
   return 2
 }
 
-stop() {
+stop_pair() {
   local name='' ids='' id='' count=0 rc=0 owner=''
   # The credentials never outlive the step, whatever the container's state turns out to be.
   rm -f -- "$DSN_FILE"
@@ -244,6 +244,16 @@ stop() {
   fi
   note 'prepared-cleanup  container=removed  dbs=discarded  volumes=none  exit=0  reason=removal'
   rm -f -- "$CONTAINER_FILE"
+}
+
+# The same fixture-owner check the launcher's exit handler uses runs first on the workflow's
+# always-run path. Dispose of the database handover even if child cleanup needs another retry.
+stop() {
+  local fixture_status=0 pair_status=0
+  bash "$CI" prepared-fixture-cleanup || fixture_status=$?
+  stop_pair || pair_status=$?
+  [ "$fixture_status" = 0 ] || return "$fixture_status"
+  return "$pair_status"
 }
 
 case "${1:-}" in

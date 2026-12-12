@@ -98,7 +98,7 @@ reason_known() {
     app-slot-absent|app-slot-address|app-slot-port) : ;;
     ledger-slot-absent|ledger-slot-address|ledger-slot-port) : ;;
     tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled|sealed) : ;;
-    toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start) : ;;
+    toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start|relay-close|child-owner|cleanup) : ;;
     slot-database|slot-port|port-flag|port-conflict|timeout|usage|sandbox|confined) : ;;
     docker|runtime|postgres|pair|pair-label|pair-state|pair-image|pair-shm|pair-port) : ;;
     acl|secrets|stage|stage-link) : ;;
@@ -130,6 +130,10 @@ public_text() {
       # one of these two tokens, the count is the allowlist's own length, and only a matched verdict is
       # a line this lane accepts — a difference is the launcher's own BLOCKED reason instead.
       [[ $text =~ ^SEALED\ phase=(staged|after-child)\ files=${#DIGEST_PATHS[@]}\ digests=sha256\ verdict=matched$ ]] \
+        || return 1
+      ;;
+    CLEANUP)
+      [[ $text =~ ^CLEANUP\ child=(absent|removed|unverified|unrun)\ relay=(closed|unverified|unrun)\ material=(removed|unverified|unrun)$ ]] \
         || return 1
       ;;
     DIGEST)
@@ -304,6 +308,7 @@ identity() {
 run_lane() {
   local log="$EVIDENCE/stage-prepared-lane.log" rc=0 line text rejected=0 saw_inputs=0
   local path='' sha='' complete=1 digests=matched
+  local sealed_before=0 sealed_after=0 cleanup_ok=0 cleanup=matched
   local -A seen=()
   # Both slots the launcher needs, and the pair it inspects, start empty in this scope before the
   # private files are sourced, so an ambient value in the runner's environment cannot stand in for a
@@ -353,6 +358,10 @@ run_lane() {
         seen[$path]=$(( ${seen[$path]:-0} + 1 ))
         ;;
       'INPUTS '*) saw_inputs=1; note "$line" ;;
+      'SEALED phase=staged '*) sealed_before=$((sealed_before + 1)); note "$line" ;;
+      'SEALED phase=after-child '*) sealed_after=$((sealed_after + 1)); note "$line" ;;
+      'CLEANUP child=removed relay=closed material=removed')
+        cleanup_ok=$((cleanup_ok + 1)); note "$line" ;;
       *) note "$line" ;;
     esac
   done < "$log"
@@ -363,9 +372,13 @@ run_lane() {
       [ "${seen[$path]:-0}" = 1 ] || complete=0
     done
   fi
+  if [ "$rc" = 0 ]; then
+    if [ "$sealed_before" != 1 ] || [ "$sealed_after" != 1 ]; then complete=0; fi
+    [ "$cleanup_ok" = 1 ] || cleanup=unverified
+  fi
   [ "$complete" = 1 ] || digests='incomplete'
-  if [ "$rejected" != 0 ] || [ "$complete" = 0 ]; then
-    note "prepared-output  verdict=rejected  lines=$rejected  digests=$digests"
+  if [ "$rejected" != 0 ] || [ "$complete" = 0 ] || [ "$cleanup" != matched ]; then
+    note "prepared-output  verdict=rejected  lines=$rejected  digests=$digests  cleanup=$cleanup"
     printf 'prepared-lane: the launcher printed output this lane does not accept\n' >&2
     [ "$rc" != 0 ] || rc=2
     return "$rc"
