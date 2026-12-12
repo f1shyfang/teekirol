@@ -4,8 +4,9 @@
 #   db-api | venv-lint <reqs> | sdk-pack | isolated | blocked <name>=<reason>... | aggregate
 # `run` captures stdout+stderr privately, prints the stage, the shell-escaped command and the exit
 # code, appends one manifest row and returns that code: captured output may hold addresses and
-# passwords, so it is never printed and never uploaded. sdk-in-namespace is the private half of
-# `isolated` and is not called from the workflow.
+# passwords, so it is never printed and never uploaded. sdk-in-namespace is the container half of
+# `isolated`: `isolated` binds one read-only allowlist into a pinned, network-less container and runs
+# that subcommand there. The workflow calls only the outer launcher.
 set -euo pipefail
 umask 077
 
@@ -25,6 +26,7 @@ usage() { sed -n '2,5p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'; }
 
 run() {
   local stage="$1" log rendered rc=0
+  case "$stage" in ''|*[!a-z0-9-]*) die "run: stage name must match [a-z0-9-]+: $stage" ;; esac
   shift; [ "${1:-}" = '--' ] || die 'run: expected <stage> -- <cmd...>'
   shift; [ "$#" -ge 1 ] || die 'run: no command'
   log="$EVIDENCE/stage-$stage.log"; rendered="$(printf '%q ' "$@")"
@@ -160,41 +162,40 @@ sdk_pack() {
   run openapi-lint-packed -- lint_installed "$EVIDENCE/packed/package/openapi/v1.yaml" "$EVIDENCE/packed/package"
 }
 
-# Constant root-side shell: loopback up only, then drop to the numeric identity with no supplementary
-# groups, no capabilities and no new privileges before `env -i "$@"`. Nothing in it is built from
-# arguments or the environment, and sudo never has to preserve one.
-# shellcheck disable=SC2016 # the dollar references are the confined shell's own, expanded there
-ROOT_SETUP='set -eu
-ip link set lo up
-uid="$1"; gid="$2"; shift 2
-case "$uid$gid" in *[!0-9]*) echo "isolated: non-numeric identity" >&2; exit 1 ;; esac
-exec /usr/bin/setpriv --reuid "$uid" --regid "$gid" --clear-groups --bounding-set=-all --no-new-privs /usr/bin/env -i "$@"'
+# One pinned public runtime for the real installed-SDK checks. There is no alternative image: the
+# boundary runs exactly this linux/amd64 digest, and an image that is not it is refused rather than
+# substituted.
+RUNTIME_IMAGE='ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486'
 
-# Launcher: unique marker, cleared first. No marker means no attestation, so the named BLOCKED exit
-# stands and there is no unrestricted fallback; when it exists the confined exit code is preserved.
-isolated() {
-  local tarball uid gid marker rc=0
-  tarball="$(cat "$EVIDENCE/sdk-tarball.txt" 2>/dev/null || true)"
-  [ -n "$tarball" ] && [ -f "$tarball" ] || die 'isolated: no packed tarball has been recorded'
-  uid="$(id -u)"; gid="$(id -g)"; marker="$EVIDENCE/isolation-attest-$(hex)"
-  rm -rf "$EVIDENCE/isolation"; rm -f "$marker"
-  mkdir -p "$EVIDENCE/isolation/home" "$EVIDENCE/isolation/tmp"
-  sudo -n true 2>/dev/null \
-    || blocked 'egress-isolation=passwordless sudo is unavailable, so no confined namespace can be entered'
-  sudo -n /usr/bin/unshare --net -- /bin/true 2>/dev/null \
-    || blocked 'egress-isolation=the network namespace could not be created, so the confined run cannot be entered'
-  sudo -n /usr/bin/unshare --net -- /bin/bash -c "$ROOT_SETUP" _ "$uid" "$gid" "PATH=$PATH" \
-    "HOME=$EVIDENCE/isolation/home" "TMPDIR=$EVIDENCE/isolation/tmp" "RUNNER_TEMP=$RUNNER_TEMP" \
-    /bin/bash "$ROOT/.github/ci/conversations-ci.sh" sdk-in-namespace "$marker" "$tarball" || rc=$?
-  [ -f "$marker" ] || { standing egress-isolation BLOCKED 'the namespace attestation marker was never created'; return 2; }
-  manifest "isolation  ATTESTED  marker=$(basename "$marker")  confined_exit=$rc"
-  return "$rc"
+# The one line the host accepts as evidence. The child prints it once, after every precondition below
+# has been read back from the kernel; the host matches it with `grep -Fxq`, so no partial, reordered or
+# absent line can stand in for it.
+ATTEST="CONVERSATIONS_EGRESS_ISOLATION_ATTESTED container=$RUNTIME_IMAGE lo-only no-egress-route loopback-tcp-ok uid=65532 gid=65532 caps=zero nnp=1 docker-socket-absent allowlist-only repo-ro root-ro"
+
+# Container-side refusal: one bounded token the host matches against its own fixed list. It exits 2
+# with no marker, and nothing is retried on the host.
+preflight_fail() { printf 'PREFLIGHT %s\n' "$1" >&2; exit 2; }
+
+# Every capability set this process holds must be present and empty: all five of the kernel's own
+# /proc/self/status fields are counted, so a missing one fails here as well as a populated one.
+capabilities_zero() {
+  awk '$1 == "CapInh:" || $1 == "CapPrm:" || $1 == "CapEff:" || $1 == "CapBnd:" || $1 == "CapAmb:" {
+         seen++
+         if ($2 != "0000000000000000") bad = 1
+       }
+       END { if (seen != 5 || bad) exit 1; exit 0 }' /proc/self/status
 }
 
-# `/proc/net/ipv6_route` has no header line and, in a bare network namespace, holds at most ::1/128 on
-# lo plus the kernel's own unreachable defaults: an all-zero destination, prefix 00 and flags 00200200
-# on lo. An empty table is fine too. Any record naming another device, or one that could carry a
-# packet off the host, is an egress route and fails here.
+# Every NoNewPrivs field the kernel reports must say 1, and at least one must be there.
+no_new_privs() {
+  awk '$1 == "NoNewPrivs:" { seen++; if ($2 != "1") bad = 1 }
+       END { if (seen < 1 || bad) exit 1; exit 0 }' /proc/self/status
+}
+
+# `/proc/net/ipv6_route` has no header line and, in a container network namespace, holds at most ::1/128
+# on lo plus the kernel's own unreachable defaults: an all-zero destination, prefix 00 and flags
+# 00200200 on lo. An empty table is fine too. Any record naming another device, or one that could
+# carry a packet off the host, is an egress route and fails here.
 ipv6_no_egress_route() {
   awk 'NF == 0 { next }
        $1 == "00000000000000000000000000000001" && $2 == "80" && $10 == "lo" { next }
@@ -202,45 +203,315 @@ ipv6_no_egress_route() {
        { exit 1 }' /proc/net/ipv6_route
 }
 
-# The unprivileged lab: loopback is the only interface, neither family has an egress route, and a
-# bounded Node round trip on 127.0.0.1 earns the marker. No marker, no confined evidence.
+# The outer half of the boundary. It builds one fresh private directory under RUNNER_TEMP holding a
+# 0755 allowlist the container can read (the private parent stays 0700) and an empty Docker config
+# directory the container never sees. Only that allowlist is bound into the container: the checkout,
+# RUNNER_TEMP itself, the Git data, this evidence directory, the runner's reporting files and the
+# daemon socket stay outside. The image is pulled once, by the pinned name, after the allowlist is staged.
+isolated() (
+  local tarball work stage repo config name sentinel log image_line npm_cli npm_root node_bin py_base
+  local lint_python lint_site helper module absent rc=0
+  local socket=/var/run/docker.sock
+  tarball="$(cat "$EVIDENCE/sdk-tarball.txt" 2>/dev/null || true)"
+  [ -n "$tarball" ] && [ -f "$tarball" ] \
+    || blocked 'egress-isolation=the staged SDK tarball is unavailable'
+  command -v docker > /dev/null 2>&1 \
+    || blocked 'egress-isolation=no docker client is installed, so no container boundary can be entered'
+  [ -S "$socket" ] \
+    || blocked 'egress-isolation=the local Docker socket is not a Unix socket, so no container boundary can be entered'
+
+  work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/conversations-sdk-docker.XXXXXXXX")"
+  stage="$work/input"; repo="$stage/repo"; config="$work/config"
+  sentinel="$work/sentinel-unmounted.txt"; name="conversations-sdk-$(hex)"
+  # Every host daemon call below goes through this one explicitly local Unix socket and an empty
+  # private config directory, with the runner's own DOCKER_* routing and TLS names dropped first, so
+  # no ambient host, context or certificate can redirect or wrap this launcher. Nothing is exported:
+  # the override lives only inside this subshell.
+  drun() {
+    env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+      -u DOCKER_TLS_CERTDIR DOCKER_CONFIG="$config" docker --host "unix://$socket" "$@"
+  }
+  # shellcheck disable=SC2329 # reached only through the EXIT trap below
+  cleanup() { drun rm -f "$name" > /dev/null 2>&1 || true; rm -rf -- "$work"; }
+  trap 'rc=$?; cleanup; exit "$rc"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM
+  mkdir -p "$config"; chmod 700 "$work" "$config"
+
+  # ------------------------------------------------------------ the allowlist, as fresh copies only
+  # The candidate repository is staged as its own subtree, /input/repo, so every toolchain this
+  # launcher provides sits beside it instead of inside the prefix the staged scripts read as ROOT.
+  mkdir -p "$repo/.github/ci" "$repo/tests/acceptance/conversations/lib" \
+    "$repo/packages/conversations/openapi" "$stage/sdk" "$stage/node/bin" \
+    "$stage/node/lib/node_modules" "$stage/tsc/bin" "$stage/python/bin" "$stage/python/lib"
+  cp "$ROOT/.github/ci/conversations-ci.sh" "$repo/.github/ci/conversations-ci.sh"
+  for helper in offline-consumer.sh openapi-lint.sh packaging-artifact-parity.test.mjs \
+    contract-response-matcher.test.mjs offline-cli-journey.test.mjs; do
+    cp "$ROOT/tests/acceptance/conversations/$helper" "$repo/tests/acceptance/conversations/$helper"
+  done
+  # The three modules the staged units import, and nothing else from lib.
+  for module in contract-artifact contract-answers installed-artifact; do
+    cp "$ROOT/tests/acceptance/conversations/lib/$module.mjs" "$repo/tests/acceptance/conversations/lib/$module.mjs"
+  done
+  # The candidate artifact keeps its path below the staged repository.
+  cp "$ROOT/packages/conversations/openapi/v1.yaml" "$repo/packages/conversations/openapi/v1.yaml"
+  cp "$tarball" "$stage/sdk/$(basename "$tarball")"
+
+  # The npm package root is the parent of the bin directory holding the resolved npm CLI, so that CLI
+  # is exactly <root>/bin/npm-cli.js; both the host resolution and the staged copy are read back.
+  node_bin="$(readlink -f "$(command -v node)")"
+  npm_cli="$(readlink -f "$(command -v npm)")"
+  npm_root="$(cd "$(dirname "$npm_cli")/.." && pwd -P)"
+  [ "$npm_cli" = "$npm_root/bin/npm-cli.js" ] \
+    || die "isolated: the resolved npm CLI is not <root>/bin/npm-cli.js: $npm_cli"
+  cp "$node_bin" "$stage/node/bin/node"; chmod 0755 "$stage/node/bin/node"
+  cp -a "$npm_root" "$stage/node/lib/node_modules/npm"
+  [ -f "$stage/node/lib/node_modules/npm/bin/npm-cli.js" ] \
+    || die "isolated: the staged npm tree has no bin/npm-cli.js below $npm_root"
+  ln -s ../lib/node_modules/npm/bin/npm-cli.js "$stage/node/bin/npm"
+
+  # The standalone TypeScript compiler the outer stage installed, symlinked at bin/tsc.
+  [ -d "$RUNNER_TEMP/tsc-$TSC_WANT/node_modules/typescript" ] \
+    || die "isolated: no standalone TypeScript $TSC_WANT tree in the runner temp"
+  cp -a "$RUNNER_TEMP/tsc-$TSC_WANT/node_modules/typescript" "$stage/typescript"
+  ln -s ../../typescript/bin/tsc "$stage/tsc/bin/tsc"
+
+  # The interpreter is the dedicated lint venv's own base binary, copied by its resolved path; its
+  # standard library is the base prefix's, minus the host's site-packages, and the independently
+  # staged lint site-packages is the only one this prefix resolves.
+  lint_python="$(sed -n 1p "$EVIDENCE/lint-paths.txt")"
+  lint_site="$(sed -n 2p "$EVIDENCE/lint-paths.txt")"
+  [ -n "$lint_python" ] && [ -x "$lint_python" ] || die 'isolated: the lint interpreter is not recorded'
+  [ -n "$lint_site" ] && [ -d "$lint_site" ] || die 'isolated: the lint site-packages are not recorded'
+  py_base="$("$lint_python" -c 'import sys; print(sys.base_prefix)')"
+  [ -f "$py_base/lib/python3.12/os.py" ] || die "isolated: no standard library at $py_base/lib/python3.12"
+  cp "$(readlink -f "$lint_python")" "$stage/python/bin/python3.12"
+  chmod 0755 "$stage/python/bin/python3.12"
+  # That binary carries an absolute compiled libpython RUNPATH for
+  # /opt/hostedtoolcache/Python/$PY_WANT/x64/lib, which does not exist in the container: the linker's
+  # libpython is staged at /input/python/lib. An inherited LD_LIBRARY_PATH is not enough, because a
+  # child may replace its whole environment (contract-artifact.mjs keeps only PATH and
+  # PYTHONDONTWRITEBYTECODE), so the interpreter is reached through this fixed wrapper, which sets
+  # the path itself and passes nothing else on. The raw binary keeps its staged path.
+  printf '%s\n' '#!/bin/sh' 'export LD_LIBRARY_PATH=/input/python/lib' \
+    'exec /input/python/bin/python3.12 "$@"' > "$stage/python/bin/python"
+  chmod 0755 "$stage/python/bin/python"
+  tar -C "$py_base/lib" --exclude='python3.12/site-packages' -cpf - python3.12 \
+    | tar -C "$stage/python/lib" -xpf -
+  cp -a "$py_base"/lib/libpython3.12.so* "$stage/python/lib/" 2> /dev/null || true
+  cp -a "$lint_site" "$stage/site-packages"
+  ln -s /input/site-packages "$stage/python/lib/python3.12/site-packages"
+
+  chmod -R a+rX "$stage"; chmod 0755 "$stage"
+
+  # ------------------------------------------------------------ one pinned image, by name only
+  if ! drun image inspect "$RUNTIME_IMAGE" > /dev/null 2>&1; then
+    run runtime-pull -- drun pull --platform linux/amd64 "$RUNTIME_IMAGE" \
+      || blocked 'egress-isolation=the pinned linux/amd64 runtime image could not be acquired from the public registry'
+  fi
+  image_line="$(drun image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{join .RepoDigests ","}}' "$RUNTIME_IMAGE")" \
+    || die "isolated: the pinned runtime image cannot be inspected: $RUNTIME_IMAGE"
+  case "$image_line" in
+    *'linux/amd64'*"${RUNTIME_IMAGE#*@}"*) : ;;
+    *) die "isolated: the observed runtime image is not the pinned linux/amd64 digest: $image_line" ;;
+  esac
+  manifest "runtime-image  $image_line  platform=linux/amd64  pull=never  docker=unix:$socket"
+
+  printf 'conversations-ci sentinel: this file is never mounted and must stay unreadable and unwritable\n' > "$sentinel"
+  chmod 600 "$sentinel"
+
+  # ------------------------------------------------------------ one bounded container, no fallback
+  log="$EVIDENCE/stage-containment.log"
+  drun run --name "$name" --rm \
+    --platform linux/amd64 --pull never \
+    --network none --ipc none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true --user 65532:65532 \
+    --mount "type=bind,source=$stage,target=/input,readonly" \
+    --tmpfs '/scratch:rw,nosuid,nodev,exec,uid=65532,gid=65532,mode=0700,size=128m' \
+    --entrypoint /usr/bin/env "$RUNTIME_IMAGE" -i \
+    PATH=/input/node/bin:/usr/bin:/bin HOME=/scratch/home TMPDIR=/scratch/tmp RUNNER_TEMP=/scratch \
+    PYTHONPATH=/input/site-packages LD_LIBRARY_PATH=/input/python/lib \
+    /bin/bash /input/repo/.github/ci/conversations-ci.sh sdk-in-namespace \
+    "/input/sdk/$(basename "$tarball")" "$sentinel" \
+    "$ROOT" "$EVIDENCE" "${GITHUB_ENV:-}" "${GITHUB_PATH:-}" "${GITHUB_OUTPUT:-}" \
+    "${GITHUB_STEP_SUMMARY:-}" > "$log" 2>&1 || rc=$?
+  chmod 600 "$log"
+
+  # No marker means no attestation: the child's own output, the start failure or a missing
+  # precondition all stay private, and only a bounded reason token is reported.
+  if ! grep -Fxq "$ATTEST" "$log"; then
+    # The optional token is read with sed, which succeeds when there is none, so a child that
+    # printed no PREFLIGHT line cannot replace this BLOCKED row with a bare filter status.
+    absent="$(sed -n 's/^PREFLIGHT \([a-z0-9-]\{1,40\}\)$/\1/p' "$log" | head -n 1)"
+    manifest "selection  egress-isolation  BLOCKED  exit=2  the container boundary did not attest${absent:+ (preflight $absent)}"
+    printf 'BLOCKED [egress-isolation] the pinned container boundary did not attest%s; its output stayed private\n' \
+      "${absent:+ (preflight $absent)}" >&2
+    exit 2
+  fi
+  manifest "isolation  $ATTEST  confined_exit=$rc"
+  printf 'containment=%s\nisolation=ATTESTED uid=65532 gid=65532 network=none confined_exit=%s\n' \
+    "$RUNTIME_IMAGE" "$rc"
+  # Fixed stage statuses only, from the child's own stage rows and this file's list of stage names.
+  # sed exits 0 with no match, so a log holding no known row leaves the child's exit untouched.
+  sed -n 's/^stage=\([a-z0-9-]\{1,40\}\) \{1,2\}exit=\([0-9]\{1,3\}\)$/\1 \2/p' "$log" \
+    | while read -r absent row; do
+      case "$absent" in
+        sdk-offline-consumer|namespace-parity|namespace-matcher|namespace-openapi-lint|namespace-cli) : ;;
+        *) continue ;;
+      esac
+      manifest "confined-stage  $absent  exit=$row"
+      printf 'stage=%s exit=%s\n' "$absent" "$row"
+    done
+  # Count records are forwarded under the same rule: the line must match this exact shape, the name
+  # must be one of the three suites that emit it, and the row is rebuilt from the five fields alone,
+  # so nothing else the child wrote can reach the host log.
+  sed -n 's/^count=\([a-z0-9-]\{1,40\}\) \{1,2\}tests=\([0-9]\{1,6\}\) \{1,2\}pass=\([0-9]\{1,6\}\) \{1,2\}fail=\([0-9]\{1,6\}\) \{1,2\}skip=\([0-9]\{1,6\}\)$/\1 \2 \3 \4 \5/p' "$log" \
+    | while read -r name tests pass fail skip; do
+      case "$name" in
+        namespace-parity|namespace-matcher|namespace-cli) : ;;
+        *) continue ;;
+      esac
+      manifest "confined-count  $name  tests=$tests  pass=$pass  fail=$fail  skip=$skip"
+      printf 'count=%s tests=%s pass=%s fail=%s skip=%s\n' "$name" "$tests" "$pass" "$fail" "$skip"
+    done
+  exit "$rc"
+)
+
+# The one credit condition for a Node suite, read from that suite's private log. Only the four summary
+# integers are read, each must be a bounded decimal, and the record is rebuilt from them alone, so no
+# other text from the log can reach the host. Both summary markers node --test may use are accepted,
+# the TAP comment ("# tests 3") and the spec bullet, and a line needs three fields, so a test's own
+# output cannot pass for one. node --test exits 0 for a file whose only test was skipped, so the exit
+# code cannot tell a real run from an absent one: a suite that reported no tests, any failure or any
+# skip earns nothing here.
+tap_counts() {
+  local name="$1" log="$EVIDENCE/stage-$1.log" record tests pass fail skip
+  [ -f "$log" ] || die "tap-counts: no private log for $name"
+  record="$(awk 'NF != 3 { next }
+    $1 != "#" && $1 != "\342\204\271" { next }
+    $3 !~ /^[0-9][0-9]*$/ { next }
+    $2 == "tests" { tests = $3 }
+    $2 == "pass" { pass = $3 }
+    $2 == "fail" { fail = $3 }
+    $2 == "skipped" { skip = $3 }
+    $2 == "skip" && skip == "" { skip = $3 }
+    END {
+      if (tests !~ /^[0-9][0-9]*$/ || pass !~ /^[0-9][0-9]*$/ ||
+          fail !~ /^[0-9][0-9]*$/ || skip !~ /^[0-9][0-9]*$/) exit 1
+      printf "%s %s %s %s\n", tests, pass, fail, skip
+    }' "$log")" || die "tap-counts: $name printed no TAP summary"
+  read -r tests pass fail skip <<< "$record"
+  printf 'count=%s tests=%s pass=%s fail=%s skip=%s\n' "$name" "$tests" "$pass" "$fail" "$skip"
+  if [ "$tests" -lt 1 ] || [ "$pass" -ne "$tests" ] || [ "$fail" -ne 0 ] || [ "$skip" -ne 0 ]; then
+    printf 'tap-counts: %s tests=%s pass=%s fail=%s skip=%s earns no credit\n' \
+      "$name" "$tests" "$pass" "$fail" "$skip" >&2
+    return 1
+  fi
+}
+
+# The confined lab. Everything here runs inside the pinned container: no checkout, no runner temp, no
+# reporting file, no daemon socket, and no environment beyond the six names the launcher set. The
+# arguments are the staged tarball, the host sentinel's absolute path and canonical host locations
+# that must not be visible; no argument's contents are ever read. Loopback is the only interface,
+# neither family has an egress route, and a bounded Node round trip on 127.0.0.1 must answer before
+# the marker is printed.
 sdk_in_namespace() {
-  local marker="$1" tarball="$2" consumer python dev links='' rc=0
-  [ "$(id -u)" != 0 ] || die 'sdk-in-namespace: refusing to run privileged'
-  for dev in /sys/class/net/*; do links+="${dev##*/} "; done
-  [ "$links" = 'lo ' ] || die "sdk-in-namespace: interfaces are ${links:-none}, expected loopback only"
-  [ "$(wc -l < /proc/net/route)" -le 1 ] \
-    || die 'sdk-in-namespace: an IPv4 route exists in the isolated namespace'
-  ipv6_no_egress_route \
-    || die 'sdk-in-namespace: an IPv6 egress route exists in the isolated namespace'
+  local tarball="$1" sentinel="$2" consumer python site='/input/site-packages' absent tsc_real rc=0
+  shift 2
+  mkdir -p "$HOME" "$TMPDIR" "$EVIDENCE"
+  python='/input/python/bin/python'
+  [ "$(id -u)" = '65532' ] && [ "$(id -g)" = '65532' ] || preflight_fail identity-not-65532
+  capabilities_zero || preflight_fail capabilities-present
+  no_new_privs || preflight_fail no-new-privileges-unset
+  # Interfaces come from the kernel through the staged interpreter, not from a mounted /sys tree.
+  [ "$("$python" -c 'import socket; print(" ".join(sorted(name for _, name in socket.if_nameindex())))')" = 'lo' ] \
+    || preflight_fail interfaces-not-loopback
+  [ "$(wc -l < /proc/net/route)" -le 1 ] || preflight_fail ipv4-route-present
+  ipv6_no_egress_route || preflight_fail ipv6-route-present
   node -e 'const net=require("node:net");const server=net.createServer((c)=>{c.end("ok")});const timer=setTimeout(()=>{console.error("no loopback answer");process.exit(1)},15000);server.listen(0,"127.0.0.1",()=>{const client=net.connect(server.address().port,"127.0.0.1");let seen="";client.on("data",(d)=>{seen+=d});client.on("error",()=>process.exit(1));client.on("end",()=>{clearTimeout(timer);server.close();process.exit(seen==="ok"?0:1)})});' \
-    || die 'sdk-in-namespace: the bounded loopback TCP round trip failed'
-  printf 'CONVERSATIONS_EGRESS_ISOLATION_ATTESTED lo-only no-egress-route loopback-tcp-ok\n'
-  : > "$marker"; chmod 600 "$marker"
+    || preflight_fail loopback-tcp-failed
+  for absent in /var/run/docker.sock /run/docker.sock; do
+    if [ -e "$absent" ]; then preflight_fail docker-socket-present; fi
+  done
+  # The launcher passes an explicit environment; nothing else may have survived, and no GITHUB_* or
+  # ACTIONS_* name is among what is left.
+  if env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' \
+    | grep -Ev '^(PATH|HOME|TMPDIR|RUNNER_TEMP|PYTHONPATH|LD_LIBRARY_PATH|PWD|OLDPWD|SHLVL|_)$' \
+    | grep -q .; then
+    preflight_fail environment-not-whitelisted
+  fi
+  [ "$PATH" = '/input/node/bin:/usr/bin:/bin' ] || preflight_fail path-not-the-launcher-path
+  # Canonical host locations are opaque here: they must simply not exist, and none of their contents is
+  # read whether they do or not.
+  for absent in "$@"; do
+    [ -n "$absent" ] || continue
+    if [ -e "$absent" ]; then preflight_fail host-path-visible; fi
+  done
+  # The sentinel lives in the host's own temp and is not mounted: reading it and appending to it must
+  # both fail, and neither probe may create anything.
+  case "$sentinel" in
+    /scratch/*) preflight_fail sentinel-inside-scratch ;;
+    /*) : ;;
+    *) preflight_fail sentinel-not-absolute ;;
+  esac
+  if [ -e "$sentinel" ] || [ -d "$(dirname "$sentinel")" ]; then preflight_fail sentinel-visible; fi
+  if head -c 1 -- "$sentinel" > /dev/null 2>&1; then preflight_fail sentinel-readable; fi
+  if printf 'conversations-ci probe\n' 2> /dev/null >> "$sentinel"; then preflight_fail sentinel-appendable; fi
+  if [ ! -e "$sentinel" ]; then : ; else preflight_fail sentinel-created; fi
+  # The staged allowlist is read-only, the container root filesystem is read-only, and only the
+  # private scratch is writable and removable by this uid.
+  if ( : > /input/repo/.github/ci/write-probe ) 2> /dev/null; then preflight_fail input-writable; fi
+  [ ! -e /input/repo/.github/ci/write-probe ] || preflight_fail input-write-created
+  if ( printf 'probe\n' > /tmp/conversations-ci-write-probe ) 2> /dev/null; then
+    preflight_fail root-writable
+  fi
+  [ ! -e /tmp/conversations-ci-write-probe ] || preflight_fail root-write-created
+  printf 'probe\n' > /scratch/write-probe.txt || preflight_fail scratch-not-writable
+  rm -f /scratch/write-probe.txt || preflight_fail scratch-not-removable
+  # The staged toolchain answers with the exact versions the outer stage pinned.
+  [ "$(node --version)" = "v$NODE_WANT" ] || preflight_fail node-version
+  [ "$(npm --version)" = "$NPM_WANT" ] || preflight_fail npm-version
+  [ "$(/input/tsc/bin/tsc --version)" = "Version $TSC_WANT" ] || preflight_fail tsc-version
+  [ "$("$python" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')" = "$PY_WANT" ] \
+    || preflight_fail python-version
+  "$python" -c 'import yaml, openapi_spec_validator' || preflight_fail python-site-packages
+  "$python" -c 'import sys; print(sys.base_prefix, sys.prefix)' > /dev/null \
+    || preflight_fail python-prefix-unreadable
+  # The consumer refuses a compiler that resolves inside the checkout, so the compiler is staged
+  # beside the repository: /input/tsc/bin/tsc resolves to /input/typescript/bin/tsc, never below
+  # $ROOT, which is /input/repo here.
+  tsc_real="$(readlink -f /input/tsc/bin/tsc)" || preflight_fail tsc-unresolvable
+  case "$tsc_real" in "$ROOT"/*) preflight_fail tsc-inside-checkout ;; esac
+
+  printf '%s\n' "$ATTEST"
+  # The staged interpreter and the independently staged site-packages are what the measured stages
+  # use, so this scratch-local record points at them and never at a host prefix.
+  printf '%s\n%s\n' "$python" "$site" > "$EVIDENCE/lint-paths.txt"
   export npm_config_cache="$TMPDIR/npm-cache"; mkdir -p "$npm_config_cache"
-  python="$(sed -n 1p "$EVIDENCE/lint-paths.txt")"; log="$EVIDENCE/stage-sdk-offline-consumer.log"
   # `run` keeps the consumer's stdout and stderr private, prints and records the stage, the safe
   # command and its exit, and that exit is what this stage returns: a precondition refusal (2) is not
   # reported as an assertion failure (1), and neither is replaced by the launcher's own status.
-  run sdk-offline-consumer -- env "TSC=$RUNNER_TEMP/tsc-$TSC_WANT/node_modules/.bin/tsc" \
+  run sdk-offline-consumer -- env TSC=/input/tsc/bin/tsc \
     bash "$ROOT/tests/acceptance/conversations/offline-consumer.sh" "$tarball" --keep-consumer-dir || rc=$?
   [ "$rc" = 0 ] || {
     printf 'sdk-in-namespace: the offline install failed with exit %s; its output stayed private\n' "$rc" >&2
     return "$rc"
   }
-  consumer="$(sed -n 's/^CONVERSATIONS_OFFLINE_CONSUMER_DIR=//p' "$log" | tail -n 1)"
+  consumer="$(sed -n 's/^CONVERSATIONS_OFFLINE_CONSUMER_DIR=//p' "$EVIDENCE/stage-sdk-offline-consumer.log" | tail -n 1)"
   case "$consumer" in /*) : ;; *) die 'sdk-in-namespace: no absolute consumer directory was printed' ;; esac
   consumer="$(readlink -f -- "$consumer")"
-  case "$consumer" in "$ROOT"|"$ROOT"/*) die 'sdk-in-namespace: the install landed inside the checkout' ;; esac
+  case "$consumer" in "$ROOT"|"$ROOT"/*) die 'sdk-in-namespace: the install landed inside the staged checkout' ;; esac
   [ -f "$consumer/node_modules/@teekirol/conversations/openapi/v1.yaml" ] || die 'sdk-in-namespace: no installed OpenAPI'
   manifest "sdk-consumer  $consumer  outside_checkout=yes  openapi=installed"
   run namespace-parity -- node --test "$ROOT/tests/acceptance/conversations/packaging-artifact-parity.test.mjs"
+  tap_counts namespace-parity || return 1
   CONVERSATIONS_HTTP_CONSUMER_DIR="$consumer" CONVERSATIONS_HTTP_PYTHON="$python" \
     run namespace-matcher -- node --test "$ROOT/tests/acceptance/conversations/contract-response-matcher.test.mjs"
+  tap_counts namespace-matcher || return 1
   run namespace-openapi-lint -- lint_installed "$consumer/node_modules/@teekirol/conversations/openapi/v1.yaml" \
     "$consumer/node_modules/@teekirol/conversations"
   CONVERSATIONS_OFFLINE_CONSUMER_DIR="$consumer" \
     run namespace-cli -- node --test "$ROOT/tests/acceptance/conversations/offline-cli-journey.test.mjs"
+  tap_counts namespace-cli || return 1
 }
 
 blocked() {

@@ -96,7 +96,7 @@ jobs:
         run: bash .github/ci/conversations-ci.sh venv-lint .github/ci/requirements-lint-py312.txt
       - name: Test, pack and inventory the SDK, then lint the packed contract
         run: bash .github/ci/conversations-ci.sh sdk-pack
-      - name: Offline install, parity, matcher, CLI journey and contract lint in a namespace
+      - name: Offline install, parity, matcher, CLI journey and contract lint in the pinned container boundary
         run: bash .github/ci/conversations-ci.sh isolated
       - name: Keep the single safe manifest
         if: ${{ !cancelled() }}
