@@ -649,8 +649,9 @@ this fixture's synthetic principal and kid, the deterministic assistant on its o
 readiness line, the bounded per-stream capture of every child and the same secret scan. The one thing
 it does differently is place **nothing** between the installed binary and that listener: each
 invocation is given the literal listener origin, so every exchange is the binary's own request against
-the real compiled route. It injects no fault — nothing dropped, held, throttled or re-statused — writes
-no budget row and reads no other lane's rows.
+the real compiled route. It injects no fault — nothing dropped, held, throttled or re-statused — seeds
+no budget row and reads no other lane's rows; the ordinary budgets its own requests consume accrue as
+they normally would, outside what this lane compares.
 
 ```sh
 pnpm build                                    # apps/api/dist: the compiled listener and provisioner
@@ -703,12 +704,18 @@ continuation, the receipt-linked inbound beside its one issued prompt and one mo
 the reply link a `CaseMessage` join proves, no occupied turn, proposal or operation and no second
 transfer, and the ownership move automation `1` → authenticated operator `2` → automation `3` over that
 same transfer with its acceptance and completion in that order. The optional assignee of the transfer
-is read and never required. The provider's four record sets are read on their own connection and each
+is read and never required. The queue entry, the claim and the detail are compared with those rows
+rather than trusted on their own labels: the same case, the same transfer id, the authenticated
+operator as the returned owner, `isYours` on the detail and the transfer `accepted` in both. The
+provider's four record sets are read on their own connection and each
 holds one entry and one realised effect, bound to that issue's verification and issue key, to the
 counted reservation and to that one `matched` outcome.
 
 The audit trail is counted in the shapes it persists. The request appends one request-only
-`handoff_started` of the customer. The claim appends exactly two linked same-actor `handoff_started`
+`handoff_started` of the customer, and its actor is compared with the trusted subject actor of the
+verification record that case's one verdict settled — joined through that verdict's tenant, challenge,
+case and submission, never named by the driver. The claim appends exactly two linked same-actor
+`handoff_started`
 events of the authenticated operator: the transactional one the ownership port writes beside its
 transition, and the supplementary one that names the resulting claim version. The release appends one
 linked transactional `handoff_completed` beside one legitimate same-actor version supplement whose own
@@ -716,9 +723,10 @@ transfer id is `null` — the persisted form of that path, not a second completi
 with three linked starts, one linked completion and one version supplement.
 
 Every resume is compared with the snapshot taken before it: the journal's own bytes, its private mode
-and its five fields, the scoped durable rows and the provider totals are unchanged, and only the normal
-HTTP budgets those reads spend move. Budgets are deliberately neither read nor compared here, because
-these reads consume ordinary ones.
+and its five fields, the scoped durable rows and the provider totals are unchanged. The normal HTTP
+budgets the lane's ordinary requests accrue are outside that comparison: the fixture injects no budget
+row and reads no budget, so no budget delta is measured and nothing is claimed about which budget rows a
+resume moved.
 
 What the lane does **not** claim, and nothing it prints implies: no injected fault, no held or dropped
 answer, no cancellation, no controlled overlap or race, no stopped scenario, no remote or live
