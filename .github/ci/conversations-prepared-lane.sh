@@ -98,7 +98,7 @@ reason_known() {
     app-slot-absent|app-slot-address|app-slot-port) : ;;
     ledger-slot-absent|ledger-slot-address|ledger-slot-port) : ;;
     tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled|sealed) : ;;
-    toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start|relay-close|child-owner|cleanup) : ;;
+    toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start|relay-close|fixture-claim|cleanup) : ;;
     slot-database|slot-port|port-flag|port-conflict|timeout|usage|sandbox|confined) : ;;
     docker|runtime|postgres|pair|pair-label|pair-state|pair-image|pair-shm|pair-port) : ;;
     acl|secrets|stage|stage-link) : ;;
@@ -360,7 +360,7 @@ run_lane() {
       'INPUTS '*) saw_inputs=1; note "$line" ;;
       'SEALED phase=staged '*) sealed_before=$((sealed_before + 1)); note "$line" ;;
       'SEALED phase=after-child '*) sealed_after=$((sealed_after + 1)); note "$line" ;;
-      'CLEANUP child=removed relay=closed material=removed')
+      'CLEANUP child=removed relay=closed material=removed'|'CLEANUP child=absent relay=closed material=removed')
         cleanup_ok=$((cleanup_ok + 1)); note "$line" ;;
       *) note "$line" ;;
     esac

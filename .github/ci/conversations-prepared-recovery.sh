@@ -30,7 +30,8 @@
 # `/repo` and `env -i`. Exactly five readonly binds reach it, at /repo, /tools,
 # /bundle/teekirol-conversations.tgz, /relay and /secrets: no host /usr, /run, /var, daemon socket or
 # reporting path is mounted. The run is attached under one bounded timeout and the container carries
-# one fresh generated name and label, so only this run's own container is ever reaped.
+# one fresh generated name and label and one exclusively persisted ownership record, so only this
+# run's own container is ever settled.
 #
 # The two database URLs never appear in a Docker argument or in the container's environment — they
 # reach it as two opaque lines in one regular file inside its own readonly DSN directory, and only the
@@ -46,8 +47,9 @@
 # failed; 2 a missing or invalid precondition.
 #
 # Child output is never printed. The confined half's stdout and stderr go to one private 0600 log
-# inside a fresh 0700 `mktemp -d` directory under ${TMPDIR:-/tmp}/teekirol-prepared-recovery.XXXXXXXX,
-# which a failed run keeps and no line names.
+# inside its own fresh 0700 `mktemp -d` directory under
+# ${TMPDIR:-/tmp}/teekirol-prepared-recovery-logs.XXXXXXXX, kept apart from the staged material: the
+# material is disposed on every exit and those raw logs are retained, and no line names either.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -121,8 +123,10 @@ STAGE_PATHS=(
 # links `pnpm install` already generated.
 PACKAGE_TREES=(db conversations guardrails integrations shared-types workflow-engine)
 
-WORK=''; LOG=''; SOCKET_DIR=''; RELAY_PID=''; RELAY_INSIDE=''; REPORT_DIR=''
-STAGE=''; SENTINEL=''; CHILD_NAME=''; RUNTIME_ID=''; POSTGRES_ID=''
+WORK=''; RAW=''; LOG=''; RELAY_LOG=''; SOCKET_DIR=''; RUN_PID=''; RELAY_PID=''; RELAY_INSIDE=''
+REPORT_DIR=''; STAGE=''; SENTINEL=''; CHILD_NAME=''; RUNTIME_ID=''; POSTGRES_ID=''
+CLAIMED=0
+CLEANUP_CHILD='unrun'; CLEANUP_RELAY='unrun'; CLEANUP_MATERIAL='unrun'
 REPORT_LINES=(); DIGEST_LINES=()
 
 usage() { sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
@@ -244,20 +248,26 @@ verify_sealed() {
 # no ambient host, context or certificate can redirect them.
 drun() { bash "$CI" prepared-docker -- "$@"; }
 
-# Only this run's own container is ever removed, and only by the full immutable ID that a conclusive
-# enumeration of its generated name returned after its own label was read back. A Docker that cannot
-# answer removes nothing.
-cleanup_child() {
-  local ids='' id='' owner=''
-  [ -n "${CHILD_NAME:-}" ] || return 0
-  ids="$(drun ps -aq --no-trunc --filter "name=^/$CHILD_NAME\$" 2>/dev/null)" || return 0
-  for id in $ids; do
-    [[ $id =~ ^[0-9a-f]{64}$ ]] || continue
-    owner="$(drun inspect --format "{{.Name}} {{index .Config.Labels \"$CHILD_LABEL\"}}" "$id" 2>/dev/null)" \
-      || continue
-    [ "$owner" = "/$CHILD_NAME $CHILD_NAME" ] || continue
-    drun rm -fv "$id" > /dev/null 2>&1 || true
-  done
+# One owned child of this shell, ended with a bounded TERM and then a bounded KILL, and reaped. The
+# watchdog makes that window finite without polling a pid that is already a zombie, so an ordinary end
+# costs nothing while a wedged child still cannot outlive it. The variable is cleared and the status
+# says whether the process is really gone.
+halt() {
+  local variable="$1" pid="${!1:-}" watch=''
+  [ -n "$pid" ] || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  ( sleep 3; kill -KILL "$pid" 2>/dev/null ) > /dev/null 2>&1 &
+  watch=$!
+  wait "$pid" 2>/dev/null || true
+  kill -TERM "$watch" 2>/dev/null || true
+  wait "$watch" 2>/dev/null || true
+  printf -v "$variable" '%s' ''
+  ! kill -0 "$pid" 2>/dev/null
+}
+
+# The one fixed teardown line: three states, each one this file measured itself rather than assumed.
+emit_cleanup() {
+  say "CLEANUP child=$CLEANUP_CHILD relay=$CLEANUP_RELAY material=$CLEANUP_MATERIAL"
 }
 
 # One database slot, parsed and never echoed: the URL must name the literal loopback address with a
@@ -409,24 +419,57 @@ write_report() {
   emit "$dir/prepared-recovery-verdict.txt" "exit=$1"
 }
 
-# The launcher owns the private log for as long as it can still be read: a failed run keeps it and a
-# passing run leaves nothing behind. Its directory is never named on stdout or in the report. Both
-# relays are stopped and reaped here, and only this run's own container is removed.
-finish() {
-  local status=$?
-  if [ -n "${RELAY_PID:-}" ]; then
-    kill "$RELAY_PID" 2>/dev/null || true
-    wait "$RELAY_PID" 2>/dev/null || true
+# The one exit path, for a pass, a refusal, a failure and a cancellation alike. The tracked run is
+# ended and reaped; the shared ownership record is settled through the shared cleanup, before the host
+# relay it dialled is closed; the relay is stopped with a bounded TERM/KILL, reaped, and shown to be a
+# process no longer with no socket on its path; and the whole staged material is disposed and read back
+# absent. Raw private logs live outside that material and are retained. The status this lane already
+# had is preserved: an otherwise passing run that cannot show every one of those states is a
+# nonpassing precondition, and a passing verdict follows a complete teardown or is not printed at all.
+teardown() {
+  local status=$? after='' state=''
+  trap - EXIT
+  trap : INT TERM
+  if [ -n "${RUN_PID:-}" ]; then halt RUN_PID || true; fi
+  # Only the record this run claimed is settled, and only through the shared command: a claim that was
+  # itself refused belongs to an earlier attempt, whose resource is never touched from here. An
+  # indeterminate ownership keeps its record, states unverified and stays nonpassing.
+  if [ "${CLAIMED:-0}" = 1 ]; then
+    state="$(bash "$CI" prepared-fixture-cleanup 2>/dev/null)" || state=''
+    case "$state" in
+      'child=absent') CLEANUP_CHILD='absent' ;;
+      'child=removed') CLEANUP_CHILD='removed' ;;
+      *) CLEANUP_CHILD='unverified' ;;
+    esac
   fi
-  if [ -n "${RELAY_INSIDE:-}" ]; then
-    kill "$RELAY_INSIDE" 2>/dev/null || true
-    wait "$RELAY_INSIDE" 2>/dev/null || true
+  if [ -n "$RELAY_PID" ] && [ -n "$SOCKET_DIR" ]; then
+    if halt RELAY_PID; then : ; else CLEANUP_RELAY='unverified'; fi
+    rm -f -- "$SOCKET_DIR/prepared-db.sock" 2>/dev/null || true
+    if [ "$CLEANUP_RELAY" != unverified ] && [ ! -e "$SOCKET_DIR/prepared-db.sock" ]; then
+      CLEANUP_RELAY='closed'
+    else
+      CLEANUP_RELAY='unverified'
+    fi
   fi
-  cleanup_child || true
+  if [ -n "${STAGE:-}${SOCKET_DIR:-}" ]; then
+    [ -z "${STAGE:-}" ] || rm -rf -- "$STAGE" 2>/dev/null || true
+    [ -z "${SOCKET_DIR:-}" ] || rm -rf -- "$SOCKET_DIR" 2>/dev/null || true
+    [ -z "${SENTINEL:-}" ] || rm -f -- "$SENTINEL" 2>/dev/null || true
+    after='absent'
+    if [ -n "${STAGE:-}" ] && [ -e "$STAGE" ]; then after='present'; fi
+    if [ -n "${SOCKET_DIR:-}" ] && [ -e "$SOCKET_DIR" ]; then after='present'; fi
+    if [ "$after" = absent ]; then CLEANUP_MATERIAL='removed'; else CLEANUP_MATERIAL='unverified'; fi
+  fi
+  [ -z "${WORK:-}" ] || rmdir -- "$WORK" 2>/dev/null || true
+  emit_cleanup
+  if [ "$status" = 0 ]; then
+    case "$CLEANUP_CHILD" in absent|removed) : ;; *) status=2 ;; esac
+    [ "$CLEANUP_RELAY" = closed ] || status=2
+    [ "$CLEANUP_MATERIAL" = removed ] || status=2
+    if [ "$status" = 0 ]; then say 'VERDICT PASSED'; else say 'BLOCKED reason=cleanup'; fi
+  fi
   write_report "$status" || true
-  if [ "$status" = 0 ] && [ -n "${WORK:-}" ]; then
-    rm -rf -- "$WORK" || true
-  fi
+  exit "$status"
 }
 
 # ------------------------------------------------------------------------------------ outer launcher
@@ -470,14 +513,25 @@ outer() {
 
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/teekirol-prepared-recovery.XXXXXXXX")" || refuse work-dir
   chmod 700 "$WORK"
-  LOG="$WORK/confined.log"; SOCKET_DIR="$WORK/socket"; SENTINEL="$WORK/sentinel-unmounted.txt"
+  # The one exit path is installed before anything is staged into that directory and before one file is
+  # written for the child, so every later refusal, failure and cancellation is disposed of by the same
+  # code as a passing run.
+  trap teardown EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # Raw logs are kept apart from the material this lane disposes: the staged tree and the socket
+  # directory are removed on every exit, while these private 0600 logs are retained and never named on
+  # stdout or in the report.
+  RAW="$(mktemp -d "${TMPDIR:-/tmp}/teekirol-prepared-recovery-logs.XXXXXXXX")" || refuse work-dir
+  chmod 700 "$RAW"
+  LOG="$RAW/confined.log"; RELAY_LOG="$RAW/relay-outside.log"
+  SOCKET_DIR="$WORK/socket"; SENTINEL="$WORK/sentinel-unmounted.txt"
   mkdir "$SOCKET_DIR"; chmod 700 "$SOCKET_DIR"
   : > "$LOG"; chmod 600 "$LOG"
   printf 'conversations-prepared-recovery sentinel: never mounted, never readable inside\n' > "$SENTINEL"
   chmod 600 "$SENTINEL"
   CHILD_NAME="conversations-prepared-run-$(hex)"
   [[ $CHILD_NAME =~ $CHILD_NAME_RE ]] || refuse work-dir
-  trap finish EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
   say "ATTEST sha=$HEAD_SHA checkout=bound-readonly"
   say "INPUTS compiled=${#COMPILED_INPUTS[@]} digests=sha256"
@@ -533,7 +587,7 @@ outer() {
   # only process that ever dials the caller's PostgreSQL port. Its socket is the one the confined uid
   # may read and write, and the socket's own directory is gated the same way.
   "$PYTHON" "$RELAY" outside "$SOCKET_DIR/prepared-db.sock" "$db_port" \
-    > "$WORK/relay-outside.log" 2>&1 &
+    > "$RELAY_LOG" 2>&1 &
   RELAY_PID=$!
   for ((attempt = 0; attempt < 200; attempt += 1)); do
     [ -S "$SOCKET_DIR/prepared-db.sock" ] && break
@@ -542,11 +596,22 @@ outer() {
   [ -S "$SOCKET_DIR/prepared-db.sock" ] || refuse relay-start
   acl socket "$SOCKET_DIR/prepared-db.sock" || refuse acl
 
-  # One attached run under one bounded timeout: a run that outlives it is its own refusal, and the
-  # container it named is removed by this run's own cleanup afterwards.
+  # The shared record is taken exclusively before the container that carries this run's name can
+  # exist, so exactly one owner of that name is persisted before Docker is asked for it. A refused
+  # claim is an earlier attempt's unresolved record: nothing is started under that name here.
+  bash "$CI" prepared-fixture-claim "$CHILD_NAME" > /dev/null 2>&1 || refuse fixture-claim
+  CLAIMED=1
+
+  # One attached run under one bounded timeout, started as this run's own tracked child: the signal
+  # handlers installed above can then end and reap exactly that timeout and nothing else on the host.
+  # A run that outlives the bound is its own refusal, and the container it named is settled by the
+  # shared cleanup before the relay it dialled is closed.
   rc=0
   timeout --kill-after=30 "$time_want" bash "$CI" prepared-docker -- "${docker_args[@]}" \
-    > "$LOG" 2>&1 || rc=$?
+    > "$LOG" 2>&1 &
+  RUN_PID=$!
+  wait "$RUN_PID" || rc=$?
+  RUN_PID=''
   case "$rc" in 124|137) refuse timeout ;; esac
 
   # ----------------------------------------------------------------------- the child's attestation
@@ -592,7 +657,7 @@ outer() {
     case "$token" in
       preflight|env|network|privacy|root|ns|markers|env-file) refuse "$token" ;;
       dsn-slot|dsn-address|dsn-port|dsn-database|identity) refuse "$token" ;;
-      port-busy|port-open|relay|subset-precondition) refuse "$token" ;;
+      port-busy|port-open|relay|relay-close|subset-precondition) refuse "$token" ;;
       sdk-install|sdk-unexpected) refuse "$token" ;;
       version-node|version-npm|version-pnpm|version-python|version-awk) refuse "$token" ;;
       version-fastapi|version-uvicorn|version-pyyaml|version-tsc) refuse "$token" ;;
@@ -623,6 +688,7 @@ outer() {
     "port-busy|PREPARED_PORTS app=free ai=free db=free"
     "port-open|PREPARED_CLOSED port=refused"
     "relay|PREPARED_RELAY loopback=inside"
+    "relay-close|PREPARED_RELAY_CLOSED port=closed"
     "identity|PREPARED_IDENTITY app=prepared_app ledger=prepared_ledger"
     "sdk-install|PREPARED_SDK exit=0 consumer=outside-repo yaml=matched"
     "yaml|PREPARED_YAML installed=matched"
@@ -647,15 +713,53 @@ outer() {
   say "PORTS app=free ai=free db=free closed_before_relay=yes"
   say "SDK_INSTALL exit=0 consumer=outside-repo yaml=matched"
   say "SUBSET exit=0 assertions=$CHECKS_WANT/$CHECKS_WANT verdict=subset-passed"
-  say "VERDICT PASSED"
+  # The verdict is not stated here: the exit path settles the shared record, closes the relay and
+  # disposes the staged material first, and only a complete teardown lets that passing line be printed.
   exit 0
 }
 
 # ---------------------------------------------------------------------------------- confined half
 
 mark() { printf '%s\n' "$*"; }
-cblocked() { mark "PREPARED_BLOCKED $1"; mark 'PREPARED_CONFINED_END exit=2'; exit 2; }
-cfailed() { mark "PREPARED_FAILED $1"; mark 'PREPARED_CONFINED_END exit=1'; exit 1; }
+
+# The one terminal path of the confined half. The relay this boundary started is stopped and reaped
+# first, and the loopback port it held must be refused again before any marker this file declares is
+# printed: a closure that cannot be proved is the fixed `relay-close` refusal whatever the stage that
+# led here had decided, and a relay that was never started is simply not part of the question.
+conclude() {
+  local status="$1" reason="${2:-confined}"
+  trap - EXIT
+  if [ -n "$RELAY_INSIDE" ]; then
+    halt RELAY_INSIDE || reason='relay-close'
+    [ "$reason" = relay-close ] || probe closed "$PORT_WANT" || reason='relay-close'
+    if [ "$reason" = relay-close ]; then
+      mark 'PREPARED_BLOCKED relay-close'
+      mark 'PREPARED_CONFINED_END exit=2'
+      exit 2
+    fi
+    mark 'PREPARED_RELAY_CLOSED port=closed'
+  fi
+  case "$status" in
+    0) mark 'PREPARED_CONFINED_END exit=0' ;;
+    1) mark "PREPARED_FAILED $reason"; mark 'PREPARED_CONFINED_END exit=1' ;;
+    *) mark "PREPARED_BLOCKED $reason"; mark 'PREPARED_CONFINED_END exit=2' ;;
+  esac
+  case "$status" in 0) exit 0 ;; 1) exit 1 ;; *) exit 2 ;; esac
+}
+
+cblocked() { conclude 2 "$1"; }
+cfailed() { conclude 1 "$1"; }
+cpassed() { conclude 0 ''; }
+
+# An unexpected end stops and reaps the relay this half owns and prints nothing else, so a run that
+# never reached a terminal marker stays distinguishable from one that did: the missing
+# PREPARED_CONFINED_END is the interruption, never a verdict of this file.
+relay_abandon() {
+  local status=$?
+  trap - EXIT
+  if [ -n "$RELAY_INSIDE" ]; then halt RELAY_INSIDE || true; fi
+  exit "$status"
+}
 
 # The install's own status, stated once exactly as the child returned it, and the run it stops: the
 # subset is named unrun because it never started. The raw status is one bash can return, no wider.
@@ -845,7 +949,7 @@ confined() {
   local modules='' consumer='' counts='' passed='' total='' rc=0 attempt ready=0
   local fastapi='' uvicorn='' yaml='' database=''
 
-  trap '[ -z "$RELAY_INSIDE" ] || kill "$RELAY_INSIDE" 2>/dev/null || true' EXIT
+  trap relay_abandon EXIT
   mark 'PREPARED_CONFINED_BEGIN'
 
   [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && [[ $app_port =~ ^[1-9][0-9]{0,4}$ ]] \
@@ -1001,8 +1105,7 @@ confined() {
   read -r passed total <<<"${counts:-0 0}"
   [ "$passed" = "$CHECKS_WANT" ] && [ "$total" = "$CHECKS_WANT" ] || cfailed assertions
   mark "PREPARED_SUBSET verdict=subset-passed assertions=$passed/$total"
-  mark 'PREPARED_CONFINED_END exit=0'
-  exit 0
+  cpassed
 }
 
 # ------------------------------------------------------------------------------------------- entry
