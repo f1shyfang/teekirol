@@ -57,8 +57,14 @@ DIGEST_PATHS=(
   'bundle/teekirol-conversations.tgz'
 )
 
+# The one daemon endpoint this lane may read through: the fixed local Unix socket, reached through the
+# shared helper's empty private config directory, so a readback cannot land on a daemon the launcher
+# never entered and no ambient host, context or certificate can redirect it.
+DOCKER_SOCKET='unix:///var/run/docker.sock'
+
 note() { bash "$CI" note "$@"; }
 die() { printf 'prepared-lane: %s\n' "$*" >&2; exit 2; }
+drun() { bash "$CI" prepared-docker -- "$@"; }
 
 # One selection's whole outcome, as a single bounded row: Docker's transport status, psql's own status
 # and the comparison verdict stay apart, and the exit is the one this process is about to return.
@@ -91,7 +97,7 @@ reason_known() {
   case "$1" in
     app-slot-absent|app-slot-address|app-slot-port) : ;;
     ledger-slot-absent|ledger-slot-address|ledger-slot-port) : ;;
-    tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled) : ;;
+    tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled|sealed) : ;;
     toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start) : ;;
     slot-database|slot-port|port-flag|port-conflict|timeout|usage|sandbox|confined) : ;;
     docker|runtime|postgres|pair|pair-label|pair-state|pair-image|pair-shm|pair-port) : ;;
@@ -118,6 +124,13 @@ public_text() {
       ;;
     INPUTS)
       [[ $text =~ ^INPUTS\ compiled=[1-9][0-9]{0,2}\ digests=sha256$ ]] || return 1
+      ;;
+    SEALED)
+      # The sealed-copy pass, once before the boundary is entered and once after it exits: the phase is
+      # one of these two tokens, the count is the allowlist's own length, and only a matched verdict is
+      # a line this lane accepts — a difference is the launcher's own BLOCKED reason instead.
+      [[ $text =~ ^SEALED\ phase=(staged|after-child)\ files=${#DIGEST_PATHS[@]}\ digests=sha256\ verdict=matched$ ]] \
+        || return 1
       ;;
     DIGEST)
       [[ $text =~ ^DIGEST\ path=[A-Za-z0-9._/-]{1,120}\ sha256=[0-9a-f]{64}$ ]] || return 1
@@ -397,16 +410,24 @@ check() {
     printf 'prepared-check: no docker client is installed\n' >&2
     exit 2
   fi
+  # The fixed socket the shared transport names is a precondition of its own: a client beside an
+  # ambient DOCKER_HOST would read a different engine than the one the fixture ran on.
+  if [ ! -S "${DOCKER_SOCKET#unix://}" ]; then
+    cstatus "$which" absent not-entered not-entered unrun 2 docker
+    printf 'prepared-check: the fixed local Docker Unix socket is absent\n' >&2
+    exit 2
+  fi
   if [ ! -f "$sql" ]; then
     cstatus "$which" not-run not-entered not-entered unrun 2 sql
     printf 'prepared-check: the scoped SQL of this selection is absent\n' >&2
     exit 2
   fi
-  # The command is this file's own fixed text. It prints one anchored marker holding psql's real
-  # status and then returns that same status, so a `docker exec` that never entered the command is
-  # told apart from a psql that ran.
+  # The command is this file's own fixed text, and it runs through the one private transport the
+  # launcher entered its fixture through. It prints one anchored marker holding psql's real status and
+  # then returns that same status, so a `docker exec` that never entered the command is told apart
+  # from a psql that ran.
   rc=0
-  docker exec -i -e PGPASSWORD="$PREPARED_PG_PASSWORD" "$PREPARED_CONTAINER" \
+  drun exec -i -e PGPASSWORD="$PREPARED_PG_PASSWORD" "$PREPARED_CONTAINER" \
     sh -c 'psql -h 127.0.0.1 -U "$1" -d "$2" -X -q -A -t -v ON_ERROR_STOP=1 -f -
            status=$?
            printf "PREPARED_PSQL_STATUS %s\n" "$status"

@@ -218,6 +218,27 @@ stage_boundary() {
   stage_secrets
 }
 
+# The sealed bytes, measured against the digests taken from the checkout before anything was staged.
+# One pass over the same fixed measured paths `check_checkout` and `check_bundle` recorded: each is
+# read back at its one staged location — the bundle's own relative name is the copied artifact under
+# the sealed bundle directory, every other name is repository-relative below the sealed repository —
+# and any difference between the two is the one fixed reason below. The phase token is the only text
+# printed, so neither a path outside the allowlist nor any byte read here reaches the log or report.
+verify_sealed() {
+  local phase="$1" entry digest relative sealed current bad=0
+  for entry in "${DIGEST_LINES[@]}"; do
+    digest="${entry%%  *}"; relative="${entry#*  }"
+    case "$relative" in
+      'bundle/teekirol-conversations.tgz') sealed="$STAGE/bundle/teekirol-conversations.tgz" ;;
+      *) sealed="$STAGE/repo/$relative" ;;
+    esac
+    current="$(sha256sum -- "$sealed" 2>/dev/null | cut -d' ' -f1)" || current=''
+    [ "$current" = "$digest" ] || bad=1
+  done
+  [ "$bad" = 0 ] || refuse sealed
+  say "SEALED phase=$phase files=${#DIGEST_LINES[@]} digests=sha256 verdict=matched"
+}
+
 # The one private daemon transport: the runner's own local Unix socket and an empty private config,
 # through the shared helper, so the inspector, the run and the cleanup all reach the same engine and
 # no ambient host, context or certificate can redirect them.
@@ -463,7 +484,9 @@ outer() {
   # Each measured file is named by its repository-relative path with its own SHA-256, so the published
   # manifest pairs the build with the commit it was made from after this runner is gone. No host path,
   # DSN, credential or child text can reach these lines: the names are constants above and the values
-  # are the digests `check_checkout` and `check_bundle` just measured.
+  # are the digests `check_checkout` and `check_bundle` just measured. The sealed copy of every one of
+  # these names is measured by `verify_sealed` below, before the boundary is entered and again after it
+  # exits, so the pairing covers the bytes that were staged and not only the bytes that were read.
   for line in "${DIGEST_LINES[@]}"; do
     say "DIGEST path=${line#*  } sha256=${line%%  *}"
   done
@@ -478,6 +501,10 @@ outer() {
   # and the two DSN lines.
   stage_boundary
   acl tree "$SOCKET_DIR" || refuse acl
+  # The published digests are bound to the bytes the boundary is about to mount, before any of them is
+  # entered; the same pass runs again after the child, so a file changed while it ran is refused
+  # before any passing verdict can be stated.
+  verify_sealed staged
 
   # No host mount beyond this allowlist and no fallback: five readonly binds, one bounded private
   # /tmp, /repo as the working directory and an empty environment that this list alone fills.
@@ -605,6 +632,10 @@ outer() {
   for line in "${markers[@]}"; do
     grep -Fxq "${line#*|}" "$LOG" || refuse "${line%%|*}"
   done
+
+  # The same sealed bytes are measured once more, after the child's own output and before this
+  # launcher states any verdict, so the evidence that passes names bytes that did not change.
+  verify_sealed after-child
 
   say "VERSIONS node=$NODE_WANT npm=$NPM_WANT pnpm=$PNPM_WANT python=$PYTHON_WANT fastapi=$FASTAPI_WANT uvicorn=$UVICORN_WANT pyyaml=$YAML_WANT tsc=$TSC_WANT"
   say "NETWORK interfaces=lo ipv4_egress=none ipv6_egress=none loopback=ok no_new_privs=1 capabilities=zero"

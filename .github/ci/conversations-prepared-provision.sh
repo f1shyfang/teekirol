@@ -32,6 +32,9 @@ EVIDENCE="${EVIDENCE_DIR:-${RUNNER_TEMP:-/tmp}/conversations-ci-evidence-k7q2}"
 
 PG='postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6'
 SHM_WANT=536870912
+# The one daemon endpoint this step may use: the same fixed local Unix socket, reached through the
+# shared helper's empty private config directory, that the launcher and the lane's readback use.
+DOCKER_SOCKET='unix:///var/run/docker.sock'
 APP_DB='prepared_app'
 LEDGER_DB='prepared_ledger'
 LEDGER_SQL="$ROOT/tests/acceptance/conversations/fixture-issuance-ledger.sql"
@@ -46,10 +49,16 @@ note() { bash "$CI" note "$@"; }
 die() { printf 'prepared-provision: %s\n' "$*" >&2; exit 2; }
 hex() { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
 
+# Every pair operation below — the pull, the run, the field readbacks, the psql sessions, the
+# enumeration and the removal — goes through the shared helper's one private transport, so the
+# container this step creates, reads and disposes of is the one the launcher later enters and no
+# ambient host, context or certificate can select another engine in between.
+drun() { bash "$CI" prepared-docker -- "$@"; }
+
 # One read-only statement on the image's own loopback endpoint, printed without a header.
 dpsql() {
   local db="$1" sql="$2"
-  docker exec -e PGPASSWORD="$secret" "$name" \
+  drun exec -e PGPASSWORD="$secret" "$name" \
     psql -h 127.0.0.1 -U "$user" -d "$db" -X -q -A -t -c "$sql"
 }
 
@@ -77,6 +86,7 @@ up() {
   local name secret user identity shm port ready=1 attempt=0 available='' applied='' present='' rc=0
 
   command -v docker > /dev/null 2>&1 || die 'no docker client is installed'
+  [ -S "${DOCKER_SOCKET#unix://}" ] || die 'the fixed local Docker Unix socket is absent'
   [ -f "$LEDGER_SQL" ] || die 'the fixture ledger DDL is absent'
   mkdir -p "$EVIDENCE"
   chmod 700 "$EVIDENCE"
@@ -102,21 +112,23 @@ up() {
   printf '%s\n' "$name" > "$CONTAINER_FILE"
   chmod 600 "$CONTAINER_FILE"
 
-  # One pull by the pinned name, then one container that may not pull anything of its own.
-  bash "$CI" run prepared-pull -- docker pull --platform linux/amd64 "$PG"
-  identity="$(bash "$CI" inspect-pinned-postgres)" \
+  # One pull by the pinned name through that same transport, one container that may not pull anything
+  # of its own, and the pinned identity read back through the prepared inspector rather than the
+  # ambient client.
+  bash "$CI" run prepared-pull -- prepared_docker pull --platform linux/amd64 "$PG"
+  identity="$(bash "$CI" prepared-inspect-postgres)" \
     || die 'the pinned image is not the requested identity'
   note "prepared-image  $identity"
 
-  docker run -d --name "$name" --label "$LABEL_KEY=$name" --pull=never --platform linux/amd64 \
+  drun run -d --name "$name" --label "$LABEL_KEY=$name" --pull=never --platform linux/amd64 \
     --shm-size 512m \
     -e POSTGRES_USER="$user" -e POSTGRES_PASSWORD="$secret" -e POSTGRES_DB="$APP_DB" \
     -p '127.0.0.1::5432' "$PG" > /dev/null
-  shm="$(docker inspect --format '{{.HostConfig.ShmSize}}' "$name")"
+  shm="$(drun inspect --format '{{.HostConfig.ShmSize}}' "$name")"
   [ "$shm" = "$SHM_WANT" ] || die '.HostConfig.ShmSize is not the pinned 512 MiB'
   # The whole of `docker port` must be one literal loopback binding before it is split: a wildcard,
   # a second binding or a second line is a refusal, not a port to prefer.
-  port="$(docker port "$name" 5432/tcp)" || die 'the published binding cannot be read'
+  port="$(drun port "$name" 5432/tcp)" || die 'the published binding cannot be read'
   [[ $port =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]] \
     || die 'the published binding is not exactly one 127.0.0.1:<port> port'
   port="${port##*:}"
@@ -127,7 +139,7 @@ up() {
   # Readiness is the container's own loopback psql, and the lane then dials the dynamic port this
   # container published on the host's 127.0.0.1 — a different endpoint, bridged by the private relay.
   for ((attempt = 0; attempt < 90; attempt++)); do
-    docker exec -e PGPASSWORD="$secret" "$name" \
+    drun exec -e PGPASSWORD="$secret" "$name" \
       psql -h 127.0.0.1 -U "$user" -d "$APP_DB" -tAc 'select 1' > /dev/null 2>&1 \
       && { ready=0; break; }
     sleep 1
@@ -135,7 +147,7 @@ up() {
   note "prepared-db-readiness  $([ "$ready" = 0 ] && printf answered || printf 'no-answer')  failed_probes=$attempt  window=90s"
   [ "$ready" = 0 ] || die 'the pinned container never answered psql on its own loopback endpoint'
 
-  docker exec -e PGPASSWORD="$secret" "$name" createdb -h 127.0.0.1 -U "$user" "$LEDGER_DB" \
+  drun exec -e PGPASSWORD="$secret" "$name" createdb -h 127.0.0.1 -U "$user" "$LEDGER_DB" \
     || die 'the fixture ledger database could not be created'
   present="$(dpsql "$APP_DB" "SELECT count(*) FROM pg_database WHERE datname IN ('$APP_DB','$LEDGER_DB') AND datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user)")"
   [ "$present" = 2 ] || die 'the pair is not two distinct databases of this synthetic user'
@@ -153,7 +165,7 @@ up() {
   [ "$available" = "$applied" ] || die 'the application store does not carry every available migration'
   note "prepared-migrate  applied=$applied  available=$available  exit=0"
 
-  docker exec -i -e PGPASSWORD="$secret" "$name" \
+  drun exec -i -e PGPASSWORD="$secret" "$name" \
     psql -h 127.0.0.1 -U "$user" -d "$LEDGER_DB" -X -q -v ON_ERROR_STOP=1 -f - \
     < "$LEDGER_SQL" > "$EVIDENCE/stage-prepared-ledger.log" 2>&1 || rc=$?
   chmod 600 "$EVIDENCE/stage-prepared-ledger.log" 2>/dev/null || true
@@ -206,7 +218,7 @@ stop() {
   [[ $name =~ $NAME_RE ]] || { unverified marker; return; }
   # The enumeration asks for this run's exact name and nothing else, before any label is consulted,
   # so a Docker error leaves the container unknown rather than absent.
-  ids="$(docker ps -aq --no-trunc --filter "name=^/$name\$" 2>/dev/null)" \
+  ids="$(drun ps -aq --no-trunc --filter "name=^/$name\$" 2>/dev/null)" \
     || { rc=$?; unverified enumeration "$rc"; return; }
   for id in $ids; do
     [[ $id =~ ^[0-9a-f]{64}$ ]] || { unverified enumeration-format; return; }
@@ -221,11 +233,11 @@ stop() {
   # The owner is read back from the full immutable ID before anything is removed: this run's name and
   # this run's label. A same-name row carrying another label, a missing label or a Docker that cannot
   # answer is an unverified owner mismatch — never a conclusive absence.
-  owner="$(docker inspect --format "{{.Name}} {{index .Config.Labels \"$LABEL_KEY\"}}" "$id" 2>/dev/null)" \
+  owner="$(drun inspect --format "{{.Name}} {{index .Config.Labels \"$LABEL_KEY\"}}" "$id" 2>/dev/null)" \
     || { rc=$?; unverified inspection "$rc"; return; }
   [ "$owner" = "/$name $name" ] || { unverified owner-mismatch; return; }
   rc=0
-  docker rm -fv "$id" > /dev/null 2>&1 || rc=$?
+  drun rm -fv "$id" > /dev/null 2>&1 || rc=$?
   if [ "$rc" != 0 ]; then
     note "prepared-cleanup  container=remove-failed  dbs=retained  exit=$rc  reason=removal"
     return 2
