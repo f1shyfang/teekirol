@@ -2,7 +2,8 @@
 # conversations-ci.sh — helper for .github/workflows/conversations-verification.yml.
 #   assert-head | run <stage> -- <cmd...> | note <text...> | setup-tools [--tsc] | db-seeded |
 #   db-api | inspect-pinned-postgres | prepared-docker -- <cmd...> | prepared-inspect-runtime |
-#   prepared-inspect-postgres | prepared-pull-runtime | venv-lint <reqs> | sdk-pack | isolated |
+#   prepared-inspect-postgres | prepared-pull-runtime | prepared-fixture-claim <name> |
+#   prepared-fixture-cleanup | venv-lint <reqs> | sdk-pack | isolated |
 #   blocked <name>=<reason>... | aggregate
 # `run` captures stdout+stderr privately, prints the stage, the shell-escaped command and the exit
 # code, appends one manifest row and returns that code: captured output may hold addresses and
@@ -13,11 +14,20 @@ set -euo pipefail
 umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+SELF="$ROOT/.github/ci/conversations-ci.sh"
 EVIDENCE="${EVIDENCE_DIR:-${RUNNER_TEMP:-/tmp}/conversations-ci-evidence-k7q2}"
 NODE_WANT='22.24.0'; NPM_WANT='10.9.9'; PNPM_WANT='10.12.1'; TSC_WANT='5.8.3'; PY_WANT='3.12.16'
 PG_WANT='postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6'
 SHM_WANT=536870912
 mkdir -p "$EVIDENCE"; chmod 700 "$EVIDENCE"
+
+# The prepared fixture child's one ownership record, its one label and its one name. The record carries
+# the generated name and nothing else — no path, no credential, no log — and only the two fixture
+# commands below write it or clear it.
+FIXTURE_OWNER="$EVIDENCE/prepared-fixture-owner"
+FIXTURE_LABEL='teekirol-prepared-recovery-child'
+FIXTURE_NAME_RE='^conversations-prepared-run-[0-9a-f]{12}$'
+FIXTURE_DOCKER_TIMEOUT=30
 
 hex() { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
 manifest() { printf '%s\n' "$*" | tee -a "$EVIDENCE/manifest.tsv" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
@@ -189,6 +199,89 @@ prepared_pull_runtime() {
   identity="$(prepared_inspect_runtime 2>> "$EVIDENCE/stage-prepared-runtime-pull.log")" \
     || blocked 'prepared-runtime=the acquired linux/amd64 runtime image is not the pinned identity'
   manifest "prepared-runtime  $identity  platform=linux/amd64  pull=never"
+}
+
+# ------------------------------------------------- the prepared fixture child, in one owned place
+# The launcher claims the record before it starts the container and settles it afterwards, and the
+# workflow's always-run step runs the same cleanup when the launcher never reached its own teardown.
+
+# One Docker call on the fixture's own private transport under a wall-clock bound of its own, so a
+# wedged engine is one indeterminate result rather than a step that never returns.
+fixture_docker() { timeout --kill-after=5 "$FIXTURE_DOCKER_TIMEOUT" bash "$SELF" prepared-docker -- "$@"; }
+
+# One bounded outcome: a fixed state, a fixed reason and, when there is one, Docker's own status as a
+# bounded decimal. The record's name, a Docker message and any path stay out of it, and the state is
+# the only thing this prints on stdout for the caller to read.
+fixture_result() {
+  local state="$1" reason="$2" status="${3:-}"
+  case "$status" in ''|*[!0-9]*) status='' ;; esac
+  printf 'prepared-fixture: child=%s reason=%s%s\n' "$state" "$reason" "${status:+ docker=$status}" >&2
+  manifest "prepared-fixture  child=$state  reason=$reason${status:+  docker=$status}"
+  printf 'child=%s\n' "$state"
+}
+
+# One strict generated name, recorded exclusively before the container that carries it exists. A record
+# already present is another attempt's unresolved ownership: it is never overwritten, so the retry that
+# settles it still holds the only evidence of the child an earlier attempt started.
+prepared_fixture_claim() {
+  [ "$#" -eq 1 ] || die 'prepared-fixture-claim: expected one generated name'
+  local name="$1" body=''
+  [[ $name =~ $FIXTURE_NAME_RE ]] || die 'prepared-fixture-claim: the generated name is not the required strict form'
+  ( set -o noclobber; printf '%s\n' "$name" > "$FIXTURE_OWNER" ) 2>/dev/null \
+    || die 'prepared-fixture-claim: an unresolved ownership record is already present'
+  chmod 600 "$FIXTURE_OWNER" 2>/dev/null \
+    || die 'prepared-fixture-claim: the ownership record cannot be restricted to its owner'
+  body="$(cat -- "$FIXTURE_OWNER" 2>/dev/null || true)"
+  [ "$body" = "$name" ] || die 'prepared-fixture-claim: the ownership record does not carry this name'
+}
+
+# The one bounded cleanup. Only the container this record names, only by the full immutable ID that a
+# conclusive enumeration of that exact generated name returned, and only after that ID's own name and
+# this lane's own child label were read back from it. A removal is credited only when the same exact
+# name and that same ID are both shown absent afterwards. Any Docker error, a second or malformed row, a
+# foreign or unlabeled container and a record that cannot be read are indeterminate: exit 2, one fixed
+# reason, and the record kept so a retry still owns the resource.
+prepared_fixture_cleanup() {
+  [ "$#" -eq 0 ] || die 'prepared-fixture-cleanup: no arguments'
+  local name='' ids='' id='' count=0 owner='' rc=0 after='' byid=''
+  [ ! -L "$FIXTURE_OWNER" ] || { fixture_result unverified marker; return 2; }
+  if [ ! -e "$FIXTURE_OWNER" ]; then
+    fixture_result absent no-record
+    return 0
+  fi
+  [ -f "$FIXTURE_OWNER" ] || { fixture_result unverified marker; return 2; }
+  name="$(cat -- "$FIXTURE_OWNER" 2>/dev/null || true)"
+  [[ $name =~ $FIXTURE_NAME_RE ]] || { fixture_result unverified marker; return 2; }
+  # The enumeration asks for this one exact name and nothing else, before any label is consulted, so a
+  # Docker that cannot answer leaves the container unknown rather than absent.
+  ids="$(fixture_docker ps -aq --no-trunc --filter "name=^/$name\$" 2>/dev/null)" \
+    || { rc=$?; fixture_result unverified enumeration "$rc"; return 2; }
+  for id in $ids; do
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || { fixture_result unverified enumeration-format; return 2; }
+    count=$((count + 1))
+  done
+  [ "$count" -le 1 ] || { fixture_result unverified enumeration-count; return 2; }
+  if [ "$count" = 0 ]; then
+    rm -f -- "$FIXTURE_OWNER" || { fixture_result unverified marker-clear; return 2; }
+    fixture_result absent enumerated
+    return 0
+  fi
+  owner="$(fixture_docker inspect --format "{{.Name}} {{index .Config.Labels \"$FIXTURE_LABEL\"}}" "$id" 2>/dev/null)" \
+    || { rc=$?; fixture_result unverified inspection "$rc"; return 2; }
+  [ "$owner" = "/$name $name" ] || { fixture_result unverified owner-mismatch; return 2; }
+  rc=0
+  fixture_docker rm -fv "$id" > /dev/null 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { fixture_result unverified removal "$rc"; return 2; }
+  # Both readbacks must be conclusive and empty: the exact name and the very ID that was removed.
+  after="$(fixture_docker ps -aq --no-trunc --filter "name=^/$name\$" 2>/dev/null)" \
+    || { rc=$?; fixture_result unverified verification "$rc"; return 2; }
+  byid="$(fixture_docker ps -aq --no-trunc --filter "id=$id" 2>/dev/null)" \
+    || { rc=$?; fixture_result unverified verification "$rc"; return 2; }
+  [ -z "$after" ] || { fixture_result unverified still-present; return 2; }
+  [ -z "$byid" ] || { fixture_result unverified still-present; return 2; }
+  rm -f -- "$FIXTURE_OWNER" || { fixture_result unverified marker-clear; return 2; }
+  fixture_result removed verified
+  return 0
 }
 
 db_seeded() {
@@ -684,6 +777,8 @@ main() {
     prepared-inspect-runtime) prepared_inspect_runtime "$@" ;;
     prepared-inspect-postgres) prepared_inspect_postgres "$@" ;;
     prepared-pull-runtime) prepared_pull_runtime "$@" ;;
+    prepared-fixture-claim) prepared_fixture_claim "$@" ;;
+    prepared-fixture-cleanup) prepared_fixture_cleanup "$@" ;;
     venv-lint) venv_lint "$@" ;;
     sdk-pack) sdk_pack "$@" ;;
     isolated) isolated "$@" ;;
