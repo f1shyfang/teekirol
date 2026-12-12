@@ -2,8 +2,8 @@
 # conversations-ci.sh — helper for .github/workflows/conversations-verification.yml.
 #   assert-head | run <stage> -- <cmd...> | note <text...> | setup-tools [--tsc] | db-seeded |
 #   db-api | inspect-pinned-postgres | prepared-docker -- <cmd...> | prepared-inspect-runtime |
-#   prepared-inspect-postgres | venv-lint <reqs> | sdk-pack | isolated | blocked <name>=<reason>... |
-#   aggregate
+#   prepared-inspect-postgres | prepared-pull-runtime | venv-lint <reqs> | sdk-pack | isolated |
+#   blocked <name>=<reason>... | aggregate
 # `run` captures stdout+stderr privately, prints the stage, the shell-escaped command and the exit
 # code, appends one manifest row and returns that code: captured output may hold addresses and
 # passwords, so it is never printed and never uploaded. sdk-in-namespace is the container half of
@@ -175,6 +175,21 @@ prepared_inspect_runtime() { inspect_image "$RUNTIME_IMAGE" prepared_docker; }
 # pair the handover names runs exactly this image, and the launcher compares the container's own image
 # ID with this line before it enters anything.
 prepared_inspect_postgres() { inspect_image "$PG_WANT" prepared_docker; }
+
+# The one cold-cache acquisition of the pinned runtime. The pull goes through that same private local
+# transport, so its own Docker detail stays in one private stage log and the recorded row carries only
+# the stage, that path-free command and its exit; a refused pull is one structured BLOCKED row with a
+# fixed reason, and the stage row keeps Docker's own bounded status. The identity is then read back
+# through the same validator and transport the launcher's `--pull never` boundary relies on: only the
+# validated line is recorded, and an inspection refusal is one BLOCKED row, never raw output.
+prepared_pull_runtime() {
+  local identity
+  run prepared-runtime-pull -- prepared_docker pull --platform linux/amd64 "$RUNTIME_IMAGE" \
+    || blocked 'prepared-runtime=the pinned linux/amd64 runtime image could not be acquired from the public registry'
+  identity="$(prepared_inspect_runtime 2>> "$EVIDENCE/stage-prepared-runtime-pull.log")" \
+    || blocked 'prepared-runtime=the acquired linux/amd64 runtime image is not the pinned identity'
+  manifest "prepared-runtime  $identity  platform=linux/amd64  pull=never"
+}
 
 db_seeded() {
   local identity
@@ -668,6 +683,7 @@ main() {
       prepared_docker "$@" ;;
     prepared-inspect-runtime) prepared_inspect_runtime "$@" ;;
     prepared-inspect-postgres) prepared_inspect_postgres "$@" ;;
+    prepared-pull-runtime) prepared_pull_runtime "$@" ;;
     venv-lint) venv_lint "$@" ;;
     sdk-pack) sdk_pack "$@" ;;
     isolated) isolated "$@" ;;

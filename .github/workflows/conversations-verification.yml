@@ -131,6 +131,8 @@ jobs:
           python-version: 3.12.16
       - name: Install pnpm 10.12.1 and standalone TypeScript 5.8.3 outside the checkout
         run: bash .github/ci/conversations-ci.sh setup-tools --tsc
+      - name: Pull the pinned runtime once through the private local transport
+        run: bash .github/ci/conversations-ci.sh prepared-pull-runtime
       - name: Install the workspace from the frozen lockfile
         run: pnpm install --frozen-lockfile
       - name: Generate the Prisma client
