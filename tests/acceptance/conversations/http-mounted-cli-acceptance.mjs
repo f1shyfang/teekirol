@@ -10,9 +10,9 @@
  * scripted or read in-process.
  *
  * Each selectable mode is named explicitly on the command line — `--mounted-cli` for the recovery
- * lanes below, `--mounted-cli-terminal` for the ordinary terminal repeat — so this file never runs
- * implicitly and a mode is added beside the others rather than instead of them. The recovery mode
- * proves, in order:
+ * lanes below, `--mounted-cli-terminal` for the ordinary terminal repeat, `--mounted-cli-operator`
+ * for the operator progression of one journal — so this file never runs implicitly and a mode is
+ * added beside the others rather than instead of them. The recovery mode proves, in order:
  *
  *   1. **Preconditions it refuses to guess.** The compiled listener and provisioner exist; the
  *      external offline installation resolves the published package inside its own `node_modules`
@@ -114,6 +114,40 @@
  *      started when it is already occupied by anything at all — a file, a directory, or a symlink whose
  *      target does not exist. That refusal is the fixed `fixture root prior artifact` label, and it
  *      writes nothing to the entry it names.
+ *  10. **The operator progression of one journal**, in the third mode `--mounted-cli-operator`. It
+ *      composes the same ordinary fixture — the same flag-off process and Guardrails publication, the
+ *      same compiled provisioner reading a private manifest, the same deterministic assistant on its
+ *      own port and the same enabled listener reporting its readiness line — and then places nothing
+ *      between the installed binary and that listener: the executable is given the literal listener
+ *      origin, so every exchange is the binary's own request against the real compiled route and no
+ *      per-request trace is claimed, because none is observed. One `--state` invocation sends this
+ *      composition's own proved adviser-request utterance with its verification code, settles its one
+ *      verified turn and ends at exit `0` on a read-phase journal whose case carries one `requested`
+ *      transfer and one request-only audit. That journal is then read back between phases, never
+ *      rewritten: a fresh closed-stdin `--resume` exits `0` on `handoff requested`; the ordinary
+ *      authenticated operator queue names the same case at claim version `1` and one ordinary
+ *      `POST /operator/cases/:caseId/claim` answers `200`; the protected public State reports the
+ *      transfer `accepted`; a further closed-stdin `--resume` exits `0` on `handoff accepted`; one
+ *      ordinary case detail names version `2` and one ordinary `POST …/release` answers `200`; the
+ *      public State reports the transfer `completed`; and the same journal resumed with stdin closed
+ *      exits `2` on `status assisted-recovery-required` with the closed-adviser diagnostic on its own
+ *      stream. Each phase is read on this driver's own connection: one conversation, one accepted
+ *      receipt for that journal's `M`, one challenge scope, one `verified` verdict on one counted
+ *      `matched` slot, one completed completion and continuation, the receipt-linked inbound beside
+ *      the one issued prompt and the one model reply a `CaseMessage` join binds back to that receipt,
+ *      no occupied turn, proposal or operation, and the ownership move automation `1` → operator `2`
+ *      → automation `3` over the same transfer with its acceptance and completion in that order. The
+ *      claim appends exactly two linked same-actor `handoff_started` events — the transactional one
+ *      the ownership port writes beside its transition and the supplementary one that names the
+ *      resulting version — and the release appends one linked transactional `handoff_completed`
+ *      beside one legitimate same-actor version supplement whose own transfer id is null, which is
+ *      the persisted form of that path rather than a second completion. The optional assignee of the
+ *      transfer is never required to be populated. Every resume is compared with the snapshot before
+ *      it: the journal's own bytes, its private mode and its five fields, and the scoped rows and
+ *      provider totals, are unchanged; only the normal HTTP budgets move, and budgets are never
+ *      compared because these reads spend ordinary ones. No fault is injected, no
+ *      request is held or dropped, no budget row is written, no cancellation is manufactured and no
+ *      other lane's rows are touched.
  *
  * Observations are deliberately scoped: a request count is what this observer saw the listener
  * answer (one exact app exchange each), a durable count is one exact row the application wrote, and
@@ -163,13 +197,15 @@
  *   export CONVERSATIONS_OFFLINE_CONSUMER_DIR=/abs/consumer  # `bash offline-consumer.sh` prints one
  *   node tests/acceptance/conversations/http-mounted-cli-acceptance.mjs --mounted-cli
  *   node tests/acceptance/conversations/http-mounted-cli-acceptance.mjs --mounted-cli-terminal
+ *   node tests/acceptance/conversations/http-mounted-cli-acceptance.mjs --mounted-cli-operator
  *
  * Either mode needs its own freshly migrated application database and its own provider ledger with
  * that ledger's DDL applied, so the pair above is one mode's, not both at once.
  *
  * Optional, non-secret controls: `CONVERSATIONS_CLI_APP_PORT` (16492), `CONVERSATIONS_CLI_AI_PORT`
  * (16491) and `CONVERSATIONS_CLI_OBSERVER_PORT` (16493). The run refuses a port that already answers
- * rather than sharing a listener, and the observer port is never the application's.
+ * rather than sharing a listener, and the observer port is never the application's. The operator
+ * progression places no observer, so it binds and checks the application and assistant ports only.
  * `CONVERSATIONS_HTTP_FIXTURE_ROOT` is the terminal repeat's optional private `0700` directory: it is
  * read and never created or emptied, and the one observation file below is written into it only after
  * every check of that run held, the listener's and the assistant's own close among them. The fixed path
@@ -298,21 +334,27 @@ function fatal(message) {
 // ---------------------------------------------------------------------------------- run material
 
 /**
- * The two selectable modes of this file, named on the command line.
+ * The three selectable modes of this file, named on the command line.
  *
  * `--mounted-cli` is the recovery mode: three lanes whose ordinary answers are deliberately lost,
  * throttled or held. `--mounted-cli-terminal` is the ordinary terminal repeat: one journey with no
- * injected failure at all and the two read-phase resumes that follow it. They are separate modes on
- * purpose, so a mode is added beside the others and neither is ever inferred from the environment.
+ * injected failure at all and the two read-phase resumes that follow it. `--mounted-cli-operator` is
+ * the operator progression of one journal: no fault at all, the installed binary against the literal
+ * listener, and the ordinary queue, claim, detail and release of the transfer that journey requested.
+ * They are separate modes on purpose, so a mode is added beside the others and none is ever inferred
+ * from the environment.
  */
 const RECOVERY_MODE = '--mounted-cli';
 const TERMINAL_MODE = '--mounted-cli-terminal';
+const OPERATOR_MODE = '--mounted-cli-operator';
+const MODES = [RECOVERY_MODE, TERMINAL_MODE, OPERATOR_MODE];
 const argv = process.argv.slice(2);
-if (argv.length !== 1 || (argv[0] !== RECOVERY_MODE && argv[0] !== TERMINAL_MODE)) {
-  console.error(`mounted cli acceptance: pass exactly one mode: ${RECOVERY_MODE} or ${TERMINAL_MODE}`);
+if (argv.length !== 1 || !MODES.includes(argv[0])) {
+  console.error(`mounted cli acceptance: pass exactly one mode: ${MODES.join(' or ')}`);
   process.exit(2);
 }
 const TERMINAL = argv[0] === TERMINAL_MODE;
+const OPERATOR = argv[0] === OPERATOR_MODE;
 
 const HOST = '127.0.0.1';
 const HEALTH_TIMEOUT_MS = 2_000;
@@ -388,6 +430,15 @@ const SCOPES = ['conversations:start', 'conversations:send', 'conversations:read
  * is asserted by absence only, never printed.
  */
 const LANE_TEXT = 'Synthetic mounted recovery: could I move my appointment to Friday?';
+/**
+ * The one utterance the operator progression sends: this composition's own approved adviser request.
+ *
+ * It is the same synthetic sentence the private operator recipe used, unchanged, so the admitted turn
+ * asks for a person through the product's own handoff port, the backend records one `requested`
+ * transfer against the case that message opened and the quickstart reports it. Nothing of it is looked
+ * up and nothing of it is printed: it is asserted by absence only, beside the other fixture values.
+ */
+const OPERATOR_TEXT = 'Could I speak to a real person, please?';
 const KID_SECRET = randomBytes(32).toString('base64url');
 const OPERATOR_TOKEN = `synthetic-mounted-cli-operator-${randomBytes(16).toString('hex')}`;
 const AI_SERVICE_TOKEN = `synthetic-mounted-cli-assistant-${randomBytes(16).toString('hex')}`;
@@ -578,7 +629,11 @@ async function health(origin) {
 
 /** A port that already answers belongs to another process, so it is refused rather than shared. */
 async function requireFreePorts() {
-  for (const [label, port] of [['application', APP_PORT], ['assistant', AI_PORT], ['observer', OBSERVER_PORT]]) {
+  // The operator progression places no observer between the binary and the listener, so it binds and
+  // checks the application and assistant ports only; the two lanes that observe bind all three.
+  const ports = [['application', APP_PORT], ['assistant', AI_PORT]];
+  if (!OPERATOR) ports.push(['observer', OBSERVER_PORT]);
+  for (const [label, port] of ports) {
     let listening = false;
     try {
       await fetch(`http://${HOST}:${port}/health`, { signal: AbortSignal.timeout(1_000) });
@@ -1235,8 +1290,12 @@ function createObserver() {
  * reads as no value supplied. Every file is `0600` inside this
  * run's own private tree, and the code is only ever in a file whose whole purpose is that one
  * prompt — never beside the text it does not belong with.
+ *
+ * `text` is the utterance this journey sends — the recovery lanes' approved appointment text unless a
+ * lane names its own — and `extraSentinels` are the values that lane alone may never have printed, so
+ * the per-stream scan of this journey's own child covers them without widening any other lane's.
  */
-function journey(prefix) {
+function journey(prefix, text = LANE_TEXT, extraSentinels = []) {
   const root = privateDir(`journey-${prefix}-`);
   const journalDirectory = join(root, 'journal');
   mkdirSync(journalDirectory, { mode: 0o700 });
@@ -1249,9 +1308,10 @@ function journey(prefix) {
   return {
     journal: join(journalDirectory, 'attempt.json'),
     journalDirectory,
-    textOnly: protectedInput('text.txt', [LANE_TEXT]),
+    sentinels: [...SECRETS, ...extraSentinels],
+    textOnly: protectedInput('text.txt', [text]),
     codeOnly: protectedInput('code.txt', [VERIFICATION_CODE]),
-    textThenCode: protectedInput('input.txt', [LANE_TEXT, VERIFICATION_CODE]),
+    textThenCode: protectedInput('input.txt', [text, VERIFICATION_CODE]),
     blankOnly: protectedInput('blank.txt', ['']),
   };
 }
@@ -1260,10 +1320,11 @@ function journey(prefix) {
  * One invocation of the *installed* packaged binary, as a child of this ordinary process.
  *
  * The protected input travels as the child's standard input descriptor, so neither the text nor the
- * code is ever an argument or an environment value, and the origin the executable is given is the
- * observer — never the listener.
+ * code is ever an argument or an environment value. The origin the executable is given is the
+ * observer — never the listener — unless a lane names the listener itself, which is what the operator
+ * progression does: it observes no request of its own and places nothing between the two.
  */
-async function runQuickstart(lane, mode, input) {
+async function runQuickstart(lane, mode, input, origin = OBSERVER_ORIGIN) {
   const state = captureProcess({
     label: `quickstart-${mode}`,
     command: INSTALLATION.command,
@@ -1272,12 +1333,13 @@ async function runQuickstart(lane, mode, input) {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: lane.journalDirectory,
       TMPDIR: lane.journalDirectory,
-      TEEKIROL_URL: OBSERVER_ORIGIN,
+      TEEKIROL_URL: origin,
       TEEKIROL_TOKEN: BEARER,
       TEEKIROL_SUBJECT: SUBJECT,
     },
     cwd: lane.journalDirectory,
     input,
+    sentinels: lane.sentinels,
   });
   const bound = boundedDelay(INVOCATION_BOUND_MS);
   const settled = await Promise.race([state.exited, bound.promise]);
@@ -1330,8 +1392,14 @@ function lines(text) {
   return text.split('\n').filter((line) => line !== '');
 }
 
-/** The journal exactly as the quickstart may have written it: private, bounded and closed. */
-function readJournal(lane) {
+/**
+ * The journal exactly as the quickstart may have written it: private, bounded and closed.
+ *
+ * `origin` is the one origin that journey's journal must name — the observer for the recovery and
+ * terminal lanes, and the literal listener itself for the operator progression, whose binary was
+ * given that origin directly.
+ */
+function readJournal(lane, origin = OBSERVER_ORIGIN) {
   const stats = statSync(lane.journal);
   const text = readFileSync(lane.journal, 'utf8');
   const journal = JSON.parse(text);
@@ -1342,8 +1410,8 @@ function readJournal(lane) {
       && (stats.mode & 0o777) === 0o600
       && Buffer.byteLength(text, 'utf8') <= JOURNAL_MAX_BYTES
       && Object.keys(journal).every((key) => JOURNAL_KEYS.includes(key))
-      && journal.origin === OBSERVER_ORIGIN
-      && SECRETS.every(([, value]) => !text.includes(value)),
+      && journal.origin === origin
+      && lane.sentinels.every(([, value]) => !text.includes(value)),
     `mode=${(stats.mode & 0o777).toString(8)}`,
   );
   check('nothing was left beside the journal', closed.length === 1 && closed[0] === 'attempt.json', `files=${closed.length}`);
@@ -1819,6 +1887,293 @@ function providerDelta(before, after) {
     issuanceAcceptances: after.issuanceAcceptances - before.issuanceAcceptances,
     proofInvocations: after.proofInvocations - before.proofInvocations,
     proofResults: after.proofResults - before.proofResults,
+  };
+}
+
+/**
+ * The provider's own four record sets, whole and in their own order.
+ *
+ * The operator progression binds each of them to the transfer's own issue and verdict, so this read
+ * returns the scope columns beside the two metadata slots: the counted reservation for a proof record
+ * and the realised outcome of the one effect. Nothing is selected that could be printed — no handle,
+ * proof, contact or request — and the rows are compared as they stand.
+ */
+async function readProviderRecords() {
+  return await withClient(LEDGER.url, (client) =>
+    client.$queryRawUnsafe(`
+      SELECT 'issue-call' AS kind, company_id::text AS "companyId", verification_id::text AS "verificationId",
+             issue_key::text AS "issueKey", NULL::text AS slot, NULL::text AS outcome
+        FROM conversations_fixture.issuance_invocation
+      UNION ALL
+      SELECT 'issue-effect', company_id::text, verification_id::text, issue_key::text, NULL::text, NULL::text
+        FROM conversations_fixture.issuance_acceptance
+      UNION ALL
+      SELECT 'proof-call', company_id::text, verification_id::text, issue_key::text, correlation::text, NULL::text
+        FROM conversations_fixture.proof_check_invocation
+      UNION ALL
+      SELECT 'proof-effect', company_id::text, verification_id::text, issue_key::text, correlation::text, outcome::text
+        FROM conversations_fixture.proof_check_result
+      ORDER BY kind`),
+  );
+}
+
+/**
+ * Whether the provider holds exactly one record of each kind, all of them this transfer's own.
+ *
+ * The four sets are one entry and one realised effect on each side, scoped to this company, the issue's
+ * verification and issue key, the counted reservation the verdict names and that one matched outcome.
+ * A second entry, a second effect or a row of another tenant is a failure rather than a widened count.
+ */
+function providerHoldsOneOfEach(records, scope) {
+  return records.length === 4
+    && records.map((row) => row.kind).join('|') === 'issue-call|issue-effect|proof-call|proof-effect'
+    && records.every((row) => row.companyId === COMPANY_ID
+      && row.verificationId === scope.verificationId
+      && row.issueKey === scope.issueKey
+      && row.slot === (row.kind.startsWith('proof') ? scope.reservationId : null)
+      && row.outcome === (row.kind === 'proof-effect' ? 'matched' : null));
+}
+
+/**
+ * The case, its transfer, its issuance and its audit trail — the operator progression's own scope.
+ *
+ * One conversation of this tenant joined to the case it opened; that case's rows, ownership, claim
+ * version and automation pause; the transfer with its three instants and nothing about who it was
+ * assigned to beyond whether that optional field is populated; the one issuance intent that binds the
+ * verification and issue key the provider's records must name; the one verdict and the counted
+ * reservation it settled; and every handoff audit of the case with its own details object. Instants are
+ * returned as epoch milliseconds so two reads compare as numbers rather than as strings, and the
+ * transfer id and case id are only ever digested by a caller.
+ */
+async function readOperatorScope(conversationId, clientMessageId) {
+  return await withClient(APPLICATION.url, async (client) => {
+    const bound = await client.$queryRawUnsafe(
+      `SELECT c."caseId"::text AS "caseId", c."startKey"::text AS "startKey",
+              s."ownerKind"::text AS "ownerKind", s."ownerId"::text AS "ownerId",
+              s."claimVersion"::int AS "claimVersion", s."automationPaused" AS "automationPaused"
+         FROM "Conversation" c
+         JOIN "ServiceCase" s ON s."companyId" = c."companyId" AND s."caseId" = c."caseId"
+        WHERE c."companyId" = $1::uuid AND c."conversationId" = $2::uuid
+          AND c."principalId" = $3::uuid`,
+      COMPANY_ID,
+      conversationId,
+      PRINCIPAL_ID,
+    );
+    if (bound.length !== 1) return { cases: bound.length };
+    const caseId = bound[0].caseId;
+    const handoffs = await client.$queryRawUnsafe(
+      `SELECT "handoffId"::text AS "handoffId", "status"::text AS status,
+              "createdAt" AS "createdAt", "acceptedAt" AS "acceptedAt", "completedAt" AS "completedAt",
+              ("assignedOperatorId" IS NOT NULL) AS assigned
+         FROM "HandoffRecord"
+        WHERE "companyId" = $1::uuid AND "caseId" = $2::uuid
+        ORDER BY "createdAt"`,
+      COMPANY_ID,
+      caseId,
+    );
+    const intents = await client.$queryRawUnsafe(
+      `SELECT "verificationId"::text AS "verificationId", "issueKey"::text AS "issueKey",
+              "challengeAlias"::text AS "challengeAlias", "state"::text AS state
+         FROM "ConversationIssuanceIntent"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid AND "clientMessageId" = $3::uuid`,
+      COMPANY_ID,
+      conversationId,
+      clientMessageId,
+    );
+    const verdicts = await client.$queryRawUnsafe(
+      `SELECT "verificationId"::text AS "verificationId", "reservationId"::text AS "reservationId",
+              "result"::text AS result
+         FROM "ConversationProofVerdict"
+        WHERE "companyId" = $1::uuid AND "conversationId" = $2::uuid AND "clientMessageId" = $3::uuid`,
+      COMPANY_ID,
+      conversationId,
+      clientMessageId,
+    );
+    const audits = await client.$queryRawUnsafe(
+      `SELECT "eventId"::text AS "eventId", kind::text AS kind, "actorId"::text AS "actorId", details
+         FROM "AuditEventRecord"
+        WHERE "companyId" = $1::uuid AND "caseId" = $2::uuid
+          AND kind IN ('handoff_started', 'handoff_completed')
+        ORDER BY "occurredAt", "eventId"`,
+      COMPANY_ID,
+      caseId,
+    );
+    const instant = (value) => (value === null || value === undefined ? null : new Date(value).getTime());
+    return {
+      cases: bound.length,
+      caseId,
+      startKey: bound[0].startKey,
+      ownerKind: bound[0].ownerKind,
+      ownerId: bound[0].ownerId,
+      claimVersion: Number(bound[0].claimVersion),
+      automationPaused: bound[0].automationPaused === true,
+      handoffs: handoffs.length,
+      handoff: handoffs.length === 1
+        ? {
+          handoffId: handoffs[0].handoffId,
+          status: handoffs[0].status,
+          createdAt: instant(handoffs[0].createdAt),
+          acceptedAt: instant(handoffs[0].acceptedAt),
+          completedAt: instant(handoffs[0].completedAt),
+          assigned: handoffs[0].assigned === true,
+        }
+        : null,
+      intent: intents.length === 1
+        ? {
+          verificationId: intents[0].verificationId,
+          issueKey: intents[0].issueKey,
+          challengeAlias: intents[0].challengeAlias,
+          state: intents[0].state,
+        }
+        : null,
+      verdict: verdicts.length === 1
+        ? {
+          verificationId: verdicts[0].verificationId,
+          reservationId: verdicts[0].reservationId,
+          result: verdicts[0].result,
+        }
+        : null,
+      audits: audits.map((row) => ({
+        eventId: row.eventId,
+        kind: row.kind,
+        actorId: row.actorId,
+        details: row.details,
+      })),
+    };
+  });
+}
+
+/** The three scoped reads of the operator progression, kept apart by the function each one answered. */
+async function readOperatorFacts(conversationId, clientMessageId) {
+  return {
+    application: await readApplicationFacts(conversationId, clientMessageId),
+    settled: await readSettledFacts(conversationId, clientMessageId),
+    scope: await readOperatorScope(conversationId, clientMessageId),
+  };
+}
+
+/**
+ * One bounded read-only wait for the reply and the adviser request this composition records for the
+ * operator progression's one journey.
+ *
+ * The held turn's reply and the transfer the product records after it are the listener's own
+ * asynchronous work, so the lane waits for them instead of assuming the instant they were written: the
+ * wait is one repeated scoped read, it writes nothing, and a read that fails ends only its own attempt.
+ */
+async function waitForRequestedTransfer(conversationId, clientMessageId) {
+  const deadline = Date.now() + REPLY_BOUND_MS;
+  for (;;) {
+    const facts = await readOperatorFacts(conversationId, clientMessageId).catch(() => null);
+    if (facts !== null
+      && facts.settled.settledContinuations === 1
+      && facts.settled.replyMembers === 1
+      && facts.scope.handoff?.status === 'requested') {
+      return facts;
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(500);
+  }
+}
+
+/**
+ * The snapshot every resume of the operator progression is compared against.
+ *
+ * It names only what the ownership move must not touch: the journal's own bindings, the receipt, the
+ * challenge, the verdict and its counted slot, the completion, the continuation and the transcript, the
+ * absence of an occupied turn, proposal or operation, the one transfer and the instant it was created,
+ * and the issuance the provider's records are scoped by. The case's owner, claim version, pause and
+ * status and the transfer's own status, acceptance and completion are deliberately outside it: those
+ * are exactly what this lane moves, and each of them is asserted at its own phase instead. No HTTP
+ * budget is read here at all, because these very reads spend ordinary ones.
+ */
+function stableOperatorFacts(facts) {
+  return digest(JSON.stringify({
+    caseId: facts.scope.caseId,
+    startKey: facts.scope.startKey,
+    receipt: facts.application.receipt,
+    challenge: facts.application.challenge,
+    verdicts: facts.application.verdicts,
+    submissions: facts.application.submissions,
+    slotOutcomes: facts.application.slotOutcomes,
+    counts: {
+      conversations: facts.application.conversations,
+      receipts: facts.application.receipts,
+      admittedReceipts: facts.application.admittedReceipts,
+      admittedInbound: facts.application.admittedInbound,
+      scopes: facts.application.scopes,
+      completions: facts.settled.completions,
+      settledCompletions: facts.settled.settledCompletions,
+      continuations: facts.settled.continuations,
+      settledContinuations: facts.settled.settledContinuations,
+      turns: facts.settled.turns,
+      handoffs: facts.settled.handoffs,
+      proposals: facts.settled.proposals,
+      operations: facts.settled.operations,
+      members: facts.settled.members,
+      boundReplies: facts.settled.boundReplies,
+      cases: facts.scope.cases,
+    },
+    members: facts.settled.memberRows,
+    intent: facts.scope.intent,
+    handoffId: facts.scope.handoff?.handoffId ?? null,
+    handoffCreatedAt: facts.scope.handoff?.createdAt ?? null,
+  }));
+}
+
+/** The audit rows one phase appended, in the order the trail carries them. */
+function appendedAudits(before, after) {
+  const known = new Set(before.map((row) => row.eventId));
+  return after.filter((row) => !known.has(row.eventId));
+}
+
+/** Whether every audit row the earlier read held is still exactly as it was, on its own digest. */
+function auditsUnchanged(before, after) {
+  const prior = new Map(before.map((row) => [row.eventId, digest(JSON.stringify(row))]));
+  return after.every((row) => !prior.has(row.eventId) || prior.get(row.eventId) === digest(JSON.stringify(row)));
+}
+
+/** One ordinary authenticated operator request: the bearer is this fixture's own and is never printed. */
+async function operatorRequest(path, { method = 'GET', body } = {}) {
+  const headers = { authorization: `Bearer ${OPERATOR_TOKEN}` };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${APP_ORIGIN}/operator/cases${path}`, {
+    method,
+    headers,
+    redirect: 'error',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await response.text();
+  let answer;
+  try {
+    answer = JSON.parse(text);
+  } catch {
+    answer = undefined;
+  }
+  // Only the envelope's own data leaves this function: a refusal is reported as its status alone.
+  return { status: response.status, data: answer?.data };
+}
+
+/** The protected public State of one conversation, as the fixture principal's own credential reads it. */
+async function publicState(conversationId) {
+  const response = await fetch(`${APP_ORIGIN}${BASE_PATH}/${conversationId}`, {
+    method: 'GET',
+    headers: { authorization: `Bearer ${BEARER}`, 'x-teekirol-subject': SUBJECT },
+    redirect: 'error',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const text = await response.text();
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = undefined;
+  }
+  // Three facts only: the status, the conversation it named and the transfer's own status.
+  return {
+    status: response.status,
+    conversationId: body?.conversationId ?? null,
+    handoffStatus: body?.handoff?.status ?? null,
   };
 }
 
@@ -2847,6 +3202,497 @@ async function runTerminalLane(observer) {
   return { observation };
 }
 
+// ------------------------------------------------------------------------------ the operator lane
+
+/** The one fixed diagnostic the installed binary prints when the adviser request is already closed. */
+const CLOSED_DIAGNOSTIC = 'assisted recovery required: the adviser request is closed';
+
+/**
+ * Lane D: one installed journal from its requested transfer to the closed read, through the ordinary
+ * operator console.
+ *
+ * Nothing is injected, held, dropped or throttled, and nothing stands between the binary and the
+ * listener: each invocation names the literal listener origin, so every exchange is the binary's own
+ * request against the real compiled route and no per-request trace is claimed, because none is
+ * observed. The one journey sends this composition's own proved adviser request and settles its one
+ * verified turn; the product records one `requested` transfer against that message's case. A fresh
+ * closed-stdin resume reads the requested state; the ordinary authenticated queue names that case at
+ * claim version 1 and one ordinary claim answers 200; the protected public State reports the transfer
+ * accepted; a further closed-stdin resume exits 0 on `handoff accepted`; one ordinary case detail names
+ * version 2 and one ordinary release answers 200; the public State reports the transfer completed; and
+ * the same journal resumed with stdin closed exits 2 with the closed-adviser diagnostic.
+ *
+ * Every phase is read on this driver's own connections, scoped to this tenant, this conversation, this
+ * message id and that case's own transfer: the receipt, the proof scope, the verdict and the counted
+ * slot, the completion, the continuation, the visible inbound, prompt and reply with the reply link a
+ * `CaseMessage` join proves, the ownership move with its two claim and two release audit appends, and
+ * the provider's four record sets. Each resume is compared with the snapshot before it: the journal's
+ * own bytes, its private mode and its five fields, the durable rows and the provider totals are
+ * unchanged; only the normal HTTP budgets these reads spend move, and budgets are never read or
+ * compared.
+ */
+async function runOperatorLane() {
+  const lane = journey('operator', OPERATOR_TEXT, [['handoff utterance', OPERATOR_TEXT]]);
+  const providerBefore = await readProviderCounts();
+  // Every provider count below is a fact about this lane's own two ordinary calls, so the ledger it
+  // starts on has to hold nothing at all: the pair is fresh and no earlier unit shares it.
+  phase(
+    'the operator lane began on a provider ledger that held no entry and no realised effect at all',
+    providerBefore.issuanceInvocations === 0
+      && providerBefore.issuanceAcceptances === 0
+      && providerBefore.proofInvocations === 0
+      && providerBefore.proofResults === 0,
+    `issuance=${providerBefore.issuanceInvocations}/${providerBefore.issuanceAcceptances}`
+      + ` proof=${providerBefore.proofInvocations}/${providerBefore.proofResults}`,
+  );
+
+  // ---- the one ordinary request: the installed binary's own journey, straight at the listener.
+  const request = await runQuickstart(lane, 'state', lane.textThenCode, APP_ORIGIN);
+  const journal = readJournal(lane, APP_ORIGIN);
+  phase(
+    'the requested journey kept a read-phase journal of exactly its five documented fields',
+    JSON.stringify(Object.keys(journal).sort()) === READ_JOURNAL_KEYS
+      && journal.phase === 'read'
+      && UUID_V4.test(String(journal.k))
+      && UUID_V4.test(String(journal.c))
+      && UUID_V4.test(String(journal.m)),
+  );
+  const bytes = readJournalBytes(lane);
+
+  const requested = await waitForRequestedTransfer(journal.c, journal.m);
+  phase(
+    'the transferred turn published its one reply and recorded the adviser request inside its bound',
+    requested !== null,
+    `continuations=${requested?.settled.settledContinuations ?? 'none'}`
+      + ` replies=${requested?.settled.replyMembers ?? 'none'}`
+      + ` handoff=${requested?.scope.handoff?.status ?? 'none'}`,
+  );
+  const requestedShown = lines(request.stdout);
+  // One ordinary invocation: the conversation, the receipt of its own admitted message, the verdict
+  // that settled, and then either the transfer it was told about or the page it read. Either fourth
+  // line is the binary's own answer to the same durable state — the request it reports or the page it
+  // read — and the transfer itself is asserted from the rows, never from that line.
+  phase(
+    'the requested journey ended at exit 0 on its conversation, its receipt and its settlement',
+    request.code === 0
+      && request.signal === null
+      && requestedShown.length === 4
+      && requestedShown[0] === `conversation ${journal.c}`
+      && requestedShown[1] === `receipt ${requested.application.receipt?.messageId} accepted`
+      && UUID_V4.test(String(requested.application.receipt?.messageId))
+      && requestedShown[2] === 'verification verified'
+      && (requestedShown[3] === 'handoff requested' || /^messages \d+$/u.test(requestedShown[3]))
+      && request.stderr === 'message text (not echoed): verification code (not echoed): ',
+    `code=${request.code ?? 'none'} lines=${requestedShown.length}`
+      + ` stderrMatchesPrompts=${request.stderr
+        === 'message text (not echoed): verification code (not echoed): '}`,
+  );
+
+  const handoff = requested.scope.handoff;
+  phase(
+    "the journal's own K, C and M are the durable start key, conversation and admitted message",
+    requested.scope.cases === 1
+      && requested.application.receipt !== null
+      && requested.application.receipt.state === 'accepted'
+      && requested.application.receipts === 1
+      && requested.application.admittedReceipts === 1
+      && requested.settled.conversations === 1
+      && requested.scope.startKey === journal.k,
+    `cases=${requested.scope.cases} receipts=${requested.application.receipts}`,
+  );
+  phase(
+    'the requested transfer is one automation-owned case at claim version 1, paused by nothing',
+    requested.scope.ownerKind === 'automation'
+      && requested.scope.ownerId === null
+      && requested.scope.claimVersion === 1
+      && requested.scope.automationPaused === false
+      && requested.scope.handoffs === 1
+      && handoff !== null
+      && handoff.status === 'requested'
+      && handoff.acceptedAt === null
+      && handoff.completedAt === null,
+    `owner=${requested.scope.ownerKind} version=${requested.scope.claimVersion}`
+      + ` handoffs=${requested.scope.handoffs} status=${handoff?.status ?? 'none'}`,
+  );
+  phase(
+    'the verified turn settled one challenge scope, one verified verdict and one counted matched slot',
+    requested.application.scopes === 1
+      && UUID_V4.test(String(requested.application.challenge))
+      && requested.application.verdicts.length === 1
+      && requested.application.verdicts[0] === 'verified'
+      && requested.application.submissions.length === 1
+      && UUID_V4.test(String(requested.application.submissions[0]))
+      && requested.application.slotOutcomes.length === 1
+      && requested.application.slotOutcomes[0] === 'matched'
+      && requested.scope.verdict?.result === 'verified'
+      && requested.scope.verdict.reservationId !== null
+      && requested.scope.verdict.verificationId === requested.scope.intent?.verificationId,
+    `scopes=${requested.application.scopes} verdicts=${requested.application.verdicts.length}`
+      + ` slots=${requested.application.submissions.length}`,
+  );
+  phase(
+    'one completion and one continuation settled, and the turn left no occupied slot, proposal or operation',
+    requested.settled.settledCompletions === 1
+      && requested.settled.completions === 1
+      && requested.settled.settledContinuations === 1
+      && requested.settled.continuations === 1
+      && requested.settled.turns === 0
+      && requested.settled.proposals === 0
+      && requested.settled.operations === 0,
+    `completions=${requested.settled.settledCompletions}`
+      + ` continuations=${requested.settled.settledContinuations}`
+      + ` turns=${requested.settled.turns} proposals=${requested.settled.proposals}`
+      + ` operations=${requested.settled.operations}`,
+  );
+  phase(
+    'the transcript is the receipt-linked inbound, its one issued prompt and its one model reply',
+    requested.settled.members === 3
+      && requested.settled.memberOrder.join('|')
+        === 'customer:receipt_linked_inbound|assistant:issued_prompt|assistant:model_reply'
+      && requested.settled.customerMembers === 1
+      && requested.settled.receiptMembers === 1
+      && requested.settled.assistantMembers === 2
+      && requested.settled.replyMembers === 1,
+    `members=${requested.settled.members} assistants=${requested.settled.assistantMembers}`
+      + ` replies=${requested.settled.replyMembers}`,
+  );
+  phase(
+    "the published reply answers that receipt's own message in its case",
+    requested.settled.boundReplies === 1,
+    `bound=${requested.settled.boundReplies}`,
+  );
+  const requestAudits = requested.scope.audits;
+  phase(
+    'the request appended one request-only handoff_started event of the customer',
+    requestAudits.length === 1
+      && requestAudits[0].kind === 'handoff_started'
+      && requestAudits[0].actorId !== OPERATOR_ID
+      && requestAudits[0].details?.handoffId === handoff.handoffId
+      && requestAudits[0].details?.reason === 'customer_request'
+      && requestAudits[0].details?.requestedByKind === 'customer'
+      && requestAudits[0].details?.handoffRequestOnly === true,
+    `audits=${requestAudits.length}`,
+  );
+
+  const records = await readProviderRecords();
+  const providerScope = {
+    verificationId: requested.scope.intent?.verificationId,
+    issueKey: requested.scope.intent?.issueKey,
+    reservationId: requested.scope.verdict?.reservationId,
+  };
+  phase(
+    'each of the four provider record sets holds that one issue and that one proof, and nothing else',
+    providerHoldsOneOfEach(records, providerScope),
+    `records=${records.length}`,
+  );
+
+  // The snapshot every resume is compared against, and the one comparison built on it. It names what
+  // the ownership move must not touch; the case's owner, version and pause and the transfer's own
+  // status and instants are exactly what this lane changes and are asserted at their own phases.
+  const baseline = stableOperatorFacts(requested);
+  const stableAfter = async (label, before) => {
+    const after = {
+      facts: await readOperatorFacts(journal.c, journal.m),
+      records: await readProviderRecords(),
+      bytes: readJournalBytes(lane),
+      mode: statSync(lane.journal).mode & 0o777,
+    };
+    const sameRows = stableOperatorFacts(after.facts) === baseline;
+    const sameProvider = digest(JSON.stringify(after.records)) === digest(JSON.stringify(records));
+    const sameBytes = after.bytes.equals(bytes);
+    phase(
+      `${label} left the journal, the durable rows and the provider exactly as they were`,
+      sameBytes && after.mode === 0o600 && sameRows && sameProvider
+        && JSON.stringify(after.facts) === JSON.stringify(before),
+      `bytes=${after.bytes.length} same=${sameBytes} mode=${after.mode.toString(8)}`
+        + ` rows=${sameRows} provider=${sameProvider}`,
+    );
+    return after.facts;
+  };
+
+  // ---- the requested read: the protected public State directly, then a fresh process, closed stdin.
+  const requestedState = await publicState(journal.c);
+  phase(
+    'the protected public State reports the transfer requested',
+    requestedState.status === 200
+      && requestedState.conversationId === journal.c
+      && requestedState.handoffStatus === 'requested',
+    `status=${requestedState.status}`,
+  );
+  const requestedResume = await runQuickstart(lane, 'resume', null, APP_ORIGIN);
+  const requestedLines = lines(requestedResume.stdout);
+  phase(
+    'the requested read resume ended at exit 0 on the same conversation and `handoff requested`',
+    requestedResume.code === 0
+      && requestedResume.signal === null
+      && requestedLines.length === 2
+      && requestedLines[0] === `conversation ${journal.c}`
+      && requestedLines[1] === 'handoff requested'
+      && lines(requestedResume.stderr).length === 0,
+    `code=${requestedResume.code ?? 'none'} lines=${requestedLines.length}`,
+  );
+  await stableAfter('the requested read resume', requested);
+
+  // ---- the ordinary operator queue, then the ordinary claim at the version the queue named.
+  const queue = await operatorRequest('?status=awaiting_operator&limit=5');
+  const entries = Array.isArray(queue.data?.entries) ? queue.data.entries : [];
+  const entry = entries.find((row) => row.caseId === requested.scope.caseId) ?? null;
+  phase(
+    'the ordinary operator queue answers 200 and names this case as a requested transfer at version 1',
+    queue.status === 200
+      && entry !== null
+      && entry.status === 'awaiting_operator'
+      && entry.handoff?.status === 'requested'
+      && entry.owner?.kind === 'automation'
+      && entry.owner?.claimVersion === 1,
+    `status=${queue.status} entries=${entries.length}`
+      + ` version=${entry?.owner?.claimVersion ?? 'none'}`,
+  );
+  const claim = await operatorRequest(`/${requested.scope.caseId}/claim`, {
+    method: 'POST',
+    body: { expectedClaimVersion: entry.owner.claimVersion },
+  });
+  phase(
+    'the ordinary claim answers 200 with the transfer accepted by this operator at claim version 2',
+    claim.status === 200
+      && claim.data?.handoff?.status === 'accepted'
+      && claim.data?.owner?.kind === 'operator'
+      && claim.data?.claimVersion === 2,
+    `status=${claim.status} version=${claim.data?.claimVersion ?? 'none'}`,
+  );
+
+  // ---- the protected public State, read with this fixture principal's own credential.
+  const acceptedState = await publicState(journal.c);
+  phase(
+    'the protected public State reports the transfer accepted',
+    acceptedState.status === 200
+      && acceptedState.conversationId === journal.c
+      && acceptedState.handoffStatus === 'accepted',
+    `status=${acceptedState.status}`,
+  );
+  const accepted = await readOperatorFacts(journal.c, journal.m);
+  phase(
+    'the case is owned by the authenticated operator at version 2 with the transfer accepted once',
+    accepted.scope.ownerKind === 'operator'
+      && accepted.scope.ownerId === OPERATOR_ID
+      && accepted.scope.claimVersion === 2
+      && accepted.scope.automationPaused === true
+      && accepted.scope.handoffs === 1
+      && accepted.scope.handoff?.handoffId === handoff.handoffId
+      && accepted.scope.handoff?.status === 'accepted'
+      && accepted.scope.handoff?.completedAt === null
+      && Number(accepted.scope.handoff?.acceptedAt) >= Number(accepted.scope.handoff?.createdAt),
+    `owner=${accepted.scope.ownerKind} version=${accepted.scope.claimVersion}`
+      + ` status=${accepted.scope.handoff?.status ?? 'none'}`,
+  );
+  const claimEvents = appendedAudits(requested.scope.audits, accepted.scope.audits);
+  const transactionalClaim = claimEvents.find((row) => row.details?.claimedBy === OPERATOR_ID);
+  const versionedClaim = claimEvents.find((row) => row.details?.claimVersion !== undefined);
+  phase(
+    'the claim appended two linked same-actor events: the transactional one and its version supplement',
+    claimEvents.length === 2
+      && auditsUnchanged(requested.scope.audits, accepted.scope.audits)
+      && claimEvents.every((row) => row.kind === 'handoff_started'
+        && row.actorId === OPERATOR_ID
+        && row.details?.handoffId === handoff.handoffId)
+      && transactionalClaim !== undefined
+      && transactionalClaim !== versionedClaim
+      && transactionalClaim.details?.claimVersion === undefined
+      && versionedClaim !== undefined
+      && versionedClaim.details?.operatorId === OPERATOR_ID
+      && versionedClaim.details?.claimVersion === 2
+      && versionedClaim.details?.expectedClaimVersion === 1,
+    `added=${claimEvents.length} same_actor=${claimEvents.filter((row) => row.actorId === OPERATOR_ID).length}`,
+  );
+  const claimRecords = await readProviderRecords();
+  phase(
+    'the claim entered no provider and realised no new entry or effect',
+    providerHoldsOneOfEach(claimRecords, providerScope)
+      && digest(JSON.stringify(claimRecords)) === digest(JSON.stringify(records)),
+    `records=${claimRecords.length}`,
+  );
+
+  // ---- the accepted read: the same journal, a fresh process, closed stdin again.
+  const acceptedResume = await runQuickstart(lane, 'resume', null, APP_ORIGIN);
+  const acceptedLines = lines(acceptedResume.stdout);
+  phase(
+    'the accepted read resume ended at exit 0 on the same conversation and `handoff accepted`',
+    acceptedResume.code === 0
+      && acceptedResume.signal === null
+      && acceptedLines.length === 2
+      && acceptedLines[0] === `conversation ${journal.c}`
+      && acceptedLines[1] === 'handoff accepted'
+      && lines(acceptedResume.stderr).length === 0,
+    `code=${acceptedResume.code ?? 'none'} lines=${acceptedLines.length}`,
+  );
+  await stableAfter('the accepted read resume', accepted);
+
+  // ---- one ordinary case detail, then the release it names the version for.
+  const detail = await operatorRequest(`/${requested.scope.caseId}`);
+  phase(
+    'the ordinary case detail names this operator as owner at claim version 2',
+    detail.status === 200
+      && detail.data?.ownership?.owner?.kind === 'operator'
+      && detail.data?.ownership?.claimVersion === 2,
+    `status=${detail.status} version=${detail.data?.ownership?.claimVersion ?? 'none'}`,
+  );
+  const release = await operatorRequest(`/${requested.scope.caseId}/release`, {
+    method: 'POST',
+    body: { expectedClaimVersion: detail.data.ownership.claimVersion },
+  });
+  phase(
+    'the ordinary release answers 200 with no current transfer and the case back at automation, version 3',
+    release.status === 200
+      && release.data?.handoff === null
+      && release.data?.owner?.kind === 'automation'
+      && release.data?.claimVersion === 3,
+    `status=${release.status} version=${release.data?.claimVersion ?? 'none'}`,
+  );
+  const completedState = await publicState(journal.c);
+  phase(
+    'the protected public State reports the transfer completed',
+    completedState.status === 200
+      && completedState.conversationId === journal.c
+      && completedState.handoffStatus === 'completed',
+    `status=${completedState.status}`,
+  );
+  const completed = await readOperatorFacts(journal.c, journal.m);
+  phase(
+    'the case is back with automation at version 3 and the same transfer is completed',
+    completed.scope.ownerKind === 'automation'
+      && completed.scope.ownerId === null
+      && completed.scope.claimVersion === 3
+      && completed.scope.automationPaused === false
+      && completed.scope.handoffs === 1
+      && completed.scope.handoff?.handoffId === handoff.handoffId
+      && completed.scope.handoff?.status === 'completed'
+      && completed.scope.handoff?.createdAt === handoff.createdAt
+      && completed.scope.handoff?.acceptedAt === accepted.scope.handoff?.acceptedAt
+      && Number(completed.scope.handoff?.completedAt) >= Number(completed.scope.handoff?.acceptedAt),
+    `owner=${completed.scope.ownerKind} version=${completed.scope.claimVersion}`
+      + ` status=${completed.scope.handoff?.status ?? 'none'}`,
+  );
+  const releaseEvents = appendedAudits(accepted.scope.audits, completed.scope.audits);
+  const linkedRelease = releaseEvents.find((row) => row.details?.releasedBy === OPERATOR_ID);
+  const supplementalRelease = releaseEvents.find((row) => row.details?.handoffId === null);
+  phase(
+    'the release appended one linked transactional event and one same-actor version supplement',
+    releaseEvents.length === 2
+      && auditsUnchanged(accepted.scope.audits, completed.scope.audits)
+      && releaseEvents.every((row) => row.kind === 'handoff_completed' && row.actorId === OPERATOR_ID)
+      && linkedRelease !== undefined
+      && linkedRelease.details?.handoffId === handoff.handoffId
+      && linkedRelease.details?.claimVersion === undefined
+      && supplementalRelease !== undefined
+      && supplementalRelease !== linkedRelease
+      && supplementalRelease.details?.operatorId === OPERATOR_ID
+      && supplementalRelease.details?.claimVersion === 3,
+    `added=${releaseEvents.length}`,
+  );
+  const releaseRecords = await readProviderRecords();
+  phase(
+    'the release entered no provider and realised no new entry or effect',
+    providerHoldsOneOfEach(releaseRecords, providerScope)
+      && digest(JSON.stringify(releaseRecords)) === digest(JSON.stringify(records)),
+    `records=${releaseRecords.length}`,
+  );
+
+  // ---- the closed read: the same journal again, closed stdin, and its own assisted-recovery answer.
+  const closedResume = await runQuickstart(lane, 'resume', null, APP_ORIGIN);
+  const closedLines = lines(closedResume.stdout);
+  phase(
+    'the closed read resume reports the assisted recovery it needs and exits 2',
+    closedResume.code === 2
+      && closedResume.signal === null
+      && closedLines.length === 2
+      && closedLines[0] === `conversation ${journal.c}`
+      && closedLines[1] === 'status assisted-recovery-required'
+      && closedResume.stderr.trim() === CLOSED_DIAGNOSTIC,
+    `code=${closedResume.code ?? 'none'} lines=${closedLines.length}`,
+  );
+  const afterClosed = await stableAfter('the closed read resume', completed);
+
+  // ---- the whole trail, counted once: what the request, the claim and the release each appended.
+  const finalAudits = afterClosed.scope.audits;
+  const linkedStarts = finalAudits.filter(
+    (row) => row.kind === 'handoff_started' && row.details?.handoffId === handoff.handoffId,
+  ).length;
+  const linkedCompletes = finalAudits.filter(
+    (row) => row.kind === 'handoff_completed' && row.details?.handoffId === handoff.handoffId,
+  ).length;
+  const supplementalCompletes = finalAudits.filter(
+    (row) => row.kind === 'handoff_completed'
+      && row.details?.handoffId === null
+      && row.details?.operatorId === OPERATOR_ID
+      && row.details?.claimVersion === 3,
+  ).length;
+  phase(
+    'the case carries three linked starts, one linked completion and one same-actor version supplement',
+    finalAudits.length === 5
+      && linkedStarts === 3
+      && linkedCompletes === 1
+      && supplementalCompletes === 1,
+    `audits=${finalAudits.length} starts=${linkedStarts}`
+      + ` completes=${linkedCompletes} supplements=${supplementalCompletes}`,
+  );
+
+  const finalJournal = readJournal(lane, APP_ORIGIN);
+  check(
+    'all three resumes left the one read-phase journal this journey wrote, byte for byte',
+    JSON.stringify(finalJournal) === JSON.stringify(journal),
+    'state_moved',
+  );
+  const provider = providerDelta(providerBefore, await readProviderCounts());
+  check(
+    'the whole lane entered the provider once for its one issue and once for its one proof',
+    provider.issuanceInvocations === 1
+      && provider.issuanceAcceptances === 1
+      && provider.proofInvocations === 1
+      && provider.proofResults === 1,
+    `entered=${provider.issuanceInvocations},${provider.proofInvocations}`
+      + ` effect=${provider.issuanceAcceptances},${provider.proofResults}`,
+  );
+
+  const observation = {
+    mode: 'operator',
+    journal: {
+      phase: journal.phase,
+      keys: Object.keys(journal).sort().join(','),
+      bytes: bytes.length,
+    },
+    conversation: digest(journal.c),
+    case: digest(requested.scope.caseId),
+    handoff: digest(handoff.handoffId),
+    receipt: digest(requested.application.receipt.messageId),
+    challenge: digest(requested.application.challenge),
+    submission: digest(requested.application.submissions[0]),
+    versions: [requested.scope.claimVersion, accepted.scope.claimVersion, completed.scope.claimVersion],
+    owners: [requested.scope.ownerKind, accepted.scope.ownerKind, completed.scope.ownerKind],
+    exits: [requestedResume.code, acceptedResume.code, closedResume.code],
+    /** Whether the optional assignee of the transfer is populated: read, and never required. */
+    assigned: completed.scope.handoff?.assigned === true,
+    transcript: {
+      members: requested.settled.members,
+      replies: requested.settled.replyMembers,
+      boundReplies: requested.settled.boundReplies,
+    },
+    audits: {
+      request: requestAudits.length,
+      claim: claimEvents.length,
+      release: releaseEvents.length,
+      linkedStarts,
+      linkedCompletes,
+      supplementalCompletes,
+    },
+    provider,
+    stable: { journal: true, rows: true, provider: true },
+  };
+  // Carried out unclaimed for the same reason the terminal repeat's is: it describes a finished run,
+  // and this lane is not the end of one — the listener and the assistant are still running and their
+  // captured streams have not been scanned yet.
+  return { observation };
+}
+
 // ------------------------------------------------------------------------------------------ main
 
 async function main() {
@@ -2912,9 +3758,12 @@ async function main() {
       + ` stderr_bytes=${flagOn.capture.bytes('stderr')}`,
   );
 
-  const observer = await createObserver();
-  // The terminal repeat's one bounded observation, held here until every check of the run has held.
+  // The operator progression places nothing between the binary and the listener, so it composes no
+  // observer at all: there is no request of its own to read, hold or forward.
+  const observer = OPERATOR ? null : await createObserver();
+  // The two modes that finish with one bounded observation hold it here until every check has held.
   let terminal = null;
+  let operator = null;
   try {
     if (TERMINAL) {
       // The terminal repeat is one journey and the two read resumes behind it: nothing of this mode
@@ -2923,6 +3772,14 @@ async function main() {
       const terminalBaseline = failed;
       terminal = await runTerminalLane(observer);
       laneBoundary('terminal repeat', terminalBaseline);
+    } else if (OPERATOR) {
+      // The operator progression is one journal and the three resumes behind it: no fault, no held
+      // request, no budget row and no other lane's evidence. Its observation is carried out for the
+      // same reason, and claimed only once the listener and the assistant have closed and both their
+      // streams were scanned.
+      const operatorBaseline = failed;
+      operator = await runOperatorLane();
+      laneBoundary('operator progression', operatorBaseline);
     } else {
       // Each lane stands on its own evidence: when anything of the first did not hold, the run stops
       // there, so a failed journey is never followed by the next lane's budget row.
@@ -3011,9 +3868,34 @@ async function main() {
       } else {
         console.log('observation  withheld stage=failed');
       }
+    } else if (OPERATOR) {
+      // The operator progression's count line is a claim about a finished run for the same reason, and
+      // carries only fixed labels, counts, booleans and the digests it already names — never a journal
+      // value, a case id, a transfer id or anything a child printed.
+      if (failed === 0) {
+        const { observation } = operator;
+        console.log(
+          `observation  mode=operator conversation=${observation.conversation}`
+            + ` case=${observation.case} handoff=${observation.handoff}`
+            + ` receipt=${observation.receipt} challenge=${observation.challenge}`
+            + ` submission=${observation.submission}`
+            + ` journal=${observation.journal.keys} bytes=${observation.journal.bytes}`
+            + ` owners=${observation.owners.join(',')} versions=${observation.versions.join(',')}`
+            + ` exits=${observation.exits.join(',')}`
+            + ` audits=${observation.audits.request},${observation.audits.claim},${observation.audits.release}`
+            + ` trail=${observation.audits.linkedStarts}/${observation.audits.linkedCompletes}`
+            + `/${observation.audits.supplementalCompletes}`
+            + ` transcript=${observation.transcript.members}`
+            + ` provider=${observation.provider.issuanceInvocations}/${observation.provider.issuanceAcceptances}`
+            + `,${observation.provider.proofInvocations}/${observation.provider.proofResults}`
+            + ` assigned=${observation.assigned ? 'yes' : 'no'} stable=yes`,
+        );
+      } else {
+        console.log('observation  withheld stage=failed');
+      }
     }
   } finally {
-    await observer.close();
+    await observer?.close();
   }
 }
 
@@ -3030,13 +3912,13 @@ try {
     // never reaches its one observation, so it says that in the same fixed words a failed last check
     // does, and retains no sample.
     console.log(`mounted cli acceptance: stopped at ${error.message}`);
-    if (TERMINAL) console.log('observation  withheld stage=failed');
+    if (TERMINAL || OPERATOR) console.log('observation  withheld stage=failed');
   } else {
     failed += 1;
     // Whatever went wrong, its own text is not this file's evidence and is never printed: the run
     // reports one static stage and leaves the rest where it was raised.
     console.log('FAIL  the journey stopped on an unexpected state (stage=unexpected)');
-    if (TERMINAL) console.log('observation  withheld stage=failed');
+    if (TERMINAL || OPERATOR) console.log('observation  withheld stage=failed');
   }
 } finally {
   // Outer cleanup is defensive and claims nothing: each remaining child is stopped inside its own two

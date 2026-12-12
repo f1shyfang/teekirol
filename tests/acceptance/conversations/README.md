@@ -62,6 +62,7 @@ suspended scenario is replayed.
 | `fresh-sdk` | `npm pack` plus `offline-consumer.sh`: the external consumer that the other units reuse |
 | `pages` | the read driver's guarded pagination fixtures only |
 | `prepared-recovery` | the opt-in select path for the mounted pre-activation predecessor: the same single command `parser-and-contract` lists, on its own app+ledger pair and its own ports, claiming nothing of that group's other obligations |
+| `mounted-cli-operator` | the mounted operator progression of one installed CLI journal on its own fresh app+ledger pair: requested → claim → release → the closed read, with the ordinary operator queue, case detail, protected public State and scoped independent readback. Opt-in, one command, no group's standing moved |
 | `regression` | `node tests/acceptance/run.mjs --quiet`, the repository's standard local regression |
 
 ## The tighter window and the provider-only refusal
@@ -636,6 +637,99 @@ that path is read, opened, removed or replaced by the refusal. The file is then 
 is why no later `chmod` is needed — and a path that appeared between the preflight and the write stops
 the run on the same fixed label: it overwrites nothing, prints no `observation` count line and retains
 no sample.
+
+### The operator progression, through one journal
+
+`http-mounted-cli-acceptance.mjs --mounted-cli-operator` is the third mode of that driver and one
+command of the ordinary subset `mounted-cli-operator` — a subset, never a group, so it changes no
+group's standing and no group requires it by default. It reuses everything the two modes above already
+compose and adds nothing to the product: the compiled listener and provisioner, the flag-off process
+and the Guardrails default publication, the offline provisioner reading a private `0600` manifest with
+this fixture's synthetic principal and kid, the deterministic assistant on its own port, the flag-on
+readiness line, the bounded per-stream capture of every child and the same secret scan. The one thing
+it does differently is place **nothing** between the installed binary and that listener: each
+invocation is given the literal listener origin, so every exchange is the binary's own request against
+the real compiled route. It injects no fault — nothing dropped, held, throttled or re-statused — writes
+no budget row and reads no other lane's rows.
+
+```sh
+pnpm build                                    # apps/api/dist: the compiled listener and provisioner
+export DATABASE_URL=postgresql://...@127.0.0.1:5432/conv_cli_operator
+export CONVERSATIONS_FIXTURE_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_cli_operator_ledger
+pnpm db:migrate:deploy                        # including the Conversations HTTP budget migration
+psql "$CONVERSATIONS_FIXTURE_LEDGER_DSN" -v ON_ERROR_STOP=1 \
+  -f tests/acceptance/conversations/fixture-issuance-ledger.sql
+export CONVERSATIONS_HTTP_PYTHON=/abs/python              # uvicorn, fastapi and PyYAML
+export CONVERSATIONS_OFFLINE_CONSUMER_DIR=/abs/consumer   # `bash offline-consumer.sh` prints one
+node tests/acceptance/conversations/http-mounted-cli-acceptance.mjs --mounted-cli-operator
+
+# the same command as one opt-in unit of the runner, on its own two slots
+export CONVERSATIONS_ACCEPTANCE_MOUNTED_CLI_OPERATOR_APP_DSN=postgresql://...@127.0.0.1:5432/conv_cli_operator
+export CONVERSATIONS_ACCEPTANCE_MOUNTED_CLI_OPERATOR_LEDGER_DSN=postgresql://...@127.0.0.1:5432/conv_cli_operator_ledger
+node tests/acceptance/conversations/run.mjs --subset mounted-cli-operator
+```
+
+It needs a compiled tree, an installed external consumer, the offline interpreter, an application
+database that is freshly migrated and holds no provisioned kid for this tenant, and a provider ledger
+with that ledger's DDL applied; the two databases are separate and both are literal loopback. Two
+ports are its own and default to `16492` and `16491`, passed through as `CONVERSATIONS_CLI_APP_PORT`
+and `CONVERSATIONS_CLI_AI_PORT`; it composes no observer, so it neither binds nor checks the observer
+port. Either runner or standalone form needs its own fresh pair: no database of another mode, group or
+subset may be reused.
+
+The lane is one journal walked once. One `--state` invocation sends this composition's own synthetic
+adviser-request utterance with its verification code, settles its one verified turn and leaves a
+read-phase journal at `0600` holding exactly `origin`, `phase`, `k`, `c` and `m`; its case carries one
+`requested` transfer and the one request-only `handoff_started` audit that records it. Then, in order:
+
+1. one fresh closed-stdin `--resume` exits `0` on `conversation <C>` and `handoff requested`;
+2. the ordinary authenticated `GET /operator/cases?status=awaiting_operator&limit=5` names that same
+   case as a requested transfer at claim version `1`, and one ordinary
+   `POST /operator/cases/:caseId/claim` with that expected version answers `200`;
+3. the protected public State — read with this fixture principal's own bearer and subject — reports the
+   transfer `accepted`;
+4. one further closed-stdin `--resume` exits `0` on `handoff accepted`;
+5. one ordinary `GET /operator/cases/:caseId` names this operator as owner at claim version `2`, and one
+   ordinary `POST …/release` with that version answers `200` with no current transfer;
+6. the public State reports the transfer `completed`;
+7. the same journal resumed with stdin closed exits `2` on `status assisted-recovery-required` with the
+   exact closed-adviser diagnostic `assisted recovery required: the adviser request is closed` on its
+   own stream.
+
+Each phase is read independently on the driver's own connection, scoped to this tenant, this
+conversation, this message and that case's own transfer: one accepted receipt for the journal's `M`,
+one challenge scope, one `verified` verdict on one counted `matched` slot, one completed completion and
+continuation, the receipt-linked inbound beside its one issued prompt and one model reply together with
+the reply link a `CaseMessage` join proves, no occupied turn, proposal or operation and no second
+transfer, and the ownership move automation `1` → authenticated operator `2` → automation `3` over that
+same transfer with its acceptance and completion in that order. The optional assignee of the transfer
+is read and never required. The provider's four record sets are read on their own connection and each
+holds one entry and one realised effect, bound to that issue's verification and issue key, to the
+counted reservation and to that one `matched` outcome.
+
+The audit trail is counted in the shapes it persists. The request appends one request-only
+`handoff_started` of the customer. The claim appends exactly two linked same-actor `handoff_started`
+events of the authenticated operator: the transactional one the ownership port writes beside its
+transition, and the supplementary one that names the resulting claim version. The release appends one
+linked transactional `handoff_completed` beside one legitimate same-actor version supplement whose own
+transfer id is `null` — the persisted form of that path, not a second completion — so the case ends
+with three linked starts, one linked completion and one version supplement.
+
+Every resume is compared with the snapshot taken before it: the journal's own bytes, its private mode
+and its five fields, the scoped durable rows and the provider totals are unchanged, and only the normal
+HTTP budgets those reads spend move. Budgets are deliberately neither read nor compared here, because
+these reads consume ordinary ones.
+
+What the lane does **not** claim, and nothing it prints implies: no injected fault, no held or dropped
+answer, no cancellation, no controlled overlap or race, no stopped scenario, no remote or live
+provider, no per-request trace of the binary's own requests (none is observed) and no request-accessible
+control of any kind. It manufactures no public `cancelled` state and does not reach a paused or unmapped
+scenario; the release status of every group is unchanged. Its count line — printed only once every
+check of the run held, after the listener and the assistant closed with a complete capture and both
+streams of each were scanned — carries fixed labels, counts, booleans and the digests of the journal's
+own identifiers, and never a journal value, a case or transfer id, a token, a subject or a child's
+output. A run that stops anywhere prints the fixed `observation  withheld stage=failed` line and claims
+nothing.
 
 ### How those lanes read a child's output
 
