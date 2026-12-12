@@ -1,0 +1,8 @@
+# Deterministic assistant fixture closure, following apps/ai-service/requirements.txt.
+#
+# Only the runtime inputs of that service are seed inputs here; the fixture assistant is
+# started as an ordinary local process in the mounted phase, so the service's test-only
+# additions (requirements-dev.txt: pytest==8.3.5, httpx==0.28.1) are covered by this
+# package's dev closure and runtime closure instead of being duplicated here.
+fastapi==0.115.12
+uvicorn[standard]==0.34.2

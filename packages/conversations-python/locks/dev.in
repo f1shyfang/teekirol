@@ -1,0 +1,12 @@
+# Development, build and test closure for the Conversations Python SDK.
+#
+# Includes the runtime closure plus the pinned build frontend (`build`), build backend
+# (`hatchling`, also the only build requirement in pyproject.toml), the strict type
+# checker (`mypy`) and the schema/test tooling (`pytest`, `PyYAML`). None of these are
+# ever Requires-Dist of the distribution.
+-r runtime.in
+build==1.2.2.post1
+hatchling==1.27.0
+mypy==1.18.2
+pytest==8.3.5
+PyYAML==6.0.3
