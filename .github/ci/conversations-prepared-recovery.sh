@@ -3,25 +3,33 @@
 #
 #   PREPARED_EXPECTED_SHA=<40 hex>   PREPARED_TOOLCHAIN=/abs/staged/tools
 #   PREPARED_SDK_TARBALL=/abs/x.tgz  PREPARED_REPORT_DIR=/abs/private   (optional)
+#   PREPARED_CONTAINER=<generated name>          (the pinned pair an earlier step owns)
 #   CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_APP_DSN=postgresql://…@127.0.0.1:<port>/<app>
 #   CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_LEDGER_DSN=postgresql://…@127.0.0.1:<port>/<ledger>
 #   CONVERSATIONS_PREPARED_APP_PORT / _AI_PORT   (optional, 16482 / 16481)
+#   CONVERSATIONS_PREPARED_TIMEOUT=<seconds>     (optional, 1500)
 #   bash .github/ci/conversations-prepared-recovery.sh
 #
 # One file, two roles. From the host it is the outer launcher: it attests the exact checkout, the
-# staged tools, the packed SDK and the two database slots, enters one bubblewrap boundary and prints
-# fixed verdict lines. With `--confined` it is the half that runs inside that boundary: the network,
-# privilege and marker preflights, the port proofs, the private relay, the offline SDK install and
-# one `pnpm test:conversations --subset prepared-recovery`.
+# staged tools, the packed SDK and the two database slots, seals a private copy of its inputs behind
+# POSIX ACLs for the confined uid, enters one pinned linux/amd64 container and prints fixed verdict
+# lines. With `--confined` it is the half that runs inside that container: the identity, read-only,
+# network, privilege and marker preflights, the port proofs, the private relay's inside end, the two
+# database URLs read from one mounted regular file, the two independent read-only Prisma identity
+# reads, the offline SDK install and one `pnpm test:conversations --subset prepared-recovery`.
 #
-# The topology is fixed and nothing about it is guessed. Tools are read-only at /tools (bin/node,
-# bin/npm, bin/pnpm, bin/tsc, bin/python and bin/awk over site-packages), the archive at
-# /bundle/teekirol-conversations.tgz, this checkout at /repo with its .git marker masked, and one
-# private socket directory at /relay. Network, PID and IPC namespaces are unshared, the environment
-# is cleared, every capability is dropped, and no /run, /var, docker socket or GITHUB_* is reachable.
-# The outside relay owns the one Unix socket and dials the single numeric loopback PostgreSQL port
-# both DSNs name; inside, the same file listens on TCP 127.0.0.1 at that port. There is no fallback:
-# an absent bwrap, interpreter or SQL slot is a refusal, never a wider bind.
+# The topology is fixed and nothing about it is guessed. The image is the pinned
+# `ubuntu@sha256:b752…` linux/amd64 digest, started with `--pull never` after the pull this job staged,
+# with `--network none`, `--ipc none`, a private PID namespace, a read-only root filesystem, every
+# capability dropped, `no-new-privileges:true`, uid/gid 65532 and one bounded private `/tmp` tmpfs.
+# Exactly five bind mounts reach the child, all of them read-only, at /repo, /tools,
+# /bundle/teekirol-conversations.tgz, /relay and /secrets: no host /usr, /run, /var, daemon socket or
+# reporting path is mounted, and the child's environment is what the launcher sets and nothing else.
+# The two database URLs never appear in a Docker argument or in the container's environment — they
+# reach it as two opaque lines in one regular file. The outside relay owns the one Unix socket and
+# dials the single numeric loopback PostgreSQL port both DSNs name; inside, the same file listens on
+# TCP 127.0.0.1 at that port. There is no fallback: an absent image, interpreter, ACL library or SQL
+# slot is a refusal, never a wider bind.
 #
 # Exit codes: 0 the subset passed with every attested marker; 1 the subset ran and an assertion
 # failed; 2 a missing or invalid precondition.
@@ -36,10 +44,27 @@ export LC_ALL=C
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "$HERE/../.." && pwd -P)"
 RELAY="$HERE/conversations-prepared-relay.py"
+CI="$HERE/conversations-ci.sh"
+PYTHON='/usr/bin/python3'
 
 B_REPO='/repo'; B_TOOLS='/tools'; B_BUNDLE='/bundle/teekirol-conversations.tgz'
-B_SCRIPT='/repo/.github/ci/conversations-prepared-recovery.sh'; B_SOCKET='/relay/prepared-db.sock'
-B_PYTHON='/tools/bin/python'; B_AWK='/tools/bin/awk'; B_TSC='/tools/bin/tsc'
+B_RELAY='/relay'; B_SOCKET='/relay/prepared-db.sock'; B_SECRETS='/secrets/prepared-dsn'
+B_SCRIPT='/repo/.github/ci/conversations-prepared-recovery.sh'
+B_PYTHON='/tools/bin/python'; B_AWK='/tools/bin/awk'; B_TSC='/tools/bin/tsc'; B_CURL='/tools/bin/curl'
+
+# One pinned image, the one identity this boundary may enter, and the one private daemon transport it
+# may be entered through. There is no alternative and no fallback pull: the image is staged before
+# this file runs and started with `--pull never`.
+RUNTIME_WANT='ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486'
+DOCKER_SOCKET='unix:///var/run/docker.sock'
+CHILD_LABEL='teekirol-prepared-recovery-child'
+CHILD_NAME_RE='^conversations-prepared-run-[0-9a-f]{12}$'
+PAIR_NAME_RE='^conversations-prepared-pg-[0-9a-f]{12}$'
+TIME_WANT=1500
+
+# The complete environment this boundary may hold: what the launcher sets and what bash adds to any
+# child. Nothing else survives the entrypoint's `env -i` before the private file is read.
+ENV_ALLOW='^(PATH|HOME|TMPDIR|LANG|LC_ALL|TSC|PREPARED_COMMON_PORT|CONVERSATIONS_HTTP_PYTHON|CONVERSATIONS_PREPARED_APP_PORT|CONVERSATIONS_PREPARED_AI_PORT|PWD|OLDPWD|SHLVL|_)$'
 
 NODE_WANT='22.24.0'; NPM_WANT='10.9.9'; PNPM_WANT='10.12.1'; TSC_WANT='5.8.3'
 PYTHON_WANT='3.12.16'; FASTAPI_WANT='0.115.12'; UVICORN_WANT='0.34.2'; YAML_WANT='6.0.4'
@@ -61,10 +86,33 @@ COMPILED_INPUTS=(
   'tests/acceptance/conversations/offline-consumer.sh'
 )
 
+# What enters the sealed tree, all of it from the commit itself: the two scripts this lane runs, the
+# root manifest and workspace file `pnpm test:conversations` reads, the trusted fixtures, the AI
+# service the mounted driver starts, the API's manifest and the checksummed contract. The workspace
+# manifests below it are added by their own index paths.
+STAGE_PATHS=(
+  '.github/ci/conversations-prepared-recovery.sh'
+  '.github/ci/conversations-prepared-relay.py'
+  'package.json'
+  'pnpm-workspace.yaml'
+  'apps/ai-service/app'
+  'apps/api/package.json'
+  'packages/conversations/openapi'
+  'tests/acceptance/conversations'
+)
+
+# The packages the compiled listener and the driver import at run time: their build output and the
+# links `pnpm install` already generated.
+PACKAGE_TREES=(db conversations guardrails integrations shared-types workflow-engine)
+
 WORK=''; LOG=''; SOCKET_DIR=''; RELAY_PID=''; RELAY_INSIDE=''; REPORT_DIR=''
+STAGE=''; SENTINEL=''; CHILD_NAME=''; DOCKER_CONFIG=''
 REPORT_LINES=(); DIGEST_LINES=()
 
-usage() { sed -n '2,31p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+
+# One fresh identifier for this run's own container, from the kernel's own entropy.
+hex() { od -An -N6 -tx1 /dev/urandom | tr -d ' \n'; }
 
 # One fixed public line, kept in the report buffer as well: its text is always this file's own
 # constant or a value this file validated, so no child output and no credential is formatted here.
@@ -77,6 +125,99 @@ say() {
 # never a path, a value or a child's sentence.
 refuse() { say "BLOCKED reason=$1"; exit 2; }
 failed() { say "FAILED reason=$1"; exit 1; }
+
+# One ACL text, applied through the relay's libacl helper: this runner has no `setfacl` executable but
+# the kernel and libacl are there. Any failure is a refusal, never a wider mode, and the helper's own
+# output stays private.
+acl() {
+  local kind="$1"
+  shift
+  [ "$#" -gt 0 ] || return 1
+  "$PYTHON" "$RELAY" acl "$kind" "$@" > /dev/null 2>&1
+}
+
+# One generated tree, copied with `cp -a` so the staged links keep their own spelling and resolve
+# inside the sealed tree instead of back into the checkout.
+copy_tree() {
+  [ -d "$1" ] || refuse stage
+  cp -a -- "$1" "$2" || refuse stage
+}
+
+# Every link in the sealed tree resolves inside it: the boundary mounts these two roots and nothing
+# else, so a link that left them would be a path the child could not reach — or one it should not.
+check_stage_links() {
+  local link target
+  while IFS= read -r -d '' link; do
+    target="$(readlink -m -- "$link" 2>/dev/null || true)"
+    case "$target" in "$STAGE"/*) : ;; *) return 1 ;; esac
+  done < <(find "$STAGE" -type l -print0)
+}
+
+# The two database slots, as the two opaque lines the child reads: no Docker argument and no container
+# environment carries them, and this regular file is the only copy inside the boundary.
+stage_secrets() {
+  local file="$STAGE/secrets/prepared-dsn"
+  mkdir -m 700 -- "$STAGE/secrets" || refuse stage
+  printf '%s=%s\n%s=%s\n' "$APP_SLOT" "$APP_DSN" "$LEDGER_SLOT" "$LEDGER_DSN" > "$file" \
+    || refuse secrets
+  chmod 600 -- "$file" || refuse secrets
+  [ "$(wc -l < "$file")" = 2 ] || refuse secrets
+  [ "$(ls -A -- "$STAGE/secrets")" = 'prepared-dsn' ] || refuse secrets
+  acl file "$file" || refuse acl
+}
+
+# One fresh, private, sealed tree: the commit's own trusted inputs, the generated build output the
+# earlier steps produced, and nothing else. No `.git`, no `.env` and no report enters it, and the two
+# roots the boundary mounts are gated for the confined uid by the ACLs above and by nothing wider.
+stage_boundary() {
+  local relative
+  local -a paths=()
+  STAGE="$WORK/stage"
+  mkdir -m 700 -- "$STAGE" || refuse stage
+  mkdir -m 700 -- "$STAGE/repo" || refuse stage
+  paths=("${STAGE_PATHS[@]}")
+  while IFS= read -r relative; do paths+=("$relative"); done \
+    < <(git -C "$ROOT" ls-files -- 'apps/*/package.json' 'packages/*/package.json')
+  git -C "$ROOT" archive --format=tar HEAD -- "${paths[@]}" \
+    | tar -x -C "$STAGE/repo" || refuse stage
+  copy_tree "$ROOT/node_modules" "$STAGE/repo/node_modules"
+  copy_tree "$ROOT/apps/api/dist" "$STAGE/repo/apps/api/dist"
+  copy_tree "$ROOT/apps/api/node_modules" "$STAGE/repo/apps/api/node_modules"
+  for relative in "${PACKAGE_TREES[@]}"; do
+    copy_tree "$ROOT/packages/$relative/dist" "$STAGE/repo/packages/$relative/dist"
+    copy_tree "$ROOT/packages/$relative/node_modules" "$STAGE/repo/packages/$relative/node_modules"
+  done
+  copy_tree "$TOOLCHAIN" "$STAGE/tools"
+  [ ! -e "$STAGE/repo/.git" ] && [ ! -e "$STAGE/repo/.env" ] || refuse stage
+  [ -f "$STAGE/repo/package.json" ] || refuse stage
+  [ -f "$STAGE/repo/.github/ci/conversations-prepared-recovery.sh" ] || refuse stage
+  [ -f "$STAGE/repo/tests/acceptance/conversations/run.mjs" ] || refuse stage
+  check_stage_links || refuse stage-link
+  acl tree "$STAGE/repo" "$STAGE/tools" || refuse acl
+  acl file "$PREPARED_SDK_TARBALL" || refuse acl
+  stage_secrets
+}
+
+# The one private daemon transport: the runner's own local Unix socket and an empty private config,
+# through the shared helper, so the inspector, the run and the cleanup all reach the same engine and
+# no ambient host, context or certificate can redirect them.
+drun() { bash "$CI" prepared-docker -- "$@"; }
+
+# Only this run's own container is ever removed, and only by the full immutable ID that a conclusive
+# enumeration of its generated name returned after its own label was read back. A Docker that cannot
+# answer removes nothing, and `--rm` is the other half of the same guarantee.
+cleanup_child() {
+  local ids='' id='' owner=''
+  [ -n "${CHILD_NAME:-}" ] || return 0
+  ids="$(drun ps -aq --no-trunc --filter "name=^/$CHILD_NAME\$" 2>/dev/null)" || return 0
+  for id in $ids; do
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || continue
+    owner="$(drun inspect --format "{{.Name}} {{index .Config.Labels \"$CHILD_LABEL\"}}" "$id" 2>/dev/null)" \
+      || continue
+    [ "$owner" = "/$CHILD_NAME $CHILD_NAME" ] || continue
+    drun rm -fv "$id" > /dev/null 2>&1 || true
+  done
+}
 
 # One database slot, parsed and never echoed: the URL must name the literal loopback address with a
 # numeric port and one database, so the port the relay bridges is the port the driver dials.

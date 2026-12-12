@@ -137,10 +137,8 @@ jobs:
         run: bash .github/ci/conversations-ci.sh run build-generate -- pnpm db:generate
       - name: Build the compiled listener this lane runs
         run: bash .github/ci/conversations-ci.sh run build-compiled -- pnpm build
-      - name: Stage the isolated toolchain, the 13 pinned wheels and the packed SDK
+      - name: Stage the isolated toolchain, the wired client, the 13 pinned wheels and the packed SDK
         run: bash .github/ci/conversations-prepared-stage.sh
-      - name: Provide bubblewrap outside the declared boundary
-        run: bash .github/ci/conversations-prepared-provision.sh bwrap
       - name: Provision the pinned private application and ledger pair
         run: bash .github/ci/conversations-prepared-provision.sh up
       - name: Run one prepared-recovery subset inside its boundary

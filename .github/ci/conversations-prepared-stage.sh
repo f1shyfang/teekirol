@@ -5,8 +5,9 @@
 # produces three fresh things under the evidence directory:
 #
 #   prepared-tools/      a self-contained toolchain with bin/node, bin/npm, bin/pnpm, bin/tsc,
-#                        bin/python and bin/awk over site-packages/, all reached through relative
-#                        bin symlinks. Nothing here resolves into the checkout.
+#                        bin/python, bin/awk and bin/curl over site-packages/ and curl/lib/, all
+#                        reached through relative bin symlinks. Nothing here resolves into the
+#                        checkout, and no host `/usr` is mounted for any of it.
 #   prepared-wheelhouse/ the 13 hash-locked wheels acquired from the public index.
 #   prepared-pack/       the freshly packed @teekirol/conversations archive.
 #
@@ -88,6 +89,37 @@ chmod 0755 "$TOOLS/bin/awk"
 [ "$(staged pnpm --version)" = "$PNPM_WANT" ] || die "staged pnpm is not $PNPM_WANT"
 [ "$(staged "$TOOLS/bin/tsc" --version)" = "Version $TSC_WANT" ] || die "staged tsc is not $TSC_WANT"
 [ "$(printf 'a b\n' | "$TOOLS/bin/awk" '{print $2}')" = 'b' ] || die 'staged awk does not parse'
+
+# ------------------------------------------------------------------------------------- the wired client
+# The pinned runtime image carries no `curl`, and the child's wire lane dials its own loopback
+# listener with the real client. The runner's binary is staged with the libraries `ldd` resolves
+# beside it — minus the core glibc family and `libgnutls`, which the pinned image provides itself and
+# which must stay the image's own — and reached through a relative wrapper that sets LD_LIBRARY_PATH
+# for this one tool and nothing else. No host `/usr` is ever mounted for it.
+curl_bin="$(readlink -f "$(command -v curl 2>/dev/null || true)")"
+[ -n "$curl_bin" ] && [ -x "$curl_bin" ] || die 'no resolved curl executable'
+mkdir -p "$TOOLS/curl/bin" "$TOOLS/curl/lib"
+cp "$curl_bin" "$TOOLS/curl/bin/curl"
+chmod 0755 "$TOOLS/curl/bin/curl"
+curl_libs=0
+while IFS= read -r lib; do
+  case "${lib##*/}" in
+    libc.so.*|libm.so.*|libresolv.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libgnutls.so.*) continue ;;
+  esac
+  cp -aL -- "$lib" "$TOOLS/curl/lib/" || die 'a curl library could not be staged'
+  curl_libs=$((curl_libs + 1))
+done < <(ldd "$curl_bin" 2> /dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 }')
+[ "$curl_libs" -ge 1 ] || die 'curl resolved no libraries to stage'
+cat > "$TOOLS/bin/curl" <<'SH'
+#!/bin/sh
+base=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)
+LD_LIBRARY_PATH="$base/curl/lib" exec "$base/curl/bin/curl" "$@"
+SH
+chmod 0755 "$TOOLS/bin/curl"
+# The wrapper is run in the boundary's own cleared environment, exactly as the tools above are, so a
+# client that only worked because of an inherited loader path fails here rather than inside.
+curl_version="$(staged curl --version 2> /dev/null | awk 'NR == 1 && $1 == "curl" { print $2 }')"
+[[ $curl_version =~ ^[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,2}$ ]] || die 'the staged curl does not run'
 
 # ---------------------------------------------------------------------------------- python 3.12
 py="$(command -v python)"
@@ -178,6 +210,7 @@ rm -rf -- "$EVIDENCE/prepared-packed"
 chmod 600 "$TOOLS_ENV"
 
 note "prepared-tools  node=v$NODE_WANT  npm=$NPM_WANT  pnpm=$PNPM_WANT  tsc=$TSC_WANT  python=$PY_WANT  awk=staged  layout=relative"
+note "prepared-curl  version=$curl_version  libraries=$curl_libs  wrapper=relative  loader=curl-only"
 note "prepared-wheels  count=$wheels  install=offline  wheelhouse=explicit  arch=cp312-manylinux-amd64"
 note "prepared-pack  name=${meta% *}  version=${meta#* }  files=$(tar -tzf "$tarball" | wc -l | tr -d ' ')  sha256=$(sha256sum "$tarball" | cut -d' ' -f1)  openapi_sha256=$(sha256sum "$pkg/openapi/v1.yaml" | cut -d' ' -f1)"
 note "prepared-stage  exit=0  inputs=3"

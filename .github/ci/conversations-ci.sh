@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # conversations-ci.sh — helper for .github/workflows/conversations-verification.yml.
 #   assert-head | run <stage> -- <cmd...> | note <text...> | setup-tools [--tsc] | db-seeded |
-#   db-api | inspect-pinned-postgres | venv-lint <reqs> | sdk-pack | isolated |
-#   blocked <name>=<reason>... | aggregate
+#   db-api | inspect-pinned-postgres | prepared-docker -- <cmd...> | prepared-inspect-runtime |
+#   venv-lint <reqs> | sdk-pack | isolated | blocked <name>=<reason>... | aggregate
 # `run` captures stdout+stderr privately, prints the stage, the shell-escaped command and the exit
 # code, appends one manifest row and returns that code: captured output may hold addresses and
 # passwords, so it is never printed and never uploaded. sdk-in-namespace is the container half of
@@ -153,6 +153,22 @@ JS
 # The pinned PostgreSQL identity, through that one validator and nothing else: the prepared lane
 # names this digest and starts it with `--pull=never`, so the image it runs is the image it inspected.
 inspect_pinned_postgres() { inspect_image "$PG_WANT" docker; }
+
+# The one private daemon transport every prepared host step uses: the runner's own local Docker Unix
+# socket through an empty private config directory, with the ambient DOCKER_* routing and TLS names
+# dropped first. Nothing is exported, so no host, context or certificate can redirect or wrap a
+# prepared boundary, and no credential of the runner's Docker setup is read.
+prepared_docker() {
+  local config="$EVIDENCE/docker-config"
+  mkdir -p "$config"; chmod 700 "$config"
+  env -u DOCKER_HOST -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH -u DOCKER_TLS_CERTDIR \
+    DOCKER_CONFIG="$config" docker --host unix:///var/run/docker.sock "$@"
+}
+
+# The pinned linux/amd64 runtime identity, through that same validator and that same transport: the
+# prepared boundary runs exactly this digest with `--pull never`, so the image it enters is the image
+# this line names.
+prepared_inspect_runtime() { inspect_image "$RUNTIME_IMAGE" prepared_docker; }
 
 db_seeded() {
   local identity
@@ -639,6 +655,12 @@ main() {
     db-seeded) db_seeded "$@" ;;
     db-api) db_api "$@" ;;
     inspect-pinned-postgres) inspect_pinned_postgres "$@" ;;
+    prepared-docker)
+      [ "${1:-}" = '--' ] || die 'prepared-docker: expected -- <docker command...>'
+      shift
+      [ "$#" -ge 1 ] || die 'prepared-docker: no docker command'
+      prepared_docker "$@" ;;
+    prepared-inspect-runtime) prepared_inspect_runtime "$@" ;;
     venv-lint) venv_lint "$@" ;;
     sdk-pack) sdk_pack "$@" ;;
     isolated) isolated "$@" ;;
