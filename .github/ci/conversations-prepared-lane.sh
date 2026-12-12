@@ -341,7 +341,32 @@ run_lane() {
   export CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_APP_DSN="$PREPARED_APP_DSN"
   export CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_LEDGER_DSN="$PREPARED_LEDGER_DSN"
   export PREPARED_CONTAINER
-  bash "$LAUNCHER" > "$log" 2>&1 || rc=$?
+  # With job control disabled, Bash starts an async child with INT ignored. Reset the
+  # dispositions before exec so the launcher can catch INT and TERM and run its cleanup.
+  # Remember the first signal even if it arrives before the launcher PID is available.
+  local child='' cancelled=0 pending=''
+  forward() {
+    [ "$cancelled" = 0 ] || return 0
+    case "$1" in INT) cancelled=130 ;; TERM) cancelled=143 ;; esac
+    if [ -n "$child" ]; then
+      kill -s "$1" "$child" 2>/dev/null || true
+    else
+      pending="$1"
+    fi
+  }
+  trap 'forward INT' INT
+  trap 'forward TERM' TERM
+  env --default-signal=INT,TERM bash "$LAUNCHER" > "$log" 2>&1 &
+  child=$!
+  if [ -n "$pending" ]; then kill -s "$pending" "$child" 2>/dev/null || true; fi
+  # A trap can interrupt wait while the launcher is still cleaning up. Keep waiting
+  # for that same child before reading its evidence.
+  while :; do
+    rc=0
+    wait "$child" || rc=$?
+    if [ "$cancelled" = 0 ] || ! kill -0 "$child" 2>/dev/null; then break; fi
+  done
+  child=''
   chmod 600 "$log" 2>/dev/null || true
   # Only the launcher's own lines are forwarded, and only as complete forms `public_text` accepts: no
   # child output is printed, no DSN is ever formatted and an unknown or extended line earns nothing.
@@ -377,6 +402,7 @@ run_lane() {
       [ "${seen[$path]:-0}" = 1 ] || complete=0
     done
   fi
+  [ "$cancelled" = 0 ] || rc="$cancelled"
   if [ "$rc" = 0 ]; then
     if [ "$sealed_before" != 1 ] || [ "$sealed_after" != 1 ]; then complete=0; fi
     [ "$cleanup_ok" = 1 ] || cleanup=unverified
