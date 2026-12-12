@@ -94,6 +94,25 @@
  *   export CONVERSATIONS_PROOF_DEADLINE_ORDER_DATABASE_URL=postgresql://.../teekirol_proof_order
  *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --deadline-order
  *
+ * The retry-at-the-deadline half: the exact bodyless retry settles its own counted slot, before any
+ * maintenance pass has run. One exact submission stops at the ordinary after-reservation seam, so one
+ * numbered reservation is durable and the provider is never asked; that scoped pending state is read
+ * once as the baseline. A fresh child then repeats that same exact tuple bodylessly at the challenge's
+ * own immutable deadline — the one ordering the pending and deadline-order halves above do not
+ * measure, because both let a maintenance pass expire the slot before the retry arrives — and is
+ * refused as the approved public `409 verification_unavailable` while that same retry commits the
+ * terminal settlement: the one reservation at ordinal one, for the same derived submission, `unknown`
+ * with exactly one `expired` verdict at that cutoff under the same scope, one withholding, the intent
+ * terminal at the cutoff on the same issue key and verification identity, the exact occupied turn and
+ * held link released, no verified audit, completion, continuation or grant, and no provider check entry
+ * or realized result. One fresh maintenance process afterwards, at that same instant, finds nothing to
+ * expire, and one fresh exact bodyless repeat answers the same `409` and preserves every compared
+ * application fact and the provider counts. This is the compiled proof service port and an ordering of
+ * ordinary processes: no listener is opened, nothing is dropped and no wall clock decides anything.
+ *
+ *   export CONVERSATIONS_PROOF_RETRY_DEADLINE_DATABASE_URL=postgresql://.../teekirol_proof_retry
+ *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --retry-deadline
+ *
  * Ordinary child roles, each runnable on its own against a prepared fixture:
  *
  *   DATABASE_URL=... WORKER_FIXTURE_LEDGER_DSN=... node <this file> --tuple
@@ -1722,6 +1741,209 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
 }
 
 /**
+ * The retry-at-the-deadline half: the exact bodyless retry settles the one counted slot itself.
+ *
+ * The challenge is started exactly as the ordinary half starts it. One exact submission then stops
+ * through the existing after-reservation seam, so one numbered reservation for this challenge is
+ * durable, the provider has been asked nothing and the occupied turn and the held link still stand; the
+ * parent reads that scoped pending state once, as the baseline, and reads the provider's own ledger at
+ * zero. A fresh child then repeats that same exact tuple bodylessly at the challenge's own immutable
+ * deadline, and no maintenance pass has run: that is the ordering neither the pending half nor the
+ * deadline-order half measures, because both let an ordinary pass expire the slot before the retry
+ * arrives. The retry is refused as the approved public `409 verification_unavailable` and is itself the
+ * settlement — the same reservation at ordinal one, for the same derived submission, `unknown` with
+ * one `expired` verdict at that exact cutoff under the same scope, one withholding, the intent terminal
+ * at the cutoff on the same issue key and verification, the exact occupied turn and held link released,
+ * and no verified audit, completion, continuation or grant. One fresh maintenance process afterwards,
+ * at that same instant, finds nothing to expire, and one fresh valid exact bodyless repeat answers the
+ * same `409` and preserves every compared application fact and the provider's counts.
+ *
+ * Every statement about "this challenge's slot", "its issue key" and "its occupied turn" is gated on
+ * the intent the challenge was actually persisted on, and each slot, verdict and submission is compared
+ * as a scoped digest: no raw reservation, submission reference, verification identity or issue key is
+ * printed. The provider's ledger is counted here as check entries and realized results; a read-only
+ * lookup writes no row there and is not counted by it.
+ */
+async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
+  if (challenge === null) {
+    check(
+      'retry deadline: the fixture holds the canonical preflight challenge tuple this half starts from',
+      false,
+      'no active challenge tuple was read: admit, prepare and issue first',
+    );
+    return;
+  }
+  if (
+    typeof challenge.expiresAt !== 'string' ||
+    !CANONICAL_UUID.test(challenge.verificationId ?? '') ||
+    !CANONICAL_UUID.test(challenge.conversationId ?? '') ||
+    !CANONICAL_UUID.test(challenge.challengeAlias ?? '')
+  ) {
+    check(
+      'retry deadline: the challenge tuple carries its own canonical conversation, alias, verification identity and deadline',
+      false,
+      'the tuple carried no canonical identity or no deadline',
+    );
+    return;
+  }
+
+  const { challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
+  const submissionRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MATCH);
+  const submissionDigest = scopedDigest(submissionRef);
+  const tuple = { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias };
+  const correlations = (state) => (state === null ? [] : state.slotsFacts.map((slot) => slot.correlationDigest));
+
+  // The one counted reservation, taken by a process that stops before the provider is asked anything.
+  const counted = runProofRole('--submit', databaseUrl, ledgerDsn, MATCH_CLOCK, {
+    seam: '--crash-slot',
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'retry deadline: one exact submission counts one reservation at the ordinary after-reservation boundary and never reaches the provider check',
+    counted.ok && counted.stopped,
+    counted.output,
+  );
+  if (!counted.stopped) return;
+
+  const pending = await readProofState(databaseUrl, challenge);
+  const pendingLedger = await readProofLedger(ledgerDsn, challenge, correlations(pending));
+  const slot = pending.slotsFacts[0] ?? null;
+  const issueKeyDigest = pending.intent?.issueKeyDigest ?? null;
+  const verificationDigest = pending.intent?.verificationDigest ?? null;
+  check(
+    'retry deadline: the scoped baseline is that one numbered slot for the exact derived submission on this challenge’s own intent, with the turn and the held link still standing and the provider ledger at zero checks and zero results',
+    ownedByIssuedIntent(pending) &&
+      pending.slotsFacts.length === 1 &&
+      slot?.attemptNumber === 1 &&
+      slot?.outcome === 'pending' &&
+      slot?.submissionDigest === submissionDigest &&
+      pending.verdicts.length === 0 &&
+      pending.withheldEvents === 0 &&
+      pending.heldTurns === 1 &&
+      pending.occupiedTurns === 1 &&
+      pending.heldLinks === 1 &&
+      pending.identityVerifiedEvents === 0 &&
+      pending.identityVerifiedAudits.length === 0 &&
+      pending.completions.length === 0 &&
+      pending.continuations.length === 0 &&
+      pending.linkedChannels === 0 &&
+      pending.intent?.state === 'active' &&
+      issueKeyDigest !== null &&
+      verificationDigest !== null &&
+      pendingLedger.invocations === 0 &&
+      pendingLedger.results === 0 &&
+      pendingLedger.attribution.length === 1 &&
+      pendingLedger.attribution[0].attemptNumber === 1 &&
+      pendingLedger.attribution[0].correlationDigest === slot.correlationDigest &&
+      pendingLedger.attribution[0].invocations === 0 &&
+      pendingLedger.attribution[0].results === 0 &&
+      pendingLedger.attribution[0].issueKeyDigests.length === 0,
+    JSON.stringify({ state: pending, ledger: pendingLedger }),
+  );
+  if (slot === null || issueKeyDigest === null || verificationDigest === null) return;
+
+  // The same exact tuple, bodylessly, at the challenge's immutable deadline — and before any
+  // maintenance pass, so nothing has expired that slot ahead of this retry.
+  const retried = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'retry deadline: the bodyless retry of the same exact tuple at the immutable deadline, made before any maintenance pass, is the approved public `409 verification_unavailable`',
+    retried.report?.ok === false &&
+      retried.report.status === 409 &&
+      retried.report.code === 'verification_unavailable',
+    retried.output,
+  );
+  if (retried.report?.ok !== false) return;
+
+  const settled = await readProofState(databaseUrl, challenge);
+  const settledLedger = await readProofLedger(ledgerDsn, challenge, correlations(settled));
+  check(
+    'retry deadline: that retry itself settled the one same reservation — ordinal one, the same opaque reservation and derived submission — terminally unknown with exactly one expired verdict committed at the exact cutoff under the same scope, one withholding, the exact occupied turn and held link released, the intent terminal at the cutoff on the same issue key and verification, no verified audit, completion, continuation or grant, and no provider check entry or realized result',
+    ownedByIssuedIntent(settled) &&
+      settled.slotsFacts.length === 1 &&
+      settled.slotsFacts[0].attemptNumber === 1 &&
+      settled.slotsFacts[0].outcome === 'unknown' &&
+      settled.slotsFacts[0].correlationDigest === slot.correlationDigest &&
+      settled.slotsFacts[0].submissionDigest === submissionDigest &&
+      settled.verdictFacts.length === 1 &&
+      settled.verdictFacts[0].attemptNumber === 1 &&
+      settled.verdictFacts[0].result === 'expired' &&
+      settled.verdictFacts[0].correlationDigest === slot.correlationDigest &&
+      settled.verdictFacts[0].submissionDigest === submissionDigest &&
+      settled.verdictFacts[0].settledAt === challenge.expiresAt &&
+      settled.withheldEvents === 1 &&
+      settled.heldTurns === 0 &&
+      settled.occupiedTurns === 0 &&
+      settled.heldLinks === 0 &&
+      settled.identityVerifiedEvents === 0 &&
+      settled.identityVerifiedAudits.length === 0 &&
+      settled.completions.length === 0 &&
+      settled.continuations.length === 0 &&
+      settled.linkedChannels === 0 &&
+      settled.intent?.state === 'expired' &&
+      settled.intent?.terminalAt === challenge.expiresAt &&
+      settled.intent?.issueKeyDigest === issueKeyDigest &&
+      settled.intent?.verificationDigest === verificationDigest &&
+      settledLedger.invocations === 0 &&
+      settledLedger.results === 0 &&
+      settledLedger.attribution.length === 1 &&
+      settledLedger.attribution[0].correlationDigest === slot.correlationDigest &&
+      settledLedger.attribution[0].invocations === 0 &&
+      settledLedger.attribution[0].results === 0 &&
+      settledLedger.attribution[0].issueKeyDigests.length === 0,
+    JSON.stringify({ state: settled, ledger: settledLedger }),
+  );
+
+  // The ordinary cadence, arrived at after the settlement: nothing is waiting any more.
+  const pass = runProofRole('--repair', databaseUrl, ledgerDsn, challenge.expiresAt);
+  check(
+    'retry deadline: one ordinary fresh maintenance process afterwards, at that exact same instant, finds nothing to expire',
+    pass.ok &&
+      pass.report?.status === 'maintenance' &&
+      pass.report.proofExpiry?.scanned === 0 &&
+      pass.report.proofExpiry?.expired === 0 &&
+      pass.report.proofExpiry?.retired === 0,
+    pass.output,
+  );
+
+  const afterPass = await readProofState(databaseUrl, challenge);
+  const afterPassLedger = await readProofLedger(ledgerDsn, challenge, correlations(afterPass));
+  check(
+    'retry deadline: that maintenance process left every compared application fact and both provider counts exactly as the retry settled them',
+    JSON.stringify(afterPass) === JSON.stringify(settled) &&
+      afterPassLedger.invocations === 0 &&
+      afterPassLedger.results === 0 &&
+      JSON.stringify(afterPassLedger) === JSON.stringify(settledLedger),
+    JSON.stringify({ before: settled, after: afterPass, ledger: afterPassLedger }),
+  );
+
+  const repeated = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
+    tuple,
+    submissionId: SUBMISSION_MATCH,
+  });
+  check(
+    'retry deadline: one fresh valid exact bodyless repeat at the same instant answers the same public `409 verification_unavailable`',
+    repeated.report?.ok === false &&
+      repeated.report.status === 409 &&
+      repeated.report.code === 'verification_unavailable',
+    repeated.output,
+  );
+
+  const rest = await readProofState(databaseUrl, challenge);
+  const restLedger = await readProofLedger(ledgerDsn, challenge, correlations(rest));
+  check(
+    'retry deadline: the repeat preserved the same compared application facts and proof provider counts, with no second verdict, withholding, release or provider effect',
+    JSON.stringify(rest) === JSON.stringify(settled) &&
+      restLedger.invocations === 0 &&
+      restLedger.results === 0 &&
+      JSON.stringify(restLedger) === JSON.stringify(settledLedger),
+    JSON.stringify({ before: settled, after: rest, ledger: restLedger }),
+  );
+}
+
+/**
  * The deadline half: the challenge is retired at its own immutable deadline, and proof is refused.
  *
  * Both refusals are pinned to the approved public answer — `409 verification_unavailable` — so a
@@ -1800,7 +2022,14 @@ async function main() {
         ? 'historical'
         : argv.includes('--deadline-order')
           ? 'deadline-order'
-          : 'ordinary';
+          : argv.includes('--retry-deadline')
+            ? 'retry-deadline'
+            : 'ordinary';
+  if (half === 'retry-deadline' && argv.includes('--no-admit')) {
+    fatal(
+      '--retry-deadline needs its own fresh fixture: it admits, prepares and issues before it counts its slot, so it cannot resume one that already exists.',
+    );
+  }
   const application = checkedDsn(
     half === 'expiry'
       ? 'CONVERSATIONS_PROOF_EXPIRY_DATABASE_URL'
@@ -1810,7 +2039,9 @@ async function main() {
           ? 'CONVERSATIONS_PROOF_HISTORICAL_DATABASE_URL'
           : half === 'deadline-order'
             ? 'CONVERSATIONS_PROOF_DEADLINE_ORDER_DATABASE_URL'
-            : 'DATABASE_URL',
+            : half === 'retry-deadline'
+              ? 'CONVERSATIONS_PROOF_RETRY_DEADLINE_DATABASE_URL'
+              : 'DATABASE_URL',
   );
   const ledger = checkedDsn('CONVERSATIONS_FIXTURE_LEDGER_DSN');
   distinctStores(application, ledger);
@@ -1839,6 +2070,7 @@ async function main() {
   else if (half === 'pending') await runPendingHalf(application.url, ledger.url, challenge);
   else if (half === 'historical') await runHistoricalHalf(application.url, ledger.url, challenge);
   else if (half === 'deadline-order') await runDeadlineOrderHalf(application.url, ledger.url, challenge);
+  else if (half === 'retry-deadline') await runRetryDeadlineHalf(application.url, ledger.url, challenge);
   else await runOrdinaryOrder(application.url, ledger.url, challenge);
 }
 
