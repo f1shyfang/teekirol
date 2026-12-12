@@ -21,11 +21,11 @@ import {
 import docsStylesUrl from '../styles/conversations-docs.css?url';
 
 export const meta: MetaFunction = () => [
-  { title: 'Conversations SDK · teekirol' },
+  { title: 'Conversations API & SDKs · teekirol' },
   {
     name: 'description',
     content:
-      'Install and use the preview Teekirol Conversations SDKs for Node.js and Python against a local fixture: authentication, verification, paging, durable recovery, the CLI journal and the eight-operation reference.',
+      'Install and use the preview Teekirol Conversations API and SDKs for Node.js and Python against a separately provisioned local Conversations API or a mocked transport: authentication, verification, paging, durable recovery, the CLI journal and the eight-operation reference.',
   },
 ];
 
@@ -39,7 +39,7 @@ const CONTENTS = [
   { id: 'handoff', label: 'Ask for an adviser' },
   { id: 'recover', label: 'Recover durable writes' },
   { id: 'quickstart', label: 'Resume the quickstart' },
-  { id: 'reference', label: 'Reference' },
+  { id: 'reference', label: 'API reference' },
 ] as const;
 
 type Language = 'node' | 'python';
@@ -62,28 +62,50 @@ export default function ConversationsDocs() {
 
   return (
     <>
+      <a className="skip-link" href="#main">
+        Skip to content
+      </a>
       <header className="app-header">
-        <div className="app-frame">
+        <div className="app-frame app-header-inner">
           <Link className="wordmark" to="/">
             teekirol
           </Link>
+          <nav className="app-nav" aria-label="Primary">
+            <Link className="app-nav-link" to="/">
+              Home
+            </Link>
+            <Link className="app-nav-link" to="/docs/conversations" aria-current="page">
+              Developer docs
+            </Link>
+          </nav>
         </div>
       </header>
-      <main className="app-frame docs">
+      <main className="app-frame docs" id="main" tabIndex={-1}>
         <div className="docs-layout">
           <div className="docs-intro">
             <p className="docs-kicker">Preview · local fixtures</p>
-            <h1 id="docs-title">Conversations SDK</h1>
+            <h1 id="docs-title">Conversations API &amp; SDKs</h1>
             <p className="docs-lede">
               Start a support conversation, send one message, verify the customer, read the transcript and ask
               for an adviser from Node.js or Python. Both previews expose these same eight operations.
             </p>
             <p className="docs-note">
-              These preview SDKs install from local artifacts. To run the samples, use a separately
-              provisioned local Conversations fixture or a mocked transport. The fixture operator supplies
-              its origin, credential and subject. This page serves the documentation at a separate origin
-              from the Conversations API.
+              These preview SDKs install from local artifacts, and the samples run against a separately
+              provisioned local Conversations API or a mocked transport. Keep the credential on your backend.
+              This page serves the documentation at a separate origin from that API.
             </p>
+            <div className="docs-destinations">
+              <a className="docs-destination" href="#reference">
+                <span className="docs-destination-label">API reference</span>
+                <span className="docs-destination-detail">
+                  Eight operations with request rules, statuses and error fields
+                </span>
+              </a>
+              <a className="docs-destination" href="#install">
+                <span className="docs-destination-label">SDK quickstart</span>
+                <span className="docs-destination-detail">Node.js 22 or newer · Python 3.12 or newer</span>
+              </a>
+            </div>
             <fieldset
               className="docs-language"
               disabled={!hydrated}
@@ -316,7 +338,7 @@ export default function ConversationsDocs() {
               </li>
             </ul>
 
-            <Heading id="reference">Reference</Heading>
+            <Heading id="reference">API reference</Heading>
             <p>
               Every path below is complete, with the <code>/v1/conversations</code> prefix expanded. The Node.js
               method name is also the contract <code>operationId</code>. Each request sends{' '}
@@ -498,13 +520,15 @@ export default function ConversationsDocs() {
 /**
  * A section or subsection heading with its own fragment link.
  *
- * The link is a real anchor so it can be copied, bookmarked and reached by
- * keyboard; its label names the heading instead of reading as a lone `#`.
+ * The heading itself takes programmatic focus, so a document navigation to its
+ * fragment lands the reading position on the target. The link is a real anchor
+ * so it can be copied, bookmarked and reached by keyboard; its label names the
+ * heading instead of reading as a lone `#`.
  */
 function Heading({ id, level = 2, children }: { id: string; level?: 2 | 3; children: string }) {
   const Tag = level === 2 ? 'h2' : 'h3';
   return (
-    <Tag id={id}>
+    <Tag id={id} tabIndex={-1}>
       {children}
       <a className="docs-anchor" href={`#${id}`} aria-label={`Link to ${children}`}>
         #

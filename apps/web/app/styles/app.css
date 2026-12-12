@@ -25,10 +25,39 @@ body {
   margin-inline: auto;
 }
 
+.skip-link {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: var(--teekirol-space-2);
+  inset-inline-start: var(--teekirol-space-4);
+  padding: var(--teekirol-space-2) var(--teekirol-space-4);
+  border: 1px solid var(--teekirol-color-control-border);
+  border-radius: var(--teekirol-radius-pill);
+  background: var(--teekirol-color-surface);
+  color: var(--teekirol-color-ink);
+  font-size: var(--teekirol-type-label);
+  font-weight: var(--teekirol-weight-emphasis);
+  line-height: var(--teekirol-line-label);
+  text-decoration: none;
+  transform: translateY(calc(-100% - var(--teekirol-space-6)));
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
 .app-header {
   background: var(--teekirol-color-surface);
   box-shadow: var(--teekirol-shadow-hairline);
   padding-block: var(--teekirol-space-2);
+}
+
+.app-header-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--teekirol-space-2) var(--teekirol-space-6);
 }
 
 .wordmark {
@@ -46,30 +75,79 @@ body {
   text-decoration: underline;
 }
 
+.app-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--teekirol-space-2);
+}
+
+/* One pill treatment for the header nav links and the landing primary action. */
+.app-nav-link,
+.home-action-primary {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--teekirol-button-height);
+  padding-inline: var(--teekirol-space-5);
+  border-radius: var(--teekirol-radius-pill);
+  font-size: var(--teekirol-type-label);
+  font-weight: var(--teekirol-weight-emphasis);
+  line-height: var(--teekirol-line-label);
+  text-decoration: none;
+}
+
+.app-nav-link {
+  border: 1px solid var(--teekirol-color-control-border);
+  background: var(--teekirol-color-surface);
+  color: var(--teekirol-color-ink);
+}
+
+.app-nav-link:hover {
+  background: var(--teekirol-color-subtle);
+}
+
+.app-nav-link-primary {
+  border-color: var(--teekirol-color-ink);
+  background: var(--teekirol-color-ink);
+  color: var(--teekirol-color-surface);
+}
+
+.app-nav-link-primary:hover {
+  background: var(--teekirol-color-inverse-surface);
+}
+
+.app-nav-link[aria-current='page'] {
+  border-color: transparent;
+  background: var(--teekirol-color-selected);
+  color: var(--teekirol-color-ink);
+}
+
+.home {
+  padding-block: var(--teekirol-space-8) var(--teekirol-space-16);
+}
+
 .home-cover {
-  margin-block: var(--teekirol-space-8);
-  padding: calc(2 * var(--teekirol-space-12)) var(--teekirol-space-6);
+  padding: var(--teekirol-space-12) var(--teekirol-space-10);
   border: 1px solid var(--teekirol-color-divider);
   border-radius: var(--teekirol-radius-panel);
-  background: var(--teekirol-color-field);
-  text-align: center;
+  background: var(--teekirol-color-surface);
 }
 
 .home-cover::after {
   display: block;
   width: var(--teekirol-space-16);
   height: var(--teekirol-space-1);
-  margin: var(--teekirol-space-6) auto 0;
+  margin: var(--teekirol-space-8) 0 0;
   border-radius: var(--teekirol-radius-pill);
   background: var(--teekirol-accent-gradient);
   content: '';
 }
 
 .home-cover h1 {
-  max-inline-size: 17ch;
-  margin: 0 auto;
+  max-inline-size: 22ch;
+  margin: 0;
   font-family: var(--teekirol-font-serif);
-  font-size: clamp(var(--teekirol-type-display-compact), 7vw, var(--teekirol-type-display));
+  font-size: clamp(var(--teekirol-type-display-compact), 6.4vw, var(--teekirol-type-display));
   font-weight: var(--teekirol-weight-normal);
   letter-spacing: var(--teekirol-tracking-title);
   line-height: var(--teekirol-line-display);
@@ -77,13 +155,117 @@ body {
   text-wrap: balance;
 }
 
+.home-lede {
+  max-inline-size: 58ch;
+  margin: var(--teekirol-space-4) 0 0;
+  color: var(--teekirol-color-muted);
+  font-size: var(--teekirol-type-body-large);
+  line-height: var(--teekirol-line-body-large);
+}
+
+.home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--teekirol-space-3) var(--teekirol-space-6);
+  margin-block-start: var(--teekirol-space-8);
+}
+
+.home-action-primary {
+  background: var(--teekirol-color-ink);
+  color: var(--teekirol-color-surface);
+}
+
+.home-action-primary:hover {
+  background: var(--teekirol-color-inverse-surface);
+}
+
+.home-action-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--teekirol-space-2) var(--teekirol-space-5);
+}
+
+.home-action-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--teekirol-control-height);
+  color: var(--teekirol-color-focus);
+  font-size: var(--teekirol-type-label);
+  font-weight: var(--teekirol-weight-emphasis);
+  line-height: var(--teekirol-line-label);
+  text-underline-offset: 0.2em;
+}
+
+.home-paths {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--teekirol-space-2) var(--teekirol-space-6);
+  margin-block-start: var(--teekirol-space-12);
+  padding-block-start: var(--teekirol-space-6);
+  border-block-start: 1px solid var(--teekirol-color-divider);
+}
+
+.home-paths-heading {
+  margin: 0;
+  color: var(--teekirol-color-muted);
+  font-size: var(--teekirol-type-label);
+  font-weight: var(--teekirol-weight-emphasis);
+  letter-spacing: var(--teekirol-tracking-data);
+  line-height: var(--teekirol-line-label);
+  text-transform: uppercase;
+}
+
+.home-paths-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--teekirol-space-2) var(--teekirol-space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.home-paths-link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--teekirol-control-height);
+  color: var(--teekirol-color-ink);
+  font-size: var(--teekirol-type-label);
+  font-weight: var(--teekirol-weight-emphasis);
+  line-height: var(--teekirol-line-label);
+  text-underline-offset: 0.2em;
+}
+
+.home-paths-note {
+  flex-basis: 100%;
+  max-inline-size: 70ch;
+  margin: 0;
+  color: var(--teekirol-color-muted);
+  font-size: var(--teekirol-type-label);
+  line-height: var(--teekirol-line-label);
+}
+
+.home-paths-note code {
+  font-family: var(--teekirol-font-mono);
+  font-size: var(--teekirol-type-data);
+  letter-spacing: var(--teekirol-tracking-data);
+}
+
 @media (max-width: 48rem) {
   .app-frame {
     width: calc(100% - var(--teekirol-space-8));
   }
 
+  .home {
+    padding-block: var(--teekirol-space-6) var(--teekirol-space-12);
+  }
+
   .home-cover {
-    margin-block: var(--teekirol-space-6);
-    padding: var(--teekirol-space-16) var(--teekirol-space-4);
+    padding: var(--teekirol-space-8) var(--teekirol-space-5);
+  }
+
+  .home-cover h1 {
+    font-size: var(--teekirol-type-display-compact);
   }
 }

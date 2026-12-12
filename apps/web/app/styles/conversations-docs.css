@@ -54,6 +54,46 @@
   line-height: var(--teekirol-line-label);
 }
 
+.docs-destinations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: var(--teekirol-space-3);
+  margin-block-start: var(--teekirol-space-4);
+}
+
+.docs-destination {
+  display: grid;
+  gap: var(--teekirol-space-1);
+  padding: var(--teekirol-space-3) var(--teekirol-space-4);
+  border: 1px solid var(--teekirol-color-divider);
+  border-radius: var(--teekirol-radius-control);
+  background: var(--teekirol-color-surface);
+  color: var(--teekirol-color-ink);
+  text-decoration: none;
+}
+
+.docs-destination:hover {
+  border-color: var(--teekirol-color-focus);
+  background: var(--teekirol-color-selected);
+}
+
+.docs-destination-label {
+  font-size: var(--teekirol-type-label);
+  font-weight: var(--teekirol-weight-emphasis);
+  line-height: var(--teekirol-line-label);
+}
+
+.docs-destination:hover .docs-destination-label {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.docs-destination-detail {
+  color: var(--teekirol-color-muted);
+  font-size: var(--teekirol-type-label);
+  line-height: var(--teekirol-line-label);
+}
+
 .docs-language {
   margin: var(--teekirol-space-5) 0 0;
   padding: 0;
