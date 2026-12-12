@@ -19,9 +19,10 @@ import type {
   AuditEvent,
   AuditRepository,
   AuthenticatedActor,
-  ChannelAddress,
+  CaseOriginRecord,
   CaseSnapshot,
   CaseStatus,
+  ChannelAddress,
   Confirmation,
   DeliveryOutcome,
   Handoff,
@@ -29,6 +30,7 @@ import type {
   Operation,
   OutboundMessage,
   OutboundProducer,
+  Permission,
   PolicyDecision,
   GuardSettingsRevision,
   ResourceType,
@@ -218,6 +220,16 @@ export interface ConciergeRepositories {
     channel: ChannelAddress['channel'],
     address: string,
   ): Promise<string | null>;
+  /**
+   * The immutable origin of one case, read in that company's transaction.
+   *
+   * This is the read half of the shared case-origin fence: it goes through the store's own
+   * origin repository, so the row a caller branches on is the row the booking-mutation fence
+   * decides on, and never a channel label, an owner or a session's own claim. A case with no
+   * origin row answers `null`, which a caller must treat as unproven rather than as legacy.
+   * Nothing is written and nothing is locked, so this read authorises no mutation by itself.
+   */
+  caseOrigin(companyId: string, caseId: string): Promise<CaseOriginRecord | null>;
   readCaseSnapshot(
     companyId: string,
     caseId: string,
@@ -314,6 +326,45 @@ export function currentProposalForCase(rows: readonly ActionProposal[]): ActionP
 }
 
 /**
+ * The one stored origin a legacy web-chat booking path may work on.
+ *
+ * A conversation record only names a case; permission to work on it comes from the case's own
+ * immutable origin, and this is the single reading of that permission shared by the application
+ * gateway and by the checked inbound writer that asserts it under its own transaction. Every
+ * other answer refuses, including a case with no origin row at all: an absent origin is unproven
+ * history, never an implied legacy one.
+ */
+export function allowsLegacyBooking(origin: CaseOriginRecord | null): boolean {
+  return (
+    origin !== null &&
+    origin.classification === 'proven' &&
+    origin.origin === 'legacy_web_chat' &&
+    origin.capability === 'legacy_booking'
+  );
+}
+
+/** The one permission a presentation of a case needs, and the only one it may hold. */
+const READ_PERMISSION: Permission = 'read';
+
+/**
+ * The one stored origin a case may be read and handed off from, as the partner API proves it.
+ *
+ * The check is the same one the Conversations read authority, the case bind and the handoff intake
+ * make: a `conversations_v1` case whose classification is `proven` and whose capability is
+ * `read_and_handoff`. A case with no origin row, an ambiguous one or one of either legacy origin is
+ * not an API case, so a reader that must tell them apart branches here rather than on a channel
+ * label, an owner or a session's own claim.
+ */
+function isProvenConversationsOrigin(origin: CaseOriginRecord | null): boolean {
+  return (
+    origin !== null &&
+    origin.classification === 'proven' &&
+    origin.origin === 'conversations_v1' &&
+    origin.capability === 'read_and_handoff'
+  );
+}
+
+/**
  * True when the stored verification is still the record the caller presented.
  *
  * The revision digests the whole record, so it covers status, subject, company, case and
@@ -385,7 +436,8 @@ function asCaseRepository(store: ConciergeStore): ConciergeCaseRepository {
 
   const repository: ConciergeCaseRepository = {
     findById: (companyId, caseId) => open(companyId, (scope) => scope.cases.findById(companyId, caseId)),
-    insert: (serviceCase) => open(serviceCase.companyId, (scope) => scope.cases.insert(serviceCase)),
+    insert: (serviceCase, origin) =>
+      open(serviceCase.companyId, (scope) => scope.cases.insert(serviceCase, origin)),
     updateStatus: (companyId, caseId, status, updatedAt) =>
       open(companyId, (scope) => scope.cases.updateStatus(companyId, caseId, status, updatedAt)),
     linkChannel: (input) => open(input.companyId, (scope) => scope.cases.linkChannel(input)),
@@ -697,8 +749,22 @@ export function createConciergeRepositories(
     },
 
     async listDueForExpiry(companyId, at, limit = 50) {
+      // A Conversations challenge has exactly one expiry path: the issuance lifecycle's own
+      // deadlined withdrawal, which settles its intent, its bounded audit and the exact turn it
+      // held, and which defers while the proof path still has a counted slot or an outstanding
+      // completion. This generic sweep must never retire one first, so both of that challenge's
+      // markers exclude it: the proof scope written on its first proof use, and the proven
+      // `conversations_v1` case origin — which covers a challenge that activated before that scope
+      // row existed. Without this, the legacy clock could settle a live challenge and the slot the
+      // app may still answer underneath it.
       const rows = await prisma.verificationRecord.findMany({
-        where: { companyId, status: 'pending', expiresAt: { lte: new Date(at) } },
+        where: {
+          companyId,
+          status: 'pending',
+          expiresAt: { lte: new Date(at) },
+          proofScope: null,
+          NOT: { serviceCase: { is: { origin: { is: { origin: 'conversations_v1' } } } } },
+        },
         orderBy: [{ expiresAt: 'asc' }, { verificationId: 'asc' }],
         take: Math.min(limit, 200),
       });
@@ -763,11 +829,24 @@ export function createConciergeRepositories(
       return rows[0] ?? null;
     },
     listForCase: (companyId, caseId) => readOperations(companyId, { caseId }),
+    // Filter before the page limit so permanently ineligible history cannot crowd out
+    // legacy booking work. Recovery still checks the durable origin under lock.
     async findRecoverable(input) {
       const staleBefore = new Date(input.staleBefore);
       const rows = await prisma.operation.findMany({
         where: {
           companyId: input.companyId,
+          serviceCase: {
+            is: {
+              origin: {
+                is: {
+                  origin: { in: ['legacy_web_chat', 'legacy_channel'] },
+                  classification: 'proven',
+                  capability: 'legacy_booking',
+                },
+              },
+            },
+          },
           OR: [
             { status: 'unknown' },
             { requiresReconciliation: true },
@@ -817,6 +896,12 @@ export function createConciergeRepositories(
      * message id, delivery, sender, text — from those two sources. Without the admission
      * resolver, without the conversation record, or when the checkpoint names another message,
      * nothing is written at all.
+     *
+     * The case the message is stored against is resolved the same way, from the durable
+     * conversation record this writer already reads, never from a second session source and never
+     * from the caller. Because that record can name a case this path does not serve, the
+     * association is asserted under the writing transaction: a stored inbound row is never left
+     * naming a case whose own origin refuses the legacy booking path.
      */
     async recordInbound(input) {
       if (checkedInbound === undefined || sessions === undefined) {
@@ -867,7 +952,21 @@ export function createConciergeRepositories(
         text: admitted.text,
         consent: { status: 'not_requested' },
       };
-      return open(session.companyId, (scope) => scope.messages.recordInbound(checked));
+      // A durable conversation can be left attached to a case this writer must not serve: the
+      // session file only names the case, and the case's own origin decides whether the name may
+      // be used. The association is asserted here, inside the transaction that writes the row and
+      // before it writes it, from the same scoped origin read the booking fence takes. A crossed
+      // or unproven case therefore stores no inbound message at all, and the refusal is the
+      // bounded one this entry point already answers with, so nothing about the case leaks.
+      return open(session.companyId, async (scope) => {
+        if (
+          session.caseId !== undefined &&
+          !allowsLegacyBooking(await scope.origin.read(session.companyId, session.caseId))
+        ) {
+          throw new ChatIntakeNotAdmittedError();
+        }
+        return scope.messages.recordInbound(checked);
+      });
     },
     async findInbound(companyId, messageId) {
       const message = await open(companyId, (scope) => scope.messages.findById(companyId, messageId));
@@ -977,13 +1076,39 @@ export function createConciergeRepositories(
       open(companyId, (scope) => scope.messages.listForCase(companyId, caseId, limit, window)),
   };
 
-  async function latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null> {
+  /**
+   * The most recent verification row of one case, read in that company's transaction.
+   *
+   * The order is the store's own — newest `startedAt` first, and the store's `verificationId` order
+   * keeps two rows that started in the same instant in one sequence — and this read adds nothing to
+   * it. A caller that needs the record only as evidence of what is proved stops here; a caller that
+   * must resume the challenge across a restart needs `latestVerification`, which also requires the
+   * legacy conversation binding.
+   */
+  async function latestVerificationRow(companyId: string, caseId: string): Promise<Verification | null> {
     const rows = await open(companyId, (scope) => scope.verifications.findForCase(companyId, caseId));
     const ordered = rows
       .slice()
       .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
-    const latest = ordered[0];
-    return latest === undefined ? null : withMetadata(latest);
+    return ordered[0] ?? null;
+  }
+
+  /**
+   * The most recent verification of one case together with the metadata a resumed challenge needs.
+   *
+   * This is the legacy, file-backed record: `withMetadata` refuses a row whose conversation binding
+   * was never stored, and the gateway and the write paths keep depending on exactly that requirement.
+   * A Conversations case proved through the durable API deliberately has no such binding, so a
+   * read-only projection of it takes `latestVerificationRow` instead of this and never asks for one.
+   */
+  async function latestVerification(companyId: string, caseId: string): Promise<VerificationRecord | null> {
+    const latest = await latestVerificationRow(companyId, caseId);
+    return latest === null ? null : withMetadata(latest);
+  }
+
+  /** The immutable origin of one case, read in that company's transaction and never locked. */
+  function readCaseOrigin(companyId: string, caseId: string): Promise<CaseOriginRecord | null> {
+    return open(companyId, (scope) => scope.origin.read(companyId, caseId));
   }
 
   async function latestDecision(companyId: string, proposalId: string): Promise<PolicyDecision | null> {
@@ -995,9 +1120,32 @@ export function createConciergeRepositories(
     return toPolicyDecision(row);
   }
 
+  /**
+   * A verified customer actor whose holdings are narrowed to the one permission a presentation needs.
+   *
+   * `mintVerifiedActor` grants the permission every action of the record implies, and an API record may
+   * name an action that implies `write`: reading a case is not authority to change its booking. Only a
+   * proven Conversations origin is narrowed here, so the legacy views keep exactly the grants their own
+   * records carry and this snapshot stays a read.
+   */
+  function readOnlyVerifiedActor(actor: AuthenticatedActor): AuthenticatedActor {
+    return {
+      ...actor,
+      authorities: actor.authorities.map((authority) => ({ ...authority, permissions: [READ_PERMISSION] })),
+    };
+  }
+
+  /**
+   * The actors a snapshot of this case presents.
+   *
+   * `apiOrigin` says the case's own immutable origin proves it may be read and handed off through the
+   * partner API; then its verified customer is presented with the read its records need and no more. A
+   * legacy case keeps the grants its own records carry, exactly as before.
+   */
   function actorsFor(
     serviceCase: ServiceCase,
     verification: Verification | null,
+    apiOrigin: boolean,
   ): AuthenticatedActor[] {
     const actors: AuthenticatedActor[] = [];
     for (const participant of serviceCase.participants) {
@@ -1009,12 +1157,11 @@ export function createConciergeRepositories(
         verification !== null &&
         verification.verificationId === participant.verificationId
       ) {
-        actors.push(
-          mintVerifiedActor({
-            verification,
-            authenticatedAt: participant.verifiedAt,
-          }),
-        );
+        const verified = mintVerifiedActor({
+          verification,
+          authenticatedAt: participant.verifiedAt,
+        });
+        actors.push(apiOrigin ? readOnlyVerifiedActor(verified) : verified);
         continue;
       }
       actors.push(
@@ -1090,8 +1237,18 @@ export function createConciergeRepositories(
     const serviceCase = await cases.findById(companyId, caseId);
     if (serviceCase === null) return null;
 
-    const [verificationRecord, proposalRows, operationRows, messageRows] = await Promise.all([
-      latestVerification(companyId, caseId),
+    // The case's immutable origin decides which verification read this snapshot may take. A Conversations
+    // case proved through the durable API has a stored verification row and deliberately no file-backed
+    // conversation binding, so the legacy record a gateway must carry cannot be built for it and must not
+    // be required to describe it: requiring one answered every operator read of such a case with an
+    // upstream failure. The row is the same scoped, ordered read either way, and every other origin keeps
+    // the legacy metadata requirement unchanged.
+    const apiOrigin = isProvenConversationsOrigin(await readCaseOrigin(companyId, caseId));
+
+    const [verification, proposalRows, operationRows, messageRows] = await Promise.all([
+      apiOrigin
+        ? latestVerificationRow(companyId, caseId)
+        : latestVerification(companyId, caseId).then((record) => record?.verification ?? null),
       proposals.findForCase(companyId, caseId),
       operations.listForCase(companyId, caseId),
       messages.listForCase(companyId, caseId, 200, messageWindow),
@@ -1105,12 +1262,11 @@ export function createConciergeRepositories(
     // before they accept it. Automated writes are still governed by `findActive`, which stays
     // limited to an accepted or in-progress handoff.
     const handoff = await openHandoff(companyId, caseId);
-    const verification = verificationRecord?.verification ?? null;
 
     return caseSnapshotSchema.parse({
       contractVersion: serviceCase.contractVersion,
       snapshotAt,
-      actors: actorsFor(serviceCase, verification),
+      actors: actorsFor(serviceCase, verification, apiOrigin),
       case: serviceCase,
       ...(verification === null ? {} : { verification }),
       ...(proposal === undefined ? {} : { proposal }),
@@ -1156,6 +1312,7 @@ export function createConciergeRepositories(
       });
       return row?.caseId ?? null;
     },
+    caseOrigin: readCaseOrigin,
     readCaseSnapshot,
     async listCases(companyId, filter) {
       return store.listCases(companyId, {

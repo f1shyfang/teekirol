@@ -13,7 +13,7 @@ import { challengeSubmissionRequestId } from '@teekirol/guardrails';
 import type { Verification } from '@teekirol/shared-types';
 
 import { COMPANY_A, COMPANY_B, errorCode, freshHarness, type Harness } from '../support/harness.js';
-import { bookingConfirmedSnapshot, openedRequestCase } from '../support/fixtures.js';
+import { bookingConfirmedSnapshot, legacyWebChatOrigin, openedRequestCase } from '../support/fixtures.js';
 
 const START = '2026-03-04T02:15:00.000Z';
 const EXPIRES = '2026-03-04T03:15:00.000Z';
@@ -49,7 +49,7 @@ async function seedPendingChallenge(
     ...overrides,
   };
   await harness.store.transaction(companyId, async (scope) => {
-    await scope.cases.insert(opened);
+    await scope.cases.insert(opened, legacyWebChatOrigin());
     await scope.verifications.record(challenge);
   });
   return { caseId: opened.caseId, challenge };

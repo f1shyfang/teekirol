@@ -24,6 +24,12 @@ import { WebChatModule } from '../channels/web-chat/module.js';
 import { GuardrailsModule } from '../guardrails/module.js';
 import { COORDINATION_CALLBACK_HANDLER } from '../coordination/ports.js';
 import { MerchantCallbackController } from '../coordination/merchant-callback.controller.js';
+import { CONVERSATION_FOUNDATION } from '../conversations/foundation.js';
+import { ConversationsWireController } from '../conversations/http/controller.js';
+import {
+  CONVERSATION_WIRE_POLICY,
+  type ConversationWirePolicy,
+} from '../conversations/http/wire-policy.js';
 import type { ConciergeComposition } from './composition.js';
 
 /**
@@ -43,9 +49,16 @@ import type { ConciergeComposition } from './composition.js';
  * | `/approvals/*`, `/policies/*` | D | operator bearer session |
  * | `/operations/*` | E | operator bearer session (this module) |
  * | `/guard-settings/*` | platform guard | `policy_admin` operator session |
+ * | `/v1/conversations/*` | Conversations API | bearer credential plus route scope, only on the enabled fixture |
  * | `/v1/*` (AI service) | F | service token when configured, loopback otherwise |
  *
  * The AI service is a separate process: this module never exposes its turn endpoint.
+ *
+ * `/v1/conversations` is mounted only when the caller passes the explicit programmatic mount below:
+ * the enabled local fixture's root passes it after its own readiness checks, and every other boot —
+ * baseline, ordinary pilot — registers no controller and no dependency token for it. No environment
+ * variable of this module turns it on, and there is no injected fallback: a mount without its
+ * composed policy or without the composed foundation is refused here rather than answered empty.
  */
 
 export const CONCIERGE_OPERATIONS_ACTOR = 'teekirol.concierge.operationsActor';
@@ -120,9 +133,29 @@ export class ConciergeMaintenance implements OnApplicationShutdown {
   }
 }
 
+/**
+ * The one explicit programmatic mount of the Conversations HTTP surface.
+ *
+ * It carries the composed wire policy and nothing else: the controller injects it, so a mount that
+ * failed to bind it fails at boot instead of answering with an empty decision. The policy is built by
+ * the caller that performed the readiness checks, over the composition's own foundation, store and
+ * content gate — this module never constructs one and never infers one from the environment.
+ */
+export interface ConversationsHttpMount {
+  readonly policy: ConversationWirePolicy;
+}
+
+export interface ConciergeModuleOptions {
+  /** Absent (or null): no v1 route, no pre-parser adapter, exactly the surfaces of before. */
+  readonly conversationsHttp?: ConversationsHttpMount | null;
+}
+
 @Module({})
 export class ConciergeModule {
-  static register(composition: ConciergeComposition): DynamicModule {
+  static register(
+    composition: ConciergeComposition,
+    options: ConciergeModuleOptions = {},
+  ): DynamicModule {
     // Analytics is registered only when the fixture option produced a concrete port: an off
     // deployment has no analytics route at all, rather than one that answers empty.
     const analytics = composition.analytics;
@@ -130,6 +163,15 @@ export class ConciergeModule {
       analytics === null
         ? composition.operator.ports
         : { ...composition.operator.ports, authenticator: analytics.authenticator };
+
+    const conversationsHttp = options.conversationsHttp ?? null;
+    if (conversationsHttp !== null && composition.conversations === null) {
+      // A mount with no foundation behind it would answer every request with a bounded 503, which is
+      // not a surface: it is refused here, before Nest is created.
+      throw new TypeError(
+        'the Conversations HTTP mount needs the composed foundation: no controller is registered without it',
+      );
+    }
 
     const maintenance = new ConciergeMaintenance(async () => {
       try {
@@ -193,9 +235,20 @@ export class ConciergeModule {
           ? [HealthController, OperationsController]
           : [HealthController, OperationsController, MerchantCallbackController]),
         ...(analytics === null ? [] : [AnalyticsController]),
+        ...(conversationsHttp === null ? [] : [ConversationsWireController]),
       ],
       providers: [
         { provide: OPERATIONS_SERVICE, useValue: composition.operator.operations },
+        // Data, not a route: registered so a local acceptance run resolves the real services from
+        // the ordinary module, and absent when the fixture option was not passed.
+        ...(composition.conversations === null
+          ? []
+          : [{ provide: CONVERSATION_FOUNDATION, useValue: composition.conversations }]),
+        // The one token the mounted controller injects: the policy the caller composed over this
+        // composition's own foundation, store and content gate.
+        ...(conversationsHttp === null
+          ? []
+          : [{ provide: CONVERSATION_WIRE_POLICY, useValue: conversationsHttp.policy }]),
         {
           provide: CONCIERGE_OPERATIONS_ACTOR,
           useValue: (token: string | null) => composition.operator.operationsActorFor(token),

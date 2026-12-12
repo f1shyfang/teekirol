@@ -19,8 +19,18 @@ export * from './domain/queue.js';
 export * from './domain/release.js';
 export * from './domain/results.js';
 export * from './domain/runtime.js';
-export { HandoffIntakeService } from './handoff-intake.service.js';
+export {
+  ConversationHandoffError,
+  HandoffIntakeService,
+  conversationHandoffId,
+  conversationHandoffRequestEventId,
+} from './handoff-intake.service.js';
 export type {
+  ConversationHandoffClosed,
+  ConversationHandoffFailure,
+  ConversationHandoffOutcome,
+  ConversationHandoffQueued,
+  ConversationHandoffRequest,
   HandoffIntakePorts,
   HandoffRequestOutcome,
   RequestHandoffInput,

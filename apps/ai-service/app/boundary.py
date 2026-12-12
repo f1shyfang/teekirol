@@ -43,7 +43,13 @@ STAGE_TURN = "turn"
 STAGE_TURN_READ = "turn_read"
 STAGE_RESULTS = "results"
 STAGE_RESULTS_READ = "results_read"
-STAGES = frozenset({STAGE_TURN, STAGE_TURN_READ, STAGE_RESULTS, STAGE_RESULTS_READ})
+# The read-only held-reply handler. It is its own stage because its body is a closed held-turn
+# view — no actor, case, proposal, operation or handoff — so a signature obtained for a turn
+# cannot be presented on it, and a reply draft cannot be asked for under a turn's binding.
+STAGE_HELD_REPLY = "held_reply"
+STAGES = frozenset(
+    {STAGE_TURN, STAGE_TURN_READ, STAGE_RESULTS, STAGE_RESULTS_READ, STAGE_HELD_REPLY}
+)
 
 HEADER_COMPANY = "x-teekirol-company"
 HEADER_REQUEST_ID = "x-teekirol-request-id"
@@ -83,6 +89,29 @@ TURN_KEYS = frozenset(
 )
 
 RESULTS_KEYS = frozenset({"observedAt", "results", "channel", "sender"})
+
+# The whole shape of one held-turn view. It is a closed set of primitives on purpose: there is no
+# field here for a raw case, a sender, a proposal, an operation, a handoff, a provider fact, a
+# proof, a grant or a credential, so a caller cannot widen what the model may see by adding one.
+HELD_REPLY_KEYS = frozenset(
+    {
+        "contractVersion",
+        "companyId",
+        "channel",
+        "caseId",
+        "conversationId",
+        "messageId",
+        "requestedAt",
+        "text",
+        "requestSummary",
+    }
+)
+
+# The one channel a held turn is admitted on. A view for any other channel is not served here.
+HELD_REPLY_CHANNEL = "web_chat"
+
+# Mirrors `HELD_TURN_MAX_SUMMARY_UNITS` in `apps/api/src/conversations/held-reply.ts`.
+MAX_SUMMARY_CODE_UNITS = 500
 
 # Raw artifacts are never accepted over this boundary. Audio, attachments and pre-rendered
 # payloads are bounded and checked by the owning adapter instead.
@@ -371,17 +400,74 @@ def screen_turn(payload: Mapping[str, Any]) -> Refusal | None:
     return None
 
 
+def screen_held_reply(payload: Any) -> Refusal | None:
+    """Check one held-turn view's exact shape before anything in it is read.
+
+    Every field is required and nothing else may be present: a view is not a document to be
+    patched, and an unexpected key is how a caller would smuggle a raw case, a handoff or a
+    credential into the model's context. The refusals name a bounded code and never repeat the
+    submitted value.
+    """
+    refusal = screen_body(payload, allowed_keys=HELD_REPLY_KEYS)
+    if refusal is not None:
+        return refusal
+    if set(payload) != HELD_REPLY_KEYS:
+        # A missing field is refused rather than defaulted: the projection is decided by the caller
+        # that proved the rows, so an absent summary is its explicit null and never this service's.
+        return Refusal(422, "invalid_request_shape", "the held turn view is not complete")
+    for field in (
+        "contractVersion",
+        "companyId",
+        "channel",
+        "caseId",
+        "conversationId",
+        "messageId",
+        "requestedAt",
+    ):
+        if not isinstance(payload.get(field), str):
+            return Refusal(422, "invalid_request_shape", "the held turn view is not complete")
+    if payload.get("channel") != HELD_REPLY_CHANNEL:
+        return Refusal(422, "invalid_request_shape", "the channel is not served here")
+    for field in ("companyId", "caseId", "conversationId", "messageId"):
+        if not UUID_PATTERN.match(payload[field]):
+            return Refusal(422, "invalid_request_shape", "the held turn view is not complete")
+    summary = payload["requestSummary"]
+    if summary is not None:
+        if not isinstance(summary, str):
+            return Refusal(422, "invalid_request_shape", "the held turn view is not complete")
+        if not is_well_formed(summary):
+            return Refusal(422, "malformed_unicode", "the request summary could not be read")
+        if utf16_length(summary) > MAX_SUMMARY_CODE_UNITS:
+            return Refusal(422, "body_too_large", "the request summary is too long")
+    text = payload["text"]
+    if not isinstance(text, str):
+        return Refusal(422, "invalid_request_shape", "the message text must be a string")
+    if not is_well_formed(text):
+        return Refusal(422, "malformed_unicode", "the message could not be read")
+    if text.strip() == "":
+        return Refusal(422, "empty_text", "a message is required")
+    if utf16_length(text) > MAX_BODY_CODE_UNITS:
+        return Refusal(422, "body_too_large", "the message is too long")
+    return None
+
+
 _TURN_PATH = re.compile(r"^/v1/turns$")
 _TURN_ITEM_PATH = re.compile(r"^/v1/turns/[^/]+$")
 _RESULTS_PATH = re.compile(r"^/v1/turns/[^/]+/results$")
+_HELD_REPLY_PATH = re.compile(r"^/v1/held-replies$")
+
+# The read-only readiness answer of the same fixture. It is a `GET` on a different path, so it
+# shares `held_reply`'s stage without sharing its signature: the method and the path are signed,
+# so a draft's binding can never be presented as this read, or this read as a draft.
+_HELD_REPLY_READINESS_PATH = re.compile(r"^/v1/held-replies/readiness$")
 
 
 def request_stage(method: str, path: str) -> str | None:
     """The logical stage a route performs, or `None` when this service has no such route.
 
     The stage is part of the signed message, so a signature issued for one operation cannot be
-    presented on another. Both runtimes name the same four stages: `turn`, `turn_read`,
-    `results` and `results_read`.
+    presented on another. Both runtimes name the same five stages: `turn`, `turn_read`,
+    `results`, `results_read` and `held_reply`.
     """
     verb = method.upper()
     if verb == "POST":
@@ -389,12 +475,18 @@ def request_stage(method: str, path: str) -> str | None:
             return STAGE_TURN
         if _RESULTS_PATH.match(path):
             return STAGE_RESULTS
+        if _HELD_REPLY_PATH.match(path):
+            return STAGE_HELD_REPLY
         return None
     if verb == "GET":
         if _RESULTS_PATH.match(path):
             return STAGE_RESULTS_READ
         if _TURN_ITEM_PATH.match(path):
             return STAGE_TURN_READ
+        if _HELD_REPLY_READINESS_PATH.match(path):
+            # The readiness read of the held-reply fixture: same stage name, its own signed method
+            # and path, and a bodiless request.
+            return STAGE_HELD_REPLY
     return None
 
 
@@ -466,6 +558,15 @@ def project_results(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def project_held_reply(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The typed projection of a screened held-turn view: exactly its own primitives.
+
+    Nothing is nested, so nothing needs filtering: the keys are the allowlist and every value is
+    a string or the explicit null of an omitted summary.
+    """
+    return {key: payload[key] for key in HELD_REPLY_KEYS if key in payload}
+
+
 def issued_at_now(now: datetime | None = None) -> str:
     """The canonical `issuedAt` string both runtimes sign."""
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -494,15 +595,19 @@ __all__ = [
     "HEADER_ISSUED_AT",
     "HEADER_REQUEST_ID",
     "HEADER_SIGNATURE",
+    "HELD_REPLY_CHANNEL",
+    "HELD_REPLY_KEYS",
     "KEY_DOMAIN",
     "MAX_BODY_CODE_UNITS",
     "MAX_CLOCK_SKEW_SECONDS",
+    "MAX_SUMMARY_CODE_UNITS",
     "MESSAGE_DOMAIN",
     "Refusal",
     "RequestBinding",
     "RESULTS_KEYS",
     "SIGNATURE_VERSION",
     "STAGES",
+    "STAGE_HELD_REPLY",
     "STAGE_RESULTS",
     "STAGE_RESULTS_READ",
     "STAGE_TURN",
@@ -514,12 +619,14 @@ __all__ = [
     "is_expired",
     "is_well_formed",
     "issued_at_now",
+    "project_held_reply",
     "project_results",
     "project_structured",
     "project_turn",
     "request_scope",
     "request_stage",
     "screen_body",
+    "screen_held_reply",
     "screen_turn",
     "scope_matches",
     "sign_request",

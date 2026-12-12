@@ -48,7 +48,7 @@ import {
 } from '@teekirol/shared-types';
 
 import { COMPANY_A, COMPANY_B, errorCode, freshHarness, type Harness } from '../support/harness.js';
-import { nextUuid } from '../support/fixtures.js';
+import { legacyWebChatOrigin, nextUuid } from '../support/fixtures.js';
 import { seedOpenBookingCase } from '../support/seed.js';
 import {
   DESTINATION_DIGEST,
@@ -407,7 +407,7 @@ async function addCase(harness: Harness, sourceCaseId: string, caseId: string): 
       request: { ...base.request, summary: 'A second booking chat' },
       // Participants are addressed by their own id, so a copy needs fresh ones.
       participants: base.participants.map((participant) => ({ ...participant, participantId: nextUuid() })),
-    });
+    }, legacyWebChatOrigin());
   });
 }
 

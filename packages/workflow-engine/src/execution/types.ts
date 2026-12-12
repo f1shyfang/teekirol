@@ -202,7 +202,12 @@ export type ReconcileOutcome =
   | {
       readonly kind: 'pending_review';
       readonly operation: Operation;
-      readonly reason: 'lookup_unsupported' | 'lookup_unavailable';
+      /**
+       * `origin_refused` means the case's durable origin does not admit acting on this operation,
+       * so reconciliation was refused before anything was observed or written. The quarantine row
+       * committed by that refusal is the evidence and an operator resolves it.
+       */
+      readonly reason: 'lookup_unsupported' | 'lookup_unavailable' | 'origin_refused';
       readonly error?: ConnectorError;
     }
   | { readonly kind: 'not_required'; readonly operation: Operation }

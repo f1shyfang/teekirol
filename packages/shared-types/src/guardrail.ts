@@ -146,6 +146,12 @@ export const guardReasonCodeSchema = z.enum([
   'guard_decision_unavailable',
   'guard_key_missing',
   'replay_conflict',
+  /**
+   * A valid new message arrived while the conversation's single unresolved turn was occupied by
+   * another admitted message. Nothing was admitted, claimed or queued for it, so the message id
+   * stays available for fresh input once the slot is free.
+   */
+  'turn_pending',
   'body_too_large',
   'subject_too_large',
   'sms_segments_exceeded',

@@ -1,6 +1,8 @@
-import { FORBIDDEN_RECORD_KEY_PATTERN } from '@teekirol/shared-types';
+import { CONTRACT_VERSION, FORBIDDEN_RECORD_KEY_PATTERN } from '@teekirol/shared-types';
 import { isWellFormedUnicode, serviceBoundaryHeaders } from '@teekirol/guardrails';
 import { z } from 'zod';
+
+import { HELD_REPLY_DRAFT_KINDS } from '../conversations/held-reply.js';
 
 /**
  * Client for the AI service (`apps/ai-service`, assignment F).
@@ -134,6 +136,45 @@ export interface AssistantTurnRequest {
   readonly live?: unknown;
 }
 
+/**
+ * The one held-turn view, as the read-only handler accepts it.
+ *
+ * Every field is a primitive the caller has already proved and projected: the channel, the fact
+ * identities of the turn, the admitted text of the held message and the case's request summary as its
+ * own review kept it (explicitly null when there is none). `companyId` is not part of the view; it is the
+ * adapter's own private scope, carried outside it, so a view can never name a tenant. There is no place
+ * for a raw case, a sender, a proposal, an operation, a handoff, a booking fact, a proof or a credential.
+ */
+export interface AssistantHeldReplyRequest {
+  readonly contractVersion: '1.0';
+  readonly companyId: string;
+  readonly channel: 'web_chat';
+  readonly caseId: string;
+  readonly conversationId: string;
+  readonly messageId: string;
+  readonly requestedAt: string;
+  readonly text: string;
+  readonly requestSummary: string | null;
+}
+
+/**
+ * The closed draft the read-only handler returns.
+ *
+ * The parse is strict: this response is composed by the service this repository ships, so a field
+ * outside this shape means the two runtimes disagree and no draft may be used. The version is the
+ * contract's own literal rather than any version-shaped string: a draft is only usable when the
+ * service answered the contract this client asked under.
+ */
+export const assistantHeldReplyResultSchema = z
+  .object({
+    contractVersion: z.literal(CONTRACT_VERSION),
+    kind: z.enum(HELD_REPLY_DRAFT_KINDS),
+    text: z.string(),
+  })
+  .strict();
+
+export type AssistantHeldReplyResult = z.infer<typeof assistantHeldReplyResultSchema>;
+
 export interface AssistantResultsRequest {
   /** The tenant the results belong to; it is what the request binding signs. */
   readonly companyId?: string;
@@ -142,6 +183,9 @@ export interface AssistantResultsRequest {
   readonly channel: 'web_chat';
   readonly sender: { readonly channel: 'web_chat'; readonly address: string };
 }
+
+/** The logical operation a call performs. It is signed beside the request id. */
+type AssistantStage = 'turn' | 'results' | 'held_reply';
 
 export class AssistantUnavailableError extends Error {
   constructor(readonly detail: string) {
@@ -209,11 +253,34 @@ export class AssistantClient {
   }
 
   async turn(request: AssistantTurnRequest): Promise<AssistantTurnResult> {
-    return this.post('/v1/turns', request, 'turn');
+    const result = await this.post('/v1/turns', request, 'turn', assistantTurnResultSchema);
+    assertSafeGeneratedText(result);
+    return result;
   }
 
   async results(turnId: string, request: AssistantResultsRequest): Promise<AssistantTurnResult> {
-    return this.post(`/v1/turns/${encodeURIComponent(turnId)}/results`, request, 'results');
+    const result = await this.post(
+      `/v1/turns/${encodeURIComponent(turnId)}/results`,
+      request,
+      'results',
+      assistantTurnResultSchema,
+    );
+    assertSafeGeneratedText(result);
+    return result;
+  }
+
+  /**
+   * One held turn's draft, from the read-only handler.
+   *
+   * It is a separate signed stage and a separate route: the turn endpoint accepts an actor, a case and
+   * booking facts and can propose a write, and a held reply must have none of them. A redirect is not
+   * followed here either, so a response that tries to move this call to another origin is a refusal
+   * rather than a rewritten destination.
+   */
+  async heldReply(request: AssistantHeldReplyRequest): Promise<AssistantHeldReplyResult> {
+    return this.post('/v1/held-replies', request, 'held_reply', assistantHeldReplyResultSchema, {
+      redirect: 'manual',
+    });
   }
 
   async health(): Promise<boolean> {
@@ -225,11 +292,13 @@ export class AssistantClient {
     }
   }
 
-  private async post(
+  private async post<T>(
     path: string,
     body: unknown,
-    stage: 'turn' | 'results',
-  ): Promise<AssistantTurnResult> {
+    stage: AssistantStage,
+    schema: z.ZodType<T, z.ZodTypeDef, unknown>,
+    init: { readonly redirect?: RequestInit['redirect'] } = {},
+  ): Promise<T> {
     // The service receives only bounded, filtered facts. The exact serialized bytes are what the
     // request binding signs, so the signed payload and the sent payload cannot differ.
     const payload = JSON.stringify(sanitizeAssistantContext(body));
@@ -238,6 +307,7 @@ export class AssistantClient {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: payload,
+      redirect: init.redirect,
     }, typeof companyId === 'string' && companyId.length > 0 ? { path, companyId, payload, stage } : undefined);
     let parsed: unknown;
     try {
@@ -257,11 +327,10 @@ export class AssistantClient {
         typeof detail === 'string' ? detail : JSON.stringify(detail ?? parsed),
       );
     }
-    const result = assistantTurnResultSchema.safeParse(parsed);
+    const result = schema.safeParse(parsed);
     if (!result.success) {
-      throw new AssistantUnavailableError('the response did not match the turn contract');
+      throw new AssistantUnavailableError('the response did not match the service contract');
     }
-    assertSafeGeneratedText(result.data);
     return result.data;
   }
 
@@ -272,7 +341,7 @@ export class AssistantClient {
       path: string;
       companyId: string;
       payload: string;
-      stage: 'turn' | 'results';
+      stage: AssistantStage;
     },
   ): Promise<{ ok: boolean; status: number; text: string }> {
     const controller = new AbortController();

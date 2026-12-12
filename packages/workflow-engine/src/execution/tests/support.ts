@@ -136,7 +136,9 @@ async function buildWorld(records: WorldRecords, now: string): Promise<Execution
 
   const recovery = new RecoveryService({ store, execution, clock });
   const handoff = new HandoffService({ store, clock, ids });
-  store.resetTransactionCounters();
+  // Preparing the world is not the scenario under test, so no fault survives it: a test arms the
+  // named boundary it means after this point.
+  store.resetFaults();
 
   return {
     store,

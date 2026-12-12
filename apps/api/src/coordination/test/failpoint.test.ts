@@ -37,23 +37,34 @@ test('the armed point writes one marker and holds the caller', async () => {
     pauseMs: 10,
   });
 
-  // A different point is not this gate's business.
-  await gate.reached('after_intent_before_send');
-  assert.equal(existsSync(join(directory, 'after_intent_before_send.reached')), false);
+  // The application pause timer is deliberately unref'd: a paused request must never keep a
+  // shutting-down process alive. In the rehearsal a live server holds the event loop open, but
+  // this test process has nothing else pending, so once the test reaches the armed await the
+  // loop has no referenced work left and the runner cancels the still-pending test. This short
+  // referenced tick stands in for that surrounding server for the length of the test only.
+  const keepEventLoopReferenced = setInterval(() => {}, 5);
 
-  const startedAt = Date.now();
-  await gate.reached('after_send_before_ack');
-  assert.ok(Date.now() - startedAt >= 5, 'the gate returned before its pause elapsed');
+  try {
+    // A different point is not this gate's business.
+    await gate.reached('after_intent_before_send');
+    assert.equal(existsSync(join(directory, 'after_intent_before_send.reached')), false);
 
-  const marker = JSON.parse(readFileSync(join(directory, 'after_send_before_ack.reached'), 'utf8')) as {
-    point: string;
-    at: string;
-  };
-  assert.equal(marker.point, 'after_send_before_ack');
-  assert.equal(marker.at, '2026-05-01T10:00:00.000Z');
+    const startedAt = Date.now();
+    await gate.reached('after_send_before_ack');
+    assert.ok(Date.now() - startedAt >= 5, 'the gate returned before its pause elapsed');
 
-  // A second arrival does not rewrite the marker.
-  const before = readFileSync(join(directory, 'after_send_before_ack.reached'), 'utf8');
-  await gate.reached('after_send_before_ack');
-  assert.equal(readFileSync(join(directory, 'after_send_before_ack.reached'), 'utf8'), before);
+    const marker = JSON.parse(readFileSync(join(directory, 'after_send_before_ack.reached'), 'utf8')) as {
+      point: string;
+      at: string;
+    };
+    assert.equal(marker.point, 'after_send_before_ack');
+    assert.equal(marker.at, '2026-05-01T10:00:00.000Z');
+
+    // A second arrival does not rewrite the marker.
+    const before = readFileSync(join(directory, 'after_send_before_ack.reached'), 'utf8');
+    await gate.reached('after_send_before_ack');
+    assert.equal(readFileSync(join(directory, 'after_send_before_ack.reached'), 'utf8'), before);
+  } finally {
+    clearInterval(keepEventLoopReferenced);
+  }
 });

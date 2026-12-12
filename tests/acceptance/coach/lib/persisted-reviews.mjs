@@ -29,6 +29,7 @@
  * The tenant retention schedule, historical delivery fixtures and non-actionable review
  * controls are seeded separately from the pattern draft published by maintenance.
  */
+import { createCaseWithOrigin, createCasesWithOrigin } from '../../lib/case-origin.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -245,7 +246,7 @@ async function seedCases(client) {
     );
   }
   rows.push(caseRow(COMPANY_B, TENANT_B_CASE, '2026-03-10T10:00:00.000Z', 900));
-  for (const row of rows) await client.serviceCase.create({ data: row });
+  for (const row of rows) await createCaseWithOrigin(client, row);
 }
 
 async function createMessage(client, row) {
@@ -2069,9 +2070,11 @@ async function replyContextSection({ apiUrl, client, composition }) {
   const clock = () => new Date(COACH_REVIEW_CLOCK);
   const store = createConciergeStore({ prisma: client, clock });
   for (const [index, caseId] of REPLY_PROBE_CASES.entries()) {
-    await client.serviceCase.create({
-      data: { ...caseRow(COMPANY_A, caseId, COACH_REVIEW_CLOCK, 500 + index), status: 'open', primaryChannel: index === 2 ? 'email' : 'web_chat' },
-    });
+    await createCaseWithOrigin(
+      client,
+      { ...caseRow(COMPANY_A, caseId, COACH_REVIEW_CLOCK, 500 + index), status: 'open', primaryChannel: index === 2 ? 'email' : 'web_chat' },
+      index === 2 ? { origin: 'legacy_channel', capability: 'read_only' } : {},
+    );
   }
   const fixture = await createBoundOffer(client, {
     caseId: dateCase, name: 'reply-date-probe', composedAt: COACH_REVIEW_CLOCK, deliveredAt: COACH_REVIEW_CLOCK,
@@ -2235,11 +2238,11 @@ async function topicSnapshotSection({ apiUrl, client, composition, scopedUrl, sc
         if (!blocked) await sleep(20);
       }
       if (!blocked) throw new Error('The report did not reach the locked Topic query.');
-      await client.serviceCase.createMany({ data: [
+      await createCasesWithOrigin(client, [
         caseRow(COMPANY_A, atBoundary, CURRENT_FROM, 211),
         caseRow(COMPANY_A, excluded, cutoff, 212),
         caseRow(COMPANY_B, inaccessible, CURRENT_FROM, 213),
-      ] });
+      ]);
     }, { timeout: 12_000 });
   } finally {
     await otherClient.$disconnect();

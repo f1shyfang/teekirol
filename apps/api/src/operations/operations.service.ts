@@ -6,6 +6,7 @@ import {
   ExecutionService,
   type ExecutionClock,
   type ExecutionStorePort,
+  type ReconcileOutcome,
 } from '@teekirol/workflow-engine';
 
 import {
@@ -31,6 +32,22 @@ export interface OperationsDependencies {
 }
 
 const DEFAULT_ATTENTION_LIMIT = 50;
+
+type ReconcileReviewReason = Extract<ReconcileOutcome, { readonly kind: 'pending_review' }>['reason'];
+
+/**
+ * The bounded sentence for a reconciliation that ended in review.
+ *
+ * A refused origin is reported as the case's own refusal rather than as an unreachable provider:
+ * nothing was observed and no lookup ran, so naming an outage would be false. The wording is
+ * fixed and identical for every origin refusal, so the answer cannot be used to learn how a case
+ * was classified.
+ */
+const RECONCILE_REVIEW_REASON: Readonly<Record<ReconcileReviewReason, string>> = {
+  origin_refused: 'this case does not admit reconciling this operation; nothing was observed',
+  lookup_unsupported: 'the provider cannot report this operation; resolve it manually',
+  lookup_unavailable: 'the provider could not be reached to resolve this operation',
+};
 
 /**
  * The operations surface J wires.
@@ -106,14 +123,7 @@ export class OperationsService {
       });
       if (outcome.kind === 'not_found') return notFound(operationId);
       if (outcome.kind === 'pending_review') {
-        return {
-          ok: false,
-          status: 409,
-          reason:
-            outcome.reason === 'lookup_unsupported'
-              ? 'the provider cannot report this operation; resolve it manually'
-              : 'the provider could not be reached to resolve this operation',
-        };
+        return { ok: false, status: 409, reason: RECONCILE_REVIEW_REASON[outcome.reason] };
       }
       return { ok: true, value: toOperationView(outcome.operation) };
     } catch (error) {

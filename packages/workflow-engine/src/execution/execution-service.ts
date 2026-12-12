@@ -9,6 +9,8 @@ import {
 } from '@teekirol/shared-types';
 import type {
   ActionProposal,
+  CaseOriginRefusal,
+  CaseOriginPurpose,
   ConnectorError,
   ConnectorExecutionResult,
   ConnectorLookupResult,
@@ -144,6 +146,54 @@ interface ClaimedDispatch {
 }
 
 /**
+ * The case origin's decision for one dispatch.
+ *
+ * `not_found` is the ordinary answer for an operation this tenant does not hold, so an unknown
+ * operation stays indistinguishable from one that never existed. A copy of the operation the
+ * caller holds separately is compared to the durable binding, so a crossed case is answered the
+ * same way. `refused` carries only the bounded refusal code: the quarantine row is the evidence,
+ * and this never becomes free text.
+ */
+type OriginFence =
+  | { readonly kind: 'admitted' }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'refused'; readonly detail: string };
+
+/**
+ * Returned by `prepare` in place of an operation when the case origin refuses the preparation.
+ *
+ * Returning rather than throwing is what commits the quarantine row written in that same
+ * transaction; the caller is told afterwards.
+ */
+interface OriginRefused {
+  readonly refused: CaseOriginRefusal;
+}
+
+/**
+ * The case origin's decision for one outcome projection.
+ *
+ * A projection writes to the case row, so it is decided from the operation's durable case binding
+ * in the transaction that projects, and never from a value an earlier transaction handed over. A
+ * refusal carries the bounded detail of the decision; the quarantine row written beside it is the
+ * evidence, so nothing here is free text. `projected` carries the stored row the case was projected
+ * from, so a caller audits the durable binding and not the copy it was holding.
+ */
+type ProjectionFence =
+  | { readonly kind: 'projected'; readonly operation: Operation }
+  | { readonly kind: 'refused'; readonly detail: string };
+
+/**
+ * What `recordResult` is allowed to do after the provider has answered.
+ *
+ * `recorded` means the attempt, its reference, its audit and the case projection were all admitted
+ * by the operation's own case origin. `refused` means they were not, and the caller must report a
+ * refusal rather than an outcome.
+ */
+type RecordedResult =
+  | { readonly kind: 'recorded'; readonly operation: Operation }
+  | { readonly kind: 'refused'; readonly detail: string };
+
+/**
  * Orchestrates one backend write and its recovery.
  *
  * The method names and their meaning, for the composition root:
@@ -197,7 +247,8 @@ export class ExecutionService {
   /**
    * Record the operation for one confirmed proposal. Idempotent on the operation key.
    * Throws `ExecutionConflictError` when the key already belongs to another write and
-   * `ExecutionStateError` when the proposal is not recorded on the case.
+   * `ExecutionStateError` when the case's origin refuses the preparation or the proposal is
+   * not recorded on the case.
    */
   async prepare(request: PrepareOperationRequest): Promise<Operation> {
     const requestedAt = this.clock.now();
@@ -205,47 +256,73 @@ export class ExecutionService {
       request.operationKey ?? ExecutionService.operationKeyFor(request.action, request.proposalId),
     );
 
-    return this.store.transaction(request.companyId, async (scope) => {
-      const existing = await scope.operations.findByOperationKey(request.companyId, operationKey);
-      if (existing !== null) {
-        return this.assertSameWrite(existing, request);
-      }
+    const prepared = await this.store.transaction<Operation | OriginRefused>(
+      request.companyId,
+      async (scope) => {
+        // The durable origin of this tenant's case decides first: before the operation-key
+        // shortcut, before the proposal is read and before anything is recorded. The decision is
+        // taken from the case row in this transaction, never from the request.
+        const authority = await scope.origin.authorizeBookingMutation({
+          companyId: request.companyId,
+          caseId: request.caseId,
+          purpose: 'prepare',
+          // Stable per proposal, so a repeated attempt reuses its quarantine row instead of
+          // appending a second refusal for the same target.
+          targetKey: request.proposalId,
+          detectedAt: requestedAt,
+        });
+        // A refusal is returned, not thrown: the quarantine row written above has to survive, so
+        // the caller is told only after this transaction has committed.
+        if (!authority.allowed) return { refused: authority.refusal };
 
-      const proposal = await scope.cases.findProposal(request.companyId, request.caseId, request.proposalId);
-      if (proposal === null) {
-        throw new ExecutionStateError(
-          `proposal ${request.proposalId} is not recorded on case ${request.caseId}`,
-        );
-      }
-      if (proposal.parametersDigest !== request.parametersDigest || proposal.action !== request.action) {
-        throw new ExecutionStateError(
-          `the proposal was confirmed for ${proposal.action} ${proposal.parametersDigest}, not the requested parameters`,
-        );
-      }
+        const existing = await scope.operations.findByOperationKey(request.companyId, operationKey);
+        if (existing !== null) {
+          return this.assertSameWrite(existing, request);
+        }
 
-      const operation = operationSchema.parse({
-        contractVersion: CONTRACT_VERSION,
-        operationId: this.ids.uuid(),
-        operationKey,
-        companyId: request.companyId,
-        caseId: request.caseId,
-        proposalId: request.proposalId,
-        action: request.action,
-        parametersDigest: request.parametersDigest,
-        requestedAt,
-        status: 'pending',
-        statusDetail: 'awaiting_dispatch',
-        attempts: [],
-        requiresReconciliation: false,
-        connector: {
-          connectorId: request.connectorId,
-          idempotentWrite: request.guarantees.idempotentWrite,
-          lookupSupported: request.guarantees.lookupSupported,
-        },
-      });
+        const proposal = await scope.cases.findProposal(request.companyId, request.caseId, request.proposalId);
+        if (proposal === null) {
+          throw new ExecutionStateError(
+            `proposal ${request.proposalId} is not recorded on case ${request.caseId}`,
+          );
+        }
+        if (proposal.parametersDigest !== request.parametersDigest || proposal.action !== request.action) {
+          throw new ExecutionStateError(
+            `the proposal was confirmed for ${proposal.action} ${proposal.parametersDigest}, not the requested parameters`,
+          );
+        }
 
-      return scope.operations.createOperation(operation);
-    });
+        const operation = operationSchema.parse({
+          contractVersion: CONTRACT_VERSION,
+          operationId: this.ids.uuid(),
+          operationKey,
+          companyId: request.companyId,
+          caseId: request.caseId,
+          proposalId: request.proposalId,
+          action: request.action,
+          parametersDigest: request.parametersDigest,
+          requestedAt,
+          status: 'pending',
+          statusDetail: 'awaiting_dispatch',
+          attempts: [],
+          requiresReconciliation: false,
+          connector: {
+            connectorId: request.connectorId,
+            idempotentWrite: request.guarantees.idempotentWrite,
+            lookupSupported: request.guarantees.lookupSupported,
+          },
+        });
+
+        return scope.operations.createOperation(operation);
+      },
+    );
+
+    if ('refused' in prepared) {
+      throw new ExecutionStateError(
+        `case ${request.caseId} may not prepare a booking mutation: ${prepared.refused}`,
+      );
+    }
+    return prepared;
   }
 
   /** Revalidate, claim and dispatch one operation. */
@@ -269,10 +346,45 @@ export class ExecutionService {
    * A confirmed or rejected operation is returned unchanged and the provider is not
    * called again. When the provider cannot report the outcome, the operation stays
    * unknown and is handed to a human: no retry happens on a guess.
+   *
+   * Reconciliation writes: it records what the provider reported and projects the case, so the
+   * case origin fences it as `reconciliation`, in its own transaction first and again inside the
+   * transaction that records the outcome. The first decision is taken before the terminal,
+   * `not_required` and provider shortcuts and the second before anything is written, so a case
+   * that may not act on this operation never reaches the provider and never changes a record. The
+   * operation is read under the first decision's locks, so the status branched on is the locked
+   * row. A refusal is returned instead of thrown, so the quarantine row it wrote commits.
    */
   async reconcile(request: ReconcileRequest): Promise<ReconcileOutcome> {
-    const current = await this.find(request.companyId, request.operationId);
+    const detectedAt = this.clock.now();
+
+    const opening = await this.store.transaction<{
+      readonly operation: Operation | null;
+      readonly refused: boolean;
+    }>(request.companyId, async (scope) => {
+      // The fence locks the case anchor and the operation row first, so the operation is read only
+      // afterwards: the status this method branches on below is the locked row, never a value read
+      // before the lock.
+      const fence = await this.fenceOrigin(
+        scope,
+        request.companyId,
+        request.operationId,
+        detectedAt,
+        'reconciliation',
+      );
+      if (fence.kind === 'not_found') return { operation: null, refused: false };
+      const operation = await scope.operations.findById(request.companyId, request.operationId);
+      if (operation === null) return { operation: null, refused: false };
+      if (fence.kind === 'refused') return { operation, refused: true };
+      return { operation, refused: false };
+    });
+
+    const current = opening.operation;
     if (current === null) return { kind: 'not_found', operationId: request.operationId };
+    if (opening.refused) {
+      return { kind: 'pending_review', operation: current, reason: 'origin_refused' };
+    }
+
     const interrupted = request.includeInterrupted === true && current.status === 'in_flight';
     if (isTerminalOperationStatus(current.status) || (!this.mustReconcile(current) && !interrupted)) {
       return { kind: 'not_required', operation: current };
@@ -280,7 +392,10 @@ export class ExecutionService {
 
     const connector = this.connectors.forAction(current.action);
     if (!connector.guarantees.lookupSupported) {
-      await this.recordUnresolved(request.companyId, current, 'lookup_unsupported');
+      const unresolved = await this.recordUnresolved(request.companyId, current, 'lookup_unsupported');
+      if (unresolved === 'refused') {
+        return { kind: 'pending_review', operation: current, reason: 'origin_refused' };
+      }
       return { kind: 'pending_review', operation: current, reason: 'lookup_unsupported' };
     }
 
@@ -300,16 +415,49 @@ export class ExecutionService {
         detail: describeError(error),
         retryable: true,
       };
-      await this.recordUnresolved(request.companyId, current, 'lookup_unavailable', unavailable);
+      const unresolved = await this.recordUnresolved(
+        request.companyId,
+        current,
+        'lookup_unavailable',
+        unavailable,
+      );
+      if (unresolved === 'refused') {
+        return { kind: 'pending_review', operation: current, reason: 'origin_refused' };
+      }
       return { kind: 'pending_review', operation: current, reason: 'lookup_unavailable', error: unavailable };
     }
 
     if (lookup.status === 'unavailable') {
-      await this.recordUnresolved(request.companyId, current, 'lookup_unavailable', lookup.error);
+      const unresolved = await this.recordUnresolved(
+        request.companyId,
+        current,
+        'lookup_unavailable',
+        lookup.error,
+      );
+      if (unresolved === 'refused') {
+        return { kind: 'pending_review', operation: current, reason: 'origin_refused' };
+      }
       return { kind: 'pending_review', operation: current, reason: 'lookup_unavailable', error: lookup.error };
     }
 
-    const reconciled = await this.store.transaction(request.companyId, async (scope) => {
+    const committed = await this.store.transaction<{
+      readonly operation: Operation | null;
+      readonly refused: boolean;
+    }>(request.companyId, async (scope) => {
+      // The fence again, in this transaction and before the lookup is recorded, so the outcome is
+      // written on the origin these rows hold now and not on the one the first decision saw. A
+      // refusal returns rather than throws, which commits its quarantine row; the caller reports
+      // the same typed refusal it would have reported before the provider answered.
+      const fence = await this.fenceOrigin(
+        scope,
+        request.companyId,
+        request.operationId,
+        detectedAt,
+        'reconciliation',
+      );
+      if (fence.kind === 'not_found') return { operation: null, refused: false };
+      if (fence.kind === 'refused') return { operation: null, refused: true };
+
       const recordInput =
         lookup.status === 'found'
           ? {
@@ -330,8 +478,16 @@ export class ExecutionService {
               status: 'failed' as OperationStatus,
             };
 
-      const operation = await scope.operations.recordLookup(recordInput);
-      await this.projectOutcome(scope, operation, lookup.observedAt);
+      // The projection decides this operation's case origin under this transaction's locks before
+      // the lookup is recorded, so a refusal has nothing to take back: it returns, commits only the
+      // quarantine row, and leaves no recorded lookup, status or reference on a case that does not
+      // admit this operation. Nothing reports the operation as resolved either, since the reconciled
+      // audit is appended only for a projected row.
+      const projection = await this.projectOutcome(scope, current, lookup.observedAt, () =>
+        scope.operations.recordLookup(recordInput),
+      );
+      if (projection.kind === 'refused') return { operation: null, refused: true };
+      const operation = projection.operation;
       await appendAudit(scope.audit, this.ids, this.clock, {
         companyId: request.companyId,
         caseId: operation.caseId,
@@ -347,10 +503,14 @@ export class ExecutionService {
           ...(operation.externalReference === undefined ? {} : { externalReference: operation.externalReference }),
         },
       });
-      return operation;
+      return { operation, refused: false };
     });
 
-    return { kind: 'reconciled', operation: reconciled, lookup };
+    if (committed.refused) {
+      return { kind: 'pending_review', operation: current, reason: 'origin_refused' };
+    }
+    if (committed.operation === null) return { kind: 'not_found', operationId: request.operationId };
+    return { kind: 'reconciled', operation: committed.operation, lookup };
   }
 
   /**
@@ -385,6 +545,54 @@ export class ExecutionService {
     return isUnknownOutcome(operation) || operation.requiresReconciliation;
   }
 
+  /**
+   * Decide one action against the case's durable origin, inside the caller's transaction.
+   *
+   * The operation is resolved to its case under the store's lock order and the decision is taken
+   * from that binding, so a caller can never borrow one case's origin for another case's
+   * operation. A refusal writes its quarantine row here and returns: the caller returns too,
+   * which commits the evidence instead of rolling it back. Only the refusal code travels, so the
+   * detail stays bounded and no stored row can reach it as free text.
+   *
+   * `purpose` names the action being decided, so a dispatch and a reconciliation each record
+   * their own refusal instead of sharing one row. It defaults to `effect_claim`, the claim of a
+   * write, which is what every booking path but reconciliation asks for.
+   *
+   * `expectedCaseId` is the case of a copy of the operation the caller is holding separately, as
+   * an outcome projection or a dispatch claim does. That copy may be late or external data, so it
+   * is compared to the durable binding and a mismatched case is answered as absent: neither case
+   * learns about the other's operation, and no quarantine is written here for either, because the
+   * attempt was never admitted against a case this caller could name.
+   */
+  private async fenceOrigin(
+    scope: ExecutionScope,
+    companyId: string,
+    operationId: string,
+    detectedAt: string,
+    purpose: CaseOriginPurpose = 'effect_claim',
+    expectedCaseId?: string,
+  ): Promise<OriginFence> {
+    const binding = await scope.origin.lockOperation(companyId, operationId);
+    if (binding === null) return { kind: 'not_found' };
+    if (expectedCaseId !== undefined && binding.caseId !== expectedCaseId) return { kind: 'not_found' };
+
+    const authority = await scope.origin.authorizeBookingMutation({
+      companyId,
+      caseId: binding.caseId,
+      purpose,
+      operationId,
+      // Stable per operation, so a repeated attempt reuses its quarantine row instead of
+      // appending a second refusal for the same target.
+      targetKey: operationId,
+      detectedAt,
+    });
+    if (authority.allowed) return { kind: 'admitted' };
+    return {
+      kind: 'refused',
+      detail: `the case origin does not admit ${purpose} for this operation: ${authority.refusal}`,
+    };
+  }
+
   private async run(
     request: DispatchRequest,
     claimMode: { kind: 'claim' } | { kind: 'reclaim'; expiredClaimToken: string },
@@ -392,12 +600,49 @@ export class ExecutionService {
     const now = this.clock.now();
     const leaseExpiresAt = addMillis(now, this.leaseTtlMs);
 
+    // The origin fence is decided before the authoritative read, in its own transaction, so a
+    // case that may not mutate a booking never reaches the policy registry, the connector or the
+    // provider's quote read. A refusal commits its quarantine row and is returned, never thrown.
+    // Nothing here authorises the write: the same decision is taken again under the claim's locks.
+    const preflight = await this.store.transaction<OriginFence>(request.companyId, (scope) =>
+      this.fenceOrigin(scope, request.companyId, request.operationId, now),
+    );
+    if (preflight.kind === 'not_found') return { kind: 'not_found', operationId: request.operationId };
+    if (preflight.kind === 'refused') {
+      return {
+        kind: 'blocked',
+        operationId: request.operationId,
+        block: {
+          code: 'booking_ceiling_refused',
+          reason: 'policy_not_allowing',
+          detail: preflight.detail,
+        },
+      };
+    }
+
     // The authoritative read is taken outside the claim transaction. A reader that is absent is
     // reported as `not_read`, which the guard treats as a block for a booked change rather than
     // as permission: the immutable ceiling below is enforced either way.
     const freshness = await this.observeFreshness(request, now);
 
     const claimed = await this.store.transaction<DispatchOutcome | ClaimedDispatch>(request.companyId, async (scope) => {
+      // The fence again, this time under this transaction's locks and before the dispatch context
+      // is loaded, so the claim that follows is admitted by the origin these rows hold and not by
+      // the pre-flight read.
+      const fence = await this.fenceOrigin(scope, request.companyId, request.operationId, now);
+      if (fence.kind === 'not_found') return { kind: 'not_found', operationId: request.operationId };
+      if (fence.kind === 'refused') {
+        return {
+          kind: 'blocked',
+          operationId: request.operationId,
+          block: {
+            code: 'booking_ceiling_refused',
+            reason: 'policy_not_allowing',
+            detail: fence.detail,
+          },
+        };
+      }
+
       const loaded = await scope.loadDispatchContext({
         companyId: request.companyId,
         operationId: request.operationId,
@@ -920,6 +1165,18 @@ export class ExecutionService {
     });
   }
 
+  /**
+   * Record what the provider answered, once the case origin admits it.
+   *
+   * The result transaction decides the origin itself, because the claim that admitted this write
+   * committed in another transaction and the provider has answered since. The decision is taken at
+   * the projection boundary and before the attempt is written, so a denied case records no attempt,
+   * no reference and no audit at all, and the operation's own case is compared to the claim this
+   * result belongs to, so a crossed claim is refused. A refusal is returned, which commits the
+   * quarantine row it wrote and reports a block with no provider outcome. A result that cannot be
+   * bound to the case the projection admitted throws instead, which takes the whole write back
+   * rather than committing evidence for an outcome nothing authorised.
+   */
   private async recordResult(
     request: DispatchRequest,
     claimed: ClaimedDispatch,
@@ -930,7 +1187,12 @@ export class ExecutionService {
 
     const mapped = mapExecutionResult(result, claimed.lookupSupported, claimed.guaranteedIdempotent);
 
-    const operation = await this.store.transaction(request.companyId, async (scope) => {
+    const recorded = await this.store.transaction<RecordedResult>(request.companyId, async (scope) => {
+      // The claim was admitted by another transaction and the provider has answered since, so the
+      // origin is decided again, inside the projection this result is written for and against the
+      // operation's own case compared to the claim this result belongs to. The attempt below is
+      // recorded only once that decision allowed it. A refusal returns rather than throws, which
+      // commits the refusal it wrote and leaves no recorded result or reference behind.
       const recordInput: RecordAttemptResultInput = {
         companyId: request.companyId,
         operationId: claimed.operation.operationId,
@@ -947,9 +1209,14 @@ export class ExecutionService {
         ...(mapped.externalReference === undefined ? {} : { externalReference: mapped.externalReference }),
         requiresReconciliation: mapped.requiresReconciliation,
       };
-      const recorded = await scope.operations.recordAttemptResult(recordInput);
+      const projection = await this.projectOutcome(scope, claimed.operation, result.observedAt, () =>
+        scope.operations.recordAttemptResult(recordInput),
+      );
+      if (projection.kind === 'refused') return { kind: 'refused', detail: projection.detail };
+      // The row the projection admitted and stored, not the copy the claim was made from: the audit
+      // and the caller's outcome both describe what one transaction locked, recorded and read back.
+      const recorded = projection.operation;
 
-      await this.projectOutcome(scope, recorded, result.observedAt);
       await appendAudit(scope.audit, this.ids, this.clock, {
         companyId: request.companyId,
         caseId: recorded.caseId,
@@ -969,9 +1236,24 @@ export class ExecutionService {
           ...(mapped.unknownReason === undefined ? {} : { unknownReason: mapped.unknownReason }),
         },
       });
-      return recorded;
+      return { kind: 'recorded', operation: recorded };
     });
 
+    if (recorded.kind === 'refused') {
+      // A blocked dispatch carries no operation and no external reference, so no caller can read
+      // this as a confirmed, rejected or unknown provider outcome.
+      return {
+        kind: 'blocked',
+        operationId: request.operationId,
+        block: {
+          code: 'booking_ceiling_refused',
+          reason: 'policy_not_allowing',
+          detail: recorded.detail,
+        },
+      };
+    }
+
+    const operation = recorded.operation;
     switch (mapped.outcomeKind) {
       case 'confirmed': {
         const externalReference = mapped.externalReference ?? '';
@@ -998,50 +1280,125 @@ export class ExecutionService {
    * Keep the case readable from the operation: pending action, confirmed step and status.
    * The status is only moved while automation owns the case; a handoff that landed during
    * the call keeps its own state and the recorded outcome stays visible to the operator.
+   *
+   * This is the direct entry to the case state, so the case's own origin decides here first, under
+   * this transaction's locks, before anything is written. The operation it is handed may be a copy
+   * from an earlier or an external read, so the fence compares its case to the durable binding and
+   * refuses a crossed or missing one. Callers return that refusal instead of an outcome and append
+   * no audit for it.
+   *
+   * `recordOutcome` is the write this projection is the boundary for: the attempt or the lookup a
+   * caller has to store for the provider's answer. It runs only after the origin admitted this
+   * operation in this transaction, so a refusal leaves no recorded result, status or reference to
+   * undo, and its stored row is what is projected and returned. That row is checked against the
+   * source binding under the same locks: a row that came back for another operation or another case
+   * cannot be projected, and throwing rolls the tentative write back instead of committing an
+   * outcome no origin admitted.
    */
-  private async projectOutcome(scope: ExecutionScope, operation: Operation, observedAt: string): Promise<void> {
+  private async projectOutcome(
+    scope: ExecutionScope,
+    operation: Operation,
+    observedAt: string,
+    recordOutcome?: (operation: Operation) => Promise<Operation>,
+  ): Promise<ProjectionFence> {
+    const fence = await this.fenceOrigin(
+      scope,
+      operation.companyId,
+      operation.operationId,
+      observedAt,
+      'projection',
+      operation.caseId,
+    );
+    if (fence.kind === 'not_found') {
+      return {
+        kind: 'refused',
+        detail: 'the operation is not durably bound to the case being projected',
+      };
+    }
+    if (fence.kind === 'refused') return { kind: 'refused', detail: fence.detail };
+
+    // Only now, with the origin admitted under this transaction's locks, is the caller's write
+    // made: nothing above this line wrote a stored result, and a refusal returned before it, so a
+    // denied operation leaves no attempt, lookup or reference behind to clean up.
+    const projected = recordOutcome === undefined ? operation : await recordOutcome(operation);
+    if (recordOutcome !== undefined) {
+      // The recorder ran inside the decision above, so this holds unless the binding moved under
+      // it, which the store does not permit. Refusing here would keep the tentative write; throwing
+      // takes the transaction back and commits nothing the origin did not admit.
+      if (!sameOperationBinding(projected, operation)) {
+        throw new ExecutionStateError(
+          `the recorded outcome of operation ${operation.operationId} is not bound to case ${operation.caseId}`,
+        );
+      }
+    }
+
     await scope.cases.recordPendingAction({
-      companyId: operation.companyId,
-      caseId: operation.caseId,
-      operationId: operation.operationId,
-      action: operation.action,
-      status: operation.status,
-      requiresReconciliation: operation.requiresReconciliation,
+      companyId: projected.companyId,
+      caseId: projected.caseId,
+      operationId: projected.operationId,
+      action: projected.action,
+      status: projected.status,
+      requiresReconciliation: projected.requiresReconciliation,
       updatedAt: observedAt,
     });
 
-    if (operation.status === 'confirmed') {
+    if (projected.status === 'confirmed') {
       await scope.cases.recordConfirmedStep({
-        companyId: operation.companyId,
-        caseId: operation.caseId,
-        stepId: `outcome-${operation.operationId}`,
+        companyId: projected.companyId,
+        caseId: projected.caseId,
+        stepId: `outcome-${projected.operationId}`,
         step: 'outcome_confirmed',
         recordedAt: observedAt,
-        operationId: operation.operationId,
+        operationId: projected.operationId,
       });
     }
 
-    const serviceCase = await scope.cases.findById(operation.companyId, operation.caseId);
-    if (serviceCase === null) return;
+    const serviceCase = await scope.cases.findById(projected.companyId, projected.caseId);
+    if (serviceCase === null) return { kind: 'projected', operation: projected };
     const automationOwnsCase =
       serviceCase.owner.kind === 'automation' &&
       !serviceCase.owner.automationPaused &&
       serviceCase.status !== 'handed_off';
-    if (!automationOwnsCase) return;
+    if (!automationOwnsCase) return { kind: 'projected', operation: projected };
 
-    const statusKey = projectionKey(operation);
-    if (statusKey === null) return;
-    await scope.cases.updateStatus(operation.companyId, operation.caseId, this.caseStatusProjection[statusKey], observedAt);
+    const statusKey = projectionKey(projected);
+    if (statusKey === null) return { kind: 'projected', operation: projected };
+    await scope.cases.updateStatus(
+      projected.companyId,
+      projected.caseId,
+      this.caseStatusProjection[statusKey],
+      observedAt,
+    );
+    return { kind: 'projected', operation: projected };
   }
 
+  /**
+   * Record that reconciliation could not resolve an operation, once the case origin admits it.
+   *
+   * The audit names this operation for this case, so the exact durable binding is decided first,
+   * with `fenceOrigin(reconciliation)` in this transaction: an operation the tenant no longer
+   * holds, or one bound to another case than the copy the caller read, is answered as refused and
+   * no audit is appended. A refusal writes its quarantine row here and returns, so the row commits
+   * instead of rolling back.
+   */
   private async recordUnresolved(
     companyId: string,
     operation: Operation,
     reason: 'lookup_unsupported' | 'lookup_unavailable',
     error?: ConnectorError,
-  ): Promise<void> {
+  ): Promise<'recorded' | 'refused'> {
     const occurredAt = this.clock.now();
-    await this.store.transaction(companyId, async (scope) => {
+    return this.store.transaction<'recorded' | 'refused'>(companyId, async (scope) => {
+      const fence = await this.fenceOrigin(
+        scope,
+        companyId,
+        operation.operationId,
+        occurredAt,
+        'reconciliation',
+        operation.caseId,
+      );
+      if (fence.kind !== 'admitted') return 'refused';
+
       await appendAudit(scope.audit, this.ids, this.clock, {
         companyId,
         caseId: operation.caseId,
@@ -1055,6 +1412,7 @@ export class ExecutionService {
           ...(error === undefined ? {} : { errorCode: error.code, errorDetail: error.detail }),
         },
       });
+      return 'recorded';
     });
   }
 
@@ -1072,6 +1430,18 @@ export class ExecutionService {
     }
     return existing;
   }
+}
+
+/**
+ * Whether a stored row is the same operation, on the same case, as the copy a projection was asked
+ * for. Only the identity is compared: the status and reference are what the recorder just wrote.
+ */
+function sameOperationBinding(stored: Operation, source: Operation): boolean {
+  return (
+    stored.companyId === source.companyId &&
+    stored.operationId === source.operationId &&
+    stored.caseId === source.caseId
+  );
 }
 
 function projectionKey(operation: Operation): 'confirmed' | 'rejected' | 'failed' | 'unknown' | null {

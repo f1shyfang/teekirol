@@ -38,7 +38,7 @@ export const SERVICE_BOUNDARY_HEADERS = Object.freeze({
  * The logical stage a call performs, signed beside the request id.
  *
  * A signature obtained for one stage cannot be presented as another, even on a route that
- * would accept the same body. `apps/ai-service/app/boundary.py` derives the same four names
+ * would accept the same body. `apps/ai-service/app/boundary.py` derives the same five names
  * from the authenticated method and path.
  */
 export const SERVICE_BOUNDARY_STAGES = Object.freeze({
@@ -46,6 +46,14 @@ export const SERVICE_BOUNDARY_STAGES = Object.freeze({
   turnRead: 'turn_read',
   results: 'results',
   resultsRead: 'results_read',
+  /**
+   * The read-only held-reply handler: one closed held-turn view in, one typed draft out.
+   *
+   * It is its own stage because its body is not a turn: it names no actor, case, proposal,
+   * operation, handoff or booking fact, and a draft it returns records nothing. A signature
+   * obtained for a turn cannot compose a held reply, and a held-reply signature cannot open a turn.
+   */
+  heldReply: 'held_reply',
 });
 
 export type ServiceBoundaryStage =
@@ -57,11 +65,17 @@ export function serviceBoundaryStage(method: string, path: string): ServiceBound
   if (verb === 'POST') {
     if (path === '/v1/turns') return SERVICE_BOUNDARY_STAGES.turn;
     if (/^\/v1\/turns\/[^/]+\/results$/.test(path)) return SERVICE_BOUNDARY_STAGES.results;
+    if (path === '/v1/held-replies') return SERVICE_BOUNDARY_STAGES.heldReply;
     return null;
   }
   if (verb === 'GET') {
     if (/^\/v1\/turns\/[^/]+\/results$/.test(path)) return SERVICE_BOUNDARY_STAGES.resultsRead;
     if (/^\/v1\/turns\/[^/]+$/.test(path)) return SERVICE_BOUNDARY_STAGES.turnRead;
+    // The read-only readiness answer of the held-reply fixture, on the held-reply stage. It shares
+    // that stage's name rather than widening the closed set: the method and the path are signed as
+    // well, so a draft's binding can never be presented as this read, or this read as a draft, and
+    // the answer itself names no tenant, input, model or case.
+    if (path === '/v1/held-replies/readiness') return SERVICE_BOUNDARY_STAGES.heldReply;
   }
   return null;
 }

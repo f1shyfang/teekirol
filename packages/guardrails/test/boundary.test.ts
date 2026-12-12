@@ -188,6 +188,10 @@ test('the stage derived for a route matches the stage the service expects', () =
   assert.equal(serviceBoundaryStage('POST', '/v1/turns/6b6a/results'), 'results');
   assert.equal(serviceBoundaryStage('GET', '/v1/turns/6b6a'), 'turn_read');
   assert.equal(serviceBoundaryStage('GET', '/v1/turns/6b6a/results'), 'results_read');
+  assert.equal(serviceBoundaryStage('POST', '/v1/held-replies'), 'held_reply');
+  // The fixture's readiness read shares the held-reply stage without sharing its method or path.
+  assert.equal(serviceBoundaryStage('GET', '/v1/held-replies/readiness'), 'held_reply');
+  assert.equal(serviceBoundaryStage('GET', '/v1/held-replies'), null);
   assert.equal(serviceBoundaryStage('POST', '/v1/contracts'), null);
   // The header set signs the request id it sends, so the two cannot disagree.
   const headers = serviceBoundaryHeaders({

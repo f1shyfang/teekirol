@@ -1,0 +1,1602 @@
+openapi: 3.1.0
+
+info:
+  title: Teekirol Conversations API
+  version: 0.1.0
+  summary: Preview partner-backend conversation contract for HTTP v1.
+  description: |
+    Preview wire contract for the standalone Teekirol Conversations SDK
+    (`@teekirol/conversations@0.1.0`). This artifact specifies the preview wire
+    contract only. It is not evidence that the server routes are available: the
+    routes ship behind the fixture flag, are absent (404) when the feature flag is
+    off, and non-fixture operation is a separate release decision with partner
+    provisioning, TLS ingress, a real identity provider and operational
+    acceptance. Nothing in this document asserts a running server, and no
+    live-server or production verification is implied by it.
+
+    A trusted partner backend authenticates its own signed-in customer, starts a
+    conversation, submits text once, keeps a receipt, collects an answer to an
+    existing challenge, pages through currently authorized messages and asks
+    whether an adviser has taken the case. Teekirol owns the conversation record,
+    verification decision, content decisions and operator workflow.
+
+    Base path `/v1/conversations` (path major v1). `/C` denotes
+    `/{conversationId}`. Eight operations only: `startConversation`,
+    `sendMessage`, `retryMessage`, `getConversation`, `listMessages`,
+    `submitVerification`, `retryVerification`, `requestHandoff`.
+
+    **Credentials.** Every request carries exactly one
+    `Authorization: Bearer tkc_<kid>.<secret>` header and exactly one required
+    `X-Teekirol-Subject` header. `kid` is a canonical lowercase UUID with no
+    version constraint; `secret` is unpadded base64url of 32 random bytes. The
+    subject is a case-sensitive 16-96 character partner-side pseudonym matching
+    `[A-Za-z0-9_-]+`, derived by the partner backend from its own
+    authenticated session and never an email, phone or booking reference.
+    Cookies, legacy/operator auth headers and any second credential are
+    rejected. Scope checks precede resource lookup, and distinct secrets protect
+    credential digests, subject bindings, cursor protection and guard
+    fingerprints. Every operation declares its required scope in
+    `x-teekirol-scopes`.
+
+    **Representation.** Responses are JSON with `Cache-Control: no-store` and a
+    server-generated UUID `X-Request-Id`. JSON request bodies require
+    `Content-Type: application/json` and exactly the named fields: unknown fields,
+    unknown or repeated query parameters and repeated credentials are rejected.
+    All identifiers supplied as C, K (start key), M (client message ID), S (proof
+    submission ID) and H (public challenge alias) are canonical lowercase
+    UUIDv4; server message IDs and request IDs are server-generated UUIDs whose
+    hex case is not constrained, so consumers accept either case and compare
+    those values verbatim. Times are UTC RFC 3339 with exactly three fractional
+    millisecond digits and a literal `Z`. "Empty" means zero body bytes,
+    including on GET; no case,
+    company, channel, actor, workflow, action, resource, destination or capability
+    selector exists on this surface.
+
+    **Failures** use exactly `{error:{code,requestId}}`, where `requestId` equals
+    the `X-Request-Id` response header, and never contain an upstream exception or
+    a submitted field value. Statuses and closed code sets per route are declared
+    below; `x-teekirol-error-code-status` lists each code with its status.
+    401 responses carry a Bearer `WWW-Authenticate` challenge, and 429/503
+    responses carry an integer `Retry-After` in seconds.
+
+    **Request processing order** (contractual). On a mounted v1 route the request
+    ID and no-store headers are assigned first. Before JSON parsing, the declared
+    or streamed entity is bounded to exactly 65,536 wire bytes without decoding or
+    logging it; over the limit returns 413 even with invalid credentials. For
+    smaller entities the server checks credential (401), route scope (403),
+    subject and path identifier syntax (400), scoped rate limit (429) and
+    conversation ownership (404); the start route binds principal, endpoint and
+    subject without C. It then enforces zero body bytes on GET and retry
+    operations (400, even for `{}`), the JSON media type on body routes (415),
+    JSON syntax, query and DTO shape (400) and finally operation state and guard
+    policy. Guard outage, an unreadable authorization store and uncertain commit
+    return 503.
+
+    **Timestamps** use the shared `Timestamp` schema. **Nullable** state and page
+    fields use standard OpenAPI 3.1 JSON Schema nullable unions (`type:
+    [T, 'null']` or `anyOf` with `{type: 'null'}`) rather than the removed 3.0
+    `nullable` keyword.
+
+    **Text bounds** for submitted text and verification codes are measured in
+    UTF-16 code units of the decoded string, not Unicode code points, so
+    `x-teekirol-max-utf16-code-units` and the field description are authoritative;
+    `maxLength` is kept as a code-point upper bound only. Message text is measured
+    before trimming and is additionally subject to tighter active limits.
+
+    **Compatibility.** Request schemas are closed. Clients must ignore unknown
+    optional response fields: compatible additions are optional response fields
+    only, and changing required inputs, meaning, statuses or the closed enums
+    requires a new major path or a negotiated contract.
+
+    **Pagination** uses an opaque bounded cursor. Cursors carry a version, the
+    owner tuple, C, page size, committed high-water visibility sequence, last
+    scanned sequence and an absolute expiry 15 minutes after the first page; they
+    are authenticated and encrypted. No numeric or character-length cursor cap is
+    specified, and clients must not parse, construct, lengthen or truncate one.
+
+    All examples in this document are synthetic, representative and valid; they
+    describe no real partner, person or case.
+
+x-teekirol-contract-status: preview
+x-teekirol-max-request-bytes: 65536
+x-teekirol-compatibility: |
+  Compatible additions are optional response fields only. Clients must ignore
+  unknown optional response fields. Changing required inputs, meaning, status
+  codes or closed enums requires a new major path or a negotiated contract.
+x-teekirol-error-code-status:
+  invalid_request: 400
+  invalid_cursor: 400
+  invalid_credential: 401
+  insufficient_scope: 403
+  verification_required: 403
+  not_found: 404
+  message_conflict: 409
+  intake_not_committed: 409
+  replay_unavailable: 409
+  verification_unavailable: 409
+  handoff_closed: 409
+  turn_pending: 409
+  payload_too_large: 413
+  unsupported_media_type: 415
+  content_refused: 422
+  rate_limited: 429
+  temporarily_unavailable: 503
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Conversations
+    description: Start and inspect one conversation case.
+  - name: Messages
+    description: Durable single-shot intake, bodyless retry and paged transcript reads.
+  - name: Verification
+    description: Submit and bodylessly retry proof for an existing challenge.
+  - name: Handoff
+    description: Explicit request that an adviser take the case.
+
+paths:
+  /v1/conversations:
+    post:
+      operationId: startConversation
+      summary: Start a conversation
+      description: |
+        Starts one conversation for the authenticated principal, company,
+        endpoint and subject after the owner, isolated session and start binding
+        commit. Requires scope `conversations:start`.
+
+        The request body is exactly `{}` and `Content-Type: application/json` is
+        required. `Idempotency-Key` is the start key K, a canonical lowercase
+        UUIDv4 scoped to the owner tuple. Repeating the same scoped K returns an
+        identical 201 body and an identical `Location`. After a lost response
+        repeat the same K, never a new one. A retired or spent start key returns
+        409 `replay_unavailable`.
+      tags: [Conversations]
+      x-teekirol-scopes: [conversations:start]
+      x-teekirol-request-body: application/json
+      parameters:
+        - $ref: '#/components/parameters/SubjectHeader'
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        description: |
+          Exactly `{}` - no selectors, no text, no case or company reference.
+          `Content-Type: application/json` is required and unknown fields are
+          rejected with 400 `invalid_request`.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmptyObjectRequest'
+            example: {}
+      responses:
+        '201':
+          description: |
+            Conversation started. `Location` is the canonical
+            `/v1/conversations/{conversationId}` path of the new conversation. The
+            same scoped start key returns this identical body and `Location`.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+            Location: {$ref: '#/components/headers/Location'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationStart'
+              example:
+                conversationId: '8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+                createdAt: '2025-01-15T09:30:00.000Z'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScope'}
+        '409': {$ref: '#/components/responses/ConflictStartReplay'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+  /v1/conversations/{conversationId}/messages:
+    post:
+      operationId: sendMessage
+      summary: Submit one message
+      description: |
+        Submits text once for conversation C and returns a durable receipt.
+        Requires scope `conversations:send`.
+
+        202 means Teekirol holds recoverable work - including when subsequent
+        processing is paused or eventually withheld - and does not acknowledge
+        verification, a model response, handoff or external delivery. The same M
+        with equal decoded text returns the original receipt and timestamp; the
+        same M with different text returns audited 409 `message_conflict`. Never
+        automatically retransmit the body: the ambiguous case is the bodyless
+        `retryMessage` operation. While the conversation's sole unresolved turn
+        slot is occupied, a valid new M returns 409 `turn_pending` with no
+        receipt, checkpoint or queued work. An expired, retired or locked
+        challenge cannot issue again through a new send and returns 409
+        `verification_unavailable` when the new turn needs fresh proof.
+
+        A live credential can still receive 403. `insufficient_scope` means the
+        effective grant lacks `conversations:send`. `verification_required` means
+        the conversation's named case no longer proves current access, so this
+        new work is refused before guard admission or any receipt and creates no
+        receipt, spent message ID, occupied turn or intent. That proof or
+        authority loss is a typed refusal of the current case, distinct from
+        `insufficient_scope` and from the terminal 409
+        `verification_unavailable`.
+      tags: [Messages]
+      x-teekirol-scopes: [conversations:send]
+      x-teekirol-request-body: application/json
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+      requestBody:
+        required: true
+        description: |
+          Exactly `clientMessageId` and `text`. Unknown fields are rejected with
+          400 `invalid_request`; `Content-Type: application/json` is required.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendMessageRequest'
+            example:
+              clientMessageId: '2c9b7a10-5d3e-4f8a-9b62-0d4c1e7a35f8'
+              text: 'My card was declined twice this morning.'
+      responses:
+        '202':
+          description: |
+            Recoverable intake committed. The receipt timestamp is the first
+            durable admission time and is preserved across retries.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+              example:
+                conversationId: '8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+                clientMessageId: '2c9b7a10-5d3e-4f8a-9b62-0d4c1e7a35f8'
+                messageId: '7a3f2b91-0c6d-4e58-b3a9-1f2d4c6e8a07'
+                acceptedAt: '2025-01-15T09:30:02.417Z'
+                status: accepted
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScopeOrVerification'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictSend'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/ContentRefused'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+    get:
+      operationId: listMessages
+      summary: List currently authorized messages
+      description: |
+        Returns one page of currently authorized messages for conversation C.
+        Requires scope `conversations:read`.
+
+        Rows are ordered by an attached, committed visibility sequence and the
+        first page fixes a committed high-water mark, so later attachments never
+        enter an earlier page even when their business timestamps are older. Rows
+        whose outbound provenance is unknown are excluded entirely before page
+        membership is decided; roles are never guessed. Text is a currently
+        allowed projection or the fixed sentence `This message is withheld.`
+        Content is always freshly projected, so a tightening can withhold text or
+        deny the page, and lost case permission discards the entire page.
+
+        The request has zero body bytes: sending any bytes, including `{}`,
+        returns 400 `invalid_request`. `Content-Type` is not required and is never
+        415. A locked case returns 403 `verification_required` and no partial
+        page; a projection or guard outage returns 503 with no partial page.
+      tags: [Messages]
+      x-teekirol-scopes: [conversations:read]
+      x-teekirol-request-body: zero-bytes
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+        - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
+      responses:
+        '200':
+          description: |
+            One page after current read authorization. An empty conversation
+            returns an empty `messages` array and a null `nextCursor`.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessagePage'
+              example:
+                messages:
+                  - messageId: '7a3f2b91-0c6d-4e58-b3a9-1f2d4c6e8a07'
+                    role: customer
+                    createdAt: '2025-01-15T09:30:04.100Z'
+                    text: 'My card was declined twice this morning.'
+                  - messageId: 'b4d5e6f7-0a1b-4c2d-9e3f-4a5b6c7d8e9f'
+                    role: assistant
+                    createdAt: '2025-01-15T09:30:06.250Z'
+                    text: 'This message is withheld.'
+                nextCursor: 'v1.k7Qm2c9Rw1sT4bY8nH0pLzXe5VgA3dF6jU'
+        '400': {$ref: '#/components/responses/BadRequestOrInvalidCursor'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScopeOrVerification'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+  /v1/conversations/{conversationId}/messages/{clientMessageId}/retry:
+    post:
+      operationId: retryMessage
+      summary: Retry one message admission without text
+      description: |
+        Bodyless retry for a recoverable committed intake of C and M. Requires
+        scope `conversations:send`. Returns the same 202 receipt for the original
+        durable admission and never requires or accepts the original text; it
+        performs no second intake and can wake unfinished work.
+
+        The request has zero body bytes: any bytes, including `{}`, return 400
+        `invalid_request`, and `Content-Type` is not required and is never 415.
+        A missing committed identity returns 409 `intake_not_committed` even
+        after a lost HTTP response, and the server records a content-free
+        negative tombstone so late or repeated use of that M keeps returning the
+        same 409; no content can be recovered from it. Spent keys after the
+        preview recovery window return 409 `replay_unavailable`. A bodyless retry
+        by a live same-owner read plus send credential explicitly reauthorizes the
+        receipt and can finish the exact M once.
+      tags: [Messages]
+      x-teekirol-scopes: [conversations:send]
+      x-teekirol-request-body: zero-bytes
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/ClientMessageIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+      responses:
+        '202':
+          description: |
+            The original receipt for the recoverable committed intake, with its
+            preserved acceptance time.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+              example:
+                conversationId: '8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+                clientMessageId: '2c9b7a10-5d3e-4f8a-9b62-0d4c1e7a35f8'
+                messageId: '7a3f2b91-0c6d-4e58-b3a9-1f2d4c6e8a07'
+                acceptedAt: '2025-01-15T09:30:02.417Z'
+                status: accepted
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictMessageRetry'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+  /v1/conversations/{conversationId}:
+    get:
+      operationId: getConversation
+      summary: Get conversation state
+      description: |
+        Returns the caller's own State for conversation C. Requires scope
+        `conversations:read`. Every call re-resolves principal and ownership and
+        rechecks case resource authority immediately before disclosure.
+
+        `access` is `empty` before case attachment, `locked` without current case
+        read authorization and `verified` after live read authorization and a
+        completed identity audit. A locked case is reported in the body as
+        `access: locked` with `verificationState: unavailable` and no challenge or
+        retry hint; it is not a 403. Only the caller's own applicable challenge or
+        retry routing hint is exposed: the public alias H appears only when the
+        challenge is answerable or needed to describe a current exact retry, and
+        `retrySubmissionId` only for an eligible unresolved reservation or an
+        interrupted exact completion for the same owner, H and S. During an
+        incomplete success audit the state is `checking`, never `verified`. After
+        any loss of resource authority H and S are suppressed.
+
+        The request has zero body bytes: any bytes, including `{}`, return 400
+        `invalid_request`, and `Content-Type` is not required and is never 415.
+      tags: [Conversations]
+      x-teekirol-scopes: [conversations:read]
+      x-teekirol-request-body: zero-bytes
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+      responses:
+        '200':
+          description: |
+            The caller's State. Nullable `challenge`, `retrySubmissionId` and
+            `handoff` are explicitly null when absent.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConversationState'
+              example:
+                conversationId: '8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+                createdAt: '2025-01-15T09:30:00.000Z'
+                access: verified
+                verificationState: verified
+                challenge: null
+                retrySubmissionId: null
+                handoff:
+                  status: requested
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+  /v1/conversations/{conversationId}/verification:
+    post:
+      operationId: submitVerification
+      summary: Submit challenge proof
+      description: |
+        Binds proof to the current scoped challenge of conversation C before
+        presenting it and returns the persisted public verdict. Requires scope
+        `conversations:verify`. The single counted attempt slot is reserved
+        before the supplied code is checked, and a code is never saved,
+        fingerprinted or automatically retransmitted.
+
+        200 returns `verified`, `mismatched`, `locked` or `expired`. An attempt
+        that crosses the effective expiry during the provider check commits a
+        spent slot and returns 200 `expired`; incorrect answers commit 200
+        `mismatched`, or 200 `locked` on the final allowed mismatch. Unknown,
+        retired or superseded H, a wrong binding, a fresh proof on a locked or
+        settled challenge, a slot already reserved for the same S, and a retry
+        without an exact slot all return 409 `verification_unavailable` without a
+        second provider attempt. A recoverable dependency failure after a correct
+        answer returns 503 and the exact bodyless retry repairs the same slot.
+        Verification grants no transcript, model invocation or transfer.
+      tags: [Verification]
+      x-teekirol-scopes: [conversations:verify]
+      x-teekirol-request-body: application/json
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+      requestBody:
+        required: true
+        description: |
+          Exactly `challengeId`, `submissionId` and `code`. Unknown fields are
+          rejected with 400 `invalid_request`; `Content-Type: application/json`
+          is required.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerificationRequest'
+            example:
+              challengeId: 'c1a2b3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d'
+              submissionId: '9d8c7b6a-5f4e-4d3c-b2a1-0f9e8d7c6b5a'
+              code: '482913'
+      responses:
+        '200':
+          description: |
+            The persisted public verdict for this submission. `verified` requires
+            live case read authorization for the verified actor and a completed
+            success audit; `mismatched`, `locked` and `expired` grant no access.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerificationResult'
+              example:
+                outcome: verified
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictVerification'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+  /v1/conversations/{conversationId}/verification/{challengeId}/submissions/{submissionId}/retry:
+    post:
+      operationId: retryVerification
+      summary: Retry one proof submission without a code
+      description: |
+        Bodyless retry for the exact proof submission S on challenge H of
+        conversation C. Requires scope `conversations:verify`. It returns the
+        same persisted 200 verdict where recoverable, performs no new provider
+        attempt and never accepts or transmits the code again.
+
+        The request has zero body bytes: any bytes, including `{}`, return 400
+        `invalid_request`, and `Content-Type` is not required and is never 415.
+        A pending slot before its effective deadline returns 503 while settlement
+        remains possible. A spent unknown outcome, a missing exact binding, a
+        stale or expired H, or loss of the relevant resource authority returns 409
+        `verification_unavailable`. A previously settled exact S returns its
+        persisted verdict only within the effective deadline, for the current H
+        and the same authorized tuple; no verdict is reconstructed from later
+        remaining attempts.
+      tags: [Verification]
+      x-teekirol-scopes: [conversations:verify]
+      x-teekirol-request-body: zero-bytes
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/ChallengeIdPath'
+        - $ref: '#/components/parameters/SubmissionIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+      responses:
+        '200':
+          description: |
+            The persisted verdict for exactly this submission. Nothing is granted
+            beyond the original settlement.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VerificationResult'
+              example:
+                outcome: mismatched
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScope'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictVerification'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+  /v1/conversations/{conversationId}/handoff:
+    post:
+      operationId: requestHandoff
+      summary: Request an adviser
+      description: |
+        Explicitly requests that a person takes conversation C, after a currently
+        read-authorized and verified customer asks and the request row plus its
+        audit commit together. Requires scopes `conversations:read` and
+        `conversations:send`.
+
+        The request body is exactly `{}` and `Content-Type: application/json` is
+        required. An empty (`access: empty`) or locked conversation returns 403
+        `verification_required`; a send-only credential returns 403
+        `insufficient_scope`. Repeats return the same open request, and once the
+        case or handoff is terminal the operation returns 409 `handoff_closed`
+        with no new transfer, status change or audit. A storage failure returns
+        503 for the same work. No operator identity, summary, provider handle or
+        inferred acceptance is exposed, and a model claiming an adviser creates no
+        positive status.
+      tags: [Handoff]
+      x-teekirol-scopes: [conversations:read, conversations:send]
+      x-teekirol-request-body: application/json
+      parameters:
+        - $ref: '#/components/parameters/ConversationIdPath'
+        - $ref: '#/components/parameters/SubjectHeader'
+      requestBody:
+        required: true
+        description: |
+          Exactly `{}` - no destination, adviser, capability or note selector.
+          `Content-Type: application/json` is required and unknown fields are
+          rejected with 400 `invalid_request`.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmptyObjectRequest'
+            example: {}
+      responses:
+        '200':
+          description: |
+            The active handoff request for this conversation. A repeated
+            authorized request returns the same open row rather than creating a
+            second transfer.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Handoff'
+              example:
+                status: requested
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/InvalidCredential'}
+        '403': {$ref: '#/components/responses/InsufficientScopeOrVerification'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/ConflictHandoff'}
+        '413': {$ref: '#/components/responses/PayloadTooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/TemporarilyUnavailable'}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: tkc_<kid>.<secret>
+      description: |
+        Exactly one `Authorization: Bearer tkc_<kid>.<secret>` header per
+        request. `kid` is a canonical lowercase UUID with no version constraint;
+        `secret` is unpadded base64url of 32 random bytes. Effective scopes are
+        the intersection of the live principal grant and the live kid grant.
+        Credentials are compared in constant time against a keyed digest stored
+        by `kid`, and revocation takes effect at the next authority check.
+        Cookies, legacy/operator auth headers, duplicated or ambiguous
+        credentials and surplus credentials from another endpoint confer no
+        authority; missing or invalid credentials return 401
+        `invalid_credential` with a Bearer challenge.
+
+  parameters:
+    SubjectHeader:
+      name: X-Teekirol-Subject
+      in: header
+      required: true
+      description: |
+        Exactly one case-sensitive partner-side pseudonym, 16-96 characters
+        matching `[A-Za-z0-9_-]+`, derived by the partner backend from its own
+        authenticated session. It is never an email, phone, booking reference or
+        any other personal data, and a partner must not trust arbitrary
+        browser-supplied input here. The charset is ASCII, so character,
+        code-point and UTF-16 code-unit bounds coincide. The value is bound to the
+        principal, company, endpoint and conversation tuple through a versioned
+        keyed HMAC and is never persisted raw. A malformed subject returns 400
+        `invalid_request`.
+      schema:
+        type: string
+        minLength: 16
+        maxLength: 96
+        pattern: '^[A-Za-z0-9_-]+$'
+      example: 'partner-alias_9f3c2a'
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        The start key K as a canonical lowercase UUIDv4, scoped to the owner
+        tuple (principal, company, endpoint, subject). Generate and keep it
+        locally before sending, and never derive it from customer content. The
+        same scoped K returns an identical 201 body and `Location`; a retired or
+        spent K returns 409 `replay_unavailable`.
+      schema:
+        $ref: '#/components/schemas/UuidV4'
+      example: '5b8e1d42-7c3a-4f96-8d21-3e6f9a0b1c47'
+    ConversationIdPath:
+      name: conversationId
+      in: path
+      required: true
+      description: |
+        Conversation identifier C as a canonical lowercase UUIDv4. Absent,
+        retired or unowned conversations return 404 `not_found` without
+        disclosing foreign existence; a malformed identifier returns 400
+        `invalid_request` before ownership is checked.
+      schema:
+        $ref: '#/components/schemas/UuidV4'
+      example: '8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+    ClientMessageIdPath:
+      name: clientMessageId
+      in: path
+      required: true
+      description: |
+        Client message identifier M as a canonical lowercase UUIDv4, unique per
+        conversation and never overwritten once occupied.
+      schema:
+        $ref: '#/components/schemas/UuidV4'
+      example: '2c9b7a10-5d3e-4f8a-9b62-0d4c1e7a35f8'
+    ChallengeIdPath:
+      name: challengeId
+      in: path
+      required: true
+      description: |
+        Public challenge alias H as a canonical lowercase UUIDv4, as returned in
+        the State `challenge.challengeId` while the challenge is answerable.
+      schema:
+        $ref: '#/components/schemas/UuidV4'
+      example: 'c1a2b3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d'
+    SubmissionIdPath:
+      name: submissionId
+      in: path
+      required: true
+      description: |
+        Proof submission identifier S as a canonical lowercase UUIDv4, as
+        returned in the State `retrySubmissionId` only for an eligible retry.
+      schema:
+        $ref: '#/components/schemas/UuidV4'
+      example: '9d8c7b6a-5f4e-4d3c-b2a1-0f9e8d7c6b5a'
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Optional page size as a decimal integer from 1 to 100 inclusive, default
+        50 when omitted on a first page. An out-of-range or non-decimal value
+        returns 400 `invalid_request`. When omitted on a continuation page the
+        size bound in the cursor is reused; a limit that disagrees with the
+        cursor returns 400 `invalid_cursor`. Repeating the parameter returns 400
+        `invalid_request`.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        Optional opaque continuation cursor previously returned as `nextCursor`.
+        On the request target the parameters appear as `limit` first and `cursor`
+        second, and a field that is absent is omitted rather than sent empty, so
+        the target carries no bare `?`. Every byte outside ASCII unreserved
+        `[A-Za-z0-9._~-]` is percent-encoded as UTF-8 with uppercase `%HH`: a
+        space is `%20` and a literal plus is `%2B`, never `+`. The server decodes
+        the value exactly once, after which `+` is a literal plus and not a space.
+
+        Do not parse, construct, extend, truncate or compare it, and do not assume
+        any numeric offset or character-length cap: no such cap is specified. The
+        cursor is authenticated and encrypted, and binds the owner tuple, C, page
+        size, committed high-water visibility sequence, last scanned sequence and
+        an absolute expiry 15 minutes after the first page. Tampering, mismatch,
+        expiry or reuse against another conversation, owner or query returns 400
+        `invalid_cursor`. Repeating the parameter or adding an unknown query
+        parameter returns 400 `invalid_request`.
+      schema:
+        $ref: '#/components/schemas/Cursor'
+
+  headers:
+    CacheControl:
+      description: |
+        Always exactly `no-store`. No response on this surface may be cached by a
+        proxy, browser or client, and every application rejection carries it too.
+      required: true
+      schema:
+        type: string
+      example: 'no-store'
+    XRequestId:
+      description: |
+        Server-generated hyphenated UUID for this request, assigned before
+        parsing in either hex case. It equals `error.requestId` in an error body
+        and is the only correlation value safe to log. Header and body examples
+        in this document deliberately use the same synthetic UUID, and a
+        consumer must match the two values exactly rather than normalizing them.
+      required: true
+      schema:
+        $ref: '#/components/schemas/UuidServer'
+      example: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    Location:
+      description: |
+        Canonical path of the created conversation,
+        `/v1/conversations/{conversationId}`, identical for repeats of the same
+        scoped start key.
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+        pattern: '^/v1/conversations/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      example: '/v1/conversations/8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+    WWWAuthenticate:
+      description: |
+        Bearer challenge for a missing, invalid, revoked or ambiguous credential.
+        It carries no secret, subject value or reason beyond the challenge itself.
+      required: true
+      schema:
+        type: string
+        pattern: '^Bearer'
+      example: 'Bearer'
+    RetryAfter:
+      description: |
+        Whole seconds before the client should retry, as a non-negative decimal
+        integer. Present on every 429 and 503. Rate limits apply per principal and
+        scoped subject, including start and proof abuse across new conversations.
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+      example: 30
+
+  schemas:
+    UuidV4:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      description: |
+        Canonical lowercase UUIDv4: 36 hyphenated characters, version nibble 4
+        and variant nibble 8, 9, a or b. Uppercase, braced, URN, nil and non-v4
+        forms are rejected with 400 `invalid_request`. Beyond this syntax and
+        version, identifiers are opaque.
+      examples:
+        - '8f14e45f-ceea-4e3d-a0f2-6b1f2f0a9c31'
+    UuidServer:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+      description: |
+        Hyphenated UUID generated by the server, in either hex case. Its version
+        is a server implementation detail and its case is not constrained; treat
+        the value as opaque, keep the exact characters and never normalize them.
+        A consumer that reads this value again - for example the request ID in
+        both `X-Request-Id` and `error.requestId` - must compare it verbatim.
+      examples:
+        - '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    Timestamp:
+      type: string
+      format: date-time
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$'
+      description: |
+        UTC RFC 3339 timestamp with exactly three fractional digits (millisecond
+        precision) and a literal `Z` offset. No numeric offset, no missing
+        milliseconds, no microseconds and no local time are accepted on the wire.
+      examples:
+        - '2025-01-15T09:30:00.000Z'
+    Cursor:
+      type: string
+      minLength: 1
+      description: |
+        Opaque server-issued pagination cursor. Its value is a nonempty sequence
+        of Unicode scalar values: an isolated surrogate is not permitted, while a
+        genuine U+FFFD replacement character is itself an ordinary scalar value
+        and is allowed. Beyond that nonemptiness rule this contract imposes no
+        additional public charset and no length cap; the alphabet, length and
+        lifetime are server-defined. It is authenticated and encrypted, this
+        contract deliberately specifies no numeric offset and no parseable
+        structure, and a caller must never construct or inspect one.
+      examples:
+        - 'v1.k7Qm2c9Rw1sT4bY8nH0pLzXe5VgA3dF6jU'
+    EmptyObjectRequest:
+      type: object
+      description: |
+        Exactly `{}`. This closed object has no fields; any member, including a
+        known-looking one such as `company`, `channel` or `text`, returns 400
+        `invalid_request`. `Content-Type: application/json` is required.
+      additionalProperties: false
+      maxProperties: 0
+      properties: {}
+    SendMessageRequest:
+      type: object
+      description: |
+        Exactly `clientMessageId` and `text`. The object is closed: unknown fields
+        are rejected with 400 `invalid_request`, and `Content-Type:
+        application/json` is required.
+      additionalProperties: false
+      required: [clientMessageId, text]
+      properties:
+        clientMessageId:
+          $ref: '#/components/schemas/UuidV4'
+        text:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          pattern: '\S'
+          x-teekirol-max-utf16-code-units: 8000
+          description: |
+            Customer text, nonblank after trimming and at most 8,000 UTF-16 code
+            units measured before trimming, subject to tighter active limits. The
+            bound is authoritative in UTF-16 code units of the decoded string, not
+            Unicode code points, so an astral character counts as two and
+            `maxLength` here is only a code-point upper bound. Content is measured
+            and gated before admission, and may be redacted or withheld later under
+            a tightened revision; a refusal returns 422
+            `content_refused`. Text-bearing proof material is refused rather than
+            stored, and no fingerprint of detected proof is kept.
+    VerificationRequest:
+      type: object
+      description: |
+        Exactly `challengeId`, `submissionId` and `code`. The object is closed:
+        unknown fields are rejected with 400 `invalid_request`, and
+        `Content-Type: application/json` is required. A code is never persisted,
+        fingerprinted or retransmitted; recover an uncertain submission only
+        through the bodyless retry.
+      additionalProperties: false
+      required: [challengeId, submissionId, code]
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/UuidV4'
+        submissionId:
+          $ref: '#/components/schemas/UuidV4'
+        code:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '\S'
+          x-teekirol-max-utf16-code-units: 200
+          description: |
+            Submitted proof, nonblank and between 1 and 200 UTF-16 code units. The
+            bound is measured in UTF-16 code units of the decoded string, not
+            code points, so `maxLength` here is only a code-point upper bound.
+            Supplied for exactly one settlement attempt and never echoed, stored
+            or logged.
+    ConversationStart:
+      type: object
+      description: |
+        201 body for `startConversation`. Closed envelope today: clients must
+        ignore unknown optional response fields, because compatible additions are
+        optional response fields only.
+      required: [conversationId, createdAt]
+      properties:
+        conversationId:
+          $ref: '#/components/schemas/UuidV4'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+    Receipt:
+      type: object
+      description: |
+        202 body for `sendMessage` and `retryMessage`. It acknowledges durable,
+        recoverable intake only - never verification, a model response, handoff or
+        external delivery. `acceptedAt` is the first durable admission time and is
+        preserved across retries. Closed envelope today; clients must ignore
+        unknown optional response fields.
+      required: [conversationId, clientMessageId, messageId, acceptedAt, status]
+      properties:
+        conversationId:
+          $ref: '#/components/schemas/UuidV4'
+        clientMessageId:
+          $ref: '#/components/schemas/UuidV4'
+        messageId:
+          $ref: '#/components/schemas/UuidServer'
+        acceptedAt:
+          $ref: '#/components/schemas/Timestamp'
+        status:
+          type: string
+          const: accepted
+          description: The only receipt status; no other value exists in v1.
+    AccessEnum:
+      type: string
+      description: |
+        Conversation access for the calling subject. `empty` means no case is
+        attached yet, `locked` means the caller has no current case read
+        authorization, and `verified` means live read authorization plus a
+        completed identity success audit.
+      enum: [empty, locked, verified]
+    VerificationStateEnum:
+      type: string
+      description: |
+        Verification state derived from committed issuance and proof states:
+        `none` (no proof flow), `issuing` (issuance intent committed but no usable
+        challenge yet, so H and S are suppressed), `answerable` (challenge active
+        and accepting a fresh code), `checking` (a slot is pending settlement),
+        `verified` (persisted successful verdict with live read authorization),
+        `locked` (final allowed mismatch; no new code attempt), `expired`
+        (deadline passed; no grant) and `unavailable` (retired intent or loss of
+        resource authority). `checking` is reported during an incomplete success
+        audit, never `verified`.
+      enum:
+        - none
+        - issuing
+        - answerable
+        - checking
+        - verified
+        - locked
+        - expired
+        - unavailable
+    Challenge:
+      type: object
+      description: |
+        The caller's own applicable public challenge. Returned only while the
+        challenge is answerable, or when needed to describe a current exact
+        retry; the public alias H is suppressed with `access: locked` and
+        `verificationState: unavailable`. It carries no code, address, provider
+        handle or verification record.
+      required: [challengeId, expiresAt]
+      properties:
+        challengeId:
+          $ref: '#/components/schemas/UuidV4'
+        expiresAt:
+          $ref: '#/components/schemas/Timestamp'
+    HandoffStatusEnum:
+      type: string
+      description: |
+        Persisted handoff status: `requested` when the request row and its audit
+        commit together, `accepted` once a real operator accepts, `in_progress`
+        while an adviser works the case, and `completed` or `cancelled` when the
+        transfer ends. No status is ever inferred from model text.
+      enum: [requested, accepted, in_progress, completed, cancelled]
+    Handoff:
+      type: object
+      description: |
+        The active handoff row for this conversation, and the 200 body of
+        `requestHandoff`. It carries no operator identity, summary, provider
+        handle or inferred transfer, so in `ConversationState` it is null for
+        empty or locked conversations and when no record exists.
+      required: [status]
+      properties:
+        status:
+          $ref: '#/components/schemas/HandoffStatusEnum'
+    ConversationState:
+      type: object
+      description: |
+        200 body for `getConversation`. Only the caller's own applicable challenge
+        or retry routing hint is present, and H and S are suppressed after any
+        loss of resource authority. Nullable fields are explicitly null rather
+        than omitted. Closed envelope today; clients must ignore unknown optional
+        response fields.
+      required:
+        - conversationId
+        - createdAt
+        - access
+        - verificationState
+        - challenge
+        - retrySubmissionId
+        - handoff
+      properties:
+        conversationId:
+          $ref: '#/components/schemas/UuidV4'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        access:
+          $ref: '#/components/schemas/AccessEnum'
+        verificationState:
+          $ref: '#/components/schemas/VerificationStateEnum'
+        challenge:
+          description: |
+            Public challenge or null. Null while no challenge is answerable and
+            whenever resource authority is lost.
+          anyOf:
+            - $ref: '#/components/schemas/Challenge'
+            - type: 'null'
+        retrySubmissionId:
+          description: |
+            S of an eligible unresolved reservation, or of an interrupted exact
+            completion with a committed slot for the same owner, H and S;
+            otherwise null. A pre-reservation routing offer never advertises S,
+            and an in-flight code-bearing submission is never retried with a code.
+          anyOf:
+            - $ref: '#/components/schemas/UuidV4'
+            - type: 'null'
+        handoff:
+          description: |
+            The active handoff row, else the latest by creation time and ID, else
+            null for empty or locked conversations and when absent.
+          anyOf:
+            - $ref: '#/components/schemas/Handoff'
+            - type: 'null'
+    MessageRoleEnum:
+      type: string
+      description: |
+        Durable direction and trusted sender provenance: `customer` for admitted
+        customer input, `assistant` for Teekirol replies and `adviser` for
+        operator replies. Rows with unknown outbound provenance are excluded from
+        the page entirely; a role is never guessed.
+      enum: [customer, assistant, adviser]
+    Message:
+      type: object
+      description: |
+        One currently authorized message row. It contains no raw case snapshot,
+        address, provider handle, proof, raw claim, internal action ID,
+        verification record, option, raw audit or guard reason.
+      required: [messageId, role, createdAt, text]
+      properties:
+        messageId:
+          $ref: '#/components/schemas/UuidServer'
+        role:
+          $ref: '#/components/schemas/MessageRoleEnum'
+        createdAt:
+          $ref: '#/components/schemas/Timestamp'
+        text:
+          type: string
+          description: |
+            A currently allowed projection of the durable message under the active
+            content revision, or exactly the fixed sentence
+            `This message is withheld.` when the projection withholds it. A
+            historical receipt grants no permission to redisplay content.
+    MessagePage:
+      type: object
+      description: |
+        200 body for `listMessages`. Membership is fixed by the first page's
+        committed high-water visibility sequence, so later attachments never enter
+        an earlier page, and content is always freshly projected. Closed envelope
+        today; clients must ignore unknown optional response fields.
+      required: [messages, nextCursor]
+      properties:
+        messages:
+          type: array
+          description: |
+            Currently authorized messages for this page in ascending visibility
+            order. An empty conversation returns an empty array.
+          items:
+            $ref: '#/components/schemas/Message'
+        nextCursor:
+          anyOf:
+            - $ref: '#/components/schemas/Cursor'
+            - type: 'null'
+          description: |
+            Opaque bounded cursor for the next page, or null when this is the last
+            page. Its alphabet, length and lifetime are server-defined; see
+            `Cursor`. No numeric or character-length cap is specified.
+    VerificationOutcomeEnum:
+      type: string
+      description: |
+        Persisted public verdict of one proof settlement: `verified` (correct
+        answer within limits and authority, with a completed success audit),
+        `mismatched` (incorrect answer with attempts left), `locked` (final allowed
+        mismatch) or `expired` (the attempt crossed the effective expiry). Only
+        `verified` reflects access, and it additionally requires live read
+        authorization for the verified actor.
+      enum: [verified, mismatched, locked, expired]
+    VerificationResult:
+      type: object
+      description: |
+        200 body for `submitVerification` and `retryVerification`. It is the
+        persisted verdict for one settlement, not a claim about continuation,
+        transcript access or transfer. Closed envelope today; clients must ignore
+        unknown optional response fields.
+      required: [outcome]
+      properties:
+        outcome:
+          $ref: '#/components/schemas/VerificationOutcomeEnum'
+    ErrorCode:
+      type: string
+      description: |
+        Closed set of stable error codes. Each route declares its applicable
+        subset, and `x-teekirol-error-code-status` maps each code to its status.
+        Clients must not infer new semantics from an unknown future code.
+      enum:
+        - invalid_request
+        - invalid_cursor
+        - invalid_credential
+        - insufficient_scope
+        - verification_required
+        - not_found
+        - message_conflict
+        - intake_not_committed
+        - replay_unavailable
+        - verification_unavailable
+        - handoff_closed
+        - turn_pending
+        - payload_too_large
+        - unsupported_media_type
+        - content_refused
+        - rate_limited
+        - temporarily_unavailable
+    ErrorBody:
+      type: object
+      description: |
+        The single failure object. It never contains an upstream exception, SQL
+        detail or a submitted field value.
+      additionalProperties: false
+      required: [code, requestId]
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        requestId:
+          $ref: '#/components/schemas/UuidServer'
+    ErrorEnvelope:
+      type: object
+      description: |
+        Every failure uses exactly `{error:{code,requestId}}`, where `requestId`
+        equals the `X-Request-Id` response header and the request ID assigned
+        before parsing. Failures still carry `Cache-Control: no-store` and the same
+        headers as successes, including from the pre-parser adapter and for 413.
+        The envelope is closed at both levels.
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorBody'
+
+  responses:
+    BadRequest:
+      description: |
+        400 `invalid_request`. Malformed JSON, a malformed subject or path
+        identifier, an unknown or repeated field, an unknown or repeated query
+        parameter, or any body bytes on an operation that requires zero body
+        bytes (including `{}` on GET and retry operations).
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [invalid_request]
+          example:
+            error:
+              code: invalid_request
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    BadRequestOrInvalidCursor:
+      description: |
+        400. Codes: `invalid_request` (malformed JSON, malformed identifier,
+        repeated or unknown query parameter, non-decimal or out-of-range `limit`,
+        or any body bytes) and `invalid_cursor` (tampered, mismatched, reused
+        against another tuple or conversation, disagreeing with `limit`, or
+        expired cursor).
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [invalid_request, invalid_cursor]
+          example:
+            error:
+              code: invalid_cursor
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    InvalidCredential:
+      description: |
+        401 `invalid_credential`. Missing, duplicated, malformed, revoked or
+        otherwise unusable bearer credential, including a cookie or
+        legacy/operator header presented instead. The response carries the Bearer
+        challenge and discloses no foreign existence.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+        WWW-Authenticate: {$ref: '#/components/headers/WWWAuthenticate'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [invalid_credential]
+          example:
+            error:
+              code: invalid_credential
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    InsufficientScope:
+      description: |
+        403 `insufficient_scope`. The credential is valid but its effective grant
+        lacks the scope this route requires. Scope checks precede resource lookup,
+        so no ownership information is disclosed.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [insufficient_scope]
+          example:
+            error:
+              code: insufficient_scope
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    InsufficientScopeOrVerification:
+      description: |
+        403. Codes: `insufficient_scope` (the effective grant lacks the required
+        read, or read plus send) and `verification_required` (a locked case, a kid
+        or scope revoked at the final disclosure check, or an empty or locked
+        conversation for an explicit handoff). No partial page or partial state is
+        returned.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [insufficient_scope, verification_required]
+          example:
+            error:
+              code: verification_required
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    NotFound:
+      description: |
+        404 `not_found`. Conversation C is absent, retired or not owned by this
+        principal and subject. Foreign existence is never disclosed, and cursors
+        or aliases for an unowned conversation are never honoured.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [not_found]
+          example:
+            error:
+              code: not_found
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    ConflictStartReplay:
+      description: |
+        409 `replay_unavailable`. The start key K was retired or is spent and its
+        replay access expired, so no conversation can be returned for it. Start a
+        new conversation with a fresh K only for a genuinely new customer session.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [replay_unavailable]
+          example:
+            error:
+              code: replay_unavailable
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    ConflictSend:
+      description: |
+        409. Codes: `message_conflict` (same M with different decoded text, or a
+        trimmed/redacted collision), `turn_pending` (another unresolved turn
+        occupies the conversation's sole slot; no receipt, checkpoint, spent key
+        or queued message is created), `replay_unavailable` (key spent after the
+        24-hour preview window, or an unusable replay witness),
+        `intake_not_committed` (a late send for an M already recorded as a
+        content-free negative tombstone, so no content exists or can be
+        recovered) and `verification_unavailable` (the new turn requires fresh
+        proof because the challenge is expired, retired or locked).
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum:
+                          - message_conflict
+                          - turn_pending
+                          - replay_unavailable
+                          - intake_not_committed
+                          - verification_unavailable
+          example:
+            error:
+              code: turn_pending
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    ConflictMessageRetry:
+      description: |
+        409. Codes: `intake_not_committed` (no committed durable identity exists
+        for C and M, including after a lost HTTP response; the server records a
+        content-free negative tombstone so late or repeated sends with that M keep
+        returning this code, and no content can be recovered) and
+        `replay_unavailable` (key spent after the preview recovery window).
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [intake_not_committed, replay_unavailable]
+          example:
+            error:
+              code: intake_not_committed
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    ConflictVerification:
+      description: |
+        409 `verification_unavailable`. The challenge is unknown, retired,
+        superseded, expired at entry or stale; the binding does not match this
+        owner, conversation, held message, actor, case or internal action; a fresh
+        proof targets a locked or settled challenge; the slot for this S is already
+        reserved; or the retry has no exact slot, a spent unknown outcome, a
+        missing exact binding, or lost resource authority for the authorized
+        tuple. No provider attempt is made, no code-bearing retry is accepted, and
+        no new attempt is offered for a locked or expired challenge. Reload the
+        State and, only for an answerable challenge, request fresh input under a
+        new S.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [verification_unavailable]
+          example:
+            error:
+              code: verification_unavailable
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    ConflictHandoff:
+      description: |
+        409 `handoff_closed`. The case or its handoff is terminal, even when no
+        active record exists. The refusal creates no new transfer, status change
+        or handoff audit; later customer text may only produce the fixed guarded
+        reply that the adviser request has ended.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [handoff_closed]
+          example:
+            error:
+              code: handoff_closed
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    PayloadTooLarge:
+      description: |
+        413 `payload_too_large`. The declared or streamed entity exceeds exactly
+        65,536 wire bytes. This transport refusal happens before JSON parsing,
+        before credential evaluation and before any scoped audit decision, is
+        returned even with invalid credentials, and records only bounded request
+        telemetry - never buffers, headers, bodies or parser errors.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [payload_too_large]
+          example:
+            error:
+              code: payload_too_large
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    UnsupportedMediaType:
+      description: |
+        415 `unsupported_media_type`. A body route did not declare
+        `Content-Type: application/json`, or the request used a compressed or
+        otherwise unsupported body encoding. Evaluated after ownership.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [unsupported_media_type]
+          example:
+            error:
+              code: unsupported_media_type
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    ContentRefused:
+      description: |
+        422 `content_refused`. The guard refused the submitted text, including
+        detected proof material inside generic text. The refusal commits its own
+        audit only: no receipt, inbox checkpoint, model input, publication or
+        effect exists for that message.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [content_refused]
+          example:
+            error:
+              code: content_refused
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    RateLimited:
+      description: |
+        429 `rate_limited`. A scoped rate limit applies to this principal and
+        subject, including start and proof abuse across new conversations.
+        `Retry-After` is a non-negative integer number of seconds.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [rate_limited]
+          example:
+            error:
+              code: rate_limited
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'
+    TemporarilyUnavailable:
+      description: |
+        503 `temporarily_unavailable`. A guard outage, an unreadable authorization
+        store, an uncertain commit, an audit-store failure, a paused continuation
+        that may still settle, or a retry whose pending proof slot remains
+        settleable before its deadline. No partial result is returned; retry the
+        same request, repeating the same K, M or S. `Retry-After` is a
+        non-negative integer number of seconds.
+      headers:
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorEnvelope'
+              - type: object
+                properties:
+                  error:
+                    type: object
+                    properties:
+                      code:
+                        enum: [temporarily_unavailable]
+          example:
+            error:
+              code: temporarily_unavailable
+              requestId: '0f1e2d3c-4b5a-4697-8c8d-9e0f1a2b3c4d'

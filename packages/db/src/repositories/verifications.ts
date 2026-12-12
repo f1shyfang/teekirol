@@ -54,10 +54,21 @@ import {
 
 import { assertCompany, type RepositoryContext, type TransactionClient } from '../context.js';
 import { actionKindToDb, parseContract, toDate } from '../contract.js';
-import { conflict, notFound } from '../errors.js';
+import { conflict, contractViolation, notFound } from '../errors.js';
 import { translatePrismaError } from '../prisma-errors.js';
 import { readVerification } from '../read.js';
 import { toVerification } from '../serialize.js';
+import {
+  insertProofCompletion,
+  insertProofVerdict,
+  readProofCompletionForSubmission,
+  readProofScopeForVerification,
+  readProofVerdictForSubmission,
+  type ApiProofCompletion,
+  type ApiProofScope,
+  type ApiProofVerdict,
+  type ProofVerdictResult,
+} from './conversation-proof.js';
 import { createGuardRepository } from './guardrails.js';
 
 export interface SettleVerificationInput {
@@ -182,6 +193,121 @@ export type CompleteAttemptStoreResult =
   /** This reservation is no longer the one that may finish: it is already complete. */
   | { readonly kind: 'stale_reservation'; readonly verification: Verification }
   | { readonly kind: 'not_found' };
+
+/**
+ * The exact API challenge/held tuple one issue of a Conversations challenge is proved under.
+ *
+ * It is the conversation `C`, the held message `M` and the public alias `H` of the challenge. The
+ * tuple is compared with the scope the activation recorded, so the API path only ever settles the
+ * challenge it was given: no caller case, address, session or subject can re-point it.
+ */
+export interface ApiChallengeTuple {
+  readonly conversationId: string;
+  readonly clientMessageId: string;
+  readonly challengeAlias: string;
+}
+
+/**
+ * One counted attempt of an already-issued API challenge.
+ *
+ * It carries the same limits the generic path takes, resolved by the caller from the revision in
+ * force, plus the exact API tuple. `submissionId` is required: every API submission has a public
+ * identity `S`, and the verdict of the slot it takes is keyed by that identity.
+ */
+export interface ReserveApiAttemptStoreInput extends ApiChallengeTuple {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The server instant the answer arrived; the expiry comparison uses it. */
+  readonly attemptedAt: string;
+  /** The count the caller last read. The spend only succeeds while it still holds. */
+  readonly expectedAttemptsUsed: number;
+  /** The effective attempt ceiling: the smaller of the baseline, the tenant revision and code. */
+  readonly attempts: number;
+  /** The effective lifetime, applied from the challenge's own issue instant. */
+  readonly lifetimeSeconds: number;
+  /** The opaque submission reference the server accepted for this attempt. */
+  readonly submissionId: string;
+}
+
+export type ReserveApiAttemptStoreResult =
+  | {
+      readonly kind: 'reserved';
+      readonly verification: Verification;
+      readonly reservation: AttemptReservation;
+      /** The API scope the slot was taken under. */
+      readonly scope: ApiProofScope;
+    }
+  | { readonly kind: 'not_found' }
+  /** The caller is not on this challenge's exact API tuple, or its case is not a proven API case. */
+  | { readonly kind: 'scope_mismatch' }
+  /** This exact submission already holds a slot: answered from its outcome, nothing was spent. */
+  | {
+      readonly kind: 'recorded';
+      readonly verification: Verification;
+      readonly reservation: AttemptReservation;
+      readonly outcome: AttemptOutcomeState;
+      readonly attemptsRemaining: number;
+    }
+  /** Another answer already spent this slot; the persisted count moved under the caller. */
+  | { readonly kind: 'attempt_conflict'; readonly verification: Verification }
+  /** The challenge may not consume an attempt: expired, exhausted, not pending or malformed. */
+  | { readonly kind: 'blocked'; readonly reason: ChallengeBlockReason; readonly verification: Verification }
+  /**
+   * Another submission of this challenge is still waiting for its result.
+   *
+   * No slot is taken, nothing is appended and no provider is asked: one proof check per challenge is
+   * in flight, and the fresh request is answered as temporarily unavailable until that slot settles
+   * or the deadline retires it. The API path never relaxes this by retiring an idle slot: an
+   * unresolved observation is looked up, never replaced.
+   */
+  | { readonly kind: 'pending'; readonly verification: Verification };
+
+/** The finish of one counted API slot: the typed result its provider check reached. */
+export interface SettleApiAttemptStoreInput extends ApiChallengeTuple {
+  readonly companyId: string;
+  readonly verificationId: string;
+  /** The reservation identity the store issued; never a value the caller invents. */
+  readonly reservationId: string;
+  readonly outcome: 'matched' | 'mismatched' | 'unknown';
+  /** The server instant the result was known, or the instant the outcome was abandoned. */
+  readonly completedAt: string;
+  /**
+   * Opt in to the proof-expiry fence, with the current effective lifetime in force. The finish then
+   * samples the trusted transaction clock after both row locks, and bounds the deadline by the
+   * scope's own issuance deadline as well, so a result that is late settles as `unknown`.
+   */
+  readonly fence?: { readonly lifetimeSeconds: number };
+}
+
+export type SettleApiAttemptStoreResult =
+  /**
+   * The slot settled with its immutable verdict, and — on a match — the outstanding completion the
+   * completer transaction repairs. `verified` is the only result that grants anything.
+   */
+  | {
+      readonly kind: 'settled';
+      readonly verification: Verification;
+      readonly verdict: ApiProofVerdict;
+      readonly completion: ApiProofCompletion | null;
+    }
+  /** This submission's verdict already stands: answered from it, nothing was re-decided. */
+  | {
+      readonly kind: 'recorded';
+      readonly verification: Verification;
+      readonly verdict: ApiProofVerdict;
+      readonly completion: ApiProofCompletion | null;
+    }
+  /** The result was recorded against the slot, but the challenge had already moved on. */
+  | {
+      readonly kind: 'superseded';
+      readonly verification: Verification;
+      readonly verdict: ApiProofVerdict;
+      readonly reason: 'verification_expired' | 'verification_not_pending';
+    }
+  /** This reservation is not the slot that may finish: it is absent or already complete. */
+  | { readonly kind: 'stale_reservation'; readonly verification: Verification }
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'scope_mismatch' };
 
 export interface RecordTerminalSubmissionStoreInput {
   readonly companyId: string;
@@ -323,6 +449,25 @@ function deriveSubmissionRef(
   return challengeSubmissionRequestId(companyId, verificationId, submissionId);
 }
 
+/**
+ * The exact public `S` one slot may record beside its derived reference, or `null`.
+ *
+ * The contract addresses a submission by a canonical lowercase UUIDv4 and by nothing else, so that
+ * exact spelling is the only one this release stores: an opaque-but-accepted reference of any other
+ * shape names a slot that has no public identity to report. The value is the caller's own routing
+ * metadata — never the offered answer, the challenge handle, the subject or a hash of any of them —
+ * and it is written in the same statement as the reference derived from it, so a reader can re-derive
+ * the one from the other instead of trusting either alone.
+ */
+function publicSubmissionId(submissionId: string | undefined): string | null {
+  if (submissionId === undefined) return null;
+  return CANONICAL_PUBLIC_SUBMISSION.test(submissionId) ? submissionId : null;
+}
+
+/** The one public identifier shape `submitVerification` and `retryVerification` accept as `S`. */
+const CANONICAL_PUBLIC_SUBMISSION =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** Keep the case summary equal to the verification it summarizes. */
 async function syncCaseSummary(
   tx: TransactionClient,
@@ -376,11 +521,40 @@ export interface VerificationRepository {
   record(verification: Verification): Promise<Verification>;
   findById(companyId: string, verificationId: string): Promise<Verification | null>;
   findForCase(companyId: string, caseId: string): Promise<Verification[]>;
+  /**
+   * Settle a challenge's status conditionally.
+   *
+   * This is the shared, legacy transition, and its terminal outcomes reconcile any waiting slot as
+   * `unknown`. An API challenge still settles its record through it, but its expiry must not run
+   * underneath outstanding proof work: the composition that calls this for a Conversations challenge
+   * defers while `tx.proof.hasOutstandingWork` reports a pending check or an outstanding completion,
+   * and only then lets the deadline retire the record. That deferral is the next composition phase's;
+   * nothing in this store calls it yet.
+   */
   settle(input: SettleVerificationInput): Promise<Verification>;
   /** Spend and number a slot before the provider is asked. */
   reserveAttempt(input: ReserveAttemptStoreInput): Promise<ReserveAttemptStoreResult>;
   /** Consume this reservation with the typed result, or with `unknown` when the outcome is not known. */
   completeAttempt(input: CompleteAttemptStoreInput): Promise<CompleteAttemptStoreResult>;
+  /**
+   * Spend and number one slot of an already-issued API challenge, before the provider is asked.
+   *
+   * This is the API path and only the API path: it requires the scope the activation recorded, the
+   * exact `(C, M, H)` tuple, a proven API case and a submission identity, and it holds at most one
+   * pending slot per challenge. It never retires an idle slot the way the shared legacy path does:
+   * an unresolved observation is looked up by its correlation, so a check that is genuinely in
+   * flight is never stolen by the next submission.
+   */
+  reserveApiAttempt(input: ReserveApiAttemptStoreInput): Promise<ReserveApiAttemptStoreResult>;
+  /**
+   * Consume one reserved API slot with its typed result and its immutable per-submission verdict.
+   *
+   * The slot, its guard decision, the public verdict and — on a match — the outstanding completion
+   * commit together, fenced by the challenge status, the counted limits the slot was taken under and
+   * the effective deadline (the earlier of the record's, the slot's and the scope's). A late result
+   * records `expired` and grants nothing; an already settled submission is answered from its verdict.
+   */
+  settleApiAttempt(input: SettleApiAttemptStoreInput): Promise<SettleApiAttemptStoreResult>;
   findReservation(
     companyId: string,
     verificationId: string,
@@ -423,6 +597,120 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
 
   async function current(verificationId: string): Promise<Verification | null> {
     return readVerification(tx, companyId, verificationId);
+  }
+
+  /**
+   * Lock the challenge row before touching any reservation of it.
+   *
+   * `reserveAttempt`, `reserveApiAttempt`, `completeAttempt`, `settleApiAttempt` and `settle` all take
+   * this row first and a reservation after, so two of them cannot deadlock against each other, and the
+   * count one of them reads is conditional on the lock it holds.
+   */
+  async function lockVerificationRow(verificationId: string): Promise<void> {
+    await tx.$queryRaw`
+      SELECT "verificationId" FROM "VerificationRecord"
+      WHERE "companyId" = ${companyId}::uuid AND "verificationId" = ${verificationId}::uuid
+      FOR UPDATE
+    `;
+  }
+
+  /** The slot one submission already holds on this challenge, if it holds one. */
+  async function findReservationBySubmission(
+    verificationId: string,
+    submissionRef: string,
+  ): Promise<ReservationRow | undefined> {
+    const rows = await tx.$queryRaw<ReservationRow[]>`
+      SELECT * FROM "VerificationAttemptReservation"
+      WHERE "companyId" = ${companyId}::uuid
+        AND "verificationId" = ${verificationId}::uuid
+        AND "submissionRef" = ${submissionRef}::uuid
+      FOR UPDATE
+    `;
+    return rows[0];
+  }
+
+  /**
+   * The API scope of this challenge, when the caller is on its exact tuple.
+   *
+   * The tuple and the trusted origin are what make the row usable: a challenge with no scope is not an
+   * API challenge at all, a scope that names another conversation, message or alias is not this
+   * caller's, and a scope whose case is no longer a proven `conversations_v1` case is refused. A
+   * `null` answer is a refusal, never a reason to fall back to the shared legacy path.
+   */
+  async function apiScopeOf(
+    verificationId: string,
+    tuple: ApiChallengeTuple,
+  ): Promise<ApiProofScope | null> {
+    const scope = await readProofScopeForVerification(tx, companyId, verificationId);
+    if (scope === null) return null;
+    if (
+      scope.conversationId !== tuple.conversationId ||
+      scope.clientMessageId !== tuple.clientMessageId ||
+      scope.challengeAlias !== tuple.challengeAlias
+    ) {
+      return null;
+    }
+    const origin = await tx.$queryRaw<{ present: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM "CaseOriginRecord" o
+        WHERE o."companyId" = ${companyId}::uuid
+          AND o."caseId" = ${scope.caseId}::uuid
+          AND o."origin" = 'conversations_v1'::"CaseOriginKind"
+          AND o."capability" = 'read_and_handoff'::"CaseCapability"
+          AND o."classification" = 'proven'::"CaseOriginClassification"
+      ) AS "present"
+    `;
+    return origin[0]?.present === true ? scope : null;
+  }
+
+  /**
+   * Refuse to run a shared legacy reservation or finish against an API challenge.
+   *
+   * The API challenge has its own counted path, which requires the exact tuple, the trusted origin and
+   * one pending slot per challenge, and which writes the immutable verdict and completion. A caller on
+   * the legacy path reaching an API challenge is a composition defect, so it fails closed before any
+   * slot is spent or any evidence is appended — never by quietly taking the local path instead.
+   *
+   * Two tests, and either one is enough. The proof scope is the ordinary answer. The case's proven
+   * `conversations_v1` origin is the one that also covers a challenge which activated before the proof
+   * scope existed: the scope is written on first use in a later release, and until then a Conversations
+   * challenge has no row here at all. Origin is authoritative — the case was opened with it and the
+   * database refuses a case without one — so a legacy reservation cannot reach an API challenge by
+   * arriving before that write.
+   */
+  async function assertNotApiChallenge(verificationId: string): Promise<void> {
+    const scope = await readProofScopeForVerification(tx, companyId, verificationId);
+    if (scope !== null) {
+      throw conflict('an API challenge is reserved and settled through its API proof path', {
+        verificationId,
+        conversationId: scope.conversationId,
+      });
+    }
+    const apiCase = await tx.$queryRaw<{ present: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1
+        FROM "VerificationRecord" v
+        JOIN "CaseOriginRecord" o
+          ON o."companyId" = v."companyId"
+         AND o."caseId" = v."caseId"
+        WHERE v."companyId" = ${companyId}::uuid
+          AND v."verificationId" = ${verificationId}::uuid
+          AND o."origin" = 'conversations_v1'::"CaseOriginKind"
+      ) AS "present"
+    `;
+    if (apiCase[0]?.present === true) {
+      throw conflict('an API challenge is reserved and settled through its API proof path', {
+        verificationId,
+      });
+    }
+  }
+
+  /** The immutable verdict this submission already has on this challenge, if it has one. */
+  async function verdictForSubmission(
+    verificationId: string,
+    submissionRef: string,
+  ): Promise<ApiProofVerdict | null> {
+    return readProofVerdictForSubmission(tx, companyId, verificationId, submissionRef);
   }
 
   /** The tenant settings revision in force, recorded with every challenge decision. */
@@ -714,6 +1002,10 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
 
     async reserveAttempt(input: ReserveAttemptStoreInput): Promise<ReserveAttemptStoreResult> {
       assertCompany(context, input.companyId);
+      // An API challenge has its own reservation path, which requires the exact tuple, the trusted
+      // origin and one pending slot per challenge. The shared legacy path refuses it outright, so no
+      // booking-path caller can take a slot — or append evidence — under a Conversations challenge.
+      await assertNotApiChallenge(input.verificationId);
       // The effective ceiling and lifetime are supplied by the caller from the revision in
       // force; `resolveChallengePolicy` refuses anything above the code ceiling rather than
       // clamping it, so a wider configuration cannot be slipped in through this path.
@@ -772,14 +1064,7 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       // before any refusal is appended.
       const submissionRef = deriveSubmissionRef(companyId, input.verificationId, input.submissionId);
       if (submissionRef !== null) {
-        const existing = await tx.$queryRaw<ReservationRow[]>`
-          SELECT * FROM "VerificationAttemptReservation"
-          WHERE "companyId" = ${companyId}::uuid
-            AND "verificationId" = ${input.verificationId}::uuid
-            AND "submissionRef" = ${submissionRef}::uuid
-          FOR UPDATE
-        `;
-        const recorded = existing[0];
+        const recorded = await findReservationBySubmission(input.verificationId, submissionRef);
         if (recorded !== undefined) {
           return {
             kind: 'recorded',
@@ -877,6 +1162,10 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
 
     async completeAttempt(input: CompleteAttemptStoreInput): Promise<CompleteAttemptStoreResult> {
       assertCompany(context, input.companyId);
+      // Same fence as the reservation: an API slot is settled by `settleApiAttempt`, which writes the
+      // immutable verdict and the completion the success owes. A legacy finish would settle the slot
+      // without either, so it is refused before any row is locked.
+      await assertNotApiChallenge(input.verificationId);
 
       // Lock the verification, then the reservation: this is the same order `settle`, `transition`
       // and `reserveAttempt` take, so a finish cannot deadlock against them, and two finishers
@@ -1073,6 +1362,457 @@ export function createVerificationRepository(context: RepositoryContext): Verifi
       const after = await current(input.verificationId);
       if (after === null) return { kind: 'not_found' };
       return { kind: 'settled', verification: after };
+    },
+
+    async reserveApiAttempt(
+      input: ReserveApiAttemptStoreInput,
+    ): Promise<ReserveApiAttemptStoreResult> {
+      assertCompany(context, input.companyId);
+      // The effective limits are the caller's, resolved from the revision in force under the same
+      // per-company fence a publication takes; `resolveChallengePolicy` refuses anything above the
+      // code ceiling rather than clamping it.
+      const policy = resolveChallengePolicy({
+        attempts: input.attempts,
+        lifetimeSeconds: input.lifetimeSeconds,
+      });
+
+      // Every API submission has a public identity, and the verdict of its slot is keyed by it. The
+      // slot records both the identity the caller addressed and the reference this derivation makes of
+      // it, in one statement, so no later reader has to guess one from the other.
+      const submissionRef = deriveSubmissionRef(companyId, input.verificationId, input.submissionId);
+      if (submissionRef === null) return { kind: 'scope_mismatch' };
+      const apiSubmissionId = publicSubmissionId(input.submissionId);
+
+      // The challenge row is the fence every writer of this challenge takes, and it is what makes the
+      // count and the one-pending rule below conditional on this read.
+      await lockVerificationRow(input.verificationId);
+
+      // The count and every rule below are read under that lock. This is deliberately not the shared
+      // path's idle reconciliation: an unresolved slot of an API challenge is an observation the
+      // provider may still answer, so it is looked up by its own correlation and never abandoned to
+      // free the challenge for a different submission.
+      const locked = await current(input.verificationId);
+      if (locked === null) return { kind: 'not_found' };
+      const scope = await apiScopeOf(input.verificationId, input);
+      if (scope === null) return { kind: 'scope_mismatch' };
+
+      const decision = evaluateChallengeUse({
+        status: locked.status,
+        issuedAt: locked.startedAt,
+        expiresAt: locked.expiresAt,
+        attemptsUsed: locked.attempts.used,
+        attemptsLimit: locked.attempts.limit,
+        now: input.attemptedAt,
+        policy,
+      });
+
+      // A repeat of this exact submission is answered from the slot it already holds. The pure
+      // judgement above runs first, so the repeat also reports the budget in force now — after a cap
+      // was tightened or the challenge ended — and the hit returns before any refusal is appended.
+      const recorded = await findReservationBySubmission(input.verificationId, submissionRef);
+      if (recorded !== undefined) {
+        return {
+          kind: 'recorded',
+          verification: locked,
+          reservation: toReservation(recorded),
+          outcome: recorded.outcome,
+          attemptsRemaining: decision.kind === 'usable' ? decision.attemptsRemaining : 0,
+        };
+      }
+
+      if (decision.kind === 'block') {
+        const reason = challengeBlockReason(decision.code);
+        await appendRefusal(
+          locked,
+          reason,
+          input.attemptedAt,
+          Math.min(locked.attempts.limit, scope.attemptLimit, policy.attempts),
+        );
+        return { kind: 'blocked', reason, verification: locked };
+      }
+
+      // The deadline the issuance committed bounds every settlement of this challenge, whatever the
+      // record's own stored expiry says. A submission at or after it takes no slot at all.
+      if (scope.expiresAt.getTime() <= Date.parse(input.attemptedAt)) {
+        const reason = 'verification_expired';
+        await appendRefusal(
+          locked,
+          reason,
+          input.attemptedAt,
+          Math.min(locked.attempts.limit, scope.attemptLimit, policy.attempts),
+        );
+        return { kind: 'blocked', reason, verification: locked };
+      }
+
+      // One pending proof check per challenge. A fresh submission for another identity takes no slot,
+      // asks no provider and appends nothing while the reserved one may still answer; the caller
+      // reports temporary unavailability and leaves the exact retry of the reserved submission as the
+      // only live path.
+      const waiting = await tx.verificationAttemptReservation.count({
+        where: { companyId, verificationId: input.verificationId, outcome: 'pending' },
+      });
+      if (waiting > 0) return { kind: 'pending', verification: locked };
+
+      if (locked.attempts.used !== input.expectedAttemptsUsed) {
+        return { kind: 'attempt_conflict', verification: locked };
+      }
+
+      // The slot's own deadline is the earliest of the ceiling in force now and the deadline the
+      // issuance committed, so a settlement of this slot can never outlive either.
+      const slotExpiresAt = new Date(
+        Math.min(Date.parse(decision.expiresAt), scope.expiresAt.getTime()),
+      ).toISOString();
+      const effectiveLimit = Math.min(
+        decision.attemptsRemaining + locked.attempts.used,
+        scope.attemptLimit,
+      );
+
+      // One conditional statement spends the slot. Every condition the decision above checked is
+      // re-checked here, under the row lock, so neither the count nor the deadline can pass either
+      // bound.
+      const spent = await tx.$queryRaw<{ attemptsUsed: number }[]>`
+        UPDATE "VerificationRecord" v
+        SET "attemptsUsed" = v."attemptsUsed" + 1
+        WHERE v."companyId" = ${companyId}::uuid
+          AND v."verificationId" = ${input.verificationId}::uuid
+          AND v."status" = 'pending'::"VerificationStatus"
+          AND v."attemptsUsed" = ${locked.attempts.used}
+          AND v."attemptsUsed" < ${effectiveLimit}
+          AND v."expiresAt" > ${input.attemptedAt}::timestamptz
+          AND ${scope.expiresAt.toISOString()}::timestamptz > ${input.attemptedAt}::timestamptz
+          AND v."startedAt" + make_interval(secs => ${policy.lifetimeSeconds}::double precision)
+              > ${input.attemptedAt}::timestamptz
+        RETURNING v."attemptsUsed"
+      `;
+
+      if (spent.length === 0) {
+        const after = await current(input.verificationId);
+        if (after === null) return { kind: 'not_found' };
+        const retried = evaluateChallengeUse({
+          status: after.status,
+          issuedAt: after.startedAt,
+          expiresAt: after.expiresAt,
+          attemptsUsed: after.attempts.used,
+          attemptsLimit: after.attempts.limit,
+          now: input.attemptedAt,
+          policy,
+        });
+        if (retried.kind === 'block') {
+          const reason = challengeBlockReason(retried.code);
+          await appendRefusal(
+            after,
+            reason,
+            input.attemptedAt,
+            Math.min(after.attempts.limit, scope.attemptLimit, policy.attempts),
+          );
+          return { kind: 'blocked', reason, verification: after };
+        }
+        return { kind: 'attempt_conflict', verification: after };
+      }
+
+      const reservations = await tx.$queryRaw<ReservationRow[]>`
+        INSERT INTO "VerificationAttemptReservation" (
+          "reservationId", "companyId", "verificationId", "attemptNumber", "reservedAt",
+          "effectiveLimit", "effectiveExpiresAt", "outcome", "submissionRef", "apiSubmissionId"
+        )
+        VALUES (
+          ${randomUUID()}::uuid, ${companyId}::uuid, ${input.verificationId}::uuid,
+          ${spent[0].attemptsUsed}, ${input.attemptedAt}::timestamptz,
+          ${effectiveLimit}, ${slotExpiresAt}::timestamptz,
+          'pending', ${submissionRef}::uuid, ${apiSubmissionId}::uuid
+        )
+        RETURNING *
+      `;
+
+      const verification = await current(input.verificationId);
+      if (verification === null || reservations[0] === undefined) {
+        throw conflict('the attempt reservation was not recorded', {
+          verificationId: input.verificationId,
+          attemptNumber: spent[0].attemptsUsed,
+        });
+      }
+      const reservation = toReservation(reservations[0]);
+      // The slot and its evidence commit together: a reserved API slot always names the attempt, the
+      // bounded limit in force and the case it belongs to, and never the answer.
+      await appendChallengeDecision(
+        challengeReserveDecision({
+          companyId,
+          verificationId: input.verificationId,
+          caseId: scope.caseId,
+          attemptNumber: reservation.attemptNumber,
+          effectiveLimit: reservation.effectiveLimit,
+          settingsRevision: await settingsRevision(),
+          occurredAt: input.attemptedAt,
+        }),
+      );
+      return { kind: 'reserved', verification, reservation, scope };
+    },
+
+    async settleApiAttempt(
+      input: SettleApiAttemptStoreInput,
+    ): Promise<SettleApiAttemptStoreResult> {
+      assertCompany(context, input.companyId);
+
+      // The same lock order as every other writer of this challenge: the verification row, then the
+      // reservation. Two finishers are serialized here before either touches a slot.
+      await lockVerificationRow(input.verificationId);
+      const row = await current(input.verificationId);
+      if (row === null) return { kind: 'not_found' };
+      const scope = await apiScopeOf(input.verificationId, input);
+      if (scope === null) return { kind: 'scope_mismatch' };
+
+      const reserved = await tx.$queryRaw<ReservationRow[]>`
+        SELECT * FROM "VerificationAttemptReservation"
+        WHERE "companyId" = ${companyId}::uuid
+          AND "verificationId" = ${input.verificationId}::uuid
+          AND "reservationId" = ${input.reservationId}::uuid
+        FOR UPDATE
+      `;
+      const reservation = reserved[0];
+      if (reservation === undefined) return { kind: 'stale_reservation', verification: row };
+      const submissionRef = reservation.submissionRef;
+      if (submissionRef === null) {
+        throw contractViolation('an API proof slot names the submission it was taken for', {
+          verificationId: input.verificationId,
+          reservationId: input.reservationId,
+        });
+      }
+
+      // A verdict that already stands is the answer: this submission is never re-decided, and a
+      // duplicate or conflicting late result cannot change what the slot settled with. The caller
+      // applies the public rules of a retry — the live deadline and the current authority — to the
+      // verdict it reads back here.
+      const standing = await verdictForSubmission(input.verificationId, submissionRef);
+      if (standing !== null) {
+        return {
+          kind: 'recorded',
+          verification: row,
+          verdict: standing,
+          completion:
+            standing.result === 'verified'
+              ? await readProofCompletionForSubmission(
+                  tx,
+                  companyId,
+                  input.verificationId,
+                  submissionRef,
+                )
+              : null,
+        };
+      }
+      if (reservation.outcome !== 'pending') return { kind: 'stale_reservation', verification: row };
+
+      // The result may only be applied while the challenge is live at *this* instant. A fenced finish
+      // samples the trusted transaction clock here, after both row locks and as close to the write as
+      // the decision can be made, and the deadline is the earliest of the record's own, the slot's,
+      // the lifetime in force now and the deadline the issuance committed.
+      const settledAt = input.fence === undefined ? input.completedAt : context.clock().toISOString();
+      const finishedAt = Date.parse(settledAt);
+      const expiry = Math.min(
+        effectiveExpiry(row, reservation.effectiveExpiresAt.getTime(), input.fence?.lifetimeSeconds),
+        scope.expiresAt.getTime(),
+      );
+      const live = row.status === 'pending' && Number.isFinite(finishedAt) && finishedAt < expiry;
+      const recordedOutcome = live ? input.outcome : 'unknown';
+      const boundedExpiresAt = Number.isFinite(expiry) ? new Date(expiry) : scope.expiresAt;
+      // The limits the verdict is recorded under are the bounded originals: the record's own ceiling,
+      // the ceiling the slot was counted with and the ceiling the issuance committed.
+      const effectiveLimit = Math.min(
+        row.attempts.limit,
+        reservation.effectiveLimit,
+        scope.attemptLimit,
+      );
+
+      const finished = await tx.$queryRaw<{ attemptNumber: number }[]>`
+        UPDATE "VerificationAttemptReservation"
+        SET "outcome" = ${recordedOutcome}::"VerificationAttemptOutcome",
+            "completedAt" = ${settledAt}::timestamptz
+        WHERE "companyId" = ${companyId}::uuid
+          AND "reservationId" = ${input.reservationId}::uuid
+          AND "outcome" = 'pending'
+        RETURNING "attemptNumber"
+      `;
+      if (finished.length === 0) return { kind: 'stale_reservation', verification: row };
+
+      const result: ChallengeResult = live
+        ? input.outcome
+        : row.status !== 'pending'
+          ? 'not_pending'
+          : 'expired';
+      // One settlement decision per slot, appended in the transaction that writes its verdict. A
+      // superseded or abandoned result is a typed refusal, so a late match can never read as an allow.
+      await appendChallengeDecision(
+        challengeResultDecision(
+          {
+            companyId,
+            verificationId: input.verificationId,
+            caseId: scope.caseId,
+            attemptNumber: reservation.attemptNumber,
+            effectiveLimit,
+            settingsRevision: await settingsRevision(),
+            occurredAt: settledAt,
+          },
+          result,
+          await reservationDecisionLink(input.verificationId, reservation.attemptNumber),
+        ),
+      );
+
+      const settleVerdict = (verdict: ProofVerdictResult) =>
+        insertProofVerdict(tx, {
+          companyId,
+          verificationId: input.verificationId,
+          submissionRef,
+          conversationId: scope.conversationId,
+          clientMessageId: scope.clientMessageId,
+          challengeAlias: scope.challengeAlias,
+          reservationId: input.reservationId,
+          attemptNumber: reservation.attemptNumber,
+          result: verdict,
+          effectiveLimit,
+          effectiveExpiresAt: boundedExpiresAt,
+          settledAt: new Date(settledAt),
+        });
+
+      if (!live) {
+        // The answer is recorded against the slot and its verdict, but a late result never revives an
+        // expired or already terminal challenge, and it grants nothing.
+        const verdict = await settleVerdict(
+          result === 'expired' ? 'expired' : 'unknown',
+        );
+        return {
+          kind: 'superseded',
+          reason: row.status !== 'pending' ? 'verification_not_pending' : 'verification_expired',
+          verification: row,
+          verdict,
+        };
+      }
+
+      if (input.outcome === 'mismatched') {
+        // The slot was counted when it was reserved: a mismatch only decides what the challenge has
+        // left. A sibling slot that is still in flight could still answer — the one-pending rule means
+        // there is none for an API challenge — so the fenced count decides whether this is the final
+        // allowed mismatch.
+        const outstanding = await tx.verificationAttemptReservation.count({
+          where: {
+            companyId,
+            verificationId: input.verificationId,
+            outcome: 'pending',
+          },
+        });
+        const exhausted = row.attempts.used >= effectiveLimit && outstanding === 0;
+        const updated = await tx.$queryRaw<{ expiresAt: Date }[]>`
+          UPDATE "VerificationRecord" v
+          SET "status" = ${exhausted ? 'locked' : 'pending'}::"VerificationStatus",
+              "failureReason" = ${exhausted ? 'attempts_exhausted' : null},
+              "completedAt" = ${exhausted ? settledAt : null}::timestamptz
+          WHERE v."companyId" = ${companyId}::uuid
+            AND v."verificationId" = ${input.verificationId}::uuid
+            AND v."status" = 'pending'::"VerificationStatus"
+          RETURNING v."expiresAt"
+        `;
+        if (updated.length === 0) {
+          // The challenge moved between the locked read and this update: the mismatch is recorded
+          // against the slot, but the verdict stays `unknown`, which grants nothing.
+          const afterVerdict = await settleVerdict('unknown');
+          return {
+            kind: 'superseded',
+            reason: 'verification_not_pending',
+            verification: row,
+            verdict: afterVerdict,
+          };
+        }
+        await syncCaseSummary(
+          tx,
+          companyId,
+          input.verificationId,
+          scope.caseId,
+          exhausted ? 'locked' : 'pending',
+          updated[0].expiresAt,
+        );
+        const verdict = await settleVerdict(exhausted ? 'locked' : 'mismatched');
+        const after = await current(input.verificationId);
+        if (after === null) return { kind: 'not_found' };
+        return { kind: 'settled', verification: after, verdict, completion: null };
+      }
+
+      if (input.outcome === 'unknown') {
+        // Unavailable, timed out or interrupted: the slot stays spent and nothing is granted, and the
+        // verdict records that this submission has no answer rather than waiting for one.
+        const verdict = await settleVerdict('unknown');
+        const after = await current(input.verificationId);
+        if (after === null) return { kind: 'not_found' };
+        return { kind: 'settled', verification: after, verdict, completion: null };
+      }
+
+      // A match succeeds even when this was the last reserved slot: the count was spent at reservation
+      // time. The grant is good only until the deadline it was applied against, the submission that
+      // earned it is written in the same statement, and the sibling reconciliation is the API path's
+      // own: every pending slot of this challenge becomes `unknown` in this transaction, and its
+      // verdict is written only when the app settles that slot with an authoritative result.
+      const appliedExpiresAt = boundedExpiresAt.toISOString();
+      const updated = await tx.$queryRaw<{ caseId: string | null; expiresAt: Date }[]>`
+        UPDATE "VerificationRecord" v
+        SET "status" = 'succeeded'::"VerificationStatus",
+            "completedAt" = ${settledAt}::timestamptz,
+            "failureReason" = NULL,
+            "successfulSubmissionRef" = ${submissionRef}::uuid,
+            "expiresAt" = LEAST(v."expiresAt", ${appliedExpiresAt}::timestamptz)
+        WHERE v."companyId" = ${companyId}::uuid
+          AND v."verificationId" = ${input.verificationId}::uuid
+          AND v."status" = 'pending'::"VerificationStatus"
+        RETURNING v."caseId", v."expiresAt"
+      `;
+      if (updated.length === 0) {
+        const afterVerdict = await settleVerdict('unknown');
+        return {
+          kind: 'superseded',
+          reason: 'verification_not_pending',
+          verification: row,
+          verdict: afterVerdict,
+        };
+      }
+
+      await reconcilePendingReservations({
+        verificationId: input.verificationId,
+        caseId: updated[0].caseId,
+        at: settledAt,
+      });
+      await syncCaseSummary(
+        tx,
+        companyId,
+        input.verificationId,
+        scope.caseId,
+        'succeeded',
+        updated[0].expiresAt,
+      );
+      if (updated[0].caseId !== null) {
+        await recordFirstVerification(
+          tx,
+          companyId,
+          updated[0].caseId,
+          input.verificationId,
+          settledAt,
+        );
+      }
+
+      const verdict = await settleVerdict('verified');
+      // The outstanding completion commits with the grant it owes, under the same `(C, M, H)`, slot
+      // and instant: an exact retry of this submission reads this row and repairs it, and no reader can
+      // see a verified verdict without the completion the app must finish.
+      const completion = await insertProofCompletion(tx, {
+        companyId,
+        verificationId: input.verificationId,
+        submissionRef,
+        conversationId: scope.conversationId,
+        clientMessageId: scope.clientMessageId,
+        challengeAlias: scope.challengeAlias,
+        caseId: scope.caseId,
+        reservationId: input.reservationId,
+        attemptNumber: reservation.attemptNumber,
+        grantedAt: new Date(settledAt),
+      });
+      const after = await current(input.verificationId);
+      if (after === null) return { kind: 'not_found' };
+      return { kind: 'settled', verification: after, verdict, completion };
     },
 
     async findReservation(

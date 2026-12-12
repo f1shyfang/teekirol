@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createCaseWithOrigin } from '../../lib/case-origin.mjs';
 import { check } from './report.mjs';
 
 export const QA_AUTHORIZATION_CASES = [
@@ -103,7 +104,7 @@ export async function runQaAuthorizations({
   };
   for (const [index, caseId] of QA_AUTHORIZATION_CASES.entries()) {
     const issued = CASE_DATES[index] + 'T10:00:00.000Z';
-    await client.serviceCase.create({ data: { ...caseRow(companyId, caseId, issued, 800 + index), status: 'open' } });
+    await createCaseWithOrigin(client, { ...caseRow(companyId, caseId, issued, 800 + index), status: 'open' });
     const inboundId = await receive(caseId, issued, 'Which booking option remains available?');
     const recordReply = (text, minute) => store.transaction(companyId, ({ messages }) => messages.recordOutbound({
       contractVersion: '1.0', companyId, caseId, messageId: randomUUID(), inReplyToMessageId: inboundId,

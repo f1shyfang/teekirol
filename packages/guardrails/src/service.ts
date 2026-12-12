@@ -206,6 +206,24 @@ export interface ContentRecordRequest {
   readonly effects?: ContentEffects;
 }
 
+/**
+ * The admission discipline a caller asks for at one intake decision.
+ *
+ * `api_owned_intake` is the owned API's own discipline, and only the scoped web chat gate claims
+ * it: an inbound web chat intake that writes this delivery's checkpoint and no send intent. An
+ * accepted submission is recorded exactly as every other path records it — the same decision, the
+ * same stable identifiers, the same keyed binding and the same checkpoint — but a refusal costs
+ * less. The actual projection is decided before any keyed binding is computed, so a submission the
+ * policy blocks is one bounded refusal at the next sequence of this logical request: no fingerprint
+ * is claimed, no checkpoint and no send intent is written, and sequence 1 — the delivery's own
+ * admission — stays unspent for content the policy has not refused. A configuration that cannot be
+ * read is a retryable guard fault under this discipline rather than a block, so the caller's
+ * transaction rolls back without consuming that admission.
+ *
+ * A caller that passes nothing keeps the legacy discipline exactly, for the same request.
+ */
+export type ContentAdmissionMode = 'api_owned_intake';
+
 export interface GuardEvaluation {
   readonly decision: GuardDecision;
   readonly replayed: boolean;
@@ -1106,10 +1124,15 @@ export class GuardDecisionService {
    * A writer that must persist the decision together with the row it admits — the transcript
    * reply, for example — cannot open a second transaction around it. It passes its own scope
    * so the decision, the intent and the admitted content commit or roll back as one.
+   *
+   * `admission` names the discipline the caller takes its intake decision under. A request that
+   * does not match the discipline it asks for keeps the legacy one, so the mode can never widen
+   * what any other path records.
    */
   async evaluateContentWithin(
     scope: GuardScope,
     request: ContentRecordRequest,
+    admission?: ContentAdmissionMode,
   ): Promise<GuardEvaluation> {
       const now = this.deps.clock.now();
       const sequence = request.evaluationSequence ?? 1;
@@ -1117,6 +1140,16 @@ export class GuardDecisionService {
       // The complete projection this evaluation decides: the body and every other value the
       // effect delivers. They are judged together, so no field is admitted after the body.
       const projectionFields: readonly ContentProjectionField[] = request.projectionFields ?? [];
+      // The owned API's intake discipline, claimed only for the one shape that API admits: an
+      // inbound web chat intake that writes this delivery's checkpoint and no send intent. Any
+      // other request keeps the legacy discipline, whatever the caller asked for.
+      const apiIntakeAdmission =
+        admission === 'api_owned_intake' &&
+        stage === 'intake' &&
+        request.direction === 'inbound' &&
+        request.channel === 'web_chat' &&
+        request.effects?.inbox !== undefined &&
+        request.effects.outbox === undefined;
 
       const resolved = await this.readSettings(scope, request.companyId, now, {
         companyId: request.companyId,
@@ -1137,6 +1170,10 @@ export class GuardDecisionService {
         occurredAt: now,
       });
       if (resolved.kind === 'decision') {
+        // The owned API admits nothing under a configuration it cannot read, and it must not
+        // spend the delivery's admission deciding that: the refusal is a retryable guard fault
+        // here, so the caller's transaction rolls back and the submission can be tried again.
+        if (apiIntakeAdmission) throw new GuardUnavailableError('settings_unavailable');
         return { decision: resolved.decision, replayed: false };
       }
       const settings = resolved.settings;
@@ -1192,6 +1229,33 @@ export class GuardDecisionService {
       if (proofPresent) {
         return this.appendConflict(scope, request, settings.revision, now, 'verification_secret', [
           'verification_secret',
+        ]);
+      }
+
+      // The one aggregate this candidate is judged by, decided once and before anything is
+      // derived from it. Its inputs are the measured size of the complete submission rather than
+      // the trimmed projection, so a hard or active body cap, a malformed or payment-bearing
+      // body, a labelled verification answer and a profile that blocks by default are all
+      // decided here, from the text the caller actually submitted. The recording path below
+      // takes its disposition from this same value.
+      //
+      // Only the owned API's intake discipline decides it here. A legacy request keeps the place
+      // it always evaluated at — after the fingerprint claim and the recorded-scope reads below —
+      // so this early value is claimed for the one shape that has to refuse before it claims a
+      // keyed binding, and every other path keeps its original order.
+      const earlyPolicy = apiIntakeAdmission
+        ? evaluateProjectionPolicy(policyInput, projectionFields)
+        : undefined;
+
+      // The owned API records a policy block as one bounded refusal before any keyed binding
+      // exists. The refusal is appended at the next sequence of this logical request — never at
+      // sequence 1, which is this delivery's own admission — so it claims no fingerprint, writes
+      // no checkpoint and no send intent, and leaves that admission unspent for content the
+      // policy has not refused.
+      if (earlyPolicy !== undefined && earlyPolicy.outcome === 'block') {
+        const reason = earlyPolicy.winningRule ?? earlyPolicy.reasonCodes[0] ?? 'allowed';
+        return this.appendConflict(scope, request, settings.revision, now, reason, [
+          ...new Set<GuardReasonCode>([...earlyPolicy.checkedRules, reason]),
         ]);
       }
 
@@ -1277,9 +1341,12 @@ export class GuardDecisionService {
       }
 
       // --------------------------------------------------------------------- decide
-      // One disposition covers the whole projection. A refused subsidiary value blocks the
-      // body with it, so the effect is never allowed on half-checked content.
-      const policy = evaluateProjectionPolicy(policyInput, projectionFields);
+      // One disposition covers the whole projection. The owned API took it before the keyed
+      // binding above and reuses that value here; every other request decides it now, where it has
+      // always been decided, so a legacy path evaluates the policy once and in its original place.
+      // A refused subsidiary value blocks the body with it, so the effect is never allowed on
+      // half-checked content.
+      const policy = earlyPolicy ?? evaluateProjectionPolicy(policyInput, projectionFields);
 
       const decision = buildGuardDecision({
         companyId: request.companyId,
@@ -1689,71 +1756,89 @@ export class GuardDecisionService {
    * denial still belongs to an authenticated company and endpoint, so it leaves a typed
    * block. Nothing from the rejected item is recorded: the caller supplies only a bounded
    * reason and the stable scope the item belongs to.
+   *
+   * A caller that holds a transaction of its own records the same block through
+   * `recordRefusalWithin`.
    */
   async recordRefusal(request: RefusalRecordRequest): Promise<GuardEvaluation> {
+    return this.deps.store.transaction(request.companyId, (scope) =>
+      this.recordRefusalWithin(scope, request),
+    );
+  }
+
+  /**
+   * The same refusal inside a transaction the caller already owns.
+   *
+   * A store that admits an authenticated submission together with its own rows cannot open a
+   * second transaction around the refusal, so it passes the scope it already holds: the typed
+   * block, the sequence it takes and the settings revision it names commit or roll back with
+   * that work. Nothing else changes — the disposition, the reason, the replay and the conflict
+   * handling are the ones the standalone path records.
+   */
+  async recordRefusalWithin(
+    scope: GuardScope,
+    request: RefusalRecordRequest,
+  ): Promise<GuardEvaluation> {
     const now = request.occurredAt ?? this.deps.clock.now();
     const sequence = request.evaluationSequence ?? 1;
-
-    return this.deps.store.transaction(request.companyId, async (scope) => {
-      const resolved = await this.readSettings(scope, request.companyId, now, {
-        companyId: request.companyId,
-        logicalRequestId: request.logicalRequestId,
-        evaluationSequence: sequence,
-        stage: request.stage,
-        ...(request.direction === undefined ? {} : { direction: request.direction }),
-        ...(request.channel === undefined ? {} : { channel: request.channel }),
-        actor: request.actor,
-        ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
-        ...(request.messageId === undefined ? {} : { messageId: request.messageId }),
-        ...(request.previousDecisionId === undefined
-          ? {}
-          : { previousDecisionId: request.previousDecisionId }),
-        ...(request.businessDecisionId === undefined
-          ? {}
-          : { businessDecisionId: request.businessDecisionId }),
-        occurredAt: now,
-      });
-      if (resolved.kind === 'decision') {
-        return { decision: resolved.decision, replayed: false };
-      }
-      const settings = resolved.settings;
-      const prior = await scope.decisions.find(
-        request.companyId,
-        request.logicalRequestId,
-        request.stage,
-        sequence,
-      );
-      const decision = blockDecision({
-        companyId: request.companyId,
-        logicalRequestId: request.logicalRequestId,
-        evaluationSequence: sequence,
-        stage: request.stage,
-        ...(request.direction === undefined ? {} : { direction: request.direction }),
-        ...(request.channel === undefined ? {} : { channel: request.channel }),
-        actor: request.actor,
-        ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
-        ...(request.messageId === undefined ? {} : { messageId: request.messageId }),
-        ...(request.previousDecisionId === undefined
-          ? {}
-          : { previousDecisionId: request.previousDecisionId }),
-        ...(request.businessDecisionId === undefined
-          ? {}
-          : { businessDecisionId: request.businessDecisionId }),
-        settingsRevision: settings.revision,
-        reason: request.reason,
-        occurredAt: now,
-        checkedRules: request.checkedRules ?? [request.reason],
-      });
-
-      const appended = await this.append(scope, decision);
-      if (appended.kind === 'conflict') {
-        return this.appendRefusalConflict(scope, request, settings.revision, now);
-      }
-      if (appended.kind === 'duplicate') {
-        return this.replayEvaluation(scope, prior ?? decision);
-      }
-      return { decision, replayed: false };
+    const resolved = await this.readSettings(scope, request.companyId, now, {
+      companyId: request.companyId,
+      logicalRequestId: request.logicalRequestId,
+      evaluationSequence: sequence,
+      stage: request.stage,
+      ...(request.direction === undefined ? {} : { direction: request.direction }),
+      ...(request.channel === undefined ? {} : { channel: request.channel }),
+      actor: request.actor,
+      ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
+      ...(request.messageId === undefined ? {} : { messageId: request.messageId }),
+      ...(request.previousDecisionId === undefined
+        ? {}
+        : { previousDecisionId: request.previousDecisionId }),
+      ...(request.businessDecisionId === undefined
+        ? {}
+        : { businessDecisionId: request.businessDecisionId }),
+      occurredAt: now,
     });
+    if (resolved.kind === 'decision') {
+      return { decision: resolved.decision, replayed: false };
+    }
+    const settings = resolved.settings;
+    const prior = await scope.decisions.find(
+      request.companyId,
+      request.logicalRequestId,
+      request.stage,
+      sequence,
+    );
+    const decision = blockDecision({
+      companyId: request.companyId,
+      logicalRequestId: request.logicalRequestId,
+      evaluationSequence: sequence,
+      stage: request.stage,
+      ...(request.direction === undefined ? {} : { direction: request.direction }),
+      ...(request.channel === undefined ? {} : { channel: request.channel }),
+      actor: request.actor,
+      ...(request.caseId === undefined ? {} : { caseId: request.caseId }),
+      ...(request.messageId === undefined ? {} : { messageId: request.messageId }),
+      ...(request.previousDecisionId === undefined
+        ? {}
+        : { previousDecisionId: request.previousDecisionId }),
+      ...(request.businessDecisionId === undefined
+        ? {}
+        : { businessDecisionId: request.businessDecisionId }),
+      settingsRevision: settings.revision,
+      reason: request.reason,
+      occurredAt: now,
+      checkedRules: request.checkedRules ?? [request.reason],
+    });
+
+    const appended = await this.append(scope, decision);
+    if (appended.kind === 'conflict') {
+      return this.appendRefusalConflict(scope, request, settings.revision, now);
+    }
+    if (appended.kind === 'duplicate') {
+      return this.replayEvaluation(scope, prior ?? decision);
+    }
+    return { decision, replayed: false };
   }
 
   /**

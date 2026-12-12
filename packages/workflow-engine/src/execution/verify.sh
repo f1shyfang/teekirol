@@ -35,7 +35,7 @@ trap 'rm -rf "$package/dist-test" "$tmp"' EXIT
 
 echo "== compile and run the execution tests"
 (cd "$package" && rm -rf dist-test && "$tsc" -p tsconfig.json --outDir dist-test --rootDir src)
-node --test "$package/dist-test/execution/tests/"
+node --test "$package/dist-test/execution/tests/*.test.js"
 
 echo "== typecheck apps/api/src/operations against the package sources"
 cat >"$tmp/tsconfig.api.json" <<JSON

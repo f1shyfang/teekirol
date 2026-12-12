@@ -143,6 +143,6 @@ echo "==> running the PostgreSQL suite"
   "$TSC" -p tsconfig.test.json && \
   TEST_DATABASE_URL="$DATABASE_URL" \
   TEST_LEGACY_EXECUTION_ID="$LEGACY_EXECUTION" \
-  node --test --test-concurrency=1 dist-test/test/postgres )
+  node --test --test-concurrency=1 "dist-test/test/postgres/*.test.js" )
 
 echo "==> verification passed"

@@ -1,0 +1,43 @@
+# CI-only, hash-locked wheels for the isolated prepared-recovery lane's fixture interpreter.
+#
+# Not a runtime or SDK dependency of the product: this file exists so the hosted lane can install
+# FastAPI 0.115.12, Uvicorn 0.34.2 and PyYAML 6.0.4, plus their transitive closure, offline into the
+# staged `site-packages` the boundary's interpreter reads. Every requirement names one Linux x64
+# cp312 or universal (`py3-none-any`) wheel, and the digest is the SHA-256 of the exact wheel file
+# that was acquired and verified before any fixture ran.
+#
+# Pins were read from each wheel's own `.dist-info/METADATA` (Name, Version). The lane runs
+#   python -m pip download --require-hashes --only-binary=:all: -r <this file> -d wheelhouse
+# with the public index, then installs with
+#   python -m pip install --no-index --find-links wheelhouse --require-hashes -r <this file>
+# so nothing resolves at install time and every artifact is verified byte for byte. There is no
+# fallback and no unhashed requirement.
+#
+# Refresh the digests together with the pins; a wheel that changes without a version change must
+# fail here rather than silently re-resolve.
+annotated-types==0.8.0 \
+    --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+anyio==4.16.0 \
+    --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
+click==8.5.1 \
+    --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+fastapi==0.115.12 \
+    --hash=sha256:e94613d6c05e27be7ffebdd6ea5f388112e5e430c8f7d6494a9d1d88d43e814d
+h11==0.16.0 \
+    --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+idna==3.21 \
+    --hash=sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7
+pydantic-core==2.50.5 \
+    --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d
+pydantic==2.14.4 \
+    --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
+pyyaml==6.0.4 \
+    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0
+starlette==0.46.2 \
+    --hash=sha256:595633ce89f8ffa71a015caed34a5b2dc1c0cdb3f0f1fbd1e69339cf2abeec35
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+typing-inspection==0.4.5 \
+    --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
+uvicorn==0.34.2 \
+    --hash=sha256:deb49af569084536d269fe0a6d67e3754f104cf03aba7c11c40f01aadf33c403

@@ -55,7 +55,12 @@ for (let index = 0; index < argv.length; index += 1) {
   }
 }
 
-const suite = spawnSync(process.execPath, ['--test', '--test-reporter=spec', here], {
+// Node 22 resolves an `--test` path as a module, so a bare directory becomes a
+// failing pseudo-test. Pass an absolute glob instead: spawnSync takes an argv
+// array, so the pattern reaches Node unquoted and Node expands it.
+const suiteGlob = resolve(here, '**', '*.test.mjs');
+
+const suite = spawnSync(process.execPath, ['--test', '--test-reporter=spec', suiteGlob], {
   cwd: repoRoot,
   encoding: 'utf8',
   timeout: 120_000,

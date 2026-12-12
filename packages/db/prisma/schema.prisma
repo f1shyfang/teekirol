@@ -107,6 +107,9 @@ model Company {
   analyticsDeletionEpochs  AnalyticsDeletionEpoch[]
   analyticsDeletionClock   AnalyticsDeletionClock?
   analyticsDeletionFences  AnalyticsDeletionFence[]
+  /// Conversations API ownership roots. These relations add no column.
+  conversationPrincipals ConversationPrincipal[]
+  conversations          Conversation[]
 }
 
 enum Channel {
@@ -295,6 +298,9 @@ enum AuditEventKind {
   operation_reconciled
   handoff_started
   handoff_completed
+  /// A turn whose challenge issuance ended terminally: the prompt is withheld and the hold is
+  /// released in the same commit. No reason, binding or content is recorded with it.
+  verification_withheld
 }
 
 enum MessageDirection {
@@ -346,6 +352,12 @@ model ServiceCase {
   handoffs       HandoffRecord[]
   auditEvents    AuditEventRecord[]
   guardDecisions GuardDecisionRecord[]
+  /// The mandatory trusted origin, written with the case and never widened.
+  origin         CaseOriginRecord?
+  originQuarantines CaseOriginQuarantine[]
+  /// The partner conversation bound to this case. One at most, by a unique index on
+  /// `Conversation(companyId, caseId)`; this relation adds no column.
+  conversation Conversation?
   /// Team of Agents coordination. These relations add no column to ServiceCase.
   coordinationRuns      CoordinationRun[]
   outreachConsents      OutreachConsent[]
@@ -428,6 +440,8 @@ model CaseMessage {
   analyticsTurnProvenance AnalyticsTurnProvenance?
   analyticsReplyBasis   AnalyticsReplyBasis?
   analyticsHolds        AnalyticsResolutionHold[]
+  /// The one Conversations transcript membership this exact message may hold, if any.
+  transcriptMembership  ConversationMessageVisibility?
 
   @@unique([companyId, messageId])
   @@index([companyId, caseId, createdAt])
@@ -463,6 +477,8 @@ model VerificationRecord {
   secretsRecorded         Boolean                          @default(false)
   reservations            VerificationAttemptReservation[]
   outreachConsents        OutreachConsent[]
+  /// The API-only proof scope of this challenge, when it was issued through Conversations.
+  proofScope              ConversationProofScope?
 
   @@unique([companyId, verificationId])
   @@index([companyId, caseId, startedAt])
@@ -498,14 +514,30 @@ model VerificationAttemptReservation {
   /// submission and is never matched by a repeat. Unique per challenge, so one submission can
   /// never hold two slots however often, or however concurrently, it is presented.
   submissionRef      String?                    @db.Uuid
+  /// The exact public submission identity `S` this slot was counted for, as the caller presented it.
+  ///
+  /// This is routing metadata the partner already holds and the platform already answers with — the
+  /// canonical lowercase UUIDv4 a submission is addressed by — never proof, a hash of proof, the raw
+  /// subject, the offered code or the challenge handle. It is written by the API reservation only, in
+  /// the same statement as `submissionRef` and beside it, so the two can never describe different
+  /// submissions; the pair is uniquely scoped to the verification and immutable, exactly as the slot
+  /// is. Nullable: a slot written before this column existed, or one whose caller named no canonical
+  /// public identifier, belongs to no reportable `S` and is never described as one.
+  apiSubmissionId    String?                    @db.Uuid
 
   @@unique([companyId, verificationId, attemptNumber], map: "VerificationAttemptReservation_companyId_verificationId_attempt")
   // Named explicitly: the generated name for this index outruns PostgreSQL's 63-byte identifier
   // limit, which truncates it to a different string than Prisma's own truncation and reports drift
   // against the migration. One short name, written identically here and in the migration.
   @@unique([companyId, verificationId, submissionRef], map: "VerificationReservation_scope_submission_key")
+  // One public `S` names one slot of one verification, however often it is presented; like the index
+  // above, the short name is written identically here and in the migration that creates it.
+  @@unique([companyId, verificationId, apiSubmissionId], map: "VerificationReservation_scope_api_submission_key")
   @@index([companyId, verificationId, outcome], map: "VerificationAttemptReservation_companyId_verificationId_outcome")
   @@index([companyId, outcome, reservedAt])
+
+  /// The immutable verdict this slot settled with, when it was settled through the API path.
+  verdict ConversationProofVerdict?
 }
 
 model ActionProposalRecord {
@@ -809,6 +841,7 @@ enum GuardReasonCode {
   guard_decision_unavailable
   guard_key_missing
   replay_conflict
+  turn_pending
   body_too_large
   subject_too_large
   sms_segments_exceeded
@@ -950,6 +983,8 @@ model GuardDecisionRecord {
   inboxCheckpoints  GuardInboxCheckpoint[]    @relation("GuardInboxDecision")
   outboxIntents     GuardOutboxIntent[]       @relation("GuardOutboxDecision")
   legacyQuarantines LegacyContentQuarantine[] @relation("LegacyQuarantineDecision")
+  /// Admissions authorized by this decision; deleted payloads null the link, never the receipt.
+  conversationReceipts ConversationReceipt[]
 
   // Explicit short names: the generated names for the scope unique index exceed the
   // 63-character PostgreSQL identifier limit and would be silently truncated.
@@ -991,7 +1026,13 @@ model GuardInboxCheckpoint {
   completionToken  String?             @db.VarChar(80)
 
   @@unique([companyId, channel, deliveryRef], map: "GuardInbox_company_channel_delivery_key")
+  /// Tenant-scoped checkpoint identity, so a conversation receipt can bind its checkpoint by
+  /// `(companyId, checkpointId)` and cannot cite another company's payload.
+  @@unique([companyId, checkpointId], map: "GuardInbox_company_checkpoint_key")
   @@index([companyId, logicalRequestId], map: "GuardInbox_company_request_idx")
+  /// Admissions whose sanitized payload this checkpoint holds; retention deletes the
+  /// checkpoint and nulls the link on the retained receipt. This relation adds no column.
+  conversationReceipts ConversationReceipt[]
 }
 
 model GuardOutboxIntent {
@@ -2591,4 +2632,932 @@ model AnalyticsEvidenceReadAudit {
   company Company @relation(fields: [companyId], references: [companyId], onDelete: Cascade)
 
   @@index([companyId, occurredAt, auditId])
+}
+
+// ---------------------------------------------------------------------------
+// Case origin and the booking-capability fence.
+//
+// A case's origin is written once, in the transaction that creates the case, and it carries
+// the maximum capability that case may ever exercise. The migration installs the guarantees
+// the application cannot grant itself:
+//
+//   - a deferred constraint trigger refuses to commit a ServiceCase with no origin row, so an
+//     old writer that knows nothing about origin cannot create a case at all;
+//   - origin rows accept exactly one update (proven -> ambiguous, capability -> read_only) and
+//     no delete, so a later path cannot widen what a case may do;
+//   - a writer generation below the cutover minimum is refused, so an out-of-date adapter
+//     cannot present itself as the current writer;
+//   - proposal, confirmation, approval and operation rows are refused unless the bound case is
+//     a proven `legacy_booking` case, which fences old binaries that never read a flag.
+//
+// Evidence rows name the stored row that proves the classification. They hold identifiers,
+// never addresses, text, codes or proofs.
+// ---------------------------------------------------------------------------
+
+enum CaseOriginKind {
+  conversations_v1
+  legacy_web_chat
+  legacy_channel
+  unproven
+}
+
+enum CaseCapability {
+  read_and_handoff
+  legacy_booking
+  read_only
+}
+
+enum CaseOriginClassification {
+  proven
+  ambiguous
+}
+
+enum CaseOriginEvidenceKind {
+  writer_declaration
+  customer_participant
+  inbound_delivery
+  guard_decision
+  audit_event
+  operation_chain
+}
+
+enum CaseOriginPurpose {
+  prepare
+  confirmation
+  approval
+  effect_claim
+  dispatch
+  reconciliation
+  projection
+  cutover
+}
+
+enum CaseOriginRefusal {
+  conversations_v1_origin
+  ambiguous_origin
+  capability_exceeded
+  missing_origin
+}
+
+/// The cutover fence. One row; `minimumWriterGeneration` may only rise.
+model CaseOriginPolicy {
+  policyId                String   @id @db.VarChar(32)
+  minimumWriterGeneration Int
+  enforcedAt              DateTime @db.Timestamptz(3)
+  updatedAt               DateTime @db.Timestamptz(3)
+}
+
+/// The trusted origin of one case and its capability ceiling.
+model CaseOriginRecord {
+  companyId        String                   @db.Uuid
+  caseId           String                   @db.Uuid
+  serviceCase      ServiceCase              @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  origin           CaseOriginKind
+  capability       CaseCapability
+  classification   CaseOriginClassification
+  /// The writer generation that recorded this row; never below the cutover minimum.
+  writerGeneration Int
+  classifiedAt     DateTime                 @db.Timestamptz(3)
+  updatedAt        DateTime                 @db.Timestamptz(3)
+
+  evidence CaseOriginEvidence[]
+
+  @@id([companyId, caseId])
+}
+
+/// One immutable reference to the row that proves part of the classification.
+model CaseOriginEvidence {
+  companyId  String                @db.Uuid
+  caseId     String                @db.Uuid
+  kind       CaseOriginEvidenceKind
+  /// The stored row's identifier inside this tenant: a participant, message, decision,
+  /// audit event, operation, or the writer's own generation token.
+  reference  String                @db.VarChar(200)
+  observedAt DateTime?             @db.Timestamptz(3)
+  caseOrigin CaseOriginRecord      @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+
+  @@id([companyId, caseId, kind, reference])
+}
+
+/// One recorded refusal to mutate a booking through a case.
+///
+/// A refusal is a committed outcome, not an exception: the caller writes it and then returns.
+/// `(companyId, caseId, purpose, targetKey)` makes a repeated attempt idempotent, so a retried
+/// worker records one refusal per target rather than a row per poll.
+model CaseOriginQuarantine {
+  quarantineId String              @id @db.Uuid
+  companyId    String              @db.Uuid
+  caseId       String              @db.Uuid
+  serviceCase  ServiceCase         @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict)
+  purpose      CaseOriginPurpose
+  /// The operation the refusal fences, or `case` when the attempt had no operation yet.
+  targetKey    String              @db.VarChar(80)
+  refusal      CaseOriginRefusal
+  operationId  String?             @db.Uuid
+  detectedAt   DateTime            @db.Timestamptz(3)
+
+  @@unique([companyId, caseId, purpose, targetKey])
+  @@index([companyId, caseId, detectedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Conversations API: credential ownership and durable intake (phase 2).
+//
+// These rows are additive. They hold the offline fixture's partner credentials, the
+// conversation that a verified partner started, and the receipt and turn that make one
+// intake attempt durable. No public route, challenge or provider row is defined here.
+//
+// Scoping is structural, as elsewhere in this schema, and it carries the *principal*, not just
+// the company: a kid can only reference its own principal's company and endpoint, an owner only
+// its own principal, a subject alias only its own owner *and* that owner's principal, a
+// conversation only its owner's principal, and a receipt only its own conversation's principal.
+// An alias for one principal cannot be hung off the owner of another principal in the same
+// company, and an admitting or reauthorized kid cannot come from a sibling principal, because the
+// foreign keys overlap on `(companyId, principalId)`. A binding for another tenant or another
+// principal is refused by the database, not by review.
+//
+// The admitted evidence is bound, not just referenced. The receipt's checkpoint is a
+// tenant-scoped composite foreign key, and a deferred check requires that checkpoint to carry the
+// receipt's own delivery, message and decision, and that decision to be the bound intake verdict.
+// Retention therefore has to clear the receipt's payload, witness and retry binding first and
+// delete the checkpoint afterwards; the foreign key refuses the other order.
+//
+// Secrets, subjects, text and proofs are never stored. A kid keeps a keyed digest of its
+// secret, a subject alias keeps a versioned keyed HMAC, and a receipt keeps a keyed witness of
+// the exact submitted text: three domains with distinct keys, all rotated by version rather than
+// rehashed in place.
+// ---------------------------------------------------------------------------
+
+/// The four scopes a partner credential can hold. Handoff requests use send plus read.
+enum ConversationScope {
+  conversations_start
+  conversations_send
+  conversations_read
+  conversations_verify
+}
+
+/// The durable outcome of one admitted message id.
+///
+/// `accepted` is the receipt for admitted work. `negative` is the content-free tombstone that
+/// answers a bodyless retry for a message id that never committed: it is only an occupied key, so
+/// it carries no acceptance time, message id, admitting kid, decision, checkpoint, replay
+/// deadline, work or turn slot. `spent` is the admitted receipt once replay access has expired: it
+/// keeps its identity, decision and disposition, loses payload, witness and the retry binding, and
+/// remains answerable as `409 replay_unavailable`.
+enum ConversationReceiptState {
+  accepted
+  negative
+  spent
+}
+
+/// One provisioned partner principal: a permanent random UUID pinned to one company and one
+/// configured endpoint, with the widest scope ceiling it may ever present.
+///
+/// `companyId`, `endpoint` and `scopeCeiling` are immutable, so changing company or endpoint
+/// requires a new principal. `retiredAt` is one-way: a retired principal fences every outstanding
+/// conversation and work row it owns.
+model ConversationPrincipal {
+  principalId  String            @id @db.Uuid
+  companyId    String            @db.Uuid
+  company      Company           @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  /// The fixture composition this principal belongs to.
+  endpoint     String            @db.VarChar(120)
+  scopeCeiling ConversationScope[]
+  createdAt    DateTime          @db.Timestamptz(3)
+  retiredAt    DateTime?         @db.Timestamptz(3)
+
+  kids           ConversationKid[]
+  owners         ConversationOwner[]
+  subjectAliases ConversationSubjectAlias[]
+  /// The fixed-window request budgets of this exact scope.
+  httpBudgets    ConversationHttpBudget[]
+
+  /// Tenant-scoped principal identity for the owner and kid foreign keys.
+  @@unique([companyId, principalId], map: "ConversationPrincipal_company_key")
+  /// The exact scope tuple an owner, kid or alias has to agree with.
+  @@unique([companyId, principalId, endpoint], map: "ConversationPrincipal_scope_key")
+  @@index([companyId, retiredAt], map: "ConversationPrincipal_company_retired_idx")
+}
+
+/// One bearer credential of a principal, keyed by its canonical lowercase UUID kid.
+///
+/// The secret is compared in constant time against `keyDigest`, which is a keyed digest under
+/// `digestKeyVersion`; the secret itself is never persisted. `scopes` is this kid's grant and may
+/// be narrower than the principal's ceiling. Effective scopes are the intersection. An overlapping
+/// old kid carries `expiresAt`, which a later write may only tighten — never clear, never push
+/// later — and `revokedAt`, which takes effect at the next authority check and is never lifted.
+model ConversationKid {
+  kidId            String                @id @db.Uuid
+  companyId        String                @db.Uuid
+  principalId      String                @db.Uuid
+  endpoint         String                @db.VarChar(120)
+  principal        ConversationPrincipal @relation(fields: [companyId, principalId, endpoint], references: [companyId, principalId, endpoint], onDelete: Restrict, map: "ConversationKid_principal_fkey")
+  keyDigest        String                @db.VarChar(80)
+  digestKeyVersion String                @db.VarChar(32)
+  scopes           ConversationScope[]
+  createdAt        DateTime              @db.Timestamptz(3)
+  expiresAt        DateTime?             @db.Timestamptz(3)
+  revokedAt        DateTime?             @db.Timestamptz(3)
+
+  admittingReceipts ConversationReceipt[]          @relation("ReceiptAdmittingKid")
+  eligibleReceipts  ConversationReceipt[]          @relation("ReceiptEligibleKid")
+  authorities       ConversationReceiptAuthority[]
+
+  @@unique([companyId, kidId], map: "ConversationKid_company_key")
+  /// The key a receipt and a reauthorization row must match to prove the kid is this principal's,
+  /// not merely this company's.
+  @@unique([companyId, principalId, kidId], map: "ConversationKid_principal_kid_key")
+  @@index([companyId, revokedAt], map: "ConversationKid_company_revoked_idx")
+}
+
+/// One durable subject owner of a principal.
+///
+/// The owner is what a conversation belongs to, so credential rotation and subject-key rotation
+/// keep the same owner row. The subject is not stored: see the alias below. The owner's principal
+/// is part of its own identity key, so nothing may attach an alias or a conversation to this owner
+/// while naming a different principal of the same company.
+model ConversationOwner {
+  ownerId     String                @id @db.Uuid
+  companyId   String                @db.Uuid
+  principalId String                @db.Uuid
+  principal   ConversationPrincipal @relation(fields: [companyId, principalId], references: [companyId, principalId], onDelete: Restrict, map: "ConversationOwner_principal_fkey")
+  createdAt   DateTime              @db.Timestamptz(3)
+
+  aliases       ConversationSubjectAlias[]
+  conversations Conversation[]
+
+  /// The owner together with its exact principal, for the alias and conversation foreign keys.
+  @@unique([companyId, principalId, ownerId], map: "ConversationOwner_principal_owner_key")
+}
+
+/// One versioned keyed HMAC of a partner subject, scoped to its exact principal, company, owner
+/// and endpoint.
+///
+/// The raw subject never reaches the database. Lookup hashes the presented subject under the
+/// current `hmacKeyVersion` and matches this tuple. Rotation writes a new versioned alias for the
+/// same durable owner; an alias is never rewritten, so a request cannot re-point an existing
+/// binding at another subject, another owner or another principal.
+model ConversationSubjectAlias {
+  aliasId         String                @id @db.Uuid
+  companyId       String                @db.Uuid
+  ownerId         String                @db.Uuid
+  principalId     String                @db.Uuid
+  endpoint        String                @db.VarChar(120)
+  /// The owner and the principal are one binding: the tuple has to be an owner of *this*
+  /// principal, so an alias can never be hung off a sibling principal's owner.
+  owner           ConversationOwner     @relation(fields: [companyId, principalId, ownerId], references: [companyId, principalId, ownerId], onDelete: Restrict, map: "ConversationAlias_owner_fkey")
+  principal       ConversationPrincipal @relation(fields: [companyId, principalId, endpoint], references: [companyId, principalId, endpoint], onDelete: Restrict, map: "ConversationAlias_principal_fkey")
+  hmacKeyVersion  String                @db.VarChar(32)
+  subjectHmac     String                @db.VarChar(80)
+  createdAt       DateTime              @db.Timestamptz(3)
+
+  @@unique([companyId, principalId, endpoint, hmacKeyVersion, subjectHmac], map: "ConversationAlias_scope_key")
+}
+
+/// One partner conversation: the durable public C, its per-owner start key K and its private
+/// internal session and address.
+///
+/// `conversationId` is the only public identifier and is globally unique. The internal session and
+/// the address are *separately generated* random UUIDv4 values inside the reserved
+/// `conversations-session_` and `conversations-address_` namespaces, so neither has the shape of a
+/// legacy session or address and neither can be derived from C; the migration refuses a value
+/// whose suffix is C itself. The legacy resolver never stores or resolves them, so a client-chosen
+/// address can never name, adopt or be mistaken for an API conversation, and there is no address
+/// alias to a case. Both are never returned to the caller.
+///
+/// `(companyId, ownerId, startKey)` is unique for the owner's lifetime and the row is retained
+/// after retirement as the start-key tombstone. `(companyId, caseId)` is unique, so an API case has
+/// exactly one conversation and a conversation has at most one case; the case link is written once,
+/// after the case, its origin, its evidence and the original customer address are proven in one
+/// commit, and is immutable afterwards.
+///
+/// `admissionCounter` is the committed admission order. A service takes the conversation row lock,
+/// advances this counter, and only then writes the receipt that cites the new value, so draining
+/// outstanding work follows the order the admissions actually committed in.
+model Conversation {
+  conversationId   String            @id @db.Uuid
+  companyId        String            @db.Uuid
+  company          Company           @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  ownerId          String            @db.Uuid
+  principalId      String            @db.Uuid
+  owner            ConversationOwner @relation(fields: [companyId, principalId, ownerId], references: [companyId, principalId, ownerId], onDelete: Restrict, map: "Conversation_owner_fkey")
+  /// K: the partner's UUIDv4 idempotency key for starting this conversation.
+  startKey         String            @db.Uuid
+  /// The internal session id: `conversations-session_` plus an independently generated UUIDv4.
+  sessionId        String            @unique @db.VarChar(64)
+  /// `conversations-address_` plus an independently generated UUIDv4, never derived from C.
+  address          String            @unique @db.VarChar(64)
+  caseId           String?           @db.Uuid
+  serviceCase      ServiceCase?      @relation(fields: [companyId, caseId], references: [companyId, caseId], onDelete: Restrict, map: "Conversation_company_case_fkey")
+  /// Committed admissions so far. Monotonic, advanced under the conversation row lock.
+  admissionCounter BigInt            @default(0)
+  /// The committed visibility order of this conversation's transcript. A stamp takes the
+  /// conversation row lock, advances this counter and writes the member that cites the new value, so
+  /// the sequence follows commit order rather than a business timestamp.
+  visibilityCounter BigInt           @default(0)
+  createdAt        DateTime          @db.Timestamptz(3)
+  /// Creation plus the retention window: services stop work and retire by this deadline.
+  retireAt         DateTime          @db.Timestamptz(3)
+  retiredAt        DateTime?         @db.Timestamptz(3)
+  updatedAt        DateTime          @updatedAt @db.Timestamptz(3)
+
+  receipts    ConversationReceipt[]
+  authorities ConversationReceiptAuthority[]
+  turns       ConversationTurn[]
+  /// Prepared issuance intents of this conversation, and the same rows through the case they name.
+  issuanceIntents     ConversationIssuanceIntent[]
+  issuanceCaseIntents ConversationIssuanceIntent[] @relation("ConversationIssuanceCase")
+  /// The API-only proof scopes, verdicts and completions of this conversation's challenges.
+  proofScopes         ConversationProofScope[]
+  proofVerdicts       ConversationProofVerdict[]
+  proofCompletions    ConversationProofCompletion[]
+  /// The persisted transcript membership of this conversation, in committed visibility order.
+  visibleMessages     ConversationMessageVisibility[]
+
+  /// One conversation per owner and start key, kept as a tombstone across retirement.
+  @@unique([companyId, ownerId, startKey], map: "Conversation_owner_start_key")
+  @@unique([companyId, conversationId], map: "Conversation_company_key")
+  /// The case together with the conversation it is bound to, so a prepared issuance intent can only
+  /// name a case that is *this* conversation's own case.
+  @@unique([companyId, conversationId, caseId], map: "Conversation_company_conversation_case_key")
+  /// The conversation's exact principal, for the receipt and reauthorization foreign keys.
+  @@unique([companyId, principalId, conversationId], map: "Conversation_company_principal_key")
+  /// One API conversation per API case.
+  @@unique([companyId, caseId], map: "Conversation_company_case_key")
+  @@index([retireAt], map: "Conversation_retire_idx")
+}
+
+/// One admitted message id of one conversation: the 202 receipt and the durable work row.
+///
+/// `(conversationId, clientMessageId)` is the unique (C, M) identity, shared by the admitted
+/// receipt and by the content-free negative tombstone; the two are told apart by `state` and by an
+/// exact shape check. An admitted row carries the derived `messageId`, the stable `inboundRef`
+/// delivery the worker and an explicit retry resolve the work by, `acceptedAt`, the admitting kid,
+/// the admission ordinal, the replay deadline and the decision; a negative row carries none of
+/// them, so a missing retry identity can never be answered from a fabricated admission. Identity,
+/// admitting kid, decision, witness lifetime and the replay deadline are immutable.
+///
+/// The exact-text witness is a keyed HMAC under `witnessKeyVersion`, written at admission and only
+/// ever cleared, and never valid past the gate's 24-hour window. `checkpointId` is the sanitized
+/// checkpoint, tenant-scoped by its foreign key and matched to this receipt's delivery, message and
+/// decision by a deferred check; retention clears the pointer, the witness and the retry binding
+/// before the checkpoint row may be deleted. The receipt outlives all three, as the spent identity.
+model ConversationReceipt {
+  conversationId    String                   @db.Uuid
+  clientMessageId   String                   @db.Uuid
+  companyId         String                   @db.Uuid
+  principalId       String                   @db.Uuid
+  conversation      Conversation             @relation(fields: [companyId, principalId, conversationId], references: [companyId, principalId, conversationId], onDelete: Restrict, map: "ConversationReceipt_conversation_fkey")
+  /// Null only for a `negative` tombstone: nothing was admitted, so no identity is derived.
+  messageId         String?                  @db.Uuid
+  inboundRef        String?                  @db.VarChar(200)
+  acceptedAt        DateTime?                @db.Timestamptz(3)
+  /// The committed admission order allocated from `Conversation.admissionCounter`.
+  admissionOrdinal  BigInt?
+  admittingKidId    String?                  @db.Uuid
+  admittingKid      ConversationKid?         @relation("ReceiptAdmittingKid", fields: [companyId, principalId, admittingKidId], references: [companyId, principalId, kidId], onDelete: Restrict, map: "ConversationReceipt_admitting_kid_fkey")
+  /// The kid an authorized bodyless retry bound to this exact receipt, if any; cleared when spent.
+  eligibleKidId     String?                  @db.Uuid
+  eligibleKid       ConversationKid?         @relation("ReceiptEligibleKid", fields: [companyId, principalId, eligibleKidId], references: [companyId, principalId, kidId], onDelete: Restrict, map: "ConversationReceipt_eligible_kid_fkey")
+  witnessDigest     String?                  @db.VarChar(80)
+  witnessKeyVersion String?                  @db.VarChar(32)
+  witnessExpiresAt  DateTime?                @db.Timestamptz(3)
+  checkpointId      String?                  @db.Uuid
+  checkpoint        GuardInboxCheckpoint?    @relation(fields: [companyId, checkpointId], references: [companyId, checkpointId], onDelete: Restrict, map: "ConversationReceipt_checkpoint_fkey")
+  /// The bound intake verdict. Null only for a `negative` tombstone.
+  decisionId        String?                  @db.Uuid
+  decision          GuardDecisionRecord?     @relation(fields: [companyId, decisionId], references: [companyId, decisionId], onDelete: Restrict, map: "ConversationReceipt_decision_fkey")
+  state             ConversationReceiptState @default(accepted)
+  /// The gate's replay window, at most 24 hours after acceptance; at or after it the receipt is
+  /// spent.
+  replayExpiresAt   DateTime?                @db.Timestamptz(3)
+  disposedAt        DateTime?                @db.Timestamptz(3)
+
+  authorities ConversationReceiptAuthority[]
+  turns       ConversationTurn[]
+  /// The one prepared issuance intent of this exact (C, M), if its first case has been bound.
+  issuanceIntent ConversationIssuanceIntent?
+  /// The one API proof scope of this exact admitted (C, M), if a challenge was issued for it.
+  proofScope     ConversationProofScope?
+
+  @@id([conversationId, clientMessageId], map: "ConversationReceipt_pkey")
+  @@unique([companyId, messageId], map: "ConversationReceipt_company_message_key")
+  @@unique([conversationId, inboundRef], map: "ConversationReceipt_inbound_key")
+  @@unique([conversationId, admissionOrdinal], map: "ConversationReceipt_admission_order_key")
+  /// The key the sole turn slot uses, so only an `accepted` receipt can occupy the slot.
+  @@unique([conversationId, clientMessageId, state], map: "ConversationReceipt_state_key")
+  @@index([companyId, replayExpiresAt], map: "ConversationReceipt_company_expires_idx")
+}
+
+/// The append-only history of every explicit retry binding one kid to one receipt.
+///
+/// A row is one binding event with its own identity and its place in the sequence, so A→B→A keeps
+/// all three events rather than one row per kid. Only `ConversationReceipt.eligibleKidId` moves; a
+/// deferred check requires it to be the kid of the highest `sequence` in this table, which makes
+/// the latest authorization the transactional one. The kid is bound to the conversation's exact
+/// principal by the overlapping foreign keys.
+model ConversationReceiptAuthority {
+  authorityId     String              @id @db.Uuid
+  conversationId  String              @db.Uuid
+  clientMessageId String              @db.Uuid
+  companyId       String              @db.Uuid
+  principalId     String              @db.Uuid
+  receipt         ConversationReceipt @relation(fields: [conversationId, clientMessageId], references: [conversationId, clientMessageId], onDelete: Restrict, map: "ConversationAuthority_receipt_fkey")
+  conversation    Conversation        @relation(fields: [companyId, principalId, conversationId], references: [companyId, principalId, conversationId], onDelete: Restrict, map: "ConversationAuthority_conversation_fkey")
+  /// Binding order within the receipt: 1, 2, 3 ... and never reused, even for a repeated kid.
+  sequence        Int
+  kidId           String              @db.Uuid
+  kid             ConversationKid     @relation(fields: [companyId, principalId, kidId], references: [companyId, principalId, kidId], onDelete: Restrict, map: "ConversationAuthority_kid_fkey")
+  boundAt         DateTime            @db.Timestamptz(3)
+
+  @@unique([conversationId, clientMessageId, sequence], map: "ConversationAuthority_sequence_key")
+  @@index([companyId, kidId], map: "ConversationAuthority_company_kid_idx")
+}
+
+/// The conversation's sole unresolved turn, including the wait before a case exists.
+///
+/// The primary key is the conversation, so the database holds at most one occupying message per C;
+/// a competing message is refused as `409 turn_pending` without consuming a key. The occupying
+/// receipt must be admitted: the foreign key carries the receipt's `state` and this row only ever
+/// holds `accepted`, so a negative tombstone can neither claim nor hold a slot, and spending a
+/// receipt is refused until its slot is released. Release is a conditional delete for the
+/// occupying M only, on a durable final reply, audited withholding, negative disposition or
+/// retirement.
+model ConversationTurn {
+  conversationId  String                   @db.Uuid
+  companyId       String                   @db.Uuid
+  conversation    Conversation             @relation(fields: [companyId, conversationId], references: [companyId, conversationId], onDelete: Restrict, map: "ConversationTurn_conversation_fkey")
+  clientMessageId String                   @db.Uuid
+  /// Always `accepted`; the check constraint in the migration refuses anything else.
+  state           ConversationReceiptState @default(accepted)
+  receipt         ConversationReceipt      @relation(fields: [conversationId, clientMessageId, state], references: [conversationId, clientMessageId, state], onDelete: Restrict, onUpdate: Restrict, map: "ConversationTurn_receipt_fkey")
+  reservedAt      DateTime                 @db.Timestamptz(3)
+
+  @@id([conversationId], map: "ConversationTurn_pkey")
+}
+
+/// One Conversations challenge issuance and its lifecycle (issuance phase 3).
+///
+/// One immutable intent per exact admitted `(C, M)`, written once the conversation's first case is
+/// bound and before anything is delivered, and then claimed forward through the lifecycle the
+/// [approved specification] describes as `prepared → contacting → active`.
+///
+/// What the row binds, and why each binding is structural:
+///  * the admitted `(C, M)` and its receipt, so the target is the held turn's own delivery and the
+///    admission outlives the intent (the receipt is the durable identity, the intent is not);
+///  * the conversation's exact tenant tuple and its exact attached case: the case foreign key
+///    overlaps `(companyId, conversationId, caseId)` with the conversation's own unique key, so an
+///    intent can only name the case of the conversation it belongs to;
+///  * independently generated `H`, verification id and provider issue key, the deadline and attempt
+///    limit the current guard revision implies, and the guard revision it implies them from;
+///  * the resource and internal action the challenge is about, the trusted subject actor the
+///    resource directory names, a keyed reference to that actor's registered contact, and the fixed
+///    local connector id. The contact itself, the subject, the raw text and any proof are never
+///    stored.
+///
+/// Rows are written once and then only advanced: the migration refuses a delete, refuses any change
+/// to the prepared tuple — including the deadline, so there is no renewal — and permits only the five
+/// forward moves, each with its own shape. The provider's actual handle is not a column here: it is
+/// kept in [ConversationIssuanceHandle] so no general intent lookup can project it.
+model ConversationIssuanceIntent {
+  intentId          String                    @id @db.Uuid
+  companyId         String                    @db.Uuid
+  principalId       String                    @db.Uuid
+  conversationId    String                    @db.Uuid
+  clientMessageId   String                    @db.Uuid
+  conversation      Conversation              @relation(fields: [companyId, principalId, conversationId], references: [companyId, principalId, conversationId], onDelete: Restrict, map: "ConversationIssuance_conversation_fkey")
+  /// The case this conversation's first admitted message was bound to, and that case's own
+  /// conversation: both references overlap, so the case is provably this conversation's.
+  caseId            String                    @db.Uuid
+  caseConversation  Conversation              @relation("ConversationIssuanceCase", fields: [companyId, conversationId, caseId], references: [companyId, conversationId, caseId], onDelete: Restrict, map: "ConversationIssuance_case_fkey")
+  receipt           ConversationReceipt       @relation(fields: [conversationId, clientMessageId], references: [conversationId, clientMessageId], onDelete: Restrict, map: "ConversationIssuance_receipt_fkey")
+  /// The immutable identity the eventual provider issue key names, and the public alias `H`.
+  verificationId    String                    @db.Uuid
+  challengeAlias    String                    @db.Uuid
+  issueKey          String                    @db.Uuid
+  /// The guard revision the limits below were resolved from, and the limits themselves.
+  settingsRevision  Int
+  attemptLimit      Int
+  /// The resource and the internal action the challenge is issued for.
+  resourceType      String                    @db.VarChar(32)
+  resourceId        String                    @db.VarChar(120)
+  action            String                    @db.VarChar(32)
+  /// The trusted subject actor the resource directory named, and a keyed reference to the contact
+  /// registered to that actor. Neither the actor's subject nor the contact address is stored.
+  subjectActorId    String                    @db.VarChar(120)
+  contactRef        String                    @db.VarChar(80)
+  contactKeyVersion String                    @db.VarChar(32)
+  /// The fixed local connector this release would contact; nothing has contacted it.
+  connectorId       String                    @db.VarChar(120)
+  /// The stage of the approved `prepared -> contacting -> active` lifecycle. It only moves forward;
+  /// `expired` and `unavailable` are terminal, and there is no transition back to `prepared`.
+  state             ConversationIssuanceState @default(prepared)
+  /// How often the provider call has been claimed: 0 while prepared, 1 after the one
+  /// `prepared -> contacting` claim, one more per fenced lookup claim. A caller's expected generation
+  /// is the fence on the stage it read, and the migration refuses any other change to it. It is
+  /// monotone and unbounded above: the deadline, not a count of lookups, decides when work retires.
+  generation        Int                       @default(0)
+  /// When the provider call was claimed. From this instant on the provider may have been called.
+  contactingAt      DateTime?                 @db.Timestamptz(3)
+  /// When the provider's acceptance was bound to this intent. Always before `expiresAt`.
+  activatedAt       DateTime?                 @db.Timestamptz(3)
+  /// When the intent became `expired` or `unavailable`. Never cleared.
+  terminalAt        DateTime?                 @db.Timestamptz(3)
+  /// When the one prompt for this challenge was published. Set once, and always before `expiresAt`,
+  /// so "active but not yet published" is a discoverable state rather than a guess.
+  promptedAt        DateTime?                 @db.Timestamptz(3)
+  startedAt         DateTime                  @db.Timestamptz(3)
+  expiresAt         DateTime                  @db.Timestamptz(3)
+  preparedAt        DateTime                  @db.Timestamptz(3)
+
+  /// One prepared intent per admitted (C, M): a repeat or a restarted pass cannot add a second.
+  @@unique([conversationId, clientMessageId], map: "ConversationIssuance_prepared_key")
+  @@unique([companyId, challengeAlias], map: "ConversationIssuance_alias_key")
+  @@unique([companyId, verificationId], map: "ConversationIssuance_verification_key")
+  @@unique([companyId, issueKey], map: "ConversationIssuance_issue_key")
+  /// The due scan: a company's intents by the stage and the deadline that decides what is left to do.
+  @@index([companyId, state, expiresAt], map: "ConversationIssuance_due_idx")
+}
+
+/// The protected metadata of one activated challenge: the actual fixture provider handle.
+///
+/// It is its own relation on purpose. The handle is the value the next phase submits the customer's
+/// proof against, so it has to be kept while the challenge is answerable; but a general intent lookup,
+/// a DTO or a diagnostic must never be able to project it. The store therefore reaches this table only
+/// through the one insert of the activation statement, the one explicit `readProtectedHandle` read and
+/// the one guarded disposal below, the row is write-once, and the migration refuses a handle whose form
+/// is not a bounded fixture handle. Nothing here holds a code, a proof, a contact, a subject or any
+/// legacy file metadata.
+///
+/// Retention removes the payload, never the history: once the intent has ended terminally, its own
+/// admission has been spent at or after that terminal instant and the challenge's proof work is
+/// settled, the exact row is deleted by one guarded statement, and the migration refuses a terminal
+/// intent a new payload. The intent, its identities, its stage, the receipt's identity and decision and
+/// every audit row are the evidence that survives, so the routing payload is gone while the record of
+/// what happened is not.
+model ConversationIssuanceHandle {
+  /// The one intent this handle was activated for; never a second.
+  intentId        String   @id @db.Uuid
+  /// The channel the challenge is delivered on, as the intent's case records it.
+  channel         String   @db.VarChar(32)
+  /// The fixed local connector that issued the handle.
+  connectorId     String   @db.VarChar(120)
+  /// The provider's bounded handle, stored once and never rewritten.
+  protectedHandle String   @db.VarChar(120)
+  /// When the acceptance carrying this handle was bound to the intent.
+  boundAt         DateTime @db.Timestamptz(3)
+
+  @@map("ConversationIssuanceHandle")
+}
+
+/// The stage of one issuance intent. `prepared`, `contacting` and `active` are live stages;
+/// `expired` and `unavailable` are terminal. Every move is one way, and the migration enforces both
+/// the sequence and the shape of the instants each stage carries.
+enum ConversationIssuanceState {
+  prepared
+  contacting
+  active
+  expired
+  unavailable
+}
+
+// ---------------------------------------------------------------------------
+// Conversations API: challenge proof settlement (phase 4).
+//
+// These rows are additive and API-only. A `VerificationRecord` does not say who asked for it, so
+// the scope row below is what makes an API challenge distinguishable from a legacy one: the proof
+// store requires it before a slot is reserved or settled, and the generic legacy reservation path
+// refuses a challenge that has one — or whose case carries the proven `conversations_v1` origin, which
+// covers a challenge that activated before its scope row was written. Beside it live the immutable
+// verdict of one settled slot and
+// the matched completion and continuation that follow a success.
+//
+// Scoping is structural, as elsewhere: the scope names the conversation's own case, its own
+// receipt and its own held turn; a verdict names the exact slot it settled; a completion names the
+// verdict that granted it; a continuation names the completion that queued it. Every identity a
+// later stage claims against is part of a key, so a second row cannot be invented for one slot, one
+// success or one held turn.
+//
+// No proof, code, hash, contact, subject or request has a column here.
+// ---------------------------------------------------------------------------
+
+/// One issued Conversations challenge, as the proof store finds it.
+///
+/// Written once, and never rewritten: by the activation that bound the provider's acceptance, or —
+/// for a challenge that activated before this release — from that challenge's own active issuance
+/// intent on its first proof use, under the same deferred checks. It names the exact conversation
+/// `C`, held message `M` and public alias `H` of the challenge, the conversation's own case, the
+/// immutable provider issue key, and the attempt ceiling and deadline the issuance committed. Those
+/// two numbers are the *original* effective bounds: a settlement may tighten them (a shorter
+/// lifetime in force now) but never widen them.
+///
+/// `(conversationId, clientMessageId, caseId)` is a foreign key into the conversation's own case, so
+/// an API scope can only name the case of the conversation it belongs to, and the migration
+/// requires the origin of that case to be `conversations_v1`, the receipt to be this exact admitted
+/// `(C, M)` and the turn to be held by it. A legacy case therefore cannot be given a proof scope,
+/// and a legacy proof path cannot take a slot under one.
+model ConversationProofScope {
+  companyId       String              @db.Uuid
+  verificationId  String              @db.Uuid
+  verification    VerificationRecord  @relation(fields: [companyId, verificationId], references: [companyId, verificationId], onDelete: Restrict, map: "ConversationProofScope_verification_fkey")
+  conversationId  String              @db.Uuid
+  clientMessageId String              @db.Uuid
+  caseId          String              @db.Uuid
+  conversation    Conversation        @relation(fields: [companyId, conversationId, caseId], references: [companyId, conversationId, caseId], onDelete: Restrict, map: "ConversationProofScope_conversation_fkey")
+  receipt         ConversationReceipt @relation(fields: [conversationId, clientMessageId], references: [conversationId, clientMessageId], onDelete: Restrict, map: "ConversationProofScope_receipt_fkey")
+  /// The public alias `H` of this challenge. Unique per tenant, so an alias resolves one scope.
+  challengeAlias  String              @db.Uuid
+  /// The immutable provider issue key the accepted challenge was issued under.
+  issueKey        String              @db.Uuid
+  /// The attempt ceiling the issuance was prepared under; a settlement never exceeds it.
+  attemptLimit    Int
+  /// The issuance deadline: no settlement of this challenge may be applied at or after it.
+  expiresAt       DateTime            @db.Timestamptz(3)
+  /// When the acceptance was bound to the challenge this scope names.
+  recordedAt      DateTime            @db.Timestamptz(3)
+
+  verdicts ConversationProofVerdict[]
+
+  @@id([companyId, verificationId], map: "ConversationProofScope_pkey")
+  /// One challenge per held turn: a second scope for the same `(C, M)` is refused.
+  @@unique([companyId, conversationId, clientMessageId], map: "ConversationProofScope_turn_key")
+  /// One challenge per admitted receipt, so the receipt relation is one-to-one.
+  @@unique([conversationId, clientMessageId], map: "ConversationProofScope_receipt_key")
+  /// The exact `(C, H)` lookup the proof path and a read resolve a challenge by.
+  @@unique([companyId, challengeAlias], map: "ConversationProofScope_alias_key")
+  @@index([companyId, caseId], map: "ConversationProofScope_case_idx")
+}
+
+/// The public, immutable verdict of one settled proof slot.
+///
+/// One row per exact submission of one challenge — the identity is the tenant, the challenge and
+/// the opaque submission reference the server accepted, never the offered answer — and one row per
+/// numbered slot, so a slot and a submission can never disagree about the verdict they hold. It
+/// records the typed public outcome, the bounded original limits the verdict was decided under and
+/// the instant it was settled. A repeat of the same submission reads this row; nothing rewrites it.
+///
+/// `matched` writes `verified` and, in the same transaction, the completion below. `mismatched`
+/// writes `mismatched`, or `locked` when the fenced count showed the challenge was exhausted.
+/// `expired` is a slot that crossed the effective deadline, `unknown` one the provider never
+/// authoritatively answered; neither grants anything.
+model ConversationProofVerdict {
+  companyId          String                         @db.Uuid
+  verificationId     String                         @db.Uuid
+  /// The API-only scope this verdict belongs to; a verdict never exists without one.
+  scope              ConversationProofScope         @relation(fields: [companyId, verificationId], references: [companyId, verificationId], onDelete: Restrict, map: "ConversationProofVerdict_scope_fkey")
+  /// The opaque, tenant- and challenge-scoped identity of the submission this slot settled.
+  submissionRef      String                         @db.Uuid
+  conversationId     String                         @db.Uuid
+  conversation       Conversation                   @relation(fields: [companyId, conversationId], references: [companyId, conversationId], onDelete: Restrict, map: "ConversationProofVerdict_conversation_fkey")
+  clientMessageId    String                         @db.Uuid
+  challengeAlias     String                         @db.Uuid
+  reservationId      String                         @db.Uuid
+  attemptNumber      Int
+  reservation        VerificationAttemptReservation @relation(fields: [companyId, verificationId, attemptNumber], references: [companyId, verificationId, attemptNumber], onDelete: Restrict, map: "ConversationProofVerdict_reservation_fkey")
+  result             ConversationProofResult
+  /// The original effective ceiling and deadline this verdict was decided under.
+  effectiveLimit     Int
+  effectiveExpiresAt DateTime                       @db.Timestamptz(3)
+  settledAt          DateTime                       @db.Timestamptz(3)
+
+  completion ConversationProofCompletion?
+
+  @@id([companyId, verificationId, submissionRef], map: "ConversationProofVerdict_pkey")
+  /// One verdict per numbered slot.
+  @@unique([companyId, verificationId, attemptNumber], map: "ConversationProofVerdict_slot_key")
+  @@index([companyId, conversationId, clientMessageId], map: "ConversationProofVerdict_turn_idx")
+}
+
+/// The outstanding completion of one verified submission, and the continuation it queued.
+///
+/// A matched settlement writes this row in the same transaction as the verdict, under the same
+/// `(C, M, H)` and slot and with the grant instant the grant was applied at. The app's completer
+/// locks it, links the exact channel, inserts the deterministic `identity_verified` event, marks it
+/// `completed` exactly once and enqueues the held continuation, all in one transaction. Historical
+/// repair marks it `retired` instead and grants nothing.
+model ConversationProofCompletion {
+  companyId       String                           @db.Uuid
+  verificationId  String                           @db.Uuid
+  submissionRef   String                           @db.Uuid
+  verdict         ConversationProofVerdict         @relation(fields: [companyId, verificationId, submissionRef], references: [companyId, verificationId, submissionRef], onDelete: Restrict, map: "ConversationProofCompletion_verdict_fkey")
+  conversationId  String                           @db.Uuid
+  conversation    Conversation                     @relation(fields: [companyId, conversationId], references: [companyId, conversationId], onDelete: Restrict, map: "ConversationProofCompletion_conversation_fkey")
+  clientMessageId String                           @db.Uuid
+  challengeAlias  String                           @db.Uuid
+  caseId          String                           @db.Uuid
+  /// The exact slot that earned the grant.
+  reservationId   String                           @db.Uuid
+  attemptNumber   Int
+  /// The instant the verified result was applied. Immutable.
+  grantedAt       DateTime                         @db.Timestamptz(3)
+  state           ConversationProofCompletionState @default(outstanding)
+  /// When this completion was marked `completed`. Never cleared, never rewritten.
+  completedAt     DateTime?                        @db.Timestamptz(3)
+
+  continuation ConversationContinuation?
+
+  @@id([companyId, verificationId, submissionRef], map: "ConversationProofCompletion_pkey")
+  /// One completion per held turn and challenge: the app locks it by exactly this tuple.
+  @@unique([companyId, conversationId, clientMessageId, challengeAlias], map: "ConversationProofCompletion_turn_key")
+  /// The due scan: outstanding completions, oldest grant first.
+  @@index([companyId, state, grantedAt], map: "ConversationProofCompletion_due_idx")
+}
+
+/// The one held continuation a verified completion queues.
+///
+/// It exists at most once per `(C, M, H)`: the enqueue is one conditional insert on that identity, so
+/// a replayed acknowledgement of the same proof never queues a second turn. A completion marked
+/// `completed` queues it; the historical repair of a non-live grant retires it without running it, and
+/// the held-turn reply moves it `completed` once, in the transaction that published that reply.
+///
+/// The three scheduling columns are what makes the due pass bounded and fair. `dueAt` is the instant
+/// this row may next be attempted: the queue instant while it has never paused, later while a bounded
+/// backoff holds it, and `null` once it is terminal. `attemptCount` counts the pauses that produced
+/// that instant, so the schedule is a capped function of the row rather than of the pass. `scheduleVersion`
+/// is the compare-and-set token of the schedule itself: every scheduling write advances it by exactly
+/// one (the database refuses anything else), so a delayed worker that read an older version writes
+/// nothing, and an explicit authorized rebind resets the row by advancing it — the paused work it
+/// replaced can no longer be postponed by the pass that lost the race.
+model ConversationContinuation {
+  conversationId  String                        @db.Uuid
+  clientMessageId String                        @db.Uuid
+  challengeAlias  String                        @db.Uuid
+  companyId       String                        @db.Uuid
+  completion      ConversationProofCompletion   @relation(fields: [companyId, conversationId, clientMessageId, challengeAlias], references: [companyId, conversationId, clientMessageId, challengeAlias], onDelete: Restrict, map: "ConversationContinuation_completion_fkey")
+  caseId          String                        @db.Uuid
+  state           ConversationContinuationState @default(queued)
+  queuedAt        DateTime                      @db.Timestamptz(3)
+  /// When the continuation was retired unrun. Set once.
+  retiredAt       DateTime?                     @db.Timestamptz(3)
+  /// When the continuation finished by publishing the held turn's final reply. Set once.
+  completedAt     DateTime?                     @db.Timestamptz(3)
+  /// The instant this queued continuation may next be attempted, or null once it is terminal.
+  dueAt           DateTime?                     @db.Timestamptz(3)
+  /// How many paused attempts produced the due instant. Bounded, and never rewritten by a terminal move.
+  attemptCount    Int                           @default(0)
+  /// The scheduling generation a scheduling write has to name. Advanced by exactly one per write.
+  scheduleVersion Int                           @default(0)
+
+  @@id([companyId, conversationId, clientMessageId, challengeAlias], map: "ConversationContinuation_pkey")
+  @@index([companyId, state, dueAt, conversationId, clientMessageId, challengeAlias], map: "ConversationContinuation_due_idx")
+}
+
+/// The typed public verdict of one settled slot. There is no fifth value.
+enum ConversationProofResult {
+  verified
+  mismatched
+  locked
+  expired
+  unknown
+}
+
+/// The state of one matched completion. `outstanding` is written by the settlement; `completed` and
+/// `retired` are its two terminal outcomes and neither can be reached twice.
+enum ConversationProofCompletionState {
+  outstanding
+  completed
+  retired
+}
+
+/// The state of one queued continuation. `queued` is the only live state; `retired` and `completed`
+/// are its two terminal states, and neither can be reached twice: `retired` means the continuation was
+/// given up without running, `completed` that the held turn's final reply was published under it.
+enum ConversationContinuationState {
+  queued
+  retired
+  completed
+}
+
+// ---------------------------------------------------------------------------
+// Conversations API: transcript visibility (phase 4).
+//
+// The page of one attached Conversations case is an index, not a query over a case transcript. A
+// message becomes a member of its conversation's index only when a trusted writer stamps it, in the
+// same transaction that made it publishable: the first-case bind stamps the admitted inbound it
+// attached, and the issuance lifecycle stamps the one prompt it published. Nothing else writes here,
+// no legacy writer is touched, and no membership is inferred from a stored string, a stored
+// direction or a row nothing stamped.
+//
+// The stamp takes the `Conversation` row lock, advances `visibilityCounter` and writes the member
+// with the new value, so `(companyId, conversationId, sequence)` is the committed order: a page can
+// seek strictly after the cursor's last sequence up to the watermark the first page captured, and a
+// later attachment can never be spliced in front of a page that was already handed out.
+//
+// The role of a member is proven by the writer and checked against the facts the transaction had:
+// a customer turn is the authenticated inbound of this conversation's own accepted receipt, an
+// assistant turn is an outbound reply whose recorded producer is the system prompt or the model, and
+// an adviser turn is an outbound reply whose recorded producer is an authenticated operator. A row
+// whose provenance is unknown is not a member at all — it is excluded before membership is decided,
+// never guessed and never projected as somebody's turn.
+//
+// No text, claim, projection or credential has a column here. `createdAt` is the member's own
+// recorded instant, copied from the message at stamp time; the content itself is projected later,
+// under the authorization and revision in force at that read.
+// ---------------------------------------------------------------------------
+
+/// One message of one conversation's transcript index, at its committed visibility sequence.
+///
+/// The row is membership only: it names the tenant, the conversation, the sequence, the exact message
+/// and case, the proven role and provenance of that turn, and the instant the message records. It
+/// holds no text, no claim and no projection. `(companyId, messageId)` is unique, so an exact message
+/// belongs to at most one conversation's index, and `(companyId, conversationId, sequence)` is both
+/// the primary key and the seek order a page reads.
+///
+/// The case is part of the conversation foreign key, so a member can only name the case of the
+/// conversation it belongs to, and the migration requires the message to be that case's durable row,
+/// on the conversation's own private web-chat address, with a direction and a producer that prove the
+/// role the row claims. The row is written once and never rewritten or removed.
+model ConversationMessageVisibility {
+  companyId      String                             @db.Uuid
+  conversationId String                             @db.Uuid
+  /// The committed visibility order, allocated from `Conversation.visibilityCounter` under its lock.
+  sequence       BigInt
+  messageId      String                             @db.Uuid
+  caseId         String                             @db.Uuid
+  role           ConversationTranscriptRole
+  provenance     ConversationTranscriptProvenance
+  /// The member's own recorded instant, copied from the message when it was stamped. Never rewritten.
+  createdAt      DateTime                           @db.Timestamptz(3)
+  conversation   Conversation                       @relation(fields: [companyId, conversationId, caseId], references: [companyId, conversationId, caseId], onDelete: Restrict, map: "ConversationMessageVisibility_conversation_fkey")
+  message        CaseMessage                        @relation(fields: [companyId, messageId], references: [companyId, messageId], onDelete: Restrict, map: "ConversationMessageVisibility_message_fkey")
+
+  /// The seek order of one conversation's pages, and the uniqueness of its committed positions.
+  @@id([companyId, conversationId, sequence], map: "ConversationMessageVisibility_pkey")
+  /// One membership per exact stamped message, in the whole tenant.
+  @@unique([companyId, messageId], map: "ConversationMessageVisibility_message_key")
+}
+
+/// The role a transcript member speaks as. It is never derived from a stored string or an
+/// unprovenanced row: a member is stamped with the role its trusted writer proved, and a row with
+/// unknown provenance is excluded before membership.
+enum ConversationTranscriptRole {
+  customer
+  assistant
+  adviser
+}
+
+/// How the writer of one member proved whose turn it is. Each value is a fact the stamping
+/// transaction can show from rows it committed: the receipt of the admitted inbound, the prompt the
+/// issuance lifecycle published, or the recorded producer of an outbound reply.
+enum ConversationTranscriptProvenance {
+  /// The authenticated inbound of this conversation's own accepted receipt.
+  receipt_linked_inbound
+  /// The one verification prompt the issuance lifecycle committed for its challenge.
+  issued_prompt
+  /// A model-composed reply, stamped by the reply writer that published it.
+  model_reply
+  /// An authenticated operator's reply, stamped by the adviser path that recorded the actor.
+  operator_reply
+}
+
+// ---------------------------------------------------------------------------
+// The Conversations request budget: one fixed-window counter per exact principal
+// scope and request group.
+//
+// No text, subject, credential, request id or request content has a column here.
+// The row is a count, a group, a window and the scope it belongs to.
+// ---------------------------------------------------------------------------
+
+/// One fixed-window request budget of one exact Conversations principal scope.
+///
+/// A bucket is identified by the tenant, the principal, the endpoint, the request group, the subject
+/// digest and the window. The empty `subjectDigest` is the principal's own bucket, and a retained
+/// lowercase hex SHA-256 HMAC of a subject is that subject's bucket, so one subject is spent under
+/// every alias it still has rather than only the version that authenticated the request. A subject,
+/// a token or any request content in that column is refused by the migration's check.
+///
+/// `windowStart` is exactly one whole minute of the UTC epoch — the migration's check refuses any
+/// fractional second — so every process derives the same bucket from the same instant. `count` only moves forward, and the primary key is the bucket identity an increment
+/// conflicts on. The relation is written by one repository under the principal row lock, which is what
+/// keeps two API processes from both seeing room for the last unit.
+model ConversationHttpBudget {
+  companyId     String                      @db.Uuid
+  principalId   String                      @db.Uuid
+  /// The fixture composition this budget belongs to, exactly as the principal names it.
+  endpoint      String                      @db.VarChar(120)
+  principal     ConversationPrincipal       @relation(fields: [companyId, principalId, endpoint], references: [companyId, principalId, endpoint], onDelete: Restrict, map: "ConversationHttpBudget_principal_fkey")
+  bucketGroup   ConversationHttpBucketGroup
+  /// `''` for the principal's own bucket, otherwise one retained HMAC of one subject. Never a subject.
+  subjectDigest String                      @db.VarChar(80)
+  /// The fixed 60-second window, aligned to the epoch minute.
+  windowStart   DateTime                    @db.Timestamptz(3)
+  /// Consumed requests of this group in this window. Monotonic; never negative.
+  count         Int                         @default(0)
+  updatedAt     DateTime                    @updatedAt @db.Timestamptz(3)
+
+  /// The bucket identity, and exactly what an increment conflicts on.
+  @@id([companyId, principalId, endpoint, bucketGroup, subjectDigest, windowStart], map: "ConversationHttpBudget_key")
+  /// The path that prunes windows older than the one retained, per principal scope and group.
+  @@index([companyId, principalId, endpoint, bucketGroup, windowStart], map: "ConversationHttpBudget_window_idx")
+}
+
+/// The fixed groups one budget is spent from. A closed set, so a route cannot arrive with a group of
+/// its own or borrow another group's ceiling.
+enum ConversationHttpBucketGroup {
+  /// A conversation start: the principal-and-subject scope without a conversation id.
+  start
+  /// A proof submission or read: the abuse path that would otherwise span new conversations.
+  proof
+  /// Everything else the explicit fixture surface answers.
+  general
 }

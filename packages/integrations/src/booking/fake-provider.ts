@@ -191,11 +191,33 @@ export type FakeProviderMethod =
   | 'applyChange'
   | 'getOperation';
 
+/**
+ * The only facts handed to a `applyChange` entry observer: the trusted tenant scope and the
+ * caller-supplied idempotency key. The command body is deliberately excluded.
+ */
+export interface BookingApplyChangeEntry {
+  readonly companyId: string;
+  readonly operationKey: string;
+}
+
+/**
+ * Fixture-only hook that runs when `applyChange` is entered and before the provider does any
+ * work. Rejecting it aborts the call without touching provider state.
+ */
+export type BookingApplyChangeEntryObserver = (
+  entry: BookingApplyChangeEntry,
+) => Promise<void> | void;
+
 export interface BookingFixtureSeed {
   readonly providerId?: string;
   readonly clock?: () => Date;
   /** When supplied, every mutation is saved and a fresh instance loads the saved state. */
   readonly store?: BookingFixtureStore;
+  /**
+   * Observe each `applyChange` entry, before locking, validation, faults, dedup or effect.
+   * Used by loopback harnesses to record the entry independently of the fixture state.
+   */
+  readonly applyChangeEntryObserver?: BookingApplyChangeEntryObserver;
   readonly services?: readonly FakeServiceSeed[];
   readonly bookings?: readonly FakeBookingSeed[];
   readonly slots?: readonly FakeSlotSeed[];
@@ -247,6 +269,7 @@ export class InMemoryBookingProvider implements BookingProvider {
   private readonly clock: () => Date;
   private readonly store?: BookingFixtureStore;
   private readonly quoteTtlMs: number;
+  private readonly applyChangeEntryObserver?: BookingApplyChangeEntryObserver;
   private readonly faults = new Map<FakeProviderMethod, FakeProviderFault[]>();
 
   private services = new Map<string, FakeServiceSeed>();
@@ -267,6 +290,7 @@ export class InMemoryBookingProvider implements BookingProvider {
     this.clock = seed.clock ?? (() => new Date());
     this.store = seed.store;
     this.quoteTtlMs = seed.quoteTtlMs ?? 15 * 60 * 1000;
+    this.applyChangeEntryObserver = seed.applyChangeEntryObserver;
 
     const restored = this.store?.load() ?? null;
     if (restored !== null) {
@@ -525,6 +549,10 @@ export class InMemoryBookingProvider implements BookingProvider {
   }
 
   async applyChange(command: BookingChangeCommand): Promise<ProviderResult<BookingChangeApplied>> {
+    await this.applyChangeEntryObserver?.({
+      companyId: command.companyId,
+      operationKey: command.operationKey,
+    });
     return this.run(() => this.applyInLock(command));
   }
 

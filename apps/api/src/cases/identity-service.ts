@@ -1510,8 +1510,13 @@ export class CaseIdentityService {
  * Resume checks the verification binding without minting an actor for the caller: the
  * conversation has not established a subject yet, so only the verification's own scope,
  * liveness and status may decide.
+ *
+ * It is exported because it is the one expression of that rule: the Conversations attached read
+ * decides a challenge's current bindability against the same company, case, workflow, resource,
+ * action, status and live window, and a second, weaker copy of these checks is exactly how the two
+ * surfaces would drift apart.
  */
-function evaluateScopedResumeBinding(
+export function evaluateScopedResumeBinding(
   verification: Verification,
   requirement: AccessRequirement,
   at: string,

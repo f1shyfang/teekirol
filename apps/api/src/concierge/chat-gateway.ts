@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 import { isConciergePersistenceError } from '@teekirol/db';
 import {
   buildConciergeReply,
@@ -33,7 +31,13 @@ import type {
   ServiceCase,
   Verification,
 } from '@teekirol/shared-types';
-import { createActionProposal, isVerifiedParticipant, observeOperation, parametersDigest } from '@teekirol/shared-types';
+import {
+  CASE_ORIGIN_WRITER_GENERATION,
+  createActionProposal,
+  isVerifiedParticipant,
+  observeOperation,
+  parametersDigest,
+} from '@teekirol/shared-types';
 import {
   createApprovalRequest,
   ExecutionConflictError,
@@ -66,8 +70,9 @@ import {
 } from './booking-facts.js';
 import type { DurableChatSessionStore, PendingProofRetry } from './chat-session-store.js';
 import type { ConciergeConfig } from './config.js';
-import { currentProposalForCase, type ConciergeRepositories } from './repositories.js';
+import { allowsLegacyBooking, currentProposalForCase, type ConciergeRepositories } from './repositories.js';
 import type { ExecutionWiring } from './execution.js';
+import { openCaseDocument } from './open-case.js';
 
 /**
  * The real case gateway behind the customer web chat channel.
@@ -167,12 +172,39 @@ const WORKFLOW = 'update_booking' as const;
 const ACTION: ActionKind = 'booking.update';
 type VerifyChatInput = Parameters<ChatCaseGateway['verify']>[0];
 
+/**
+ * What this adapter says when the case it was pointed at is not one it may book.
+ *
+ * It is the sentence the gateway already answers a request that does not belong to this
+ * conversation with, so nothing new is promised and nothing about the case leaks: no origin,
+ * no classification, no reference and no transfer. In particular it makes no claim that an
+ * adviser has been notified: a case the partner API owns is read, replied to and handed off by
+ * its own v1 gateway, which does not exist yet, so no such notification was ever made here.
+ */
+const NOT_OUR_BOOKING_TEXT = 'That request is not available in this conversation.';
+
 interface Resumed {
   readonly kind: 'resumed';
   readonly serviceCase: ServiceCase;
   readonly actor: AuthenticatedActor;
   readonly verification: Verification;
 }
+
+/**
+ * The case a file-backed conversation belongs to, as one decision over that case's origin.
+ *
+ * `attached` and `found` are the two ways a conversation can already name a case: the durable
+ * session record carries it, or a case is registered as a participant at the conversation's own
+ * address. Both are admitted only when the stored origin proves the legacy web-chat booking
+ * capability. `refused` is a case this adapter must not work on, and it is deliberately not the
+ * same answer as `none`: a refused conversation is not a conversation without a case, so the
+ * caller must not answer it by opening a new legacy case beside the one that refused.
+ */
+type SessionCaseCandidate =
+  | { readonly kind: 'attached'; readonly caseId: string }
+  | { readonly kind: 'found'; readonly caseId: string }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'refused' };
 
 export class ConciergeChatGateway implements ChatCaseGateway {
   private readonly options: ConciergeChatGatewayOptions;
@@ -349,6 +381,11 @@ export class ConciergeChatGateway implements ChatCaseGateway {
    * copy — so a direct caller, a hand-built message or content admitted for another delivery
    * cannot become an accepted message. This is the only evaluation point: the guard has
    * already decided, and nothing is decided a second time here.
+   *
+   * What it does decide is whether this conversation may carry a case at all. The case's own
+   * origin, never the session record's claim or the submission's, is asserted under the same
+   * conversation lock before the first write, and a case this adapter does not serve ends the
+   * acceptance instead of being replaced by a newly opened legacy one.
    */
   async accept(input: ChatIntakeAcceptInput): Promise<ChatIntakeResult> {
     const { message } = input;
@@ -364,6 +401,16 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         throw new ChatIntakeNotAdmittedError();
       }
 
+      // Which case this conversation belongs to is decided first, under this conversation's own
+      // lock and before the checkpoint is resolved: a file session left attached to a case this
+      // adapter does not serve, or a case already registered at this conversation's address whose
+      // origin refuses the legacy path, ends the acceptance here. No checkpoint is read, no
+      // inbound row is stored, no case is attached, no reply is written and no model is asked,
+      // and the refusal cannot become a new, privileged legacy case: a refused case is not the
+      // same answer as a conversation that has none.
+      const target = await this.sessionCaseCandidate(session);
+      if (target.kind === 'refused') throw new ChatIntakeNotAdmittedError();
+
       const admitted = await this.resolveCheckedInbound(session, message);
       // Intake hands the writer a conversation, a delivery and an instant. The tenant, the
       // contract message id, the sender, the case and the text are resolved from the session
@@ -376,6 +423,16 @@ export class ConciergeChatGateway implements ChatCaseGateway {
       });
       const stored = await this.repositories.messages.findInbound(session.companyId, delivery.messageId);
       if (stored === null) throw new Error('The inbound message could not be read back');
+
+      // A message can already be stored against a case — written before this fence existed, or
+      // by a conversation that has since crossed. Its own link is checked the same way, and a
+      // crossed or unproven one is refused here: no attachment, no processing and, in
+      // particular, not even the fixed refusal reply, which would otherwise be written into the
+      // other gateway's case.
+      if (stored.caseId !== undefined && !await this.bookingAllowedByOrigin(stored.caseId)) {
+        throw new ChatIntakeNotAdmittedError();
+      }
+
       if (delivery.kind === 'duplicate' && await this.repositories.messages.hasReplyTo(stored)) {
         const held = await this.repositories.messages.findInboundVerificationId(stored);
         if (held === null) return delivery;
@@ -388,7 +445,20 @@ export class ConciergeChatGateway implements ChatCaseGateway {
         }
       }
 
-      const caseId = stored.caseId ?? await this.caseIdFor(session);
+      // The conversation joins the case it already resolved to: the case its stored message is
+      // linked to, the case the session record is attached to, or the case that owns this
+      // conversation's address. A conversation that resolved to no case at all — and only that
+      // one — opens a new legacy case.
+      const caseId = stored.caseId !== undefined
+        ? stored.caseId
+        : target.kind === 'attached'
+          ? target.caseId
+          : target.kind === 'found'
+            ? await this.adoptCase(session, target.caseId)
+            : null;
+      // The address candidate was admitted before the message was stored, so failing to bind it
+      // now is a refusal, not permission to open a second case beside the one that exists.
+      if (caseId === null && target.kind !== 'none') throw new ChatIntakeNotAdmittedError();
       const serviceCase = caseId === null
         ? await this.openCase(stored, session)
         : await this.repositories.readCase(session.companyId, caseId);
@@ -461,6 +531,15 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     const { caseId } = serviceCase;
     const companyId = this.config.companyId;
     const finished = serviceCase.status === 'resolved' || serviceCase.status === 'closed';
+
+    // The case's own origin is decided before anything below runs: before the handoff pause and
+    // its status write, before the finished shortcut, and before the existing-confirmation
+    // shortcut that would resume a stored confirmation and dispatch it. A case whose origin does
+    // not prove this workflow — the partner API's, another channel's or unproven history — is
+    // answered with the fixed refusal and no part of the legacy booking path is entered.
+    if (!await this.bookingAllowedByOrigin(caseId)) {
+      return this.blockedReply(session, message, serviceCase, message.delivery.receivedAt, NOT_OUR_BOOKING_TEXT);
+    }
 
     // A person taking over stops automated writes for the whole conversation, whether the
     // handoff has been accepted yet or only requested. The case owner is the other signal:
@@ -716,7 +795,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     } else if (serviceCase.status !== 'resolved' && serviceCase.status !== 'closed' && verification.completedAt) {
       // The original channel link keeps the first challenge ID across renewals. It
       // identifies first-verification retries even after the participant was linked.
-      if (this.legacyHeldApplies(session, serviceCase, verification)) {
+      // A legacy held row predates intake decisions, so resuming one is a turn this adapter
+      // would run: the case's origin is checked before the row is looked up and before the
+      // message is reviewed, so a case this adapter may not book never resurrects one.
+      if (
+        this.legacyHeldApplies(session, serviceCase, verification) &&
+        await this.bookingAllowedByOrigin(caseId)
+      ) {
         const legacy = await this.repositories.messages.findLegacyHeldInbound(companyId, caseId, session.address, verification.completedAt);
         if (legacy !== null) {
           const admitted = await this.reviewHeldInbound(serviceCase, session, legacy);
@@ -885,6 +970,12 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     if (caseId === null || caseId !== input.caseId) {
       return this.blocked('request_unavailable', 'That request is not available in this conversation.');
     }
+    // A direct confirmation is decided against the case's origin before the proposal, the policy
+    // decision, the quote or the operation is read, so a case this adapter may not book never
+    // reaches the work below even if it holds a proposal, a decision and an approval.
+    if (!await this.bookingAllowedByOrigin(caseId)) {
+      return this.blocked('request_unavailable', NOT_OUR_BOOKING_TEXT);
+    }
 
     const proposal = await this.repositories.proposals.findById(this.config.companyId, input.proposalId);
     if (proposal === null || proposal.caseId !== caseId) {
@@ -964,19 +1055,87 @@ export class ConciergeChatGateway implements ChatCaseGateway {
 
   // ------------------------------------------------------------------------------ reads
 
-  private async caseIdFor(session: ChatSession): Promise<string | null> {
-    if (session.companyId !== this.config.companyId) return null;
+  /**
+   * Whether this case's own origin permits the workflow this adapter runs.
+   *
+   * The check reads the immutable origin row the case was created with, through the store's
+   * origin repository, and requires it to be both positively proven and above the booking
+   * ceiling this workflow needs. Every other answer refuses:
+   *
+   * - a `conversations_v1` case belongs to the partner API. It is read, replied to and handed
+   *   off, and it is never booked through the legacy path, whatever arrived first: an attached
+   *   file session, a name the caller supplied, or the customer's own private address;
+   * - another established channel (`legacy_channel`) is read-only here unless its own case and
+   *   operation chain proved it already executed a booking change;
+   * - history classified `ambiguous`, and a case with no origin row at all, was never proven,
+   *   so nothing below is allowed to act on it.
+   *
+   * This is the application-layer half of the fence. The transactions that actually write —
+   * prepare, confirmation, approval, effect claim, reconciliation and projection — take the
+   * same decision again from their own locks, so a case cannot be booked by an entry point that
+   * skipped this read. The checked inbound writer takes it again too, under its own transaction,
+   * through the same predicate: a case that a session record merely names is never used as the
+   * case an inbound message is stored against.
+   */
+  private async bookingAllowedByOrigin(caseId: string): Promise<boolean> {
+    return allowsLegacyBooking(await this.repositories.caseOrigin(this.config.companyId, caseId));
+  }
+
+  /**
+   * Which case this file-backed conversation belongs to, and whether this adapter may work on it.
+   *
+   * The answer is read from the durable session record and from the case's own origin, never from
+   * the request the caller built. Nothing is written here, so one read can gate an acceptance
+   * before its first write while the binding of a `found` case still happens only once the
+   * message is known to be admitted.
+   */
+  private async sessionCaseCandidate(session: ChatSession): Promise<SessionCaseCandidate> {
+    if (session.companyId !== this.config.companyId) return { kind: 'refused' };
     const stored = await this.options.sessions.find(session.sessionId);
-    if (stored === null || stored.companyId !== session.companyId || stored.address !== session.address) return null;
-    if (stored.caseId !== undefined) return stored.caseId;
+    if (stored === null || stored.companyId !== session.companyId || stored.address !== session.address) {
+      return { kind: 'refused' };
+    }
+    if (stored.caseId !== undefined) {
+      // A file session can be left attached to a case this adapter must not work on. The case
+      // is still the conversation's to read, but it is the partner API's gateway — not this
+      // one — that serves it, so the attachment resolves to a refusal instead of to a case
+      // this path would verify, propose against, confirm and dispatch.
+      return await this.bookingAllowedByOrigin(stored.caseId)
+        ? { kind: 'attached', caseId: stored.caseId }
+        : { kind: 'refused' };
+    }
     const found = await this.repositories.findCaseIdByAddress(
       this.config.companyId,
       'web_chat',
       stored.address,
     );
-    if (found === null) return null;
-    const attached = await this.options.sessions.attachCase(stored.sessionId, found);
+    if (found === null) return { kind: 'none' };
+    // The same rule in the reverse direction. Naming a case's private address is not evidence
+    // that this conversation is that case's: a case whose origin this adapter may not book is
+    // never adopted, so no session is bound to it and no confirmation it holds is resumed.
+    return await this.bookingAllowedByOrigin(found)
+      ? { kind: 'found', caseId: found }
+      : { kind: 'refused' };
+  }
+
+  /** Bind this conversation to the case already registered at its address. */
+  private async adoptCase(session: ChatSession, caseId: string): Promise<string | null> {
+    const attached = await this.options.sessions.attachCase(session.sessionId, caseId);
     return attached?.caseId ?? null;
+  }
+
+  /**
+   * The case this conversation belongs to, for the read-only entry points.
+   *
+   * A refused case answers `null` here, so no snapshot, proposal or challenge is read from it.
+   * Acceptance cannot use this shape: it has to tell a refused case apart from a conversation
+   * with no case at all, which is why it resolves the candidate itself.
+   */
+  private async caseIdFor(session: ChatSession): Promise<string | null> {
+    const candidate = await this.sessionCaseCandidate(session);
+    if (candidate.kind === 'attached') return candidate.caseId;
+    if (candidate.kind === 'found') return this.adoptCase(session, candidate.caseId);
+    return null;
   }
 
   private bookingIdOf(serviceCase: ServiceCase): string {
@@ -1074,6 +1233,15 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     const { serviceCase, actor, verification } = resumed;
     const caseId = serviceCase.caseId;
     const now = message.delivery.receivedAt;
+
+    // The turn is the last application point before a proposal, a policy decision, an approval,
+    // a quote binding and a confirmation are written, so the case's origin decides it here:
+    // before the live read the proposal is grounded in, before the model drafts anything, and
+    // before any of those side effects. A case this adapter may not book is answered with the
+    // fixed refusal, and nothing was read from or written to the booking.
+    if (!await this.bookingAllowedByOrigin(caseId)) {
+      return this.blockedReply(session, message, serviceCase, now, NOT_OUR_BOOKING_TEXT);
+    }
 
     const read = await readBookingFacts(this.options.connector, {
       companyId: this.config.companyId,
@@ -1284,6 +1452,13 @@ export class ConciergeChatGateway implements ChatCaseGateway {
   ): Promise<OutboundMessage | undefined> {
     const { companyId, caseId } = proposal;
     const now = this.options.clock.now();
+    // Both entries reach this method: a confirmation recognised in the turn that just ran, and a
+    // stored confirmation this conversation is replaying. Neither may resume the operation, read
+    // its result or report it on a case whose origin does not permit this workflow, so the check
+    // comes before the recovery read and before the dispatch.
+    if (!await this.bookingAllowedByOrigin(caseId)) {
+      return this.blockedReply(session, message, resumed.serviceCase, now, NOT_OUR_BOOKING_TEXT);
+    }
     if (recovering) {
       const operations = await this.repositories.operations.listForCase(companyId, caseId);
       const operation = operations.find((row) => row.proposalId === proposal.proposalId);
@@ -2003,47 +2178,33 @@ export class ConciergeChatGateway implements ChatCaseGateway {
     session: ChatSession,
   ): Promise<ServiceCase> {
     const now = message.delivery.receivedAt;
-    const caseId = randomUUID();
-    const bookingId = this.config.booking.bookingId;
-    const serviceCase: ServiceCase = {
-      contractVersion: '1.0',
-      caseId,
+    // The document itself is the shape both opening paths use; this one says where it came from
+    // below, in the same transaction as the case.
+    const { serviceCase } = openCaseDocument({
       companyId: this.config.companyId,
-      status: 'open',
-      createdAt: now,
-      updatedAt: now,
+      now,
       workflow: WORKFLOW,
-      request: {
-        summary: message.text.slice(0, 200),
-        details: { bookingId },
-      },
-      primaryChannel: 'web_chat',
-      owner: { kind: 'automation', claimVersion: 1, automationPaused: false },
-      participants: [
+      summary: message.text.slice(0, 200),
+      details: { bookingId: this.config.booking.bookingId },
+      channelAddress: this.address(session),
+      verificationTtlSeconds: this.config.verification.ttlSeconds,
+    });
+    const caseId = serviceCase.caseId;
+
+    // This is the legacy web-chat booking path, and it says so at creation. The origin is recorded
+    // in the same transaction as the case, so nothing downstream has to infer the ceiling from the
+    // controller, the channel label or the current owner.
+    const created = await this.repositories.cases.insert(serviceCase, {
+      origin: 'legacy_web_chat',
+      writerGeneration: CASE_ORIGIN_WRITER_GENERATION,
+      evidence: [
         {
-          participantId: randomUUID(),
-          role: 'customer',
-          channelAddress: this.address(session),
+          kind: 'inbound_delivery',
+          reference: message.messageId,
+          observedAt: now,
         },
       ],
-      linkedChannels: [],
-      verification: {
-        // The case record needs a summary before a verification exists; `verifications.insert`
-        // replaces it with the real verification id and status in the same step.
-        verificationId: randomUUID(),
-        status: 'pending',
-        expiresAt: new Date(Date.parse(now) + this.config.verification.ttlSeconds * 1000).toISOString(),
-      },
-      decisions: [],
-      pendingActions: [],
-      lastConfirmedStep: {
-        stepId: 'case-opened',
-        step: 'request_opened',
-        recordedAt: now,
-      },
-    };
-
-    const created = await this.repositories.cases.insert(serviceCase);
+    });
     await this.options.sessions.attachCase(session.sessionId, caseId);
     return created;
   }

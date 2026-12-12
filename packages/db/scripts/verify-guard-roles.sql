@@ -41,6 +41,11 @@ INSERT INTO "Company" ("companyId", "name", "updatedAt") VALUES
   ('22222222-0000-4000-8000-0000000000b2', 'probe company b', NOW())
 ON CONFLICT DO NOTHING;
 
+-- A case only commits with a durable origin, and the fence is deferred to commit, so each case,
+-- its origin and the evidence it was proven from are written in one transaction. The origin is
+-- the probe's own declaration: a proven legacy web-chat case at the current writer generation.
+BEGIN;
+
 INSERT INTO "ServiceCase" (
   "caseId", "companyId", "workflow", "requestSummary", "primaryChannel",
   "verificationId", "verificationStatus", "verificationExpiresAt",
@@ -55,6 +60,25 @@ INSERT INTO "ServiceCase" (
    'bbbbbbbb-0000-4000-8000-00000000dd02', 'succeeded', NOW(),
    'probe-step', 'identity_verified', NOW(), NOW())
 ON CONFLICT DO NOTHING;
+
+INSERT INTO "CaseOriginRecord" (
+  "companyId", "caseId", "origin", "capability", "classification", "writerGeneration",
+  "classifiedAt", "updatedAt"
+) VALUES
+  ('11111111-0000-4000-8000-0000000000a1', 'aaaaaaaa-0000-4000-8000-00000000ca01',
+   'legacy_web_chat', 'legacy_booking', 'proven', 2, NOW(), NOW()),
+  ('22222222-0000-4000-8000-0000000000b2', 'bbbbbbbb-0000-4000-8000-00000000cb02',
+   'legacy_web_chat', 'legacy_booking', 'proven', 2, NOW(), NOW())
+ON CONFLICT DO NOTHING;
+
+INSERT INTO "CaseOriginEvidence" ("companyId", "caseId", "kind", "reference") VALUES
+  ('11111111-0000-4000-8000-0000000000a1', 'aaaaaaaa-0000-4000-8000-00000000ca01',
+   'writer_declaration', 'guard-role-probe'),
+  ('22222222-0000-4000-8000-0000000000b2', 'bbbbbbbb-0000-4000-8000-00000000cb02',
+   'writer_declaration', 'guard-role-probe')
+ON CONFLICT DO NOTHING;
+
+COMMIT;
 
 -- ---------------------------------------------------------------- probe 1: cross-tenant case
 

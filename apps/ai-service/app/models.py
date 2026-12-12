@@ -171,6 +171,50 @@ class TurnResult(Envelope):
     grounding: Grounding
 
 
+class HeldReplyRequest(Envelope):
+    """The closed view one held turn is drafted from.
+
+    Every field is projected by the caller from rows it has already proved under the active
+    revision: the channel, the fact identities of the turn, the admitted text of the held message
+    and the case's own public request summary as its separate review kept it. There is no place
+    here for a raw case, a sender, a proposal, an operation, a handoff, a provider fact, a proof,
+    a grant or a credential, so a caller cannot widen what the model may see by adding one.
+    `requestSummary` is required and explicitly null when the case carries none or its review
+    withheld it: an absent optional field is not defaulted here.
+    """
+
+    contractVersion: str = CONTRACT_VERSION
+    companyId: str
+    channel: Literal["web_chat"]
+    caseId: str
+    conversationId: str
+    messageId: str
+    requestedAt: str
+    text: str = Field(min_length=1, max_length=8000)
+    requestSummary: str | None
+
+
+class HeldReplyResult(Envelope):
+    """One bounded draft.
+
+    `kind` is a closed set that names no claim, proposal, confirmation or operation: a `reply`
+    answers the request, a `clarification` asks for what the view does not carry,
+    `declined_change` refuses a booking change in this channel and offers an adviser,
+    `booking_status` says the customer asked about the appointment the case was proved on, and
+    `request_handoff` records that the customer asked for a person. None of them asserts that
+    anything was changed or transferred.
+
+    `booking_status` is a kind, never a disclosure: `text` is a bounded, claim-free placeholder
+    that describes no date, time, zone or record, because no booking fact is read here. The
+    orchestrator renders the sentence a customer reads about an appointment from its own
+    deterministic facts copy, so this field is refused rather than published for this kind.
+    """
+
+    contractVersion: str = CONTRACT_VERSION
+    kind: Literal["reply", "clarification", "declined_change", "booking_status", "request_handoff"]
+    text: str = Field(min_length=1, max_length=500)
+
+
 class ResultsSubmission(Envelope):
     """Verified backend facts the orchestrator reports back for a turn.
 

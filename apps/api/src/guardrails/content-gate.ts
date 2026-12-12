@@ -16,6 +16,7 @@ import {
   type GuardEvaluation,
   type GuardFingerprintKey,
   type GuardScope,
+  type RefusalRecordRequest,
 } from '@teekirol/guardrails';
 
 /**
@@ -172,12 +173,23 @@ function stableUuid(seed: string, parts: readonly string[]): string {
  * appear in two conversations of one company. The stored reference therefore names the
  * session as well, which keeps the per-tenant checkpoint unique to the conversation it
  * belongs to.
+ *
+ * It is exported so a store that admits a submission inside its own transaction names the same
+ * delivery scope as the standalone admission: one checkpoint per scoped delivery, whoever
+ * writes it.
  */
-function scopedDeliveryRef(sessionId: string, clientMessageId: string): string {
+export function scopedDeliveryRef(sessionId: string, clientMessageId: string): string {
   return `${sessionId}:${clientMessageId}`;
 }
 
-function intakeLogicalRequestId(
+/**
+ * The audited logical request of one browser submission's intake.
+ *
+ * Derived from the tenant and the scoped delivery only, never from the text it decides, so a
+ * resubmission names the same request and the scoped admission records the same identity the
+ * standalone one does.
+ */
+export function intakeLogicalRequestId(
   companyId: string,
   sessionId: string,
   clientMessageId: string,
@@ -342,6 +354,25 @@ export interface CaseAttachmentLinker {
 export interface WebContentGate extends CheckedInboundResolver, CaseAttachmentLinker {
   admitInbound(input: InboundAdmissionInput): Promise<InboundVerdict>;
   /**
+   * The same admission inside the transaction the caller already owns.
+   *
+   * A store that writes the admitted message and the decision that admits it in one commit
+   * cannot open a second transaction around the decision, so it passes the scope it already
+   * holds. It is the same rule as the standalone admission — the same stable identifiers, the
+   * same measurement of the complete body, the same proof detection, the same checkpoint replay
+   * and case comparison, and the same admitted text — and every refusal it takes is recorded in
+   * that same commit. It reads and writes only the guard's own scoped stores, so it never opens
+   * a transaction of its own.
+   *
+   * This is also the owned API's admission discipline. The actual projection is decided before
+   * the delivery's keyed binding, so a submission the policy refuses commits one bounded refusal
+   * and nothing else: no replay fingerprint, no checkpoint, and no spent admission for content
+   * the policy has not refused. A configuration the guard cannot read answers unavailable rather
+   * than recording a block, so the caller's transaction rolls back and the delivery stays
+   * retryable.
+   */
+  admitInboundWithin(scope: GuardScope, input: InboundAdmissionInput): Promise<InboundVerdict>;
+  /**
    * Persist a typed block for an authenticated submission the untrusted shape refused.
    *
    * Empty text, a wrong-typed field, an unknown field or an unusable delivery id all belong
@@ -349,6 +380,17 @@ export interface WebContentGate extends CheckedInboundResolver, CaseAttachmentLi
    * told what to do. Nothing from the rejected submission is recorded.
    */
   refuseInbound(input: InboundRefusalInput): Promise<RefusalRecordVerdict>;
+  /**
+   * The same typed block inside a transaction the caller already owns.
+   *
+   * An owned submission whose scope, shape, size or busy state is refused has already been
+   * authenticated and resolved, so the refusal belongs to that tenant and conversation — but the
+   * caller's admission transaction must not open a second one to record it. It passes the scope it
+   * already holds, so the bounded reason it names commits or rolls back with the work it answers
+   * for. `unavailable` means the ledger could not record the block: the caller rolls back and
+   * answers retryably rather than refusing without an audit.
+   */
+  refuseInboundWithin(scope: GuardScope, input: InboundRefusalInput): Promise<RefusalRecordVerdict>;
   /**
    * Resume the sanitized checkpoint committed for this exact delivery scope.
    *
@@ -441,6 +483,279 @@ export interface WebContentGateOptions {
 
 const DEFAULT_FINGERPRINT_TTL_SECONDS = 24 * 60 * 60;
 
+/**
+ * The exact typed refusal for one authenticated submission.
+ *
+ * Pure, and built from scope only: the identifier names the reason and the delivery the
+ * submission was refused under, so nothing from the rejected content enters the decision. A
+ * submission that carries no usable delivery id names the instant it arrived, so the block
+ * still has a stable scope.
+ */
+function refusalRequest(input: InboundRefusalInput): RefusalRecordRequest {
+  const scope = input.clientMessageId ?? input.submissionRef ?? input.receivedAt;
+  return {
+    companyId: input.companyId,
+    logicalRequestId: stableUuid('web-chat-refused', [
+      input.companyId,
+      input.sessionId,
+      input.reason,
+      scope,
+    ]),
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: { kind: 'customer' },
+    reason: input.reason,
+    occurredAt: input.receivedAt,
+    ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+  };
+}
+
+/**
+ * Record one typed refusal, in whichever transaction the caller records it.
+ *
+ * `record` is the guard's refusal append — its own transaction, or the caller's own for a store
+ * that commits the block beside its rows — so both paths leave the same typed block for the
+ * same submission.
+ */
+async function recordRefusalWith(
+  record: (request: RefusalRecordRequest) => Promise<GuardEvaluation>,
+  input: InboundRefusalInput,
+): Promise<RefusalRecordVerdict> {
+  try {
+    await record(refusalRequest(input));
+    return 'recorded';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+/**
+ * The refusal scope of one admission that never reached content evaluation.
+ *
+ * An empty submission and a reuse of an already recorded delivery are both authenticated and
+ * scoped, so each leaves a typed block; neither carries any part of the rejected text.
+ */
+function admissionRefusal(
+  input: InboundAdmissionInput,
+  reason: GuardReasonCode,
+): InboundRefusalInput {
+  return {
+    companyId: input.companyId,
+    sessionId: input.sessionId,
+    clientMessageId: input.clientMessageId,
+    reason,
+    receivedAt: input.receivedAt,
+    ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+  };
+}
+
+/** The part of an intake candidate that is not the submission itself. */
+interface IntakeCandidateParts {
+  /** The case the admission is taken for: the recorded one on a retry, else the caller's. */
+  readonly caseId?: string;
+  /** Exact synthetic proof values that must never be admitted or fingerprinted. */
+  readonly configuredProofs: readonly string[];
+  /** The restricted keyed comparison; absent when the composition holds no key. */
+  readonly fingerprint?: {
+    readonly key: GuardFingerprintKey;
+    readonly expiresAt: string;
+  };
+}
+
+/**
+ * The exact intake candidate and effects for one browser submission.
+ *
+ * Pure: every identifier comes from the delivery scope the session authenticated, the complete
+ * body is measured before the admitted projection is trimmed, and the proof values travel with
+ * the candidate that detects them. The standalone admission and the scoped one therefore decide
+ * the same request, under the same keyed comparison and the same checkpoint.
+ */
+function intakeCandidate(
+  input: InboundAdmissionInput,
+  parts: IntakeCandidateParts,
+): ContentRecordRequest {
+  // The contract message this admission covers, derived from the conversation the session
+  // resolved to. It is written on the decision itself as well as on the checkpoint, so the case
+  // attachment that follows can prove the cited admission is the one for this exact message
+  // rather than one for another delivery in the same conversation.
+  const messageId = webChatMessageId({
+    companyId: input.companyId,
+    address: input.address,
+    clientMessageId: input.clientMessageId,
+  });
+  const fingerprint = parts.fingerprint;
+  return {
+    companyId: input.companyId,
+    logicalRequestId: intakeLogicalRequestId(
+      input.companyId,
+      input.sessionId,
+      input.clientMessageId,
+    ),
+    stage: 'intake',
+    direction: 'inbound',
+    channel: 'web_chat',
+    actor: { kind: 'customer' },
+    // The decision covers the exact admitted projection; the complete submission is only
+    // measured, so a padded body is refused on its real length.
+    text: input.text.trim(),
+    measuredCodeUnits: input.text.length,
+    ...(parts.configuredProofs.length === 0
+      ? {}
+      : { configuredProofs: parts.configuredProofs }),
+    ...(parts.caseId === undefined ? {} : { caseId: parts.caseId }),
+    messageId,
+    effects: {
+      ...(fingerprint === undefined
+        ? {}
+        : {
+            fingerprint: {
+              scope: opaque('web_chat:intake:', [
+                input.companyId,
+                input.sessionId,
+                input.clientMessageId,
+              ]),
+              key: fingerprint.key,
+              expiresAt: fingerprint.expiresAt,
+            },
+          }),
+      inbox: {
+        channel: 'web_chat',
+        deliveryRef: scopedDeliveryRef(input.sessionId, input.clientMessageId),
+        messageId,
+      },
+    },
+  };
+}
+
+/** What the admission already recorded for this delivery says about the case. */
+type RecordedCaseCheck =
+  | { readonly kind: 'clear'; readonly caseId?: string }
+  /** The conversation would adopt a different case than the one it recorded. */
+  | { readonly kind: 'conflict' }
+  /** The recorded checkpoint names no readable decision: nothing may be admitted on it. */
+  | { readonly kind: 'unreadable' };
+
+/**
+ * Compare the case this attempt names with the one the delivery recorded.
+ *
+ * Pure: it reads nothing and records nothing. A conversation acquires its case after its first
+ * submission was admitted, so the case is not part of the admission scope — the scope is the
+ * stored admission for this tenant, conversation and delivery, and the case the message became
+ * is recorded as the explicit attachment beside it. The recorded case therefore decides what a
+ * resubmission is compared against: the conversation may grow the case it has, it may never
+ * swap in another, and an unchanged resubmission compares equal to the admission it already has.
+ */
+function recordedCase(
+  stored: { readonly decisionId: string } | null,
+  recorded: { readonly caseId?: string } | null,
+  attemptedCaseId: string | undefined,
+): RecordedCaseCheck {
+  if (stored === null) {
+    return attemptedCaseId === undefined
+      ? { kind: 'clear' }
+      : { kind: 'clear', caseId: attemptedCaseId };
+  }
+  // A checkpoint that names no readable decision is an integrity fault, not a fresh start.
+  if (recorded === null) return { kind: 'unreadable' };
+  if (
+    attemptedCaseId !== undefined &&
+    recorded.caseId !== undefined &&
+    attemptedCaseId !== recorded.caseId
+  ) {
+    return { kind: 'conflict' };
+  }
+  // The recorded case, never the one this attempt has since learned about.
+  return recorded.caseId === undefined
+    ? { kind: 'clear' }
+    : { kind: 'clear', caseId: recorded.caseId };
+}
+
+/**
+ * The verdict one intake evaluation yields.
+ *
+ * Only the recorded decision may admit: a block, or an evaluation that stored no admitted
+ * projection, is refused with the fixed copy for its winning reason, and an admitted one hands
+ * back the exact sanitized text the decision covers — never the caller's own copy.
+ */
+function admissionVerdict(evaluation: GuardEvaluation): InboundVerdict {
+  const fields = evaluation.fields;
+  if (evaluation.decision.outcome === 'block' || fields === undefined) {
+    return {
+      kind: 'refused',
+      reason: refusalFor(
+        evaluation.decision.winningRule ?? evaluation.decision.reasonCodes[0] ?? 'allowed',
+      ),
+    };
+  }
+  return {
+    kind: 'admit',
+    // The recorded fields are the exact sanitized text the decision covers.
+    text: fields.text,
+    decisionId: evaluation.decision.decisionId,
+    ...(evaluation.checkpointId === undefined ? {} : { checkpointId: evaluation.checkpointId }),
+    redacted: evaluation.decision.outcome === 'redact',
+    replayed: evaluation.replayed,
+  };
+}
+
+/**
+ * The three things a standalone admission and a scoped one do differently.
+ *
+ * `recorded` reads the admission already stored for this delivery, `refuse` appends a typed
+ * block, `candidate` builds the request for the case it resolved to, and `evaluate` decides it.
+ * Each is bound to the transaction its caller holds — the guard's own, or the caller's.
+ */
+interface AdmissionSeams {
+  readonly recorded: () => Promise<RecordedCaseCheck>;
+  readonly refuse: (reason: GuardReasonCode) => Promise<RefusalRecordVerdict>;
+  readonly candidate: (caseId: string | undefined) => ContentRecordRequest;
+  readonly evaluate: (request: ContentRecordRequest) => Promise<GuardEvaluation>;
+}
+
+/**
+ * The checked intake decision, whichever transaction it runs in.
+ *
+ * One rule for both callers: an authenticated empty submission and a reuse of an already
+ * recorded delivery each leave a typed block, the recorded case decides what a retry is
+ * compared against, and only the recorded decision may admit text. The seams supply the
+ * transaction; nothing here opens one.
+ */
+async function admitChecked(
+  input: InboundAdmissionInput,
+  seams: AdmissionSeams,
+): Promise<InboundVerdict> {
+  // A session with no company cannot be scoped; refuse before evaluating anything.
+  if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
+    return { kind: 'refused', reason: refusalFor('guard_scope_missing') };
+  }
+  // A whitespace-only submission has nothing to admit and must not create a checkpoint. It is
+  // still an authenticated, scoped refusal, so it leaves a durable decision.
+  if (input.text.trim().length === 0) {
+    const recorded = await seams.refuse('empty_text');
+    if (recorded === 'unavailable') return { kind: 'unavailable' };
+    return { kind: 'refused', reason: refusalFor('empty_text') };
+  }
+  let recorded: RecordedCaseCheck;
+  try {
+    recorded = await seams.recorded();
+  } catch {
+    return { kind: 'unavailable' };
+  }
+  // A checkpoint whose decision cannot be read authorizes nothing.
+  if (recorded.kind === 'unreadable') return { kind: 'unavailable' };
+  if (recorded.kind === 'conflict') {
+    const refused = await seams.refuse('replay_conflict');
+    if (refused === 'unavailable') return { kind: 'unavailable' };
+    return { kind: 'refused', reason: refusalFor('replay_conflict') };
+  }
+  try {
+    return admissionVerdict(await seams.evaluate(seams.candidate(recorded.caseId)));
+  } catch (error) {
+    return gateFailure(error);
+  }
+}
+
 export function createWebContentGate(options: WebContentGateOptions): WebContentGate {
   const ttl = options.fingerprintTtlSeconds ?? DEFAULT_FINGERPRINT_TTL_SECONDS;
   const proofs = options.configuredProofs ?? [];
@@ -458,30 +773,32 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
    * durable decision. The reason is one of the bounded registry codes; no field of the
    * rejected submission travels with it.
    */
-  const recordRefusal = async (input: InboundRefusalInput): Promise<RefusalRecordVerdict> => {
-    const scope = input.clientMessageId ?? input.submissionRef ?? input.receivedAt;
-    try {
-      await options.service.recordRefusal({
-        companyId: input.companyId,
-        logicalRequestId: stableUuid('web-chat-refused', [
-          input.companyId,
-          input.sessionId,
-          input.reason,
-          scope,
-        ]),
-        stage: 'intake',
-        direction: 'inbound',
-        channel: 'web_chat',
-        actor: { kind: 'customer' },
-        reason: input.reason,
-        occurredAt: input.receivedAt,
-        ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
+  const recordRefusal = (input: InboundRefusalInput): Promise<RefusalRecordVerdict> =>
+    recordRefusalWith((request) => options.service.recordRefusal(request), input);
+
+  /**
+   * The same block inside a transaction the caller already owns.
+   *
+   * A store that commits the admitted message beside the block cannot open a second transaction
+   * around it, so the refusal is appended in the scope it already holds.
+   */
+  const recordRefusalWithin = (
+    scope: GuardScope,
+    input: InboundRefusalInput,
+  ): Promise<RefusalRecordVerdict> =>
+    recordRefusalWith((request) => options.service.recordRefusalWithin(scope, request), input);
+
+  /** The intake candidate for one submission, under this composition's key and proofs. */
+  const candidateFor =
+    (input: InboundAdmissionInput) =>
+    (caseId: string | undefined): ContentRecordRequest =>
+      intakeCandidate(input, {
+        ...(caseId === undefined ? {} : { caseId }),
+        configuredProofs: proofs,
+        ...(options.key === undefined
+          ? {}
+          : { fingerprint: { key: options.key, expiresAt: expiry(input.receivedAt) } }),
       });
-      return 'recorded';
-    } catch {
-      return 'unavailable';
-    }
-  };
 
   /**
    * The attachment request for one case link.
@@ -518,138 +835,64 @@ export function createWebContentGate(options: WebContentGateOptions): WebContent
 
   return {
     async admitInbound(input) {
-      // A session with no company cannot be scoped; refuse before evaluating anything.
-      if (typeof input.companyId !== 'string' || input.companyId.length === 0) {
-        return { kind: 'refused', reason: refusalFor('guard_scope_missing') };
-      }
-      const logicalRequestId = intakeLogicalRequestId(
-        input.companyId,
-        input.sessionId,
-        input.clientMessageId,
-      );
-      // A whitespace-only submission has nothing to admit and must not create a checkpoint.
-      // It is still an authenticated, scoped refusal, so it leaves a durable decision.
-      if (input.text.trim().length === 0) {
-        const recorded = await recordRefusal({
-          companyId: input.companyId,
-          sessionId: input.sessionId,
-          clientMessageId: input.clientMessageId,
-          reason: 'empty_text',
-          receivedAt: input.receivedAt,
-          ...(input.caseId === undefined ? {} : { caseId: input.caseId }),
-        });
-        if (recorded === 'unavailable') return { kind: 'unavailable' };
-        return { kind: 'refused', reason: refusalFor('empty_text') };
-      }
-      // A conversation acquires its case after its first submission was admitted. The case is
-      // therefore not part of the admission scope: the scope is the stored admission for this
-      // tenant, conversation and delivery, and the case the message became is recorded as the
-      // explicit attachment beside it. Resolving the recorded scope here — rather than taking
-      // the case this attempt happens to know — keeps a resubmission of the same delivery equal
-      // after the case exists, without relaxing what any other channel binds.
-      let alreadyStored = false;
-      let storedCaseId: string | undefined;
-      try {
-        const stored = await options.service.readCheckpoint(
-          input.companyId,
-          'web_chat',
-          scopedDeliveryRef(input.sessionId, input.clientMessageId),
-        );
-        if (stored !== null) {
-          alreadyStored = true;
-          const original = await options.service.readDecision(input.companyId, stored.decisionId);
-          // A checkpoint that names no readable decision is an integrity fault: nothing may be
-          // admitted on the strength of it.
-          if (original === null) return { kind: 'unavailable' };
-          storedCaseId = original.caseId;
-          if (
-            input.caseId !== undefined &&
-            storedCaseId !== undefined &&
-            input.caseId !== storedCaseId
-          ) {
-            // The conversation may grow the case it acquired; it may never swap in another.
-            const recorded = await recordRefusal({
-              companyId: input.companyId,
-              sessionId: input.sessionId,
-              clientMessageId: input.clientMessageId,
-              reason: 'replay_conflict',
-              receivedAt: input.receivedAt,
-              caseId: input.caseId,
-            });
-            if (recorded === 'unavailable') return { kind: 'unavailable' };
-            return { kind: 'refused', reason: refusalFor('replay_conflict') };
-          }
-        }
-      } catch {
-        return { kind: 'unavailable' };
-      }
-      // The recorded case, never the one this attempt has since learned about: an unchanged
-      // resubmission therefore compares equal to the admission it already has.
-      const candidateCaseId = alreadyStored ? storedCaseId : input.caseId;
-      // The contract message this admission covers, derived from the conversation the session
-      // resolved to. It is written on the decision itself as well as on the checkpoint, so the
-      // case attachment that follows can prove the cited admission is the one for this exact
-      // message rather than one for another delivery in the same conversation.
-      const messageId = webChatMessageId({
-        companyId: input.companyId,
-        address: input.address,
-        clientMessageId: input.clientMessageId,
+      return admitChecked(input, {
+        recorded: async () => {
+          const stored = await options.service.readCheckpoint(
+            input.companyId,
+            'web_chat',
+            scopedDeliveryRef(input.sessionId, input.clientMessageId),
+          );
+          return recordedCase(
+            stored,
+            stored === null
+              ? null
+              : await options.service.readDecision(input.companyId, stored.decisionId),
+            input.caseId,
+          );
+        },
+        refuse: (reason) => recordRefusal(admissionRefusal(input, reason)),
+        candidate: candidateFor(input),
+        evaluate: (request) => options.service.evaluateContent(request),
       });
-      try {
-        const evaluation = await options.service.evaluateContent({
-          companyId: input.companyId,
-          logicalRequestId,
-          stage: 'intake',
-          direction: 'inbound',
-          channel: 'web_chat',
-          actor: { kind: 'customer' },
-          // The decision covers the exact admitted projection; the complete submission is
-          // only measured, so a padded body is refused on its real length.
-          text: input.text.trim(),
-          measuredCodeUnits: input.text.length,
-          ...(proofs.length === 0 ? {} : { configuredProofs: proofs }),
-          ...(candidateCaseId === undefined ? {} : { caseId: candidateCaseId }),
-          messageId,
-          effects: {
-            ...(options.key === undefined
-              ? {}
-              : {
-                  fingerprint: {
-                    scope: opaque('web_chat:intake:', [input.companyId, input.sessionId, input.clientMessageId]),
-                    key: options.key,
-                    expiresAt: expiry(input.receivedAt),
-                  },
-                }),
-            inbox: {
-              channel: 'web_chat',
-              deliveryRef: scopedDeliveryRef(input.sessionId, input.clientMessageId),
-              messageId,
-            },
-          },
-        });
+    },
 
-        if (evaluation.decision.outcome === 'block' || evaluation.fields === undefined) {
-          return {
-            kind: 'refused',
-            reason: refusalFor(evaluation.decision.winningRule ?? evaluation.decision.reasonCodes[0] ?? 'allowed'),
-          };
-        }
-        return {
-          kind: 'admit',
-          // The recorded fields are the exact sanitized text the decision covers.
-          text: evaluation.fields.text,
-          decisionId: evaluation.decision.decisionId,
-          ...(evaluation.checkpointId === undefined ? {} : { checkpointId: evaluation.checkpointId }),
-          redacted: evaluation.decision.outcome === 'redact',
-          replayed: evaluation.replayed,
-        };
-      } catch (error) {
-        return gateFailure(error);
-      }
+    async admitInboundWithin(scope, input) {
+      // The same admission in the caller's transaction: the recorded delivery is read through
+      // the caller's scope, so the comparison and the decision that follows see one snapshot and
+      // no second transaction is opened.
+      return admitChecked(input, {
+        recorded: async () => {
+          const stored = await scope.inbox.find(
+            input.companyId,
+            'web_chat',
+            scopedDeliveryRef(input.sessionId, input.clientMessageId),
+          );
+          return recordedCase(
+            stored,
+            stored === null
+              ? null
+              : await scope.decisions.findById(input.companyId, stored.decisionId),
+            input.caseId,
+          );
+        },
+        refuse: (reason) => recordRefusalWithin(scope, admissionRefusal(input, reason)),
+        candidate: candidateFor(input),
+        // The owned API's own intake discipline: the actual projection is decided before this
+        // delivery's keyed binding is computed, so a submission the policy blocks leaves one
+        // bounded refusal instead of a claimed fingerprint or a spent admission. An unreadable
+        // configuration is a retryable guard fault here, so the caller's transaction rolls back
+        // and the delivery is not consumed.
+        evaluate: (request) =>
+          options.service.evaluateContentWithin(scope, request, 'api_owned_intake'),
+      });
     },
 
     async refuseInbound(input) {
       return recordRefusal(input);
+    },
+
+    async refuseInboundWithin(scope, input) {
+      return recordRefusalWithin(scope, input);
     },
 
     async resumeInbound(input) {

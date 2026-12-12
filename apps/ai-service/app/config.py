@@ -14,6 +14,10 @@ refused: "not configured" is never "not checked".
 `allow_unauthenticated_local` is not read from the environment. It is set only by a test that
 constructs `Settings` explicitly, so the keyless message path cannot be reached through a normal
 start of this service.
+
+`TEEKIROL_AI_HELD_REPLY_FIXTURE` is the explicit fixture opt-in of the read-only held-reply
+handler. Unset, that handler answers as if it did not exist; the message endpoints are unaffected
+either way.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ MAX_READ_AGE_ENV_VAR = "TEEKIROL_AI_MAX_READ_AGE_SECONDS"
 COMPANY_ENV_VAR = "TEEKIROL_AI_COMPANY_ID"
 SERVICE_TOKEN_ENV_VAR = "TEEKIROL_AI_SERVICE_TOKEN"
 SERVICE_KEY_ENV_VAR = "TEEKIROL_AI_SERVICE_KEY"
+HELD_REPLY_ENV_VAR = "TEEKIROL_AI_HELD_REPLY_FIXTURE"
 DEFAULT_MAX_READ_AGE_SECONDS = 600
 
 # The shortest secret `app.boundary.derive_signing_key` will accept.
@@ -46,6 +51,10 @@ class Settings:
     # Explicit test injection only: an app built with this flag accepts unsigned message calls
     # and scopes them by the body's company. A normal start never sets it.
     allow_unauthenticated_local: bool = False
+    # The explicit fixture opt-in of the read-only held-reply handler. Unset is the ordinary start:
+    # the route answers as if it did not exist, so no held turn is drafted by accident and the
+    # signed turn endpoints keep exactly the surface they had.
+    held_reply_fixture: bool = False
 
     def boundary_secret(self) -> str | None:
         """The secret the request binding is derived from, or `None` in keyless local mode."""
@@ -56,6 +65,10 @@ class Settings:
             if len(trimmed) >= MIN_SECRET_LENGTH:
                 return trimmed
         return None
+
+
+def _flag(raw: str | None) -> bool:
+    return (raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def load_settings() -> Settings:
@@ -71,4 +84,5 @@ def load_settings() -> Settings:
         company_id=os.environ.get(COMPANY_ENV_VAR) or None,
         service_token=os.environ.get(SERVICE_TOKEN_ENV_VAR) or None,
         service_key=os.environ.get(SERVICE_KEY_ENV_VAR) or None,
+        held_reply_fixture=_flag(os.environ.get(HELD_REPLY_ENV_VAR)),
     )

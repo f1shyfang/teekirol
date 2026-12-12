@@ -8,6 +8,15 @@ Endpoints for integration (assignment J):
     GET  /v1/turns/{turnId}               the result stored for that turn
     POST /v1/turns/{turnId}/results       verified read or execution results -> customer reply
     GET  /v1/turns/{turnId}/results       results and replies recorded for that turn
+    POST /v1/held-replies                 one closed held-turn view -> one typed reply draft
+    GET  /v1/held-replies/readiness       fixed status of the held-reply fixture
+
+The held-reply handler is read-only, answers from the deterministic provider only and exists only
+when `TEEKIROL_AI_HELD_REPLY_FIXTURE` opted this process in. It accepts no actor, case, proposal,
+operation, handoff or booking fact and records nothing, so it is not a turn and never becomes one.
+Its readiness route answers the same conditions as a fixed status object: it proves a caller holds
+this process's own signing material before it is relied on, drafts nothing and reads no model,
+input, case or turn.
 
 Every `/v1/*` call is checked at this boundary before the service sees it (`app.boundary`):
 
@@ -37,7 +46,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import boundary
+from . import boundary, held_reply
 from .config import Settings, load_settings
 from .contracts import (
     ContractRuntime,
@@ -45,8 +54,8 @@ from .contracts import (
     ContractViolation,
     load_runtime,
 )
-from .models import ResultsSubmission, TurnRequest, TurnResult
-from .provider import ProviderUnavailable
+from .models import HeldReplyRequest, HeldReplyResult, ResultsSubmission, TurnRequest, TurnResult
+from .provider import DeterministicIntentProvider, ModelProvider, ProviderUnavailable
 from .results import ResultError
 from .service import ConversationService
 
@@ -261,6 +270,112 @@ def create_app(
                 status_code=400, detail={"code": "provider_unavailable", "detail": str(error)}
             ) from error
 
+    @app.post("/v1/held-replies", response_model=HeldReplyResult)
+    async def draft_held_reply(request: Request) -> HeldReplyResult:
+        """Draft one held turn's reply from its closed view: read-only, fixture-only, deterministic.
+
+        The signature names the tenant and the body may only repeat it, so a view is never read
+        outside the scope it was signed for. Nothing is stored, no turn exists for this call and
+        nothing is dispatched: the caller keeps the authority, the hold and the revision checks
+        that decide whether a draft may ever be published.
+        """
+        binding = _binding(request)
+        if not resolved_settings.held_reply_fixture:
+            # Dark by default. An ordinary start of this service has no such route, so a held turn
+            # is never drafted unless a caller explicitly opted this process into the fixture.
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "held_reply_unavailable", "detail": "no held reply is served here"},
+            )
+        if not binding.signed:
+            # A held turn is drafted only under a signed tenant scope. The keyless local mode a test
+            # can inject for the message paths deliberately does not reach this route: a view carries
+            # customer text whose publication is decided under one tenant's revision, and an unsigned
+            # call cannot name that tenant.
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "unauthenticated", "detail": "a signed tenant scope is required"},
+            )
+        provider = _deterministic_provider(resolved_settings)
+        payload = await _json_body(request)
+        refusal = boundary.screen_held_reply(payload)
+        if refusal is not None:
+            raise HTTPException(status_code=refusal.status, detail=_detail(refusal))
+        if (
+            resolved_settings.company_id is not None
+            and payload.get("companyId") != resolved_settings.company_id
+        ):
+            # The fixture setting that binds this process to one company is enforced here too: a
+            # configured company is never re-scoped by the body, even under a signed scope.
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_request_shape", "detail": "the tenant scope does not match"},
+            )
+        if not boundary.scope_matches(payload, binding):
+            # The signature names the tenant; a view for another company is refused rather than
+            # re-scoped, exactly as a turn body is.
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_request_shape", "detail": "the tenant scope does not match"},
+            )
+        view = _validate(HeldReplyRequest, boundary.project_held_reply(payload))
+        return held_reply.draft(view, provider)
+
+    @app.get("/v1/held-replies/readiness")
+    def held_reply_readiness(request: Request) -> dict[str, str]:
+        """Answer, in a fixed status object, that this process can serve a held reply.
+
+        The boundary has already authenticated the call, so this answer is reachable only with a
+        signature over this exact method, this exact path, this tenant and the empty body: a caller
+        that reads `ok` therefore holds the same signing material this process derives, which is what
+        a deployment gate can rely on. It is not a proof of signed *mode* — an assistant merely
+        reporting that requests must be signed answers no such thing here.
+
+        The four conditions are the four the draft route enforces: the explicit fixture opt-in, a
+        signed tenant scope, the deterministic provider and, when this process is bound to one
+        company, exactly that company. Nothing else happens: no model is built for a response, no
+        body is read, no view, case or turn is touched and nothing is recorded, so a readiness read
+        costs the service nothing it could later be asked to publish.
+        """
+        binding = _binding(request)
+        if not resolved_settings.held_reply_fixture:
+            # Dark by default, exactly as the draft route is: an ordinary start has no such answer.
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "held_reply_unavailable", "detail": "no held reply is served here"},
+            )
+        if not binding.signed:
+            # The keyless local mode a test can inject does not reach this route: a tenant that
+            # cannot be authenticated cannot be attested as this fixture's company either.
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "unauthenticated", "detail": "a signed tenant scope is required"},
+            )
+        # The configured provider is judged by its name, before any provider is constructed: a
+        # process configured for another one cannot serve a held reply, and a status read builds
+        # nothing at all.
+        provider_refusal = _provider_refusal(resolved_settings)
+        if provider_refusal is not None:
+            raise provider_refusal
+        configured_company = (resolved_settings.company_id or "").strip().lower() or None
+        if configured_company is not None and binding.company_id != configured_company:
+            # The signature names the tenant and the fixture names the company it serves. Two
+            # different companies are a deployment that would draft for a scope it was not bound to,
+            # so this read refuses rather than re-scoping either side.
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "tenant_scope_mismatch",
+                    "detail": "the signed tenant is not the company this fixture serves",
+                },
+            )
+        return {
+            "status": "ok",
+            "provider": DeterministicIntentProvider.name,
+            "requestBinding": "signed",
+            "heldReply": "fixture",
+        }
+
     @app.get("/v1/turns/{turn_id}/results")
     def list_results(turn_id: str, request: Request) -> dict[str, Any]:
         service_instance = _service(app)
@@ -337,6 +452,37 @@ async def _json_body(request: Request) -> Mapping[str, Any]:
             detail={"code": "invalid_request_shape", "detail": "the request body must be an object"},
         )
     return parsed
+
+
+def _provider_refusal(settings: Settings) -> HTTPException | None:
+    """The one provider this read-only surface may use, judged by its configured name alone.
+
+    A held reply is phrased locally from a view, so anything but the local deterministic provider is
+    refused rather than called: this surface has no credentials, no network and no booking facts. The
+    configured name is judged *before* a provider is built, so no other factory — a hosted one in
+    particular — is ever initialised for a request that will be refused, and a refusal cannot be
+    shaped by what that factory would have done.
+    """
+    configured = (settings.provider or "").strip().lower()
+    if configured != DeterministicIntentProvider.name:
+        return HTTPException(
+            status_code=400,
+            detail={
+                "code": "provider_unavailable",
+                "detail": "the held reply is drafted by the local deterministic provider only",
+            },
+        )
+    return None
+
+
+def _deterministic_provider(settings: Settings) -> ModelProvider:
+    """The verified local provider, built directly from the name that was checked."""
+    refusal = _provider_refusal(settings)
+    if refusal is not None:
+        raise refusal
+    # The local provider holds no credential and reads nothing: it is built directly from the
+    # verified name rather than through a registry that could resolve another provider.
+    return DeterministicIntentProvider()
 
 
 def _parse_turn(payload: Mapping[str, Any]) -> TurnRequest:

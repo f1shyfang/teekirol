@@ -1,6 +1,9 @@
 import {
   approvalSchema,
+  caseOriginRecordSchema,
   caseSchema,
+  capabilityForOrigin,
+  CASE_ORIGIN_WRITER_GENERATION,
   CONTRACT_VERSION,
   guardDecisionSchema,
   GUARD_RULESET_RELEASE,
@@ -19,6 +22,8 @@ import type {
   AuditEvent,
   AuthenticatedActor,
   CaseOwner,
+  CaseOriginRecord,
+  CaseOriginRepository,
   CaseStatus,
   ChannelAddress,
   ClaimOperationDispatchInput,
@@ -54,6 +59,16 @@ import type {
   LeaseState,
   PolicyRegistryPort,
 } from '../index.js';
+
+/**
+ * The writer the engine fakes' cases are declared by.
+ *
+ * The fakes insert cases directly rather than through a delivery or an intake guard, so the only
+ * origin they can honestly claim is the legacy assisted booking path declaring itself. The
+ * declaration names this fixture, so the evidence stays a reference a suite can look up instead of
+ * free text.
+ */
+const FAKE_ORIGIN_WRITER = 'workflow-engine-fake-writer';
 
 /** A deterministic clock. Tests advance it explicitly. */
 export class FixedClock implements ExecutionClock {
@@ -152,38 +167,48 @@ function cloneState(state: FakeState): FakeState {
  * It enforces the properties the execution layer relies on: one company per transaction,
  * a conditional dispatch claim with a lease, a claim-token check when a result is
  * recorded, and ownership transitions conditional on `claimVersion`. It also offers the
- * failure injection the crash tests need:
+ * failure injection the crash tests need.
  *
- * - `crashAfterNextCommit` commits the transaction, then throws as a dead process would;
- * - `beforeNextTransaction` runs a competing action (a handoff) before the next
- *   transaction starts.
+ * Every fault names the durable boundary it happens at, in the engine's own vocabulary, so a
+ * test never counts transactions: the engine is free to open another read — a durability
+ * preflight, a lease re-read — without moving a test's cut. Each armed fault is one-shot.
+ *
+ * - `crashAfterNextClaimCommit` dies once the transaction that won the operation claim has
+ *   committed: the claim, its lease and the case projection are durable, and the provider was
+ *   never asked;
+ * - `crashBeforeRecordingResult` dies inside the transaction that would record the provider's
+ *   answer, before the attempt row is written: the provider's write may be durable and nothing
+ *   about it is stored here;
+ * - `hookAfterNextClaimCommit` runs a competing action (a handoff) in the window between the
+ *   committed claim and the execution's own lease precheck, which is when an operator can take
+ *   the case away from the worker.
  */
 export class FakeExecutionStore implements ExecutionStorePort {
   private state = emptyState();
   private depth = 0;
-  /** Commit the next outermost transaction, then die. */
-  crashAfterNextCommit = false;
+  /** Die once the transaction that won the next dispatch claim has committed. */
+  crashAfterNextClaimCommit = false;
+  /** Die at `recordAttemptResult`, before the provider's answer is written. */
+  crashBeforeRecordingResult = false;
   /** Refuse every decision append, as an unavailable ledger would. */
   guardLedgerUnavailable = false;
-  private transactionCount = 0;
-  private hooks = new Map<number, () => Promise<void>>();
-  private crashBefore = new Set<number>();
+  /**
+   * Claims this store has durably committed, which is what makes the claim cut exact: a claim
+   * that rolled back with its transaction never counts as one.
+   */
+  private committedClaims = 0;
+  private afterClaimCommit: (() => Promise<void>) | undefined;
 
-  /** Run `run` just before the Nth transaction starts from now. */
-  hookAtTransaction(index: number, run: () => Promise<void>): void {
-    this.hooks.set(this.transactionCount + index, run);
+  /** Run `run` once, after the next claim commits and before the execution re-reads the lease. */
+  hookAfterNextClaimCommit(run: () => Promise<void>): void {
+    this.afterClaimCommit = run;
   }
 
-  /** Die just before the Nth transaction starts, so its writes never commit. */
-  crashBeforeTransaction(index: number): void {
-    this.crashBefore.add(this.transactionCount + index);
-  }
-
-  /** Forget the transaction counter, e.g. after seeding and preparing a world. */
-  resetTransactionCounters(): void {
-    this.transactionCount = 0;
-    this.hooks.clear();
-    this.crashBefore.clear();
+  /** Disarm every fault, so a suite can settle a world before it injects one. */
+  resetFaults(): void {
+    this.crashAfterNextClaimCommit = false;
+    this.crashBeforeRecordingResult = false;
+    this.afterClaimCommit = undefined;
   }
 
   constructor(
@@ -243,21 +268,9 @@ export class FakeExecutionStore implements ExecutionStorePort {
   }
 
   async transaction<T>(companyId: string, work: (scope: ExecutionScope) => Promise<T>): Promise<T> {
-    this.transactionCount += 1;
-    const index = this.transactionCount;
-
-    const hook = this.hooks.get(index);
-    if (hook !== undefined) {
-      this.hooks.delete(index);
-      await hook();
-    }
-    if (this.crashBefore.has(index)) {
-      this.crashBefore.delete(index);
-      throw new SimulatedCrash(`the process died before transaction ${index} committed`);
-    }
-
     const snapshot = cloneState(this.state);
     const outermost = this.depth === 0;
+    const claimsBefore = this.committedClaims;
     this.depth += 1;
 
     let result: T;
@@ -266,13 +279,24 @@ export class FakeExecutionStore implements ExecutionStorePort {
     } catch (error) {
       this.depth -= 1;
       if (outermost) this.state = snapshot;
+      // The claim count is durable state too: a claim written by a transaction that rolled back is
+      // not a committed claim, so it must not count as one here.
+      this.committedClaims = claimsBefore;
       throw error;
     }
     this.depth -= 1;
 
-    if (outermost && this.crashAfterNextCommit) {
-      this.crashAfterNextCommit = false;
-      throw new SimulatedCrash('the process died after committing the dispatch claim');
+    // The claim boundary, read from what this store now holds rather than from an ordinal: the
+    // cut fires for the transaction that committed the claim and for no other.
+    if (outermost && this.committedClaims !== claimsBefore) {
+      const afterCommit = this.afterClaimCommit;
+      const crashAfterClaim = this.crashAfterNextClaimCommit;
+      this.afterClaimCommit = undefined;
+      this.crashAfterNextClaimCommit = false;
+      if (afterCommit !== undefined) await afterCommit();
+      if (crashAfterClaim) {
+        throw new SimulatedCrash('the process died after committing the dispatch claim');
+      }
     }
     return result;
   }
@@ -529,6 +553,9 @@ export class FakeExecutionStore implements ExecutionStorePort {
           claimedAt: input.claimedAt,
           expiresAt: input.leaseExpiresAt ?? new Date(Date.parse(input.claimedAt) + 30_000).toISOString(),
         });
+        // The claim is durable state: it counts once this transaction commits, and the named
+        // claim cut fires on that transaction. A claim rolled back above never counts.
+        store.committedClaims += 1;
         return { kind: 'claimed', operation: claimed, claimToken, claimedAt: input.claimedAt };
       },
       async reclaimDispatch(input: ClaimOperationDispatchInput & { leaseExpiresAt?: string; expiredClaimToken: string }) {
@@ -568,6 +595,9 @@ export class FakeExecutionStore implements ExecutionStorePort {
           claimedAt: input.claimedAt,
           expiresAt: input.leaseExpiresAt ?? new Date(Date.parse(input.claimedAt) + 30_000).toISOString(),
         });
+        // The claim is durable state: it counts once this transaction commits, and the named
+        // claim cut fires on that transaction. A claim rolled back above never counts.
+        store.committedClaims += 1;
         return { kind: 'claimed', operation: claimed, claimToken, claimedAt: input.claimedAt };
       },
       async readLease(input: { companyId: string; operationId: string }): Promise<LeaseState> {
@@ -603,6 +633,13 @@ export class FakeExecutionStore implements ExecutionStorePort {
         return operation;
       },
       async recordAttemptResult(input: RecordAttemptResultInput) {
+        // The pre-result write cut: the provider answered before this transaction opened, so its
+        // write may be durable while the attempt is not. Dying here takes the attempt and the
+        // projection back with the transaction, which is what a dead process would leave.
+        if (store.crashBeforeRecordingResult) {
+          store.crashBeforeRecordingResult = false;
+          throw new SimulatedCrash('the process died before recording the attempt result');
+        }
         const operation = state.operations.get(input.operationId);
         if (operation === undefined) throw new Error(`unknown operation ${input.operationId}`);
         requireCompany(input.companyId, operation.companyId, `operation ${input.operationId}`);
@@ -706,6 +743,77 @@ export class FakeExecutionStore implements ExecutionStorePort {
       },
     };
 
+    /**
+     * The synthetic origin of one seeded case.
+     *
+     * It is built from the case registered in this transaction's company, so an id the suite never
+     * seeded resolves to nothing and a case from another company is refused. Nothing is stored: the
+     * fake has no origin table, and re-deriving the record on every read is the honest stand-in for
+     * one.
+     */
+    const syntheticOrigin = (originCompanyId: string, caseId: string): CaseOriginRecord | null => {
+      const serviceCase = state.cases.get(caseId);
+      if (serviceCase === undefined) return null;
+      requireCompany(originCompanyId, serviceCase.companyId, `case ${caseId}`);
+      return caseOriginRecordSchema.parse({
+        companyId: serviceCase.companyId,
+        caseId: serviceCase.caseId,
+        origin: 'legacy_web_chat',
+        // Derived, never supplied: the capability is a function of the origin, as the database
+        // constraint holds it.
+        capability: capabilityForOrigin('legacy_web_chat'),
+        classification: 'proven',
+        writerGeneration: CASE_ORIGIN_WRITER_GENERATION,
+        classifiedAt: serviceCase.createdAt,
+        evidence: [
+          { kind: 'writer_declaration', reference: FAKE_ORIGIN_WRITER, observedAt: serviceCase.createdAt },
+        ],
+      });
+    };
+
+    const origin: CaseOriginRepository = {
+      // A read of an in-memory case, not a locked row: `read` and `lock` are the same lookup here
+      // because the fake serialises whole transactions. Neither implies durability.
+      read: async (originCompanyId, caseId) => syntheticOrigin(originCompanyId, caseId),
+      lock: async (originCompanyId, caseId) => syntheticOrigin(originCompanyId, caseId),
+      async lockOperation(originCompanyId, operationId) {
+        const operation = state.operations.get(operationId);
+        if (operation === undefined) return null;
+        requireCompany(originCompanyId, operation.companyId, `operation ${operationId}`);
+        // The binding is the operation's real case from the seeded association. A wildcard case
+        // here would let a dispatch prove a capability the fake never stored.
+        const record = syntheticOrigin(originCompanyId, operation.caseId);
+        if (record === null) {
+          throw new Error(`operation ${operationId} is bound to unseeded case ${operation.caseId}`);
+        }
+        return { operationId: operation.operationId, caseId: operation.caseId, origin: record };
+      },
+      async authorizeBookingMutation(input) {
+        const record = syntheticOrigin(input.companyId, input.caseId);
+        if (record === null) {
+          throw new Error(`case ${input.caseId} is not seeded, so the fake cannot resolve ${input.purpose}`);
+        }
+        if (input.operationId !== undefined) {
+          const operation = state.operations.get(input.operationId);
+          if (operation === undefined) {
+            throw new Error(`operation ${input.operationId} is not seeded, so the fake cannot resolve ${input.purpose}`);
+          }
+          requireCompany(input.companyId, operation.companyId, `operation ${input.operationId}`);
+          if (operation.caseId !== input.caseId) {
+            throw new Error(`operation ${input.operationId} is not bound to case ${input.caseId}`);
+          }
+        }
+        // Every seeded case is the proven legacy booking path, so the ceiling admits the mutation.
+        return { allowed: true, origin: record };
+      },
+      async fenceQueuedEffects() {
+        // Fencing commits one durable refusal per queued operation. The fake has no refusal ledger
+        // and no quarantine row, so it refuses to stand in for that rather than return a count
+        // nothing recorded.
+        throw new Error('the fake case origin repository does not support fenceQueuedEffects');
+      },
+    };
+
     return {
       context: {
         transactionId: ids.uuid(),
@@ -716,6 +824,7 @@ export class FakeExecutionStore implements ExecutionStorePort {
       deliveries,
       ownership,
       operations,
+      origin,
       audit,
       guard,
       async loadDispatchContext(input: {

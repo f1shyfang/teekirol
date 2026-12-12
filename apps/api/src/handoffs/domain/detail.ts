@@ -27,7 +27,20 @@ import { dispatchedOperationIds, evaluateReleaseInterlock, type ReleaseInterlock
 export type VerificationSummaryStatus = Handoff['summary']['verificationStatus'];
 
 export function verificationStatusOf(snapshot: CaseSnapshot, now: string): VerificationSummaryStatus {
-  const verification = snapshot.verification;
+  return verificationSummaryStatus(snapshot.verification, now);
+}
+
+/**
+ * The same mapping, asked of one verification record rather than a whole snapshot.
+ *
+ * A caller that already holds the case (its `verification` carries the record's status and
+ * expiry) asks the identical question without assembling a snapshot, so the two callers
+ * cannot disagree about what "verified" means.
+ */
+export function verificationSummaryStatus(
+  verification: Pick<Verification, 'status' | 'expiresAt'> | undefined,
+  now: string,
+): VerificationSummaryStatus {
   if (verification === undefined) return 'not_started';
   switch (verification.status) {
     case 'succeeded':

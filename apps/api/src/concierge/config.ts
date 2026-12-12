@@ -230,6 +230,15 @@ export interface ConciergeConfig {
     readonly serviceName: string;
     readonly timezone: string;
   };
+  /**
+   * The shared booking fixture this deployment calls, or null.
+   *
+   * Null is the ordinary composition: the in-process simulator, its durable snapshot file and
+   * no socket. A shared fixture is a local acceptance process that owns the bookings, the
+   * operations and every mutation, reached over loopback HTTP, and only ever selected in
+   * fixture mode by `CONCIERGE_SHARED_BOOKING_FIXTURE=1` with its own URL and bearer.
+   */
+  readonly sharedBookingFixture: SharedBookingFixtureConfig | null;
   readonly verification: PilotVerificationConfig;
   readonly operator: PilotOperatorConfig;
   readonly team: TeamConfig;
@@ -295,8 +304,13 @@ function isLoopback(url: URL): boolean {
   return (LOOPBACK_HOSTS as readonly string[]).includes(url.hostname);
 }
 
-/** True for a loopback listener address, which is where a fixture process belongs. */
-function isLoopbackHost(host: string): boolean {
+/**
+ * True for a loopback listener address, which is where a fixture process belongs.
+ *
+ * Exported so the Conversations foundation judges the *effective* listener `main` binds against
+ * the same list, rather than a second copy of it.
+ */
+export function isLoopbackHost(host: string): boolean {
   return (LOOPBACK_HOSTS as readonly string[]).includes(host);
 }
 
@@ -664,10 +678,143 @@ function loadAnalyticsConfig(
   return { enabled, worker, sessions };
 }
 
+/**
+ * The shared booking fixture this deployment calls instead of its in-process simulator.
+ *
+ * A local acceptance rehearsal needs one booking backend that the customer path, the
+ * operator console and the recovery sweep all act on, so the fixture runs as its own
+ * loopback process and this deployment takes the HTTP adapter. Nothing about it is a
+ * production choice: it is refused outside fixture mode, the origin is a literal
+ * `http://127.0.0.1:<port>` with no credentials, path, query or fragment, and its bearer is
+ * a dedicated synthetic token, never a pilot credential.
+ *
+ * `providerId` stays the connector id the in-process simulator has always reported, so an
+ * operation an earlier run persisted still resolves to the same backend when the recovery
+ * sweep looks it up after a restart.
+ */
+export interface SharedBookingFixtureConfig {
+  /** The fixture's origin: `http://127.0.0.1:<port>`, and nothing after the port. */
+  readonly baseUrl: string;
+  /** The fixture process's own bearer token. */
+  readonly token: string;
+  /** The historical connector id, kept so persisted operations resolve after a restart. */
+  readonly providerId: string;
+}
+
+/** The one spelling of a shared fixture origin: literal loopback HTTP and an explicit port. */
+const SHARED_BOOKING_FIXTURE_ORIGIN = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+
+/** True for a literal loopback origin: no scheme swap, no credentials, no path or query. */
+function isSharedBookingFixtureOrigin(value: string): boolean {
+  const match = SHARED_BOOKING_FIXTURE_ORIGIN.exec(value);
+  if (match === null) return false;
+  const port = Number(match[1]);
+  return port >= 1 && port <= 65_535;
+}
+
+/** A bearer shorter than this is not worth calling a dedicated credential. */
+const SHARED_BOOKING_FIXTURE_TOKEN_MINIMUM = 32;
+
+/** The connector id the pilot simulator has always reported; kept for recovery continuity. */
+const SHARED_BOOKING_FIXTURE_PROVIDER_ID = 'booking-local-pilot';
+
+/**
+ * Read the shared booking fixture option.
+ *
+ * Three decisions keep an unchanged pilot working:
+ *
+ * - with none of these variables set, the in-process simulator is composed exactly as
+ *   before, so ordinary callers and tests need no fixture process;
+ * - with `CONCIERGE_SHARED_BOOKING_FIXTURE=1`, the URL and the token are both required: a
+ *   URL without its bearer, or a bearer without its URL, is half a boundary and fails;
+ * - a URL or token without the flag also fails, because selecting a remote fixture has to be
+ *   an explicit act rather than a stray variable pointing a deployment elsewhere.
+ *
+ * The bearer is compared against the pilot's own credentials, never against a default: a
+ * fixture token that ships with the code, or a copy of the operator bearer, would be a
+ * credential this deployment did not create.
+ *
+ * The invocation ledger is the fixture process's alone. Its DSN and key are refused here, so
+ * this application cannot be handed a write path into the record of what the fixture did.
+ */
+function loadSharedBookingFixtureConfig(
+  env: NodeJS.ProcessEnv,
+  mode: string | null,
+  pilotCredentials: readonly string[],
+  issues: string[],
+): SharedBookingFixtureConfig | null {
+  const enabled = flag(env, 'CONCIERGE_SHARED_BOOKING_FIXTURE', issues);
+  const baseUrl = env.CONCIERGE_SHARED_BOOKING_FIXTURE_URL?.trim() ?? '';
+  const token = env.CONCIERGE_SHARED_BOOKING_FIXTURE_TOKEN?.trim() ?? '';
+
+  if (!enabled) {
+    if (baseUrl !== '' || token !== '') {
+      issues.push(
+        'CONCIERGE_SHARED_BOOKING_FIXTURE_URL and CONCIERGE_SHARED_BOOKING_FIXTURE_TOKEN are only read with CONCIERGE_SHARED_BOOKING_FIXTURE=1: calling a shared fixture is a deliberate act',
+      );
+    }
+    return null;
+  }
+
+  if (mode !== CONCIERGE_MODE) {
+    issues.push(
+      'CONCIERGE_SHARED_BOOKING_FIXTURE requires CONCIERGE_MODE=fixture: a shared fixture is a local acceptance process, never an external booking backend',
+    );
+  }
+
+  if (baseUrl === '' || token === '') {
+    issues.push(
+      'CONCIERGE_SHARED_BOOKING_FIXTURE_URL and CONCIERGE_SHARED_BOOKING_FIXTURE_TOKEN must be set together: neither reaches the shared fixture on its own',
+    );
+    return null;
+  }
+
+  if (!isSharedBookingFixtureOrigin(baseUrl)) {
+    issues.push(
+      'CONCIERGE_SHARED_BOOKING_FIXTURE_URL must be a literal http://127.0.0.1:<port> origin, with no credentials, path, query or fragment',
+    );
+  }
+  if (token.length < SHARED_BOOKING_FIXTURE_TOKEN_MINIMUM) {
+    issues.push(
+      `CONCIERGE_SHARED_BOOKING_FIXTURE_TOKEN must be at least ${SHARED_BOOKING_FIXTURE_TOKEN_MINIMUM} characters: the shared fixture has no default bearer`,
+    );
+  }
+  if (pilotCredentials.includes(token)) {
+    issues.push(
+      'CONCIERGE_SHARED_BOOKING_FIXTURE_TOKEN must be a dedicated synthetic token, not a copy of a pilot credential',
+    );
+  }
+
+  // Presented to be refused, never defaulted to: the fixture process writes the record of
+  // each `applyChange` entry, and this process holds no DSN, no key and no grant to it.
+  for (const name of [
+    'CONCIERGE_ACCEPTANCE_BOOKING_FIXTURE_RECORDER_URL',
+    'CONCIERGE_ACCEPTANCE_BOOKING_FIXTURE_RECORDING_KEY',
+  ]) {
+    if ((env[name] ?? '').trim() !== '') {
+      issues.push(
+        `${name} must not be set on this process: the shared fixture owns its invocation ledger, and this deployment holds neither its DSN nor its key`,
+      );
+    }
+  }
+
+  return { baseUrl, token, providerId: SHARED_BOOKING_FIXTURE_PROVIDER_ID };
+}
+
 /** True when an absolute URL names a loopback host and nothing else. */
-function isLoopbackUrl(value: string): boolean {
+export function isLoopbackUrl(value: string): boolean {
   try {
     return isLoopback(new URL(value));
+  } catch {
+    return false;
+  }
+}
+
+/** True when a database URL names loopback PostgreSQL and nothing else. */
+function isLoopbackPostgresUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return /^postgres(ql)?:$/.test(url.protocol) && isLoopback(url);
   } catch {
     return false;
   }
@@ -743,6 +890,14 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
     ? env.CONCIERGE_ANALYTICS_FEE_PROOF_FILE?.trim() || feeProofFile
     : feeProofFile;
 
+  /**
+   * The credentials this deployment already honours. Read once, before the literal, so the
+   * shared fixture bearer can be compared against them and cannot be a copy of one.
+   */
+  const pilotCredentials = [operatorToken, code, aiToken, aiBoundaryKey].filter(
+    (value): value is string => value !== null && value !== '',
+  );
+
   const config: ConciergeConfig = {
     mode: CONCIERGE_MODE,
     companyId,
@@ -776,6 +931,7 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
       serviceName: env.CONCIERGE_PILOT_SERVICE_NAME?.trim() || 'Initial consultation',
       timezone: env.CONCIERGE_PILOT_TIMEZONE?.trim() || PILOT_BOOKING.timezone,
     },
+    sharedBookingFixture: loadSharedBookingFixtureConfig(env, mode, pilotCredentials, issues),
     verification: {
       attemptLimit: integer(env, 'CONCIERGE_VERIFICATION_ATTEMPT_LIMIT', 3, issues),
       ttlSeconds: integer(env, 'CONCIERGE_VERIFICATION_TTL_SECONDS', 900, issues),
@@ -852,6 +1008,35 @@ export function loadConciergeConfig(env: NodeJS.ProcessEnv = process.env): Conci
     if (!isLoopbackHost(config.listenerHost)) {
       issues.push(
         'CONCIERGE_ANALYTICS_ENABLED is a local rehearsal: CONCIERGE_HOST must be a loopback address',
+      );
+    }
+  }
+
+  if (config.sharedBookingFixture !== null) {
+    // The same local boundary an enabled rehearsal keeps, and for the same reason: a shared
+    // fixture is a loopback process, so a shared database, a remote AI service or a public
+    // listener would mix synthetic fixture results with real traffic.
+    if (!isLoopbackPostgresUrl(config.databaseUrl)) {
+      issues.push(
+        'CONCIERGE_SHARED_BOOKING_FIXTURE is a local acceptance rehearsal: DATABASE_URL must point at a loopback database',
+      );
+    }
+    if (parsedAiUrl === null || !isLoopback(parsedAiUrl)) {
+      issues.push(
+        'CONCIERGE_SHARED_BOOKING_FIXTURE is a local acceptance rehearsal: CONCIERGE_AI_URL must be loopback',
+      );
+    }
+    if (!isLoopbackHost(config.listenerHost)) {
+      issues.push(
+        'CONCIERGE_SHARED_BOOKING_FIXTURE is a local acceptance rehearsal: CONCIERGE_HOST must be a loopback address',
+      );
+    }
+    // The fixture process owns the snapshot and this deployment only reads it, so a rehearsal
+    // has to name one file: a default path here and the fixture's own default there would be
+    // two files that never agree.
+    if (config.analytics.enabled && (env.CONCIERGE_BOOKING_FIXTURE_FILE?.trim() ?? '') === '') {
+      issues.push(
+        'CONCIERGE_BOOKING_FIXTURE_FILE must name the shared fixture snapshot when CONCIERGE_ANALYTICS_ENABLED is on: the read-only ledger and the fixture process must read and write the same file',
       );
     }
   }

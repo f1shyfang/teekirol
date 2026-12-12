@@ -1,8 +1,9 @@
 import type { AuthenticatedActor } from './actor.js';
-import type { AuditEvent } from './audit.js';
+import type { AuditEvent, AuditExactAppend } from './audit.js';
 import type { ActionProposal, Confirmation } from './action.js';
 import type { AnalyticsCaptureScope } from './analytics.js';
 import type { CaseOwner, CaseStatus, ServiceCase } from './case.js';
+import type { CaseOriginRepository, NewCaseOrigin } from './case-origin.js';
 import type { Operation, OperationStatus } from './operation.js';
 import type { Approval, PolicyDecision } from './policy.js';
 import type { Channel, ChannelAddress } from './primitives.js';
@@ -175,7 +176,14 @@ export interface CaseOwnershipRepository {
 
 export interface CaseRepository {
   findById(companyId: string, caseId: string): Promise<ServiceCase | null>;
-  insert(serviceCase: ServiceCase): Promise<ServiceCase>;
+  /**
+   * Create a case together with its durable origin, in the caller's transaction.
+   *
+   * The origin is required, is validated by `newCaseOriginSchema`, and is written before the
+   * transaction commits: the database refuses a case without one. A caller cannot choose the
+   * capability the origin implies.
+   */
+  insert(serviceCase: ServiceCase, origin: NewCaseOrigin): Promise<ServiceCase>;
   updateStatus(companyId: string, caseId: string, status: CaseStatus, updatedAt: string): Promise<ServiceCase>;
   linkChannel(input: {
     readonly companyId: string;
@@ -201,6 +209,19 @@ export interface CaseRepository {
 
 export interface AuditRepository {
   append(event: AuditEvent): Promise<void>;
+  /**
+   * Append one event whose id is derived from the effect it records, and say what the ledger holds.
+   *
+   * `append` treats a repeated id as a no-op, which is right for a retried step but tells a caller
+   * nothing about *which* row it collided with. An effect that must be proved exactly once — an
+   * identity completion derived from one settlement, say — needs the difference between its own
+   * history and somebody else's, so this answers `appended`, `replayed` or `conflict` by comparing
+   * the standing row's every fact with the one this call would have written.
+   *
+   * Optional so an implementation that only ever appends keeps compiling; a caller that needs the
+   * exactness must treat an absent method as an unavailable seam and write nothing.
+   */
+  appendExact?(event: AuditEvent): Promise<AuditExactAppend>;
   listForCase(companyId: string, caseId: string): Promise<AuditEvent[]>;
 }
 
@@ -212,6 +233,11 @@ export interface TransactionScope {
   readonly ownership: CaseOwnershipRepository;
   readonly operations: OperationRepository;
   readonly audit: AuditRepository;
+  /**
+   * The case origin and booking-capability fence. Absent only from scopes that no booking
+   * path can reach.
+   */
+  readonly origin?: CaseOriginRepository;
   /**
    * Analytics side records, written in the same transaction as the turn or the dispatch
    * that proves them. Absent when a deployment has no analytics capture: nothing else in

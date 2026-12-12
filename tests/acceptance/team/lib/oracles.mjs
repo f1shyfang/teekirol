@@ -15,6 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
+import { createCaseWithOrigin } from '../../lib/case-origin.mjs';
 import { API_DIR, MERCHANT_SECRET, RELAY_SECRET, RUN, VERIFICATION_CODE } from './env.mjs';
 
 const apiRequire = createRequire(join(API_DIR, 'package.json'));
@@ -171,21 +172,19 @@ export async function ensureForeignCase(sourceCompanyId) {
   await db().company.create({
     data: { companyId: foreignCompanyId, name: `Foreign fixture company ${RUN}` },
   });
-  await db().serviceCase.create({
-    data: {
-      caseId: foreignCaseId,
-      companyId: foreignCompanyId,
-      status: source.status,
-      workflow: source.workflow,
-      requestSummary: `Synthetic foreign-company case ${RUN}`,
-      primaryChannel: source.primaryChannel,
-      verificationId: randomUUID(),
-      verificationStatus: source.verificationStatus,
-      verificationExpiresAt: new Date(Date.now() + 3_600_000),
-      lastStepId: `foreign-fixture-${RUN}`,
-      lastStep: source.lastStep,
-      lastStepRecordedAt: new Date(),
-    },
+  await createCaseWithOrigin(db(), {
+    caseId: foreignCaseId,
+    companyId: foreignCompanyId,
+    status: source.status,
+    workflow: source.workflow,
+    requestSummary: `Synthetic foreign-company case ${RUN}`,
+    primaryChannel: source.primaryChannel,
+    verificationId: randomUUID(),
+    verificationStatus: source.verificationStatus,
+    verificationExpiresAt: new Date(Date.now() + 3_600_000),
+    lastStepId: `foreign-fixture-${RUN}`,
+    lastStep: source.lastStep,
+    lastStepRecordedAt: new Date(),
   });
   return { foreignCompanyId, foreignCaseId };
 }

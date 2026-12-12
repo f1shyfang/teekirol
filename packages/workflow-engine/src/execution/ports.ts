@@ -8,6 +8,7 @@ import type {
   GuardReasonCode,
   GuardSettingsRevision,
   GuardStage,
+  CaseOriginRepository,
   CaseRepository,
   ClaimOperationDispatchInput,
   ConnectorExecutionResult,
@@ -334,6 +335,14 @@ export interface EffectGuardPort {
 export interface ExecutionScope extends TransactionScope {
   readonly cases: ExecutionCaseRepository;
   readonly operations: ExecutionOperationRepository;
+  /**
+   * The case origin and booking-capability fence, read in the same transaction as the dispatch.
+   *
+   * Required here although the shared scope leaves it optional: every scope the execution layer is
+   * handed is a scope a booking path can reach, and a booking path that cannot resolve an origin
+   * must refuse rather than assume one.
+   */
+  readonly origin: CaseOriginRepository;
   /** Policy reads that use the same transaction as the dispatch claim. */
   readonly policy?: PolicyRegistryPort;
   /** Guard reads and the decision append, in the same transaction as the claim. */

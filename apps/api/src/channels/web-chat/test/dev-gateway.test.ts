@@ -102,11 +102,14 @@ function harness(options: { readonly withhold?: boolean } = {}): Harness {
   return { gateway, gate, sessions, store, published };
 }
 
-async function startedSession(harnessed: Harness): Promise<ChatSession> {
+async function startedSession(
+  harnessed: Harness,
+  address = 'browser-fixture-01',
+): Promise<ChatSession> {
   return harnessed.sessions.create({
     sessionId: randomUUID(),
     companyId: COMPANY,
-    address: 'browser-fixture-01',
+    address,
     createdAt: NOW,
     authenticatedAt: NOW,
   });
@@ -230,6 +233,25 @@ test('a confirmation answers with the published projection, never the planned se
   assert.equal(confirmed.detail, readback?.content.text);
   assert.equal(confirmed.operation?.status, 'confirmed');
   assert.equal(confirmed.operation?.requiresReconciliation, false);
+});
+
+test('a synthetic operation id is laid out so the guard admits its exact claim', async () => {
+  // `scanContent` reads a run of eight or more digits between hyphens as a phone number, and a
+  // hex id derived from this address's suffix contains one. The reply is then withheld and the
+  // conversation can never show a confirmed outcome, so the synthetic id is laid out with hex
+  // letters between its digits. This suffix is the one that reproduced the withheld readback.
+  const harnessed = harness();
+  const session = await startedSession(harnessed, 'browser-fixture-000000a5');
+  const conversation = await verifiedConversation(harnessed, session);
+
+  const confirmed = await harnessed.gateway.confirm({ session, ...conversation, now: NOW });
+
+  assert.equal(confirmed.outcome, 'confirmed');
+  assert.equal(confirmed.operation?.status, 'confirmed');
+  const readback = harnessed.published.at(-1);
+  assert.notEqual(readback, undefined);
+  assert.equal(readback?.resolutionClaim.kind, 'action_confirmed');
+  assert.equal(confirmed.detail, readback?.content.text);
 });
 
 test('a withheld readback leaves the operation status and a fixed status', async () => {

@@ -30,6 +30,12 @@
  *   pnpm build
  *   DATABASE_URL=postgresql://... pnpm test:pilot
  *
+ * `PILOT_POSITIVE_ONLY=1` runs the positive path alone: the confirmed change and the successor that
+ * reopens and repeats it, on the real web chat, API and fixture, after one observed `SIGTERM` instead
+ * of a kill, and no negative probe or unrelated scenario. It requires `CONCIERGE_FIXTURE_DIR`, so the
+ * fixture state and the chat session file outlive the process for another reader. Anything it does
+ * not run is not claimed.
+ *
  * Exit code 0 means every local assertion passed. Any other exit code is a failure, and the
  * failing assertion is printed with the value it saw.
  */
@@ -56,11 +62,28 @@ const AI_URL = process.env.CONCIERGE_AI_URL ?? `http://127.0.0.1:${AI_PORT}`;
 
 const COMPANY_ID = '4f3d2c1b-0a99-4b88-8776-655443322110';
 const BOOKING_ID = '1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4051';
+/**
+ * The pilot seed the API itself composes, read from the package the API is built against.
+ *
+ * The positive-only snapshot checks are held to this company, this booking and this fee rather than to
+ * a literal copied into this file, so a provider record can only satisfy them by naming the same
+ * booking the seeded fixture was composed with.
+ */
+const PILOT_BOOKING = apiRequire('@teekirol/integrations').PILOT_BOOKING;
 const VERIFICATION_CODE = '246813';
 const OPERATOR_TOKEN = `pilot-operator-${randomUUID()}`;
 const AI_TOKEN = `pilot-ai-${randomUUID()}`;
 /** The token the API presents to the AI service. */
 let serviceToken = AI_TOKEN;
+
+/**
+ * The positive-only flag: the confirmed change and the successor that reopens and repeats it, without a
+ * failed verification, a missing acknowledgement or any unrelated scenario, after one observed `SIGTERM`.
+ */
+const POSITIVE_ONLY = (process.env.PILOT_POSITIVE_ONLY?.trim() ?? '') === '1';
+/** The retained fixture state and the chat session file, which the restart reopens. */
+const RETAINED_FIXTURE_DIR = process.env.CONCIERGE_FIXTURE_DIR?.trim() ?? '';
+const SESSION_FILE_NAME = 'chat-sessions.json';
 
 const results = [];
 let failures = 0;
@@ -121,6 +144,73 @@ async function stop(handle, signal = 'SIGTERM') {
   if (handle.child.exitCode !== null || handle.child.signalCode !== null) return;
   handle.child.kill(signal);
   await handle.exited;
+}
+
+/** The exit one child reports, or `null` when the bounded wait ran out before it did. */
+function exitWithin(handle, ms) {
+  let timer = null;
+  const expired = new Promise((done) => {
+    timer = setTimeout(() => done(null), ms);
+  });
+  return Promise.race([handle.exited, expired]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+/**
+ * The positive-only stop: one `SIGTERM` to the live child, and the departure this run observes.
+ *
+ * The claim is narrow — the confirmed write survived an observed `TERM` and the successor that followed
+ * reopened it — so the four facts here are checked rather than assumed: the child was still live when
+ * the signal was sent, the send really delivered it (`kill` answering `true`), it left inside a bounded
+ * wait, and the departure is one of the two this API's own shutdown produces — `code 0` with no signal,
+ * or no code with `SIGTERM`, because the pinned Nest cleanup re-signals its own process. Neither is
+ * reported as a normal exit. A wait that runs out is force-killed for cleanup only, under its own
+ * bounded wait, and returns `false`, so the caller starts no successor. Nothing the child printed is
+ * read, printed or attached to a detail.
+ */
+async function stopWithObservedTerm(handle, timeoutMs = 15_000) {
+  const live = handle.child.exitCode === null && handle.child.signalCode === null;
+  check(
+    'the API is still running when the observed stop begins',
+    live,
+    `exit=${handle.child.exitCode ?? 'none'} signal=${handle.child.signalCode ?? 'none'}`,
+  );
+  if (!live) return false;
+  const delivered = handle.child.kill('SIGTERM') === true;
+  check('the observed stop delivers SIGTERM to the live API process', delivered);
+  if (!delivered) return false;
+  const exit = await exitWithin(handle, timeoutMs);
+  check('the signalled API leaves inside the bounded wait', exit !== null, `waited_ms=${timeoutMs}`);
+  if (exit === null) {
+    // Cleanup only: no successor starts on a departure this run could not observe.
+    handle.child.kill('SIGKILL');
+    await exitWithin(handle, timeoutMs);
+    return false;
+  }
+  const departed = (exit.code === 0 && exit.signal === null) || (exit.code === null && exit.signal === 'SIGTERM');
+  check(
+    'the observed departure is code 0 with no signal, or SIGTERM with no code',
+    departed,
+    `code=${exit.code ?? 'none'} signal=${exit.signal ?? 'none'}`,
+  );
+  return departed;
+}
+
+/**
+ * The positive-only cleanup stop: the same `TERM` the regular stop sends, on a bound, then a `KILL`.
+ *
+ * A passing run's credit rests on the departure `stopWithObservedTerm` actually observed before the
+ * process was replaced, never on this: nothing forced here is checked, counted or reported, so a
+ * cleanup `KILL` earns no pass. It exists only so a `TERM` this run could not observe ends the run
+ * instead of waiting on a child forever.
+ */
+async function stopBounded(handle, timeoutMs = 15_000) {
+  if (handle.child.exitCode !== null || handle.child.signalCode !== null) return;
+  handle.child.kill('SIGTERM');
+  if (await exitWithin(handle, timeoutMs) !== null) return;
+  handle.child.kill('SIGKILL');
+  await exitWithin(handle, timeoutMs);
 }
 
 async function waitFor(label, url, timeoutMs = 30_000, accept = (response) => response.ok) {
@@ -258,6 +348,129 @@ function operationRecord(ledger, operationKey) {
   return null;
 }
 
+/**
+ * The whole pilot fixture snapshot, read as the sole entries a fresh fixture holds.
+ *
+ * The fixture state is one version 1 snapshot: a booking row per company and booking, the charges
+ * inside that row, and one entry per operation key with its own record, which names its company, its
+ * booking, its fee and its reference itself. A fresh fixture holds exactly one booking, one operation
+ * and one charge, so this reads that row, that entry and that charge directly rather than filtering for
+ * a key; the cardinality is scored by the caller. The values come back as they are read and nothing here
+ * prints them, so a failing check reports counts and booleans.
+ */
+function pilotProviderFacts(ledger) {
+  if (ledger === null) return null;
+  const bookings = Array.isArray(ledger.bookings) ? ledger.bookings : [];
+  const operations = Array.isArray(ledger.operations) ? ledger.operations : [];
+  const booking = bookings[0] ?? null;
+  const charges = Array.isArray(booking?.charges) ? booking.charges : [];
+  const charge = charges[0] ?? null;
+  const record = operations[0]?.record ?? null;
+  return {
+    bookings: bookings.length,
+    operations: operations.length,
+    charges: charges.length,
+    record: {
+      companyId: record?.companyId ?? null,
+      bookingId: record?.bookingId ?? null,
+      operationKey: record?.operationKey ?? null,
+      status: record?.status ?? null,
+      reference: record?.externalReference ?? null,
+      feeMinor: record?.fee?.amountMinor ?? null,
+      feeCurrency: record?.fee?.currency ?? null,
+    },
+    charge: {
+      companyId: booking?.companyId ?? null,
+      bookingId: booking?.bookingId ?? null,
+      operationKey: charge?.operationKey ?? null,
+      amountMinor: charge?.amountMinor ?? null,
+      currency: charge?.currency ?? null,
+      chargedAt: charge?.chargedAt ?? null,
+    },
+  };
+}
+
+/**
+ * The positive-only provider claim, scored at each of the three stages of the lane.
+ *
+ * Three facts, on whole cardinalities every time: the fresh fixture holds exactly one booking, one
+ * operation and one charge; the one operation is confirmed and names the seed's company, the seed's
+ * booking, this run's operation key, the seed's fee and its currency, and a reference; and the one
+ * charge, under that booking row, carries the same company, booking and key at the seed's amount and
+ * currency, with a nonempty instant. The `first` facts are the ones the confirmation stage read: at the
+ * restart and replay stages the charge's instant and the record's reference have to be the same values,
+ * so a replay that wrote a second fee or a new reference is a failed check rather than a tolerance.
+ * Details are counts and booleans only.
+ */
+function assertProviderSnapshot(stage, ledger, operationKey, first) {
+  const facts = pilotProviderFacts(ledger);
+  check(
+    `${stage}: the whole fixture holds exactly one booking, one operation and one charge`,
+    facts !== null && facts.bookings === 1 && facts.operations === 1 && facts.charges === 1,
+    facts === null
+      ? 'ledger=unreadable'
+      : `bookings=${facts.bookings} operations=${facts.operations} charges=${facts.charges}`,
+  );
+  const boundRecord = facts === null
+    ? false
+    : facts.record.companyId === PILOT_BOOKING.companyId
+      && facts.record.bookingId === PILOT_BOOKING.bookingId
+      && facts.record.operationKey === operationKey
+      && facts.record.status === 'confirmed'
+      && facts.record.feeMinor === PILOT_BOOKING.feeMinor
+      && facts.record.feeCurrency === PILOT_BOOKING.currency
+      && typeof facts.record.reference === 'string'
+      && facts.record.reference !== '';
+  check(
+    `${stage}: the one operation is confirmed for the seed's company, booking, fee and key, with a reference`,
+    boundRecord,
+    facts === null
+      ? 'ledger=unreadable'
+      : `operations=${facts.operations} key=${facts.record.operationKey === operationKey}`
+        + ` company=${facts.record.companyId === PILOT_BOOKING.companyId}`
+        + ` booking=${facts.record.bookingId === PILOT_BOOKING.bookingId}`
+        + ` confirmed=${facts.record.status === 'confirmed'}`
+        + ` fee=${facts.record.feeMinor === PILOT_BOOKING.feeMinor
+          && facts.record.feeCurrency === PILOT_BOOKING.currency}`
+        + ` reference=${typeof facts.record.reference === 'string' && facts.record.reference !== ''}`,
+  );
+  const boundCharge = facts === null
+    ? false
+    : facts.charge.companyId === PILOT_BOOKING.companyId
+      && facts.charge.bookingId === PILOT_BOOKING.bookingId
+      && facts.charge.operationKey === operationKey
+      && facts.charge.amountMinor === PILOT_BOOKING.feeMinor
+      && facts.charge.currency === PILOT_BOOKING.currency
+      && typeof facts.charge.chargedAt === 'string'
+      && facts.charge.chargedAt !== '';
+  check(
+    `${stage}: the one charge sits at the seed's booking and fee, with an instant`,
+    boundCharge,
+    facts === null
+      ? 'ledger=unreadable'
+      : `charges=${facts.charges} key=${facts.charge.operationKey === operationKey}`
+        + ` company=${facts.charge.companyId === PILOT_BOOKING.companyId}`
+        + ` booking=${facts.charge.bookingId === PILOT_BOOKING.bookingId}`
+        + ` amount=${facts.charge.amountMinor === PILOT_BOOKING.feeMinor}`
+        + ` currency=${facts.charge.currency === PILOT_BOOKING.currency}`
+        + ` charged_at=${typeof facts.charge.chargedAt === 'string' && facts.charge.chargedAt !== ''}`,
+  );
+  if (first !== null && first !== undefined && facts !== null) {
+    const chargedAtStable = first.charge.chargedAt === facts.charge.chargedAt;
+    const referenceStable = first.record.reference === facts.record.reference;
+    check(
+      `${stage}: the charge and the reference are the ones the confirmation wrote`,
+      chargedAtStable
+        && referenceStable
+        && first.charge.amountMinor === facts.charge.amountMinor
+        && first.charge.currency === facts.charge.currency
+        && first.record.operationKey === facts.record.operationKey,
+      `charged_at_stable=${chargedAtStable} reference_stable=${referenceStable}`,
+    );
+  }
+  return facts;
+}
+
 // ---------------------------------------------------------------------------- environment
 
 function requireEnvironment() {
@@ -265,6 +478,10 @@ function requireEnvironment() {
   if (!databaseUrl) {
     console.error('DATABASE_URL is required: the pilot writes its cases to PostgreSQL.');
     console.error('See tests/acceptance/pilot/README.md for the local database commands.');
+    process.exit(2);
+  }
+  if (POSITIVE_ONLY && RETAINED_FIXTURE_DIR === '') {
+    console.error('PILOT_POSITIVE_ONLY=1 requires CONCIERGE_FIXTURE_DIR: the retained fixture state and the chat session file have to outlive the process.');
     process.exit(2);
   }
   if (!existsSync(join(API_DIR, 'dist/main.js'))) {
@@ -289,6 +506,9 @@ function apiEnvironment(fixtureDir, overrides = {}) {
     CONCIERGE_AI_URL: AI_URL,
     CONCIERGE_AI_SERVICE_TOKEN: serviceToken,
     CONCIERGE_FIXTURE_DIR: fixtureDir,
+    // The positive-only path names the session store itself, inside the retained directory, so the
+    // restarted process reopens the conversation the stopped one issued.
+    ...(POSITIVE_ONLY ? { CONCIERGE_CHAT_SESSION_FILE: join(fixtureDir, SESSION_FILE_NAME) } : {}),
     PORT: String(API_PORT),
     ...overrides,
   };
@@ -498,8 +718,10 @@ async function confirmedChangeScenario(fixtureDir) {
   const action = field(page.body, 'action') ?? 'booking.update';
 
   assertEqual('the operator sees an opened request before verification', (await caseHistoryStep(caseId)).step, 'request_opened');
-  await submit(session, { intent: 'verify', caseId, action, code: 'invalid' });
-  assertEqual('a failed verification leaves the opening milestone intact', (await caseHistoryStep(caseId)).step, 'request_opened');
+  if (!POSITIVE_ONLY) {
+    await submit(session, { intent: 'verify', caseId, action, code: 'invalid' });
+    assertEqual('a failed verification leaves the opening milestone intact', (await caseHistoryStep(caseId)).step, 'request_opened');
+  }
   const verified = await submit(session, { intent: 'verify', caseId, action, code: VERIFICATION_CODE });
   assertEqual('a correct code is accepted', verified.status, 302);
   assertEqual('the correct code advances the verification milestone', (await caseHistoryStep(caseId)).step, 'identity_verified');
@@ -528,18 +750,20 @@ async function confirmedChangeScenario(fixtureDir) {
 
   // The acknowledgement is a page-level field error: the action refuses the submission and
   // the page it returns has to say which field needs it. Nothing reaches the backend.
-  const unacknowledged = await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest });
-  assertEqual('a confirmation without the acknowledgement is refused', unacknowledged.status, 400);
-  assertIncludes(
-    'the page shows the field error the action returned',
-    textOf(unacknowledged.body),
-    'Confirm that you accept the effects to continue.',
-  );
-  assertEqual(
-    'the refused confirmation wrote nothing',
-    chargesFor(readLedger(fixtureDir), operationKey).length,
-    0,
-  );
+  if (!POSITIVE_ONLY) {
+    const unacknowledged = await submit(session, { intent: 'confirm', caseId, proposalId, parametersDigest });
+    assertEqual('a confirmation without the acknowledgement is refused', unacknowledged.status, 400);
+    assertIncludes(
+      'the page shows the field error the action returned',
+      textOf(unacknowledged.body),
+      'Confirm that you accept the effects to continue.',
+    );
+    assertEqual(
+      'the refused confirmation wrote nothing',
+      chargesFor(readLedger(fixtureDir), operationKey).length,
+      0,
+    );
+  }
 
   const confirmed = await submit(session, {
     intent: 'confirm',
@@ -549,8 +773,12 @@ async function confirmedChangeScenario(fixtureDir) {
     acknowledge: 'on',
   });
   if (confirmed.status !== 302) {
-    console.error('DEBUG confirm', confirmed.status, confirmed.body.slice(0, 200));
-    for (const handle of children) console.error(`DEBUG ${handle.label} log\n` + handle.log.join('').slice(-4000));
+    if (POSITIVE_ONLY) {
+      note(`diagnostic: the confirmation answered ${confirmed.status} instead of 302; no child output is dumped in positive-only mode`);
+    } else {
+      console.error('DEBUG confirm', confirmed.status, confirmed.body.slice(0, 200));
+      for (const handle of children) console.error(`DEBUG ${handle.label} log\n` + handle.log.join('').slice(-4000));
+    }
   }
   assertEqual('the confirmation is accepted', confirmed.status, 302);
 
@@ -561,19 +789,29 @@ async function confirmedChangeScenario(fixtureDir) {
   const reference = record?.externalReference ?? null;
   check('the backend wrote a reference', typeof reference === 'string' && reference.length > 0);
 
+  // The positive-only path claims the whole provider snapshot, not the one row it just found: a fresh
+  // fixture with exactly one booking, one confirmed operation and one charge, each bound to the seed's
+  // company and booking, to this run's key and to the seeded 1500 AUD fee — and the instant and
+  // reference the restart and replay stages have to still see.
+  const providerFacts = POSITIVE_ONLY
+    ? assertProviderSnapshot('after the confirmation', ledger, operationKey, null)
+    : null;
+
   const detail = await operatorCase(caseId);
   assertEqual('exactly one logical operation exists for the case', detail.operations.length, 1);
   assertEqual('the operation is confirmed', detail.operations[0]?.status, 'confirmed');
   assertEqual('the operation cites the backend reference', detail.operations[0]?.externalReference, reference);
   check('the case is resolved', detail.status === 'resolved', `status ${detail.status}`);
 
-  // The customer has not seen the result yet: the caller kills the API here, which is the
+  // The customer has not seen the result yet: the caller replaces the API process here, which is the
   // "it dropped after the change was submitted" case.
-  return { session, caseId, proposalId, parametersDigest, reference, operationKey };
+  return { session, caseId, proposalId, parametersDigest, reference, operationKey, provider: providerFacts };
 }
 
 async function restartScenario(fixtureDir, state) {
-  note('gate 6: the API was killed after confirmation, then restarted');
+  note(POSITIVE_ONLY
+    ? 'gate 6: the API took SIGTERM after confirmation, and a successor reopened the case'
+    : 'gate 6: the API was killed after confirmation, then restarted');
 
   // The customer reopens the page with the same cookie after the process was replaced: the
   // session lives in the durable session file, and the case lives in PostgreSQL.
@@ -586,6 +824,16 @@ async function restartScenario(fixtureDir, state) {
   const detail = await operatorCase(state.caseId);
   assertEqual('the restart added no second operation', detail.operations.length, 1);
   assertEqual('the operation is still confirmed', detail.operations[0]?.status, 'confirmed');
+  if (POSITIVE_ONLY) {
+    assertEqual(
+      'the restarted operator detail still cites the backend reference',
+      detail.operations[0]?.externalReference,
+      state.reference,
+    );
+    // The successor stage of the same whole-fixture claim, beside the operator detail above: the same
+    // one booking, one operation and one charge, at the instant and reference the confirmation wrote.
+    assertProviderSnapshot('after the successor restart', readLedger(fixtureDir), state.operationKey, state.provider);
+  }
 
   // A repeat confirmation for a write the record already holds must not charge twice.
   const repeat = await submit(state.session, {
@@ -602,8 +850,20 @@ async function restartScenario(fixtureDir, state) {
 
   const ledger = readLedger(fixtureDir);
   assertEqual('the repeat confirmation added no second fee', chargesFor(ledger, state.operationKey).length, 1);
+  if (POSITIVE_ONLY) {
+    // The replay stage of the same whole-fixture claim: a replay may add nothing, and the instant and
+    // reference are still the confirmation's own.
+    assertProviderSnapshot('after the repeat confirmation', ledger, state.operationKey, state.provider);
+  }
   const again = await operatorCase(state.caseId);
   assertEqual('the repeat confirmation added no second operation', again.operations.length, 1);
+  if (POSITIVE_ONLY) {
+    assertEqual(
+      'the operator detail still cites the backend reference after the replay',
+      again.operations[0]?.externalReference,
+      state.reference,
+    );
+  }
   check('the case stays resolved after the repeat', again.status === 'resolved', `status ${again.status}`);
 }
 
@@ -897,8 +1157,10 @@ async function main() {
       note(`using the AI service already running at ${AI_URL}`);
     }
 
-    await baselineGates(fixtureDir);
-    await aiGates();
+    if (!POSITIVE_ONLY) {
+      await baselineGates(fixtureDir);
+      await aiGates();
+    }
 
     console.log('\npilot: starting the API and the web app');
     api = start('api', process.execPath, ['dist/main.js'], { cwd: API_DIR, env: apiEnvironment(fixtureDir) });
@@ -909,37 +1171,69 @@ async function main() {
     });
     await waitFor('the web app', `${WEB_URL}/concierge/chat`, 60_000, (response) => response.status !== 500);
 
-    await interruptedDeliveryScenario(restartApi);
-    await withdrawnOfferScenario(fixtureDir, restartApi);
+    if (!POSITIVE_ONLY) {
+      await interruptedDeliveryScenario(restartApi);
+      await withdrawnOfferScenario(fixtureDir, restartApi);
+    }
     const state = await confirmedChangeScenario(fixtureDir);
-    // Kill the process the way a crash would: the write is already in the backend and the
-    // customer has not seen the result yet.
-    note('pilot: killing the API after the confirmed write, then restarting it');
-    await stop(api, 'SIGKILL');
+    // Replace the process after the write reached the backend: by a kill, which is a crash, or — on the
+    // positive-only path — by one observed SIGTERM, which is not described as a graceful or normal exit.
+    if (POSITIVE_ONLY) {
+      note('pilot: sending SIGTERM to the API after the confirmed write, then starting its successor');
+      // The successor starts only once this departure is observed on the live child: the signal reached
+      // it, it left inside the bound, and it left as code 0 with no signal or as SIGTERM with no code.
+      // A stop this run could not observe aborts before the successor, and claims nothing after it.
+      if (!(await stopWithObservedTerm(api))) {
+        throw new Error('the positive-only run could not observe the SIGTERM departure of the API process');
+      }
+    } else {
+      note('pilot: killing the API after the confirmed write, then restarting it');
+      await stop(api, 'SIGKILL');
+    }
     await restartApi();
     await restartScenario(fixtureDir, state);
-    await expiredSessionScenario(state);
-    await freshChatScenario(state);
-    await lostSlotScenario(fixtureDir, restartApi);
-    await handoffScenario(fixtureDir);
+    if (!POSITIVE_ONLY) {
+      await expiredSessionScenario(state);
+      await freshChatScenario(state);
+      await lostSlotScenario(fixtureDir, restartApi);
+      await handoffScenario(fixtureDir);
+    }
   } finally {
-    for (const handle of [...children]) await stop(handle);
+    for (const handle of [...children]) {
+      // The positive-only mode waits on a bound and falls back to a cleanup `KILL`: a departure it could
+      // not observe must end the run rather than hold it open, and the fallback claims nothing.
+      if (POSITIVE_ONLY) await stopBounded(handle);
+      else await stop(handle);
+    }
     if (createdFixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
   }
 
   console.log('');
   const passed = results.filter((row) => row.ok).length;
-  console.log(`${passed} of ${results.length} pilot checks passed.`);
+  console.log(POSITIVE_ONLY
+    ? `${passed} of ${results.length} positive-only checks passed.`
+    : `${passed} of ${results.length} pilot checks passed.`);
   if (failures > 0) {
     console.log('\nStill unverified in this run: the five live channels, the Australian number, and any provider sandbox. See tests/acceptance/RESULTS.md.');
     process.exitCode = 1;
     return;
   }
-  console.log('Booking, continuity, duplicate confirmation, lost availability and operator handoff all held locally.');
-  console.log('This is not launch-gate evidence: no provider, telephony number or sandbox was contacted.');
+  if (POSITIVE_ONLY) {
+    console.log('The confirmed booking change, the observed SIGTERM departure whose successor reopened it and the repeat confirmation held locally.');
+  } else {
+    console.log('Booking, continuity, duplicate confirmation, lost availability and operator handoff all held locally.');
+    console.log('This is not launch-gate evidence: no provider, telephony number or sandbox was contacted.');
+  }
 }
 
 main().catch((error) => {
+  if (POSITIVE_ONLY) {
+    // The FAIL lines above name the assertion and the value it saw. Child output and the thrown
+    // message stay unprinted here, so this mode reports one fixed diagnosis.
+    console.error('positive-only pilot run failed: see the FAIL lines above.');
+    process.exitCode = 1;
+    return;
+  }
   console.error(`pilot rehearsal failed: ${error instanceof Error ? error.message : String(error)}`);
   for (const handle of children) {
     const log = handle.log.join('').trim();
