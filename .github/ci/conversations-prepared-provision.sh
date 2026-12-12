@@ -15,10 +15,10 @@
 # with the image's own psql, and readiness, the two distinct databases and the exact number of
 # available migrations are all read back before anything is dispatched.
 #
-# `stop` removes only the container this script named, validated against its own prefix, and the
-# private files it wrote, and prints `container=removed` only for a removal it confirmed. `up` keeps
-# the pair alive for the steps that follow and removes it itself if it fails; the job calls `stop`
-# unconditionally afterwards.
+# `stop` removes only the container this run generated and labeled, by the full ID that a conclusive
+# enumeration of that exact name returned; a Docker error is reported unverified, keeps the ownership
+# marker for a retry and returns nonzero. `up` keeps the pair alive for the steps that follow and
+# removes it itself if it fails; the job calls `stop` unconditionally afterwards.
 #
 # No DSN, password, log, host path, fixture identifier or container name reaches the manifest: the
 # private inputs are written once to `prepared-dsn.env` (0600) for the lane to source, and only
@@ -37,6 +37,10 @@ LEDGER_DB='prepared_ledger'
 LEDGER_SQL="$ROOT/tests/acceptance/conversations/fixture-issuance-ledger.sql"
 CONTAINER_FILE="$EVIDENCE/prepared-container"
 DSN_FILE="$EVIDENCE/prepared-dsn.env"
+# The one ownership mark this lane puts on its container: the generated name, as the label's value,
+# so an enumeration can ask for this run's own resource and never for a neighbour's.
+LABEL_KEY='teekirol-prepared-recovery'
+NAME_RE='^conversations-prepared-pg-[0-9a-f]{12}$'
 
 note() { bash "$CI" note "$@"; }
 die() { printf 'prepared-provision: %s\n' "$*" >&2; exit 2; }
@@ -76,8 +80,14 @@ up() {
   [ -f "$LEDGER_SQL" ] || die 'the fixture ledger DDL is absent'
   mkdir -p "$EVIDENCE"
   chmod 700 "$EVIDENCE"
+  # A marker an earlier attempt left behind names a container that may still exist. It is never
+  # overwritten here: `stop` settles it first, so a retry in the same evidence directory cannot lose
+  # the only record of the resource it owns.
+  [ ! -e "$CONTAINER_FILE" ] \
+    || die 'the marker of an earlier container is present; stop must settle it before another start'
 
   name="conversations-prepared-pg-$(hex)"
+  [[ $name =~ $NAME_RE ]] || die 'the generated container name is not the required strict form'
   secret="$(hex)$(hex)"
   user="prepared_$(hex)"
   # shellcheck disable=SC2329 # reached only through the EXIT trap below
@@ -98,7 +108,8 @@ up() {
     || die 'the pinned image is not the requested identity'
   note "prepared-image  $identity"
 
-  docker run -d --name "$name" --pull=never --platform linux/amd64 --shm-size 512m \
+  docker run -d --name "$name" --label "$LABEL_KEY=$name" --pull=never --platform linux/amd64 \
+    --shm-size 512m \
     -e POSTGRES_USER="$user" -e POSTGRES_PASSWORD="$secret" -e POSTGRES_DB="$APP_DB" \
     -p '127.0.0.1::5432' "$PG" > /dev/null
   shm="$(docker inspect --format '{{.HostConfig.ShmSize}}' "$name")"
@@ -164,33 +175,62 @@ up() {
 }
 
 # ---------------------------------------------------------------------------------------- stop
+# Absence is only ever concluded from a successful enumeration of this run's own name. A Docker that
+# answers with an error leaves the container's existence unknown, so nothing is claimed, the ownership
+# marker is kept for a retry and the step returns nonzero. Only the container this lane named and
+# labeled is ever removed, and only by the full immutable ID that enumeration returned.
+#
+# The trap calls `stop || true`, so errexit is disabled for the whole function: every unverified
+# branch therefore returns on its own line. A status left to errexit would fall through to the next
+# step, which could drop the only ownership evidence this run has and report an unexamined container
+# as absent. `unverified` keeps its reason and, when there is one, the raw Docker status, both as
+# bounded tokens.
+unverified() {
+  local reason="$1" status="${2:-}" row
+  row="prepared-cleanup  container=unverified  dbs=unverified  exit=2  reason=$reason"
+  case "$status" in ''|*[!0-9]*) : ;; *) row="$row  docker=$status" ;; esac
+  note "$row"
+  printf 'prepared-provision: the removal is unverified (%s); the marker is retained\n' "$reason" >&2
+  return 2
+}
+
 stop() {
-  local name='' rc=0
+  local name='' ids='' id='' count=0 rc=0 owner=''
+  # The credentials never outlive the step, whatever the container's state turns out to be.
+  rm -f -- "$DSN_FILE"
   if [ ! -f "$CONTAINER_FILE" ]; then
-    note 'prepared-cleanup  container=absent  dbs=none'
-    rm -f -- "$DSN_FILE"
+    note 'prepared-cleanup  container=absent  dbs=none  exit=0  reason=no-marker'
     return 0
   fi
-  name="$(cat -- "$CONTAINER_FILE")"
-  case "$name" in
-    conversations-prepared-pg-*) : ;;
-    *) die 'refusing to remove a container this lane did not name' ;;
-  esac
-  # A container that is already gone is not a failed removal, and a removal that did not happen is
-  # never reported as one: only a confirmed `docker rm` prints `container=removed`.
-  if ! docker inspect --format '{{.Id}}' "$name" > /dev/null 2>&1; then
-    note 'prepared-cleanup  container=absent  dbs=none'
-  else
-    docker rm -fv "$name" > /dev/null 2>&1 || rc=$?
-    if [ "$rc" = 0 ]; then
-      note 'prepared-cleanup  container=removed  dbs=discarded  volumes=none'
-    else
-      note "prepared-cleanup  container=remove-failed  dbs=retained  exit=$rc"
-    fi
+  name="$(cat -- "$CONTAINER_FILE" 2>/dev/null || true)"
+  [[ $name =~ $NAME_RE ]] || { unverified marker; return; }
+  # The enumeration asks for this run's exact name and nothing else, before any label is consulted,
+  # so a Docker error leaves the container unknown rather than absent.
+  ids="$(docker ps -aq --no-trunc --filter "name=^/$name\$" 2>/dev/null)" \
+    || { rc=$?; unverified enumeration "$rc"; return; }
+  for id in $ids; do
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || { unverified enumeration-format; return; }
+    count=$((count + 1))
+  done
+  [ "$count" -le 1 ] || { unverified enumeration-count; return; }
+  if [ "$count" = 0 ]; then
+    note 'prepared-cleanup  container=absent  dbs=none  exit=0  reason=enumerated'
+    rm -f -- "$CONTAINER_FILE"
+    return 0
   fi
-  # The credentials never outlive the step; the name stays only while a container may still hold them.
-  rm -f -- "$DSN_FILE"
-  [ "$rc" = 0 ] || return 2
+  # The owner is read back from the full immutable ID before anything is removed: this run's name and
+  # this run's label. A same-name row carrying another label, a missing label or a Docker that cannot
+  # answer is an unverified owner mismatch — never a conclusive absence.
+  owner="$(docker inspect --format "{{.Name}} {{index .Config.Labels \"$LABEL_KEY\"}}" "$id" 2>/dev/null)" \
+    || { rc=$?; unverified inspection "$rc"; return; }
+  [ "$owner" = "/$name $name" ] || { unverified owner-mismatch; return; }
+  rc=0
+  docker rm -fv "$id" > /dev/null 2>&1 || rc=$?
+  if [ "$rc" != 0 ]; then
+    note "prepared-cleanup  container=remove-failed  dbs=retained  exit=$rc  reason=removal"
+    return 2
+  fi
+  note 'prepared-cleanup  container=removed  dbs=discarded  volumes=none  exit=0  reason=removal'
   rm -f -- "$CONTAINER_FILE"
 }
 

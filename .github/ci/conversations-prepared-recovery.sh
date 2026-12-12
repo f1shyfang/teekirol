@@ -54,6 +54,7 @@ COMPILED_INPUTS=(
   'apps/api/dist/main.js'
   'apps/api/dist/conversations/provision.js'
   'apps/api/dist/conversations/database-url.js'
+  'packages/conversations/dist/cli/main.js'
   'packages/conversations/openapi/v1.yaml'
   'tests/acceptance/conversations/http-prepared-recovery-acceptance.mjs'
   'tests/acceptance/conversations/retention-prepared-issuance-acceptance.mjs'
@@ -188,6 +189,7 @@ finish() {
 
 outer() {
   local tool link rc=0 end_rc='' token='' line attempt
+  local sdk_state='' sdk_consumer='' sdk_yaml='' subset_state=''
   local app_port ai_port db_port app_database ledger_database
   local -a sandbox markers
 
@@ -226,6 +228,13 @@ outer() {
 
   say "ATTEST sha=$HEAD_SHA checkout=bound-readonly"
   say "INPUTS compiled=${#COMPILED_INPUTS[@]} digests=sha256"
+  # Each measured file is named by its repository-relative path with its own SHA-256, so the published
+  # manifest pairs the build with the commit it was made from after this runner is gone. No host path,
+  # DSN, credential or child text can reach these lines: the names are constants above and the values
+  # are the digests `check_checkout` and `check_bundle` just measured.
+  for line in "${DIGEST_LINES[@]}"; do
+    say "DIGEST path=${line#*  } sha256=${line%%  *}"
+  done
 
   # No host mount beyond this allowlist and no fallback: a missing piece is a refusal, never a wider
   # bind.
@@ -269,17 +278,54 @@ outer() {
   grep -Fxq 'PREPARED_CONFINED_BEGIN' "$LOG" || refuse sandbox
   end_rc="$(sed -n 's/^PREPARED_CONFINED_END exit=\([0-9]\{1,3\}\)$/\1/p' "$LOG" | tail -n 1)"
   [ -n "$end_rc" ] && [ "$end_rc" = "$rc" ] || refuse sandbox
+
+  # The install's own status and the subset's are read once and kept as the child measured them: a
+  # bounded decimal, or `unrun` when the boundary stopped before that stage. Nothing here normalises a
+  # status into a verdict, and a status the confined half printed in any other shape is a refusal.
+  sdk_state='unrun'; sdk_consumer='absent'; sdk_yaml='unrun'; subset_state='unrun'
+  line="$(sed -n '/^PREPARED_SDK exit=/p' "$LOG" | tail -n 1)"
+  if [ -n "$line" ]; then
+    [[ $line =~ ^PREPARED_SDK\ exit=([0-9]{1,3})\ consumer=(outside-repo|absent)\ yaml=(matched|unmatched|unrun)$ ]] \
+      || refuse sandbox
+    sdk_state=$((10#${BASH_REMATCH[1]}))
+    sdk_consumer="${BASH_REMATCH[2]}"
+    sdk_yaml="${BASH_REMATCH[3]}"
+  fi
+  line="$(sed -n '/^PREPARED_CHILD subset exit=/p' "$LOG" | tail -n 1)"
+  if [ -n "$line" ]; then
+    [[ $line =~ ^PREPARED_CHILD\ subset\ exit=([0-9]{1,3})$ ]] || refuse sandbox
+    subset_state=$((10#${BASH_REMATCH[1]}))
+  fi
+  [ "$sdk_state" = 'unrun' ] || [ "$sdk_state" -le 255 ] || refuse sandbox
+  [ "$subset_state" = 'unrun' ] || [ "$subset_state" -le 255 ] || refuse sandbox
+
+  if [ "$end_rc" != 0 ]; then
+    # Whatever stopped this run, the two child statuses are stated as they were measured, and a subset
+    # that never started says so instead of leaving its silence to be read as a pass.
+    say "SDK_INSTALL exit=$sdk_state consumer=$sdk_consumer yaml=$sdk_yaml"
+    if [ "$subset_state" = 'unrun' ]; then
+      say 'SUBSET verdict=unrun'
+    elif [ "$end_rc" = 1 ]; then
+      say "SUBSET exit=$subset_state verdict=subset-failed"
+    else
+      say "SUBSET exit=$subset_state verdict=unscored"
+    fi
+  fi
+
   if [ "$end_rc" = 2 ]; then
     token="$(sed -n 's/^PREPARED_BLOCKED \([a-z0-9-]\{1,40\}\)$/\1/p' "$LOG" | tail -n 1)"
     case "$token" in
-      preflight|network|privacy|markers|env-file|version-*|port-busy|port-open|relay|sdk-install|consumer|yaml|subset-precondition) refuse "$token" ;;
+      preflight|network|privacy|markers|env-file|port-busy|port-open|relay) refuse "$token" ;;
+      sdk-install|sdk-unexpected|subset-precondition) refuse "$token" ;;
+      version-node|version-npm|version-pnpm|version-python|version-awk) refuse "$token" ;;
+      version-fastapi|version-uvicorn|version-pyyaml|version-tsc) refuse "$token" ;;
       *) refuse confined ;;
     esac
   fi
   if [ "$end_rc" = 1 ]; then
     token="$(sed -n 's/^PREPARED_FAILED \([a-z0-9-]\{1,40\}\)$/\1/p' "$LOG" | tail -n 1)"
     case "$token" in
-      subset|assertions) failed "$token" ;;
+      subset|assertions|sdk-install|consumer|yaml) failed "$token" ;;
       *) failed confined ;;
     esac
   fi
@@ -296,7 +342,7 @@ outer() {
     "port-busy|PREPARED_PORTS app=free ai=free db=free"
     "port-open|PREPARED_CLOSED port=refused"
     "relay|PREPARED_RELAY loopback=inside"
-    "sdk-install|PREPARED_CHILD sdk-install exit=0"
+    "sdk-install|PREPARED_SDK exit=0 consumer=outside-repo yaml=matched"
     "yaml|PREPARED_YAML installed=matched"
     "subset|PREPARED_CHILD subset exit=0"
     "assertions|PREPARED_SUBSET verdict=subset-passed assertions=$CHECKS_WANT/$CHECKS_WANT"
@@ -320,6 +366,17 @@ outer() {
 mark() { printf '%s\n' "$*"; }
 cblocked() { mark "PREPARED_BLOCKED $1"; mark 'PREPARED_CONFINED_END exit=2'; exit 2; }
 cfailed() { mark "PREPARED_FAILED $1"; mark 'PREPARED_CONFINED_END exit=1'; exit 1; }
+
+# The install's own status, stated once exactly as the child returned it, and the run it stops: the
+# subset is named unrun because it never started. The raw status is one bash can return, no wider.
+sdk_stop() {
+  mark "PREPARED_SDK exit=$1 consumer=$2 yaml=$3"
+  mark 'PREPARED_SUBSET verdict=unrun'
+  case "$4" in
+    assertion) cfailed "$5" ;;
+    *) cblocked "$5" ;;
+  esac
+}
 
 # One bounded TCP probe: `free` answers a bind and nothing else, `open` and `closed` a connection.
 probe() {
@@ -437,18 +494,29 @@ confined() {
   rc=0
   bash "$B_REPO/tests/acceptance/conversations/offline-consumer.sh" \
     --keep-consumer-dir "$B_BUNDLE" > /tmp/prepared-sdk-install.log 2>&1 || rc=$?
-  mark "PREPARED_CHILD sdk-install exit=$rc"
-  [ "$rc" = 0 ] || cblocked sdk-install
+  # The installer's own contract is carried across as it stands: 1 is an assertion it made, 2 an input
+  # it could not find, and any other status keeps its raw value and is scored as neither.
+  case "$rc" in
+    0) : ;;
+    1) sdk_stop 1 absent unrun assertion sdk-install ;;
+    2) sdk_stop 2 absent unrun missing sdk-install ;;
+    *) sdk_stop "$rc" absent unrun unexpected sdk-unexpected ;;
+  esac
   consumer="$(sed -n 's/^CONVERSATIONS_OFFLINE_CONSUMER_DIR=//p' /tmp/prepared-sdk-install.log | tail -n 1)"
   consumer="$(readlink -f -- "$consumer" 2>/dev/null || true)"
   case "$consumer" in
-    "$B_REPO"|"$B_REPO"/*|'') cblocked consumer ;;
+    "$B_REPO"|"$B_REPO"/*|'') sdk_stop 0 outside-repo unmatched assertion consumer ;;
     /*) : ;;
-    *) cblocked consumer ;;
+    *) sdk_stop 0 outside-repo unmatched assertion consumer ;;
   esac
-  [ -f "$consumer/node_modules/@teekirol/conversations/openapi/v1.yaml" ] || cblocked consumer
+  # After a successful install the expected installed artifact is an assertion, not a precondition: a
+  # missing or repacked contract is this run's own failure, and neither is reported as a lost input.
+  [ -f "$consumer/node_modules/@teekirol/conversations/openapi/v1.yaml" ] \
+    || sdk_stop 0 outside-repo unmatched assertion consumer
   cmp -s "$B_REPO/packages/conversations/openapi/v1.yaml" \
-    "$consumer/node_modules/@teekirol/conversations/openapi/v1.yaml" || cblocked yaml
+    "$consumer/node_modules/@teekirol/conversations/openapi/v1.yaml" \
+    || sdk_stop 0 outside-repo unmatched assertion yaml
+  mark 'PREPARED_SDK exit=0 consumer=outside-repo yaml=matched'
   mark 'PREPARED_YAML installed=matched'
 
   # ---- the ordinary named selection, exactly once, with the slots this boundary was given.

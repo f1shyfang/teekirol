@@ -69,8 +69,17 @@ directory receives `prepared-recovery-report.txt`, `prepared-recovery-digests.ts
 compiled inputs, the relay, the launcher and the staged tarball) and
 `prepared-recovery-verdict.txt`, all `0600` and free of child text, DSNs and host paths.
 
+Each of those digests is also published, with its repository-relative name, in the job's single
+manifest, next to the candidate commit and the runner's own Actions run, attempt, job, repository and
+server (or the word `local` when there is none), so a reviewer can pair the build with the commit
+after the runner is gone. Each `check` selection records a single row, keeping Docker's
+transport status, psql's own status and the comparison verdict apart: an unavailable connection (2)
+and a failed comparison (1) are never reported as each other, and a missing handover, SQL file or
+Docker client still leaves that row and its nonzero exit behind.
+
 Provisioning the two databases, seeding them, migrating the application store and applying
-`fixture-issuance-ledger.sql` are the operator's own steps, performed with the reviewed
-laboratory tooling; this launcher creates no database, applies no schema and runs no SQL. Adding it
-to `.github/workflows/conversations-verification.yml` is likewise a separate reviewed change: the
-workflow does not invoke it today, so nothing here should be read as a hosted guarantee.
+`fixture-issuance-ledger.sql` are the `.github/ci/conversations-prepared-provision.sh` steps, and the
+scoped readbacks are the lane's own `check` selections; this launcher creates no database, applies no
+schema and runs no SQL. The prepared-recovery job of
+`.github/workflows/conversations-verification.yml` runs all three, but no hosted run of it has been
+approved yet, so nothing here should be read as a hosted guarantee.

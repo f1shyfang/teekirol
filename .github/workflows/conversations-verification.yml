@@ -120,6 +120,8 @@ jobs:
           fetch-depth: 1
       - name: Attest the checkout, the runner, git and the architecture
         run: bash .github/ci/conversations-ci.sh assert-head
+      - name: Record the prepared-recovery job identity and the candidate commit
+        run: bash .github/ci/conversations-prepared-lane.sh identity
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.24.0
