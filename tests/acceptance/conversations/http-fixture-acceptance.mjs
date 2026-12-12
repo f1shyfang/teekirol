@@ -7678,6 +7678,49 @@ async function readMountedReplyTargets(conversationId) {
 }
 
 /**
+ * The one scoped proof binding of this conversation's first message, read on this driver's own
+ * connection.
+ *
+ * `readMountedState` carries the proof scope count, not the identity of the scope behind it, so this
+ * is the one further read the append boundary needs to hold that binding rather than its cardinality:
+ * the `ConversationProofScope` row itself — its verification identity, its immutable provider issue
+ * key, the admitted client message it was bound to and the public challenge alias — joined to exactly
+ * the `Conversation` of this company, this conversation and its own attached case, so no scope of
+ * another case can be read as one of these. Identifiers leave this function only as values this
+ * driver compares and never as a line.
+ */
+async function readMountedProofBinding(conversationId, clientMessageId) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `SELECT scope."verificationId"::text AS verification_id,
+              scope."issueKey"::text AS issue_key,
+              scope."clientMessageId"::text AS client_message_id,
+              scope."challengeAlias"::text AS challenge_alias
+         FROM "ConversationProofScope" scope
+         JOIN "Conversation" c
+           ON c."companyId" = scope."companyId" AND c."conversationId" = scope."conversationId"
+          AND c."caseId" = scope."caseId"
+        WHERE c."companyId" = $1::uuid AND c."conversationId" = $2::uuid
+          AND scope."clientMessageId" = $3::uuid`,
+      COMPANY_ID,
+      conversationId,
+      clientMessageId,
+    );
+    return rows.map((row) => ({
+      verificationId: row.verification_id,
+      issueKey: row.issue_key,
+      clientMessageId: row.client_message_id,
+      challengeAlias: row.challenge_alias,
+    }));
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
  * One bounded walk from a continuation this surface issued, as the members and roles it delivered.
  *
  * The token is followed only while the surface keeps issuing one, so a page that answers a token it
@@ -7722,18 +7765,23 @@ async function walkMountedPage({ client, lane, conversationId, token, maxSteps =
  * distinct follow-up message on the same, now verified conversation, whose committed inbound and
  * guarded reply are awaited as the two rows appended after the original three, with its receipt
  * compared against the answer's own client message id, server message id and accepted instant, the
- * admitted count held at exactly two, the original three members held as whole rows — identity, role
- * and provenance — and the first turn's one identity-verified audit row, one scope, one verdict, one
- * completion and its exact continuation row compared with the settled read; the stored reply target
- * of both turns, read on this driver's own connection, each answering the receipt-linked inbound it
- * belongs to; the token issued before the append resumed after that commit and read to its null end,
- * which has to answer exactly the suffix and the roles the baseline walk collected and no appended
- * member; a new first page with a genuine fresh cursor walk, which have to deliver the whole appended
- * order in the order the committed rows hold; and one scoped read after both walks, which has to hold
- * the ordered members, the receipt identities, the one proof scope with its verdict, the completion,
- * the continuation and the empty turn slot exactly as the committed append left them, while the
- * admission and visibility counters and the guard's own decision and fingerprint rows stay outside
- * that claim because no read of this lane may move them.
+ * admitted count held at exactly two, the durable visibility counter at exactly five, the original
+ * three members held as whole rows — identity, role and provenance — and the first turn's one
+ * identity-verified audit row, one scope, one verdict, one completion and its exact continuation row
+ * compared with the settled read, together with the exact scoped proof binding of that first message,
+ * read as one tuple on the settled checkpoint, on the committed append and after both walks; the
+ * stored reply target of both turns, read on this driver's own connection, each answering the
+ * receipt-linked inbound it belongs to; the token issued before the append resumed after that commit
+ * and read to its null end, which has to answer exactly the suffix and the roles the baseline walk
+ * collected and no appended member; a new first page with a genuine fresh cursor walk, which have to
+ * deliver the whole appended order in the order the committed rows hold; and one scoped read after
+ * both walks, which has to hold the ordered members, the receipt identities, the one proof scope with
+ * its verdict, the completion, the continuation, the empty turn slot and the durable admission and
+ * visibility counters at exactly what the committed append left them — two and five, the same values
+ * that snapshot holds — while the guard's own decision and fingerprint rows stay outside that claim
+ * because no read of this lane may move them. A final scoped read states that this case held zero
+ * handoff records at that checkpoint and that its measured audits hold exactly one identity_verified
+ * at the settled count with no handoff_started or handoff_completed among them.
  *
  * Every request is an ordinary authorized one of the installed SDK over one observing Fetch, and every
  * answer is held against the response its own operation declares in the installed artifact. Nothing
@@ -7859,6 +7907,9 @@ async function runMountedPageAppendLane({ sdk }) {
         && settled.turns.length === 0,
       `scopes=${settled.proofScopes} verdicts=${settled.verdicts.length} turns=${settled.turns.length}`,
     );
+    // ---- the exact scoped proof binding as the settled checkpoint holds it, before any page of this
+    // lane is read: the two later reads of the same line are compared with this one.
+    const bindingSettled = await readMountedProofBinding(conversationId, PAGE_APPEND_MESSAGE);
     const ledgerAfterProof = await readProviderLedgerCounts();
     check(
       `${prefix}: the proof entered the provider once, its issuance was entered once and realized one matched result under one issue key`,
@@ -7947,6 +7998,7 @@ async function runMountedPageAppendLane({ sdk }) {
       `${prefix}: the follow-up's committed receipt is the answer's own identity and accepted instant`,
       appended.receipts.length === settled.receipts.length + 1
         && appended.admissions === 2
+        && appended.visibility === 5
         && appended.admissions === settled.admissions + 1
         && appended.conversations === settled.conversations
         && appendedReceipt?.state === 'accepted'
@@ -7956,7 +8008,8 @@ async function runMountedPageAppendLane({ sdk }) {
         && (appendedReceipt.checkpointId ?? '') !== '',
       appendedReceipt === null
         ? 'no_receipt'
-        : `receipts=${appended.receipts.length} admissions=${appended.admissions}`,
+        : `receipts=${appended.receipts.length} admissions=${appended.admissions}`
+          + ` visibility=${appended.visibility}`,
     );
     check(
       `${prefix}: the original three members stay the exact ordered prefix of the appended order`,
@@ -7971,7 +8024,7 @@ async function runMountedPageAppendLane({ sdk }) {
       `members=${appended.memberRows.length} replies=${transcriptCount(appended, 'assistant', 'model_reply')}`,
     );
     check(
-      `${prefix}: the append rewrote no scope, verdict, completion, continuation or receipt identity of the first turn`,
+      `${prefix}: the append left the settled scope count, verdicts, completions, continuations and receipt identity of the first turn as they were`,
       appended.proofScopes === settled.proofScopes
         && JSON.stringify(appended.verdicts) === JSON.stringify(settled.verdicts)
         && JSON.stringify(appended.completions) === JSON.stringify(settled.completions)
@@ -7982,6 +8035,8 @@ async function runMountedPageAppendLane({ sdk }) {
       `scopes=${appended.proofScopes} verdicts=${appended.verdicts.length}`
         + ` continuations=${appended.continuations.length} turns=${appended.turns.length}`,
     );
+    // ---- the same exact scoped binding, read again on the committed append: same line, same tuple.
+    const bindingAppended = await readMountedProofBinding(conversationId, PAGE_APPEND_MESSAGE);
 
     // ---- both turns' stored reply links, on this driver's own connection.
     const replyTargets = await readMountedReplyTargets(conversationId);
@@ -8037,17 +8092,23 @@ async function runMountedPageAppendLane({ sdk }) {
     );
 
     // ---- one scoped read after both walks: the committed append is exactly what they found. The
-    // read is the same bounded snapshot the append was awaited at, held against it only in the facts
-    // a page read may not move — the ordered members with their roles and provenance, the receipt
-    // identities, the one proof scope with its verdict, the completion, the continuation and the
-    // empty slot. The admission and visibility counters are budgets this claim leaves out, and the
+    // read is the same bounded snapshot the append was awaited at, held against it in every fact a
+    // page read may not move — the ordered members with their roles and provenance, the receipt
+    // identities, the durable admission and visibility sequence counters, the one proof scope with
+    // its verdict, the completion, the continuation and the empty slot. Those two counters are this
+    // conversation's committed admission and visibility sequence counters, not HTTP request budget
+    // usage: how many requests a walk spends is a separate count this comparison does not read. The
     // guard's own decision and fingerprint rows are read records no page of this lane may write.
     const stable = await readMountedState(conversationId);
     check(
-      `${prefix}: both cursor walks left the committed append exactly as it was`,
+      `${prefix}: both cursor walks left the committed append, its counters and its receipts exactly as they were`,
       stable !== null
         && JSON.stringify(stable.memberRows) === JSON.stringify(appended.memberRows)
         && JSON.stringify(receiptIdentities(stable)) === JSON.stringify(receiptIdentities(appended))
+        && stable.admissions === 2
+        && stable.visibility === 5
+        && stable.admissions === appended.admissions
+        && stable.visibility === appended.visibility
         && stable.proofScopes === appended.proofScopes
         && JSON.stringify(stable.verdicts) === JSON.stringify(appended.verdicts)
         && JSON.stringify(stable.completions) === JSON.stringify(appended.completions)
@@ -8057,7 +8118,28 @@ async function runMountedPageAppendLane({ sdk }) {
       stable === null
         ? 'unreadable'
         : `members=${stable.memberRows.length} receipts=${stable.receipts.length}`
+          + ` admissions=${stable.admissions} visibility=${stable.visibility}`
           + ` verdicts=${stable.verdicts.length} turns=${stable.turns.length}`,
+    );
+
+    // ---- and the same exact scoped binding once more, so the one line of this conversation is held
+    // by identity and not only by count: settled, appended and after both walks are one tuple.
+    const bindingStable = await readMountedProofBinding(conversationId, PAGE_APPEND_MESSAGE);
+    check(
+      `${prefix}: the one scoped proof binding of the first message is the same tuple before the append and after both walks`,
+      bindingSettled !== null
+        && bindingAppended !== null
+        && bindingStable !== null
+        && bindingSettled.length === 1
+        && bindingAppended.length === 1
+        && bindingStable.length === 1
+        && JSON.stringify(bindingAppended) === JSON.stringify(bindingSettled)
+        && JSON.stringify(bindingStable) === JSON.stringify(bindingSettled),
+      bindingSettled === null || bindingAppended === null || bindingStable === null
+        ? 'unreadable'
+        : `scopes=${bindingSettled.length}/${bindingAppended.length}/${bindingStable.length}`
+          + ` same=${JSON.stringify(bindingAppended) === JSON.stringify(bindingSettled)
+            && JSON.stringify(bindingStable) === JSON.stringify(bindingSettled)}`,
     );
 
     // ---- the provider's own ledger and the case's effects, after the append and both walks.
@@ -8088,16 +8170,18 @@ async function runMountedPageAppendLane({ sdk }) {
     );
     const observation = await readObservation(conversationId);
     check(
-      `${prefix}: the case carries no handoff request and no pending turn`,
+      `${prefix}: at this final checkpoint the case carries zero handoff records and no pending turn`,
       observation !== null && observation.handoffs === 0 && observation.pendingTurns === 0,
       observation === null ? 'unreadable' : `handoffs=${observation.handoffs} turns=${observation.pendingTurns}`,
     );
     check(
-      `${prefix}: the append added no audit row and the case keeps the first turn's one identity`,
-      auditKindCount(appended, 'identity_verified') === 1
-        && auditKindCount(appended, 'identity_verified') === auditKindCount(settled, 'identity_verified')
-        && appended.audits.every((row) => row.kind !== 'handoff_started' && row.kind !== 'handoff_completed'),
-      `identity=${auditKindCount(appended, 'identity_verified')} kinds=${appended.audits.length}`,
+      `${prefix}: the measured case audits hold exactly one identity_verified at its settled count and no handoff_started or handoff_completed`,
+      [appended, stable].every((state) => state !== null
+        && auditKindCount(state, 'identity_verified') === 1
+        && auditKindCount(state, 'identity_verified') === auditKindCount(settled, 'identity_verified')
+        && (state.audits ?? []).every((row) => row.kind !== 'handoff_started' && row.kind !== 'handoff_completed')),
+      `identity=${auditKindCount(appended, 'identity_verified')}/${auditKindCount(stable, 'identity_verified')}`
+        + ` kinds=${(appended?.audits ?? []).length}/${(stable?.audits ?? []).length}`,
     );
     checkSdkLaneContract(`${prefix} SDK walk`, lane.records);
     const booking = checkNoBookingWrite(prefix, 'the ordinary lane realized no booking write');
