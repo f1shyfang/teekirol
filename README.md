@@ -14,7 +14,7 @@ teekirol is a Remix, NestJS and FastAPI monorepo for customer support conversati
 
 <div align="center">
   <img src="docs/images/conversations-docs.png" alt="Teekirol Conversations developer docs showing the API reference and Node.js and Python quickstart links" width="880">
-  <p><em>Conversations developer docs in the local Remix app. The API and SDK examples use local preview fixtures.</em></p>
+  <p><em>Conversations API reference and Node.js and Python SDK quickstarts.</em></p>
 </div>
 
 [View the developer docs locally](http://127.0.0.1:5173/docs/conversations) with a web-only start that needs no provider keys and no Conversations fixture. Go directly to the [API reference](http://127.0.0.1:5173/docs/conversations#reference) or the [SDK quickstart](http://127.0.0.1:5173/docs/conversations#install).

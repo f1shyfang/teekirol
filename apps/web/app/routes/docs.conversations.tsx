@@ -83,7 +83,7 @@ export default function ConversationsDocs() {
       <main className="app-frame docs" id="main" tabIndex={-1}>
         <div className="docs-layout">
           <div className="docs-intro">
-            <p className="docs-kicker">Preview · local fixtures</p>
+            <p className="docs-kicker">Preview</p>
             <h1 id="docs-title">Conversations API &amp; SDKs</h1>
             <p className="docs-lede">
               Start a support conversation, send one message, verify the customer, read the transcript and ask
