@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # conversations-ci.sh — helper for .github/workflows/conversations-verification.yml.
 #   assert-head | run <stage> -- <cmd...> | note <text...> | setup-tools [--tsc] | db-seeded |
-#   db-api | venv-lint <reqs> | sdk-pack | isolated | blocked <name>=<reason>... | aggregate
+#   db-api | inspect-pinned-postgres | venv-lint <reqs> | sdk-pack | isolated |
+#   blocked <name>=<reason>... | aggregate
 # `run` captures stdout+stderr privately, prints the stage, the shell-escaped command and the exit
 # code, appends one manifest row and returns that code: captured output may hold addresses and
 # passwords, so it is never printed and never uploaded. sdk-in-namespace is the container half of
@@ -22,7 +23,7 @@ manifest() { printf '%s\n' "$*" | tee -a "$EVIDENCE/manifest.tsv" >> "${GITHUB_S
 note() { manifest "note  $*"; }
 die() { printf '%s\n' "$*" >&2; exit 2; }
 standing() { manifest "selection  $1  $2  $3"; printf '%s [%s] %s\n' "$2" "$1" "$3" >&2; }
-usage() { sed -n '2,5p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'; }
+usage() { sed -n '2,6p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'; }
 
 run() {
   local stage="$1" log rendered rc=0
@@ -148,6 +149,10 @@ JS
 )" "$ref")" || die "inspect-image: the inspected image is not the requested identity: $ref"
   printf '%s\n' "$identity"
 }
+
+# The pinned PostgreSQL identity, through that one validator and nothing else: the prepared lane
+# names this digest and starts it with `--pull=never`, so the image it runs is the image it inspected.
+inspect_pinned_postgres() { inspect_image "$PG_WANT" docker; }
 
 db_seeded() {
   local identity
@@ -633,6 +638,7 @@ main() {
     setup-tools) setup_tools "$@" ;;
     db-seeded) db_seeded "$@" ;;
     db-api) db_api "$@" ;;
+    inspect-pinned-postgres) inspect_pinned_postgres "$@" ;;
     venv-lint) venv_lint "$@" ;;
     sdk-pack) sdk_pack "$@" ;;
     isolated) isolated "$@" ;;
