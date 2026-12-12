@@ -126,7 +126,7 @@ jobs:
             '--subset prepared-recovery=needs a migrated app/ledger pair, a provisioned tenant key and egress-isolated mounted HTTP work, none of which exists here' \
             '--subset mounted-cli-operator=needs the compiled listener with the AI wheels and the signed loopback assistant over a fresh isolated app/ledger pair' \
             '--subset pages=guarded pagination is present here, but it is blocked without a fresh fixture DB pair and verified egress isolation' \
-            '--group parser-and-contract (mounted portion)=needs the compiled listener with synthetic fixture data and its own namespace, which this run does not provision' \
+            '--group parser-and-contract (mounted portion)=the declared-length and chunked Send checks require a compiled listener with synthetic fixture data in an isolated lab, which this workflow does not provision' \
             'booking-independent-counts=those counts are required only with the booking fixture, which is not provisioned here'
       - name: Keep the single safe manifest
         if: ${{ !cancelled() }}

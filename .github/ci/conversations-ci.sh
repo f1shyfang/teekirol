@@ -529,10 +529,11 @@ aggregate() {
   printf 'BLOCKED [aggregate-gate] the full Conversations gate is not run by this hosted lane.\n' >&2
   standing scope-and-bootstrap PAUSED "this lane does not run that group's own matrix; its stopped session-namespace and cross-owner checks stay uninvoked"
   standing proof-race UNMAPPED 'this tree has no approved mapping for that group; nothing is invoked'
-  standing mounted-page-append DEFERRED 'the d06d17d-only subset stays deferred elsewhere, outside this lane'
-  standing proof-retry-deadline DEFERRED 'the d06d17d-only subset stays deferred elsewhere, outside this lane'
+  standing mounted-page-append DEFERRED 'this ordinary subset is unrun here and requires its own migrated application and ledger pair, Python fixture runtime and isolated mounted listener'
+  standing proof-retry-deadline DEFERRED 'this ordinary compiled proof service subset is unrun here and requires its own migrated application and ledger pair'
+  standing retention-active-hold DEFERRED 'this ordinary retention subset is unrun here and requires its own migrated application and ledger pair'
   blocked \
-    'aggregate-gate=pnpm test:conversations is UNRUN, not approximated: this workflow has no mounted lab, no migrated app/ledger pair and no provisioned selection' \
+    'aggregate-gate=pnpm test:conversations is UNRUN because this workflow lacks the isolated fixture lab and the application and ledger pairs required by the ordinary selections' \
     'coach-approved-frozen-inputs=the approved frozen Coach input.json and adjudicated.json are unavailable in this tree' \
     'pilot-and-team=neither the Pilot nor the Team mounted inputs are provisioned here' \
     'pinned-compatible-build=the pinned compatible commit fb133fac83ee3a0bf977ce887a1039f0cdeb02fa is in this history, but a separate built checkout of it with its own dist is not provisioned here' \
