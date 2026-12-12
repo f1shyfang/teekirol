@@ -6,7 +6,7 @@ export const meta: MetaFunction = () => [
   {
     name: 'description',
     content:
-      'Teekirol support conversations for your product. The working chat and operator queue run from the local fixture, and the queue also needs operator sign-in.',
+      'Teekirol support conversations for your product. Start with the local Conversations API and the Node.js and Python SDK previews.',
   },
 ];
 
@@ -49,27 +49,6 @@ export default function Index() {
             </div>
           </div>
         </div>
-        <section className="home-paths" aria-labelledby="home-paths-heading">
-          <h2 className="home-paths-heading" id="home-paths-heading">
-            App entry points
-          </h2>
-          <ul className="home-paths-list">
-            <li>
-              <Link className="home-paths-link" to="/concierge/chat">
-                Concierge chat
-              </Link>
-            </li>
-            <li>
-              <Link className="home-paths-link" to="/operator/cases">
-                Operator case queue
-              </Link>
-            </li>
-          </ul>
-          <p className="home-paths-note">
-            Both destinations use the local fixture. Its API is backed by PostgreSQL and the AI
-            service. The operator case queue also needs an operator sign-in.
-          </p>
-        </section>
       </main>
     </>
   );
