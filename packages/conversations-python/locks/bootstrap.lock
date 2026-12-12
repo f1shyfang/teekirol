@@ -1,0 +1,12 @@
+# Approved bootstrap installer pin for every gate virtual environment.
+#
+# CPython 3.12.16 ships this exact universal wheel in its ensurepip `_bundled`
+# directory; the same wheel bootstraps the newer-interpreter compatibility lane, which
+# supplies neither pip nor ensurepip. Only this wheel is staged into the private
+# bootstrap wheelhouse and installed with uv, offline, before any closure is consumed.
+#
+# Reviewed provenance (observed, then independently re-verified by the reviewer):
+#   path   .../cpython-3.12.16-linux-x86_64-gnu/lib/python3.12/ensurepip/_bundled/pip-26.3-py3-none-any.whl
+#   sha256 f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13
+pip==26.3 \
+    --hash=sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13

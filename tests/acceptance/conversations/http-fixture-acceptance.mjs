@@ -203,6 +203,30 @@
  *                                      (16473), bound by `--mounted-intake`'s replay lane and by
  *                                      `--mounted-first-writer`'s races, and refused if it repeats
  *                                      another port of this run
+ *   CONVERSATIONS_HTTP_PYTHON_JOURNEY, CONVERSATIONS_HTTP_CLI_LANE
+ *                                      the two opt-in installed lanes, each naming exactly one fixed
+ *                                      adapter of the item 21 directory — the installed Python SDK's
+ *                                      lifecycle, or its console script's one scenario — and each
+ *                                      running *instead of* the journeys above, on this run's own pair,
+ *                                      assistant, flag-off publication and offline provisioning, and
+ *                                      needing `CONVERSATIONS_HTTP_FIXTURE_ROOT` for the named booking
+ *                                      ledger. One lane at a time: naming both, or either beside a
+ *                                      mounted mode, the parser block, the negative lane's pair, a
+ *                                      shared booking fixture, the second listener or the rollout tree,
+ *                                      is refused before anything starts
+ *   CONVERSATIONS_HTTP_SDK_PYTHON      the absolute interpreter of a venv the Python distribution was
+ *                                      installed into, and that also carries the oracle's own YAML
+ *                                      reader: required with, and only with, an installed lane
+ *   CONVERSATIONS_HTTP_CLI_SCENARIO    the one scenario of the console-script lane —
+ *                                      `lost-start`, `lost-send`, `lost-proof`, `example` or
+ *                                      `node-quickstart` — with no default and no matrix
+ *   CONVERSATIONS_HTTP_CLI_RELAY_PORT  that lane's caller relay, one decimal literal loopback port
+ *                                      that differs from this run's application and assistant ports
+ *                                      and answers nothing before the lane binds it
+ *   CONVERSATIONS_HTTP_CLI_NODE_TARBALL, CONVERSATIONS_HTTP_CLI_TSC
+ *                                      the absolute `.tgz` and the standalone compiler the
+ *                                      `node-quickstart` scenario's offline helper installs and
+ *                                      compiles with; named by that scenario alone
  *
  * The one optional measurement outside this run's own processes is a *shared* booking fixture: a
  * separate compiled provider process on its own literal loopback port, with its own insert-only
@@ -306,7 +330,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { contractShapeIssues, declaredAnswer } from './lib/contract-answers.mjs';
 import { readContractArtifact } from './lib/contract-artifact.mjs';
 import { createExclusiveFile } from './lib/exclusive-artifact.mjs';
-import { InstalledArtifactRefusal, resolveInstalledContractArtifact } from './lib/installed-artifact.mjs';
+import {
+  InstalledArtifactRefusal,
+  readCandidateArtifact,
+  resolveInstalledArtifact,
+  resolveInstalledContractArtifact,
+} from './lib/installed-artifact.mjs';
+import { pythonJourneySelection, runMountedPythonLane } from '../conversations-python/mounted-lifecycle.mjs';
+import { cliLaneSelection, runMountedCliLane } from '../conversations-python/mounted-cli.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
 const API_DIR = join(ROOT, 'apps/api');
@@ -10083,7 +10114,180 @@ async function checkFinalSharedBookingCases(conversations) {
   return cases;
 }
 
+// ------------------------------------------------ the opt-in installed Python and CLI lanes
+
+/**
+ * The installed Python lifecycle lane: one opt-in switch and one fixed adapter.
+ *
+ * `CONVERSATIONS_HTTP_PYTHON_JOURNEY` must name exactly the one repository-relative adapter the item
+ * 21 acceptance directory owns, and `CONVERSATIONS_HTTP_SDK_PYTHON` the installed interpreter that
+ * runs it; there is no hook for a caller-supplied script, endpoint or plugin. Everything else of that
+ * lane — its private pipe, its read-only observations, its pre-stop observation and restart, and its
+ * after-read counts — is that module's own, and it reaches this fixture only through the seam below.
+ * Without the switch this value is null and the Node and `curl` walks are exactly what they were.
+ */
+const PYTHON_JOURNEY = pythonJourneySelection({ repositoryRoot: ROOT, environment: process.env, fatal });
+
+/**
+ * The installed console-script lane: one opt-in switch, one fixed adapter, one explicit scenario.
+ *
+ * Its caller relay, its console invocations, its journal readings and its caller-boundary comparisons
+ * are that module's own, and it reaches this fixture through the same seam. Naming it beside the
+ * Python journey switch is refused by that resolution itself, so at most one installed lane runs.
+ */
+const CLI_LANE = cliLaneSelection({ repositoryRoot: ROOT, environment: process.env, fatal });
+
+/**
+ * The Node-side opt-ins and sidecar inputs of this file, none of which an installed lane may carry.
+ *
+ * Each names a store, a process or a measurement of a Node walk above — the negative lane's own pair,
+ * a shared booking fixture another process writes, the second listener, the rollout tree — and none of
+ * them is a fact an installed lane reads, writes or measures. They are refused rather than ignored, so
+ * a run cannot report one unit's evidence under another's name.
+ */
+const NODE_LANE_INPUTS = [
+  'CONVERSATIONS_HTTP_EXTRA_APPLICATION_DSN',
+  'CONVERSATIONS_HTTP_EXTRA_LEDGER_DSN',
+  ...SHARED_BOOKING_VARIABLES,
+  ...Object.values(MODE_PAIRS).flatMap(({ variables }) => variables),
+  'CONVERSATIONS_HTTP_SECOND_APP_PORT',
+  'CONVERSATIONS_HTTP_COMPATIBLE_TREE',
+];
+
+if (PYTHON_JOURNEY !== null || CLI_LANE !== null) {
+  if (MODE !== null) fatal(`${MODE} is a Node mode of this file and cannot be combined with an installed lane.`);
+  if (PARSER_CONTRACT) {
+    fatal(`${PARSER_CONTRACT_FLAG} belongs to the Node journey and cannot be combined with an installed lane.`);
+  }
+  const named = NODE_LANE_INPUTS.filter((variable) => (process.env[variable]?.trim() ?? '') !== '');
+  if (named.length > 0) {
+    fatal(`${named.join(', ')} belong to the Node lanes of this file and not to an installed lane.`);
+  }
+}
+
+/**
+ * The one lifecycle seam both installed lanes are handed: this file's own fixture, never a restatement.
+ *
+ * The lane writes into the pair of the unit that runs, so the preconditions, the deterministic
+ * assistant, the flag-off publication of the real Guardrails revision and the offline signed
+ * provisioning stay the driver's, and only the journeys are the lane's. `includeRefusal` is dropped
+ * because no installed lane boots the refusal's assistant: the ports it checks are its application's,
+ * its assistant's and, for the console-script lane, its caller relay's, which that lane proves free
+ * itself before it binds anything.
+ */
+function mountedLaneLifecycle() {
+  return {
+    requireFreePorts: () => requireFreePorts({ includeRefusal: false }),
+    requireFreshApplicationDatabase,
+    requireProviderLedgerTables,
+    startAssistant,
+    waitForHealth,
+    appEnv,
+    runFlagOff,
+    runOfflineProvisioning,
+    startApplication,
+    stopProcess,
+    untrackApplication,
+    captureProcess,
+    boundedDelay,
+    httpJson,
+    safeDetail,
+    trackAssistant: (state) => started.assistants.push(state),
+    appOrigin: APP_ORIGIN,
+    aiOrigin: AI_ORIGIN,
+    aiPort: AI_PORT,
+    retainedRoot: RETAINED_ROOT,
+  };
+}
+
+/**
+ * The read-only observations both lanes take on this run's own pair, and the named booking ledger.
+ *
+ * The two URLs are the pair the running unit writes into, and the ledger is the file this run points
+ * the fixture provider at: `readBookingLedger` is this file's own inspection, restated in the
+ * `{ named, present }` shape the lanes ask for. An inspection that failed for a reason other than a
+ * missing file is neither present nor absent, so no lane can claim an absence it did not observe.
+ */
+function mountedLaneObservation() {
+  const active = pair();
+  return {
+    prismaClient: PrismaClient,
+    applicationUrl: active.application.url,
+    ledgerUrl: active.ledger.url,
+    bookingLedger: () => {
+      const ledger = readBookingLedger();
+      const present = ledger.observed === 'present' ? true : ledger.observed === 'absent' ? false : null;
+      return { named: ledger.named === true, present };
+    },
+  };
+}
+
+/**
+ * Both installations' own artifacts: the contract is resolved *there*, from the interpreter's own
+ * package directory, and compared with the checked-in candidate — never handed down from here.
+ */
+const MOUNTED_ARTIFACTS = {
+  repositoryRoot: ROOT,
+  candidatePath: CANDIDATE_ARTIFACT,
+  nodeDigest: INSTALLATION.digest,
+  resolveInstalledArtifact,
+  readCandidateArtifact,
+  InstalledArtifactRefusal,
+};
+
+/** The one synthetic identity, text and protected input both installed lanes travel with. */
+const MOUNTED_FIXTURE = {
+  companyId: COMPANY_ID,
+  principalId: PRINCIPAL_ID,
+  subject: SUBJECT,
+  otherSubject: OTHER_SUBJECT,
+  bearer: BEARER,
+  code: VERIFICATION_CODE,
+  handoffReply: HANDOFF_REQUESTED_REPLY,
+  bookingFacts: [BOOKING_APPOINTMENT.date, BOOKING_APPOINTMENT.startTime, BOOKING_APPOINTMENT.timeZone],
+  firstText: M1_TEXT,
+  secondText: M2_TEXT,
+  requestSeconds: HTTP_TIMEOUT_MS / 1_000,
+  pollSeconds: POLL_TIMEOUT_MS / 1_000,
+  pollIntervalSeconds: POLL_INTERVAL_MS / 1_000,
+};
+
 async function main() {
+  // An installed lane replaces the journeys of this file and keeps its fixture: the pair, the
+  // assistant, the flag-off publication, the offline provisioning, the restart and the close are all
+  // the driver's own, and the lane reaches them only through the seam above. The Node walks and their
+  // Node-side inputs are refused beside a lane before any of this runs, so no run ever mixes two
+  // lanes' evidence — and with neither switch named, nothing of this branch exists.
+  if (CLI_LANE !== null || PYTHON_JOURNEY !== null) {
+    const host = {
+      check,
+      fatal,
+      digest,
+      lifecycle: mountedLaneLifecycle(),
+      observation: mountedLaneObservation(),
+      artifacts: MOUNTED_ARTIFACTS,
+      fixture: MOUNTED_FIXTURE,
+    };
+    if (CLI_LANE !== null) {
+      await runMountedCliLane({
+        ...host,
+        adapter: CLI_LANE.adapter,
+        interpreter: CLI_LANE.interpreter,
+        scenario: CLI_LANE.scenario,
+        relayPort: CLI_LANE.relayPort,
+        nodeTarball: CLI_LANE.nodeTarball,
+        tsc: CLI_LANE.tsc,
+      });
+    } else {
+      await runMountedPythonLane({
+        ...host,
+        adapter: PYTHON_JOURNEY.adapter,
+        interpreter: PYTHON_JOURNEY.interpreter,
+      });
+    }
+    return;
+  }
+
   const sdk = await loadConsumerSdk();
   check('the installed package is the published client', typeof sdk.ConversationsClient === 'function');
 

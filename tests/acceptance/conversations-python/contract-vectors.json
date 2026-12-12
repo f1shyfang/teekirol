@@ -1,0 +1,88 @@
+{
+  "group": "test_provisional_contract",
+  "about": [
+    "Fixed synthetic vectors for the phase 3 provisional contract group of the",
+    "Conversations Python SDK. Every value here is typed by hand from the approved",
+    "specification's four prepared page targets and its shared cursor decision. No",
+    "SDK serializer, Node client, compiled server decoder, transport or mounted",
+    "query produced these bytes. The provisional contract pin is informational: the",
+    "installed artifact's blob and SHA-256 are what the gate actually compares.",
+    "Non-ASCII scalars are written as JSON escapes so the file itself stays ASCII."
+  ],
+  "contract": {
+    "path": "packages/conversations/openapi/v1.yaml",
+    "openapi": "3.1.0",
+    "info_version": "0.1.0",
+    "contract_status": "preview",
+    "git_blob": "43c5aa1c45f108a6864777f9358818098933b15c",
+    "sha256": "cb62e77d0b74fc9b9684b59386ef633bc9ba2e03308d537e002376ae9703040b",
+    "bytes": 71291
+  },
+  "conversation_id": "3f9c1b62-7d84-4e51-9a0c-2b6f8e4d7a15",
+  "conversation_message_path": "/v1/conversations/3f9c1b62-7d84-4e51-9a0c-2b6f8e4d7a15/messages",
+  "prepared_targets": [
+    {
+      "case": "no_query",
+      "limit": null,
+      "cursor": null,
+      "suffix": "",
+      "target": "/v1/conversations/3f9c1b62-7d84-4e51-9a0c-2b6f8e4d7a15/messages",
+      "decoded": {}
+    },
+    {
+      "case": "limit_one",
+      "limit": 1,
+      "cursor": null,
+      "suffix": "?limit=1",
+      "target": "/v1/conversations/3f9c1b62-7d84-4e51-9a0c-2b6f8e4d7a15/messages?limit=1",
+      "decoded": {"limit": "1"}
+    },
+    {
+      "case": "limit_seven_and_cursor",
+      "limit": 7,
+      "cursor": "A +%2B/\u00e9",
+      "suffix": "?limit=7&cursor=A%20%2B%252B%2F%C3%A9",
+      "target": "/v1/conversations/3f9c1b62-7d84-4e51-9a0c-2b6f8e4d7a15/messages?limit=7&cursor=A%20%2B%252B%2F%C3%A9",
+      "decoded": {"limit": "7", "cursor": "A +%2B/\u00e9"}
+    },
+    {
+      "case": "cursor_only",
+      "limit": null,
+      "cursor": "azAZ09-._~*\ud83d\ude00\ufffd",
+      "suffix": "?cursor=azAZ09-._~%2A%F0%9F%98%80%EF%BF%BD",
+      "target": "/v1/conversations/3f9c1b62-7d84-4e51-9a0c-2b6f8e4d7a15/messages?cursor=azAZ09-._~%2A%F0%9F%98%80%EF%BF%BD",
+      "decoded": {"cursor": "azAZ09-._~*\ud83d\ude00\ufffd"}
+    }
+  ],
+  "reference_decode": [
+    {"escaped": "+", "value": "+"},
+    {"escaped": "%2B", "value": "+"},
+    {"escaped": "%20", "value": " "},
+    {"escaped": "%252B", "value": "%2B"},
+    {"escaped": "%C3%A9%F0%9F%98%80", "value": "\u00e9\ud83d\ude00"}
+  ],
+  "reference_decode_rejections": [
+    "%G1",
+    "%C3"
+  ],
+  "baseline_differences": [
+    {
+      "subject": "space_in_query_component",
+      "frozen_sdk_expectation": "%20",
+      "node_urlsearchparams": "+",
+      "mounted_parser_reference": "a literal plus decodes to plus, never to a space"
+    },
+    {
+      "subject": "isolated_surrogate_in_query_component",
+      "frozen_sdk_expectation": "rejected before dispatch",
+      "node_urlsearchparams": "\ufffd",
+      "mounted_parser_reference": "percent-escapes decode to strict UTF-8 scalar values"
+    },
+    {
+      "subject": "next_cursor_empty_string",
+      "frozen_schema": "type: [string, null] with no minLength, so the empty string satisfies the frozen schema",
+      "node_response_parser": "rejects",
+      "python_client_expectation": "rejects as invalid_response"
+    }
+  ]
+}
