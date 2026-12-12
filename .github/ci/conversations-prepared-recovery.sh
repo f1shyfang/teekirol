@@ -727,12 +727,16 @@ bounded_tmp() {
     END { exit (found == 1 && bad != 1 && shm != 1) ? 0 : 1 }' /proc/self/mountinfo
 }
 
-# The PID namespace is this container's own: the kernel reports the same task once per level, so a
-# nested namespace is one `NSpid:` line holding more than that task's own single number.
+# The PID namespace is this container's own: this shell is its pid 1 and the one uid/gid is the confined
+# one. The kernel reports one `NSpid:` line per task holding one number per level, so the entry here is
+# exactly one numeric entry, and it is `1`. The file is this shell's own `/proc/$$/status` — `/proc/self`
+# would be the pinned awk's, not the namespace's first process.
 pid_private() {
+  [ "$$" = 1 ] || return 1
+  [ "$(id -u)" = 65532 ] && [ "$(id -g)" = 65532 ] || return 1
   "$B_AWK" '
-    $1 == "NSpid:" { seen++; if (NF - 1 < 2) bad = 1 }
-    END { exit (seen == 1 && bad != 1) ? 0 : 1 }' /proc/self/status
+    $1 == "NSpid:" { seen++; if (NF != 2 || $2 != "1") bad = 1 }
+    END { exit (seen == 1 && bad != 1) ? 0 : 1 }' "/proc/$$/status"
 }
 
 # Exactly the two allowlisted lines of the one mounted DSN file, read one at a time and never
