@@ -1392,6 +1392,23 @@ function requestWithBody({ method, path, headers, body }) {
   });
 }
 
+/**
+ * One `POST` whose entity is stated as its own truthful `Content-Length`, in the shape every answer of
+ * this driver is judged in: the helper above measures the entity it was handed and declares exactly
+ * those bytes, so no lane states a framing header of its own. An answer that never arrived keeps
+ * status `0` and fails every declared answer rather than passing as an empty success.
+ */
+async function declaredLengthRequest({ path, headers, body }) {
+  const answer = await requestWithBody({ method: 'POST', path, headers, body });
+  return {
+    ok: answer.status !== 0,
+    status: answer.status,
+    headers: Object.fromEntries(answer.headers),
+    text: answer.text,
+    body: answer.body,
+  };
+}
+
 /** Poll one bounded predicate until it settles or the documented timeout passes. */
 async function waitFor(description, predicate, { timeoutMs = POLL_TIMEOUT_MS, intervalMs = POLL_INTERVAL_MS } = {}) {
   const deadline = Date.now() + timeoutMs;
@@ -4915,6 +4932,29 @@ async function runSizeBoundaryLane(start) {
 }
 
 /**
+ * The two ordinary framings of one entity the Send transport bound is staged through: the same
+ * journey, receipt, route and bytes at the same two widths. `chunked` streams those bytes as ordinary
+ * HTTP chunks and declares no length; `declaredLength` sends them as one request whose
+ * `Content-Length` the trusted local helper measured from the entity itself.
+ */
+const SEND_BOUND_FRAMINGS = {
+  chunked: {
+    name: 'chunked',
+    observation: 'http-fixture-send-bound-observation.json',
+    event: 'send-bound',
+    send: ({ path, headers, body }) => streamedRequest({ path, headers, body }),
+  },
+  declaredLength: {
+    name: 'declared-length',
+    observation: 'http-fixture-send-declared-length-observation.json',
+    event: 'send-declared-length',
+    send: ({ path, headers, body }) => declaredLengthRequest({ path, headers, body }),
+    // The transport and the two widths this case staged, never a byte of either entity.
+    facts: (bound) => ({ transport: 'declared_content_length', entity: { bound, over: bound + 1 } }),
+  },
+};
+
+/**
  * Phase: the same transport bound on the concrete Send operation, in the opt-in parser-contract slice.
  *
  * The entity is the journey's own first message — the exact `M1` and `M1_TEXT` this run already holds
@@ -4929,8 +4969,15 @@ async function runSizeBoundaryLane(start) {
  * counters, the tenant's conversations, the receipt, the turn or a transcript member. The receipt's
  * identity and instant are read back from this driver's own connection at each step rather than taken
  * from the answer just read, and the Start lane's own bound stays exactly what it asserts.
+ *
+ * One binder holds that bound twice, over the two ordinary framings above: the `chunked` replay as it
+ * was already scored, and then the same two widths as one request carrying the entity's own truthful
+ * declared length. Both cases assert the same answers and the same durable facts, so the second is
+ * that one declared rule on its other transport branch — not a full group and not a wider gate. A case
+ * that holds returns its sample, its framing and the two request ids those answers carried, and writes
+ * nothing: the caller writes each sample once the two framings' ids compare as measured.
  */
-async function runSendSizeBoundaryLane(journey) {
+async function runSendSizeBoundaryLane(journey, framing = SEND_BOUND_FRAMINGS.chunked) {
   const conversationId = journey.conversationId;
   const accepted = journey.acceptedSend ?? null;
   const headers = {
@@ -4944,6 +4991,8 @@ async function runSendSizeBoundaryLane(journey) {
   /** The bound is bytes, so the padding is measured as the body's own encoded width, never as chars. */
   const minimalBytes = Buffer.byteLength(minimal, 'utf8');
   const sizedBody = (bytes) => `${minimal}${' '.repeat(bytes - minimalBytes)}`;
+  /** Every sentence of this binder names the framing it proves; the chunked case keeps its own names. */
+  const named = (label) => (framing.name === 'chunked' ? label : `${label} (${framing.name})`);
 
   const boundUsable = Number.isSafeInteger(WIRE_BOUND) && WIRE_BOUND > minimalBytes;
   const conversationUsable = UUID.test(conversationId ?? '');
@@ -4953,21 +5002,21 @@ async function runSendSizeBoundaryLane(journey) {
     && UUID.test(accepted.messageId ?? '')
     && Number.isFinite(Date.parse(accepted.acceptedAt ?? ''));
   check(
-    'the artifact declares the request byte bound this send lane holds',
+    named('the artifact declares the request byte bound this send lane holds'),
     boundUsable,
     'no_declared_bound',
   );
   check(
-    'the journey owns the canonical conversation this send lane replays',
+    named('the journey owns the canonical conversation this send lane replays'),
     conversationUsable,
     'conversation_noncanonical',
   );
   check(
-    'the journey holds the accepted receipt of the exact M1 this send lane replays',
+    named('the journey holds the accepted receipt of the exact M1 this send lane replays'),
     receiptUsable,
     'accepted_receipt_unavailable',
   );
-  if (!boundUsable || !conversationUsable || !receiptUsable) return;
+  if (!boundUsable || !conversationUsable || !receiptUsable) return null;
 
   const before = await readMountedState(conversationId);
   const caseId = before?.caseId ?? null;
@@ -4981,21 +5030,21 @@ async function runSendSizeBoundaryLane(journey) {
     && auditBefore !== null
     && admissionBefore !== null;
   check(
-    'the conversation this send lane replays, its case audit and its admission are readable',
+    named('the conversation this send lane replays, its case audit and its admission are readable'),
     readable,
     before === null ? 'observation_unavailable' : 'case_unattached',
   );
-  if (!readable) return;
+  if (!readable) return null;
 
-  const bounded = await streamedRequest({ path: sendPath, headers, body: sizedBody(WIRE_BOUND) });
+  const bounded = await framing.send({ path: sendPath, headers, body: sizedBody(WIRE_BOUND) });
   check(
-    `the chunked send replay at ${WIRE_BOUND} wire bytes reached the listener`,
+    `the ${framing.name} send replay at ${WIRE_BOUND} wire bytes reached the listener`,
     bounded.ok && bounded.status !== 0,
     `status=${bounded.status}`,
   );
-  checkCurlSuccess(`the send replay at exactly ${WIRE_BOUND} wire bytes`, bounded, 'send');
+  checkCurlSuccess(named(`the send replay at exactly ${WIRE_BOUND} wire bytes`), bounded, 'send');
   check(
-    'the replay at the bound is the receipt this journey already holds, on its own conversation',
+    named('the replay at the bound is the receipt this journey already holds, on its own conversation'),
     bounded.body?.conversationId === conversationId
       && bounded.body?.clientMessageId === M1
       && bounded.body?.status === 'accepted'
@@ -5003,7 +5052,7 @@ async function runSendSizeBoundaryLane(journey) {
       && bounded.body?.acceptedAt === accepted.acceptedAt,
   );
   check(
-    'that receipt answer names two distinct canonical identities: its own conversation and its own server message',
+    named('that receipt answer names two distinct canonical identities: its own conversation and its own server message'),
     UUID.test(bounded.body?.conversationId ?? '')
       && UUID.test(bounded.body?.messageId ?? '')
       && bounded.body.messageId !== bounded.body.conversationId,
@@ -5012,7 +5061,7 @@ async function runSendSizeBoundaryLane(journey) {
   const committed = await readMountedState(conversationId);
   const stored = receiptFor(committed, M1);
   check(
-    'the committed scoped receipt is the identity and instant that answer replayed',
+    named('the committed scoped receipt is the identity and instant that answer replayed'),
     stored !== null
       && stored.messageId === bounded.body?.messageId
       && stored.acceptedAt === instantOf(bounded.body?.acceptedAt),
@@ -5022,12 +5071,12 @@ async function runSendSizeBoundaryLane(journey) {
   const auditAfterBound = await readRefusalAudit(caseId);
   const admissionAfterBound = await readAdmissionState(conversationId);
   check(
-    'the replay at the bound appended no scoped intake decision and removed none',
+    named('the replay at the bound appended no scoped intake decision and removed none'),
     sameDecisionRows(decisionsBefore, decisionsAfterBound),
     `before=${decisionsBefore.length} after=${decisionsAfterBound?.length ?? 'unreadable'}`,
   );
   check(
-    'the replay at the bound recorded no refusal of either audit rule on this case and left its scoped groups unchanged',
+    named('the replay at the bound recorded no refusal of either audit rule on this case and left its scoped groups unchanged'),
     auditAfterBound !== null
       && auditAfterBound.total === auditBefore.total
       && auditAfterBound.shape === auditBefore.shape
@@ -5036,35 +5085,35 @@ async function runSendSizeBoundaryLane(journey) {
     `total=${auditAfterBound?.total ?? 'unreadable'}`,
   );
   check(
-    'the replay at the bound moved neither this conversation nor its tenant',
+    named('the replay at the bound moved neither this conversation nor its tenant'),
     admissionAfterBound !== null && sameAdmissionState(admissionBefore, admissionAfterBound),
     'state_moved',
   );
   check(
-    'the replay at the bound added no receipt, turn, checkpoint or transcript member',
+    named('the replay at the bound added no receipt, turn, checkpoint or transcript member'),
     sameMountedRows(before, committed),
     committed === null ? 'observation_unavailable' : 'state_moved',
   );
 
-  const over = await streamedRequest({ path: sendPath, headers, body: sizedBody(WIRE_BOUND + 1) });
+  const over = await framing.send({ path: sendPath, headers, body: sizedBody(WIRE_BOUND + 1) });
   check(
-    `the chunked send body at ${WIRE_BOUND + 1} wire bytes reached the listener`,
+    `the ${framing.name} send body at ${WIRE_BOUND + 1} wire bytes reached the listener`,
     over.ok && over.status !== 0,
     `status=${over.status}`,
   );
-  checkCurlFailure(`the same send body at ${WIRE_BOUND + 1} wire bytes`, over, {
+  checkCurlFailure(named(`the same send body at ${WIRE_BOUND + 1} wire bytes`), over, {
     operation: 'send',
     code: 'payload_too_large',
   });
   check(
-    `the ${WIRE_BOUND + 1}-byte refusal claims no conversation state`,
+    named(`the ${WIRE_BOUND + 1}-byte refusal claims no conversation state`),
     over.body?.error !== undefined
       && over.body?.conversationId === undefined
       && over.body?.access === undefined
       && over.body?.verificationState === undefined,
   );
   check(
-    `the ${WIRE_BOUND + 1}-byte refusal is the transport's own, carrying no wait and no challenge`,
+    named(`the ${WIRE_BOUND + 1}-byte refusal is the transport's own, carrying no wait and no challenge`),
     (over.headers['retry-after'] ?? null) === null && (over.headers['www-authenticate'] ?? null) === null,
   );
   const decisionsAfterOver = await readRefusalDecisionRows();
@@ -5072,12 +5121,12 @@ async function runSendSizeBoundaryLane(journey) {
   const admissionAfterOver = await readAdmissionState(conversationId);
   const afterOver = await readMountedState(conversationId);
   check(
-    `the ${WIRE_BOUND + 1}-byte refusal appended no scoped intake decision and removed none`,
+    named(`the ${WIRE_BOUND + 1}-byte refusal appended no scoped intake decision and removed none`),
     sameDecisionRows(decisionsBefore, decisionsAfterOver),
     `before=${decisionsBefore.length} after=${decisionsAfterOver?.length ?? 'unreadable'}`,
   );
   check(
-    `the ${WIRE_BOUND + 1}-byte refusal recorded no refusal of either audit rule on this case and left its scoped groups unchanged`,
+    named(`the ${WIRE_BOUND + 1}-byte refusal recorded no refusal of either audit rule on this case and left its scoped groups unchanged`),
     auditAfterOver !== null
       && auditAfterOver.total === auditBefore.total
       && auditAfterOver.shape === auditBefore.shape
@@ -5086,12 +5135,12 @@ async function runSendSizeBoundaryLane(journey) {
     `total=${auditAfterOver?.total ?? 'unreadable'}`,
   );
   check(
-    `the ${WIRE_BOUND + 1}-byte refusal moved neither this conversation nor its tenant`,
+    named(`the ${WIRE_BOUND + 1}-byte refusal moved neither this conversation nor its tenant`),
     admissionAfterOver !== null && sameAdmissionState(admissionBefore, admissionAfterOver),
     'state_moved',
   );
   check(
-    'both requests together left the receipt, turn, checkpoint and transcript rows as they found them',
+    named('both requests together left the receipt, turn, checkpoint and transcript rows as they found them'),
     sameMountedRows(before, afterOver),
     afterOver === null ? 'observation_unavailable' : 'state_moved',
   );
@@ -5099,12 +5148,13 @@ async function runSendSizeBoundaryLane(journey) {
   // A failed contributing check means the block did not hold, so it writes no sample: the count is
   // stated instead and any earlier file of that name is left where it is.
   if (failed !== 0) {
-    console.log(`observation send-bound written=false contributing_checks_failed=${failed}`);
-    return;
+    console.log(`observation ${framing.event} written=false contributing_checks_failed=${failed}`);
+    return null;
   }
   // The bounded sample an independent SQL reader correlates with: the two conversations' digests, the
   // replayed receipt's own identifiers digested and its acceptance instant, the two staged answers,
-  // the case's audit scope and the durable counts — never a raw body, token or proxy line.
+  // the case's audit scope and the durable counts — never a raw body, token or proxy line. The
+  // declared-length case adds only the transport and the two entity widths it states as bytes.
   const sample = {
     conversation: digest(conversationId),
     card: {
@@ -5117,6 +5167,7 @@ async function runSendSizeBoundaryLane(journey) {
       acceptedAt: accepted.acceptedAt,
     },
     staged: { bound: bounded.status, over: over.status },
+    ...(framing.facts === undefined ? {} : { framing: framing.facts(WIRE_BOUND) }),
     audit: {
       case: digest(caseId),
       decisions: afterOver?.decisions ?? null,
@@ -5143,11 +5194,38 @@ async function runSendSizeBoundaryLane(journey) {
         cases: afterOver.cases,
       },
   };
-  const path = writeMountedObservationFile('http-fixture-send-bound-observation.json', sample);
+  // Evidence only: the caller writes this sample once both framings' ids compare as measured.
+  return {
+    framing,
+    sample,
+    ids: [bounded.headers['x-request-id'] ?? null, over.headers['x-request-id'] ?? null],
+  };
+}
+
+/**
+ * Whether the two framings' four answers carry canonical request ids no two of which are alike, so one
+ * declared bound on two framings cannot be one request counted twice.
+ */
+function checkSendBoundRequestIds(...evidence) {
+  const ids = evidence.flatMap((one) => (one === null ? [null, null] : one.ids));
+  const canonical = ids.every((id) => typeof id === 'string' && UUID.test(id));
+  const distinct = new Set(ids).size;
+  const passed = ids.length === 4 && canonical && distinct === ids.length;
+  check(
+    'the send-bound answers of both framings carry canonical request ids no other answer of either carried',
+    passed,
+    `answers=${ids.length} canonical=${canonical} distinct=${distinct}`,
+  );
+  return passed;
+}
+
+/** Write one case's sample under its own file name and state the result without any raw id. */
+function writeSendBoundObservation({ framing, sample }) {
+  const path = writeMountedObservationFile(framing.observation, sample);
   console.log(
     path === null
-      ? `observation send-bound written=false bound=${sample.staged.bound} over=${sample.staged.over}`
-      : `observation send-bound written=true digest=${digest(readFileSync(path, 'utf8'))}`,
+      ? `observation ${framing.event} written=false bound=${sample.staged.bound} over=${sample.staged.over}`
+      : `observation ${framing.event} written=true digest=${digest(readFileSync(path, 'utf8'))}`,
   );
 }
 
@@ -10111,7 +10189,17 @@ async function main() {
   await runSizeBoundaryLane(journey.start);
 
   // ---- phase 7b: the same bound on the concrete Send operation, in the opt-in parser-contract slice.
-  if (PARSER_CONTRACT) await runSendSizeBoundaryLane(journey);
+  // That one declared rule on the receipt this journey already holds, in its two framings: the chunked
+  // replay as scored, then the same two widths as one request whose `Content-Length` the helper
+  // measured from those bytes. Each sample is written only once the two framings' ids compare, and the
+  // Start lane above keeps its own separate checks and names.
+  if (PARSER_CONTRACT) {
+    const chunked = await runSendSizeBoundaryLane(journey);
+    const declaredLength = await runSendSizeBoundaryLane(journey, SEND_BOUND_FRAMINGS.declaredLength);
+    if (checkSendBoundRequestIds(chunked, declaredLength)) {
+      for (const evidence of [chunked, declaredLength]) writeSendBoundObservation(evidence);
+    }
+  }
 
   // ---- phase 8: the same surface over ordinary curl, on a second conversation of this fixture.
   const curlLane = await runCurlWireLane({ preCaseCursor: journey.firstPageCursor });
