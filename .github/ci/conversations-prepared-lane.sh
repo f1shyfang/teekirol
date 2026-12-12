@@ -91,10 +91,14 @@ reason_known() {
   case "$1" in
     app-slot-absent|app-slot-address|app-slot-port) : ;;
     ledger-slot-absent|ledger-slot-address|ledger-slot-port) : ;;
-    bwrap|tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled) : ;;
+    tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled) : ;;
     toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start) : ;;
-    slot-database|slot-port|port-flag|port-conflict|usage|sandbox|confined) : ;;
-    preflight|network|privacy|markers|env-file|port-busy|port-open|relay) : ;;
+    slot-database|slot-port|port-flag|port-conflict|timeout|usage|sandbox|confined) : ;;
+    docker|runtime|postgres|pair|pair-label|pair-state|pair-image|pair-shm|pair-port) : ;;
+    acl|secrets|stage|stage-link) : ;;
+    preflight|env|network|privacy|root|ns|markers|env-file) : ;;
+    dsn|dsn-slot|dsn-address|dsn-port|dsn-database|identity) : ;;
+    port-busy|port-open|relay) : ;;
     version-node|version-npm|version-pnpm|version-python|version-awk) : ;;
     version-fastapi|version-uvicorn|version-pyyaml|version-tsc) : ;;
     sdk-install|sdk-unexpected|consumer|yaml|subset-precondition|subset|assertions) : ;;
@@ -120,8 +124,18 @@ public_text() {
       path="${text#DIGEST path=}"; path="${path%% sha256=*}"
       digest_path_known "$path" || return 1
       ;;
+    RUNTIME)
+      [[ $text =~ ^RUNTIME\ id=sha256:[0-9a-f]{64}\ platform=linux/amd64\ ref=pinned$ ]] || return 1
+      ;;
+    POSTGRES)
+      [[ $text =~ ^POSTGRES\ id=sha256:[0-9a-f]{64}\ platform=linux/amd64\ ref=pinned$ ]] || return 1
+      ;;
+    PAIR)
+      [[ $text =~ ^PAIR\ container=[a-z0-9-]{1,64}\ state=running\ image=pinned\ shm=536870912\ port=loopback$ ]] \
+        || return 1
+      ;;
     BOUNDARY)
-      [ "$text" = 'BOUNDARY namespaces=net,pid,ipc mounts=usr,bin,lib,lib64,proc,dev,tmp,tools,bundle,repo,relay cap_drop=ALL env=cleared' ] || return 1
+      [ "$text" = 'BOUNDARY runtime=pinned platform=linux/amd64 pull=never network=none ipc=none root=readonly cap_drop=ALL no_new_privs=1 uid=65532 env=cleared mounts=repo,tools,bundle,relay,secrets' ] || return 1
       ;;
     TOPOLOGY)
       [ "$text" = 'TOPOLOGY relay=private-unix-socket inside=127.0.0.1' ] || return 1
@@ -130,10 +144,22 @@ public_text() {
       [ "$text" = "VERSIONS $VERSIONS_WANT" ] || return 1
       ;;
     NETWORK)
-      [ "$text" = 'NETWORK interfaces=lo ipv4_egress=none ipv6_egress=none no_new_privs=1 capabilities=zero' ] || return 1
+      [ "$text" = 'NETWORK interfaces=lo ipv4_egress=none ipv6_egress=none loopback=ok no_new_privs=1 capabilities=zero' ] || return 1
+      ;;
+    ROOT)
+      [ "$text" = 'ROOT root=readonly mounts=readonly tmpfs=bounded' ] || return 1
+      ;;
+    NS)
+      [ "$text" = 'NS ipc=private pid=private' ] || return 1
+      ;;
+    DSN)
+      [ "$text" = 'DSN slots=2 loopback=same port=matched databases=prepared' ] || return 1
+      ;;
+    IDENTITY)
+      [ "$text" = 'IDENTITY app=prepared_app ledger=prepared_ledger' ] || return 1
       ;;
     MARKERS)
-      [ "$text" = 'MARKERS docker_socket=absent run=absent var=absent github_env=absent env_file=absent' ] || return 1
+      [ "$text" = 'MARKERS docker_socket=absent sentinel=absent github_env=absent env_file=absent' ] || return 1
       ;;
     PORTS)
       [ "$text" = 'PORTS app=free ai=free db=free closed_before_relay=yes' ] || return 1
@@ -266,9 +292,10 @@ run_lane() {
   local log="$EVIDENCE/stage-prepared-lane.log" rc=0 line text rejected=0 saw_inputs=0
   local path='' sha='' complete=1 digests=matched
   local -A seen=()
-  # Both slots the launcher needs start empty in this scope, before the private files are sourced, so
-  # an ambient value in the runner's environment cannot stand in for a field the handover omits.
-  local PREPARED_APP_DSN='' PREPARED_LEDGER_DSN=''
+  # Both slots the launcher needs, and the pair it inspects, start empty in this scope before the
+  # private files are sourced, so an ambient value in the runner's environment cannot stand in for a
+  # field the handover omits.
+  local PREPARED_APP_DSN='' PREPARED_LEDGER_DSN='' PREPARED_CONTAINER=''
   # The handover is a precondition of the run, named here by this lane's own sentence.
   load || bash "$CI" blocked "prepared-recovery=$LOAD_REASON"
   # An absent or empty slot is one fixed reason per slot, stated before anything exists for the run:
@@ -278,6 +305,10 @@ run_lane() {
     || bash "$CI" blocked 'prepared-recovery=the private handover carries no application DSN'
   [ -n "$PREPARED_LEDGER_DSN" ] \
     || bash "$CI" blocked 'prepared-recovery=the private handover carries no ledger DSN'
+  # The pair the handover names is exported to the launcher, and only in the one shape this lane
+  # accepts: a generated sibling of the container the provision step created and labeled.
+  [[ ${PREPARED_CONTAINER:-} =~ ^conversations-prepared-pg-[0-9a-f]{12}$ ]] \
+    || bash "$CI" blocked 'prepared-recovery=the private handover names no generated pair container'
   # A report directory an earlier run left behind is refused rather than emptied: the launcher reads
   # this path as this run's own evidence, and stale files must never stand in for it.
   [ ! -e "$REPORT" ] || die 'the private report directory of an earlier run is present; refusing to reuse it'
@@ -286,6 +317,7 @@ run_lane() {
   export PREPARED_REPORT_DIR="$REPORT"
   export CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_APP_DSN="$PREPARED_APP_DSN"
   export CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_LEDGER_DSN="$PREPARED_LEDGER_DSN"
+  export PREPARED_CONTAINER
   bash "$LAUNCHER" > "$log" 2>&1 || rc=$?
   chmod 600 "$log" 2>/dev/null || true
   # Only the launcher's own lines are forwarded, and only as complete forms `public_text` accepts: no

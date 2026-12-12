@@ -12,24 +12,35 @@
 #
 # One file, two roles. From the host it is the outer launcher: it attests the exact checkout, the
 # staged tools, the packed SDK and the two database slots, seals a private copy of its inputs behind
-# POSIX ACLs for the confined uid, enters one pinned linux/amd64 container and prints fixed verdict
-# lines. With `--confined` it is the half that runs inside that container: the identity, read-only,
-# network, privilege and marker preflights, the port proofs, the private relay's inside end, the two
-# database URLs read from one mounted regular file, the two independent read-only Prisma identity
-# reads, the offline SDK install and one `pnpm test:conversations --subset prepared-recovery`.
+# POSIX ACLs for the confined uid, enters one pinned linux/amd64 container attached and prints fixed
+# verdict lines. With `--confined` it is the half that runs inside that container: the environment,
+# identity, read-only, network, namespace and marker preflights, the port proofs, the private relay's
+# inside end, the two database URLs read from one mounted regular file, the two independent read-only
+# Prisma identity reads, the offline SDK install and one `pnpm test:conversations --subset
+# prepared-recovery`.
 #
-# The topology is fixed and nothing about it is guessed. The image is the pinned
-# `ubuntu@sha256:b752…` linux/amd64 digest, started with `--pull never` after the pull this job staged,
-# with `--network none`, `--ipc none`, a private PID namespace, a read-only root filesystem, every
-# capability dropped, `no-new-privileges:true`, uid/gid 65532 and one bounded private `/tmp` tmpfs.
-# Exactly five bind mounts reach the child, all of them read-only, at /repo, /tools,
+# The topology is fixed and nothing about it is guessed. Two pinned identities are inspected before
+# anything is staged or run — the runtime `ubuntu@sha256:b752…` and the pair's `postgres@sha256:38fc…`
+# — both through the shared `inspect_image` validator and the one private daemon transport, and the
+# handed-over pair itself is inspected field by field: its generated name, its owner label, its
+# running state, its image ID, its 512 MiB `/dev/shm` and exactly one `127.0.0.1:<db-port>` binding of
+# `5432/tcp`. The child then runs the inspected runtime with `--platform linux/amd64 --pull never`,
+# `--network none`, `--ipc none`, a read-only root filesystem, every capability dropped,
+# `no-new-privileges:true`, uid/gid 65532, one dedicated bounded `/tmp` tmpfs, working directory
+# `/repo` and `env -i`. Exactly five readonly binds reach it, at /repo, /tools,
 # /bundle/teekirol-conversations.tgz, /relay and /secrets: no host /usr, /run, /var, daemon socket or
-# reporting path is mounted, and the child's environment is what the launcher sets and nothing else.
+# reporting path is mounted. The run is attached under one bounded timeout and the container carries
+# one fresh generated name and label, so only this run's own container is ever reaped.
+#
 # The two database URLs never appear in a Docker argument or in the container's environment — they
-# reach it as two opaque lines in one regular file. The outside relay owns the one Unix socket and
-# dials the single numeric loopback PostgreSQL port both DSNs name; inside, the same file listens on
-# TCP 127.0.0.1 at that port. There is no fallback: an absent image, interpreter, ACL library or SQL
-# slot is a refusal, never a wider bind.
+# reach it as two opaque lines in one regular file inside its own readonly DSN directory, and only the
+# subset child is given them, under the two slot names the acceptance driver reads. The outside relay
+# owns the one Unix socket and dials the single numeric loopback PostgreSQL port both DSNs name;
+# inside, the same file listens on TCP 127.0.0.1 at that port. The host's libacl grants the confined
+# uid read and traverse on the sealed tree, the two DSN lines and the socket directory, and read and
+# write on the socket itself; no mode is widened and the caller's SDK artifact itself is never touched
+# — it is copied into the sealed boundary first. There is no fallback: an absent image, interpreter,
+# ACL, handover container or SQL slot is a refusal, never a wider bind.
 #
 # Exit codes: 0 the subset passed with every attested marker; 1 the subset ran and an assertion
 # failed; 2 a missing or invalid precondition.
@@ -49,21 +60,25 @@ PYTHON='/usr/bin/python3'
 
 B_REPO='/repo'; B_TOOLS='/tools'; B_BUNDLE='/bundle/teekirol-conversations.tgz'
 B_RELAY='/relay'; B_SOCKET='/relay/prepared-db.sock'; B_SECRETS='/secrets/prepared-dsn'
+B_SECRETS_DIR='/secrets'
 B_SCRIPT='/repo/.github/ci/conversations-prepared-recovery.sh'
-B_PYTHON='/tools/bin/python'; B_AWK='/tools/bin/awk'; B_TSC='/tools/bin/tsc'; B_CURL='/tools/bin/curl'
+B_PYTHON='/tools/bin/python'; B_AWK='/usr/bin/awk'; B_TSC='/tools/bin/tsc'; B_TMP='/tmp'
 
-# One pinned image, the one identity this boundary may enter, and the one private daemon transport it
-# may be entered through. There is no alternative and no fallback pull: the image is staged before
-# this file runs and started with `--pull never`.
+# Two pinned identities, one private daemon transport, and no fallback pull: both images are staged
+# before this file runs and the child starts with `--pull never`.
 RUNTIME_WANT='ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486'
+POSTGRES_WANT='postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6'
 DOCKER_SOCKET='unix:///var/run/docker.sock'
+SHM_WANT=536870912
+TMPFS_SIZE='512m'
 CHILD_LABEL='teekirol-prepared-recovery-child'
+PAIR_LABEL='teekirol-prepared-recovery'
 CHILD_NAME_RE='^conversations-prepared-run-[0-9a-f]{12}$'
 PAIR_NAME_RE='^conversations-prepared-pg-[0-9a-f]{12}$'
 TIME_WANT=1500
 
-# The complete environment this boundary may hold: what the launcher sets and what bash adds to any
-# child. Nothing else survives the entrypoint's `env -i` before the private file is read.
+# The complete environment the boundary may hold: what the launcher sets and what bash adds to any
+# child. Nothing else survives the entrypoint's `env -i`, and neither database URL is among it.
 ENV_ALLOW='^(PATH|HOME|TMPDIR|LANG|LC_ALL|TSC|PREPARED_COMMON_PORT|CONVERSATIONS_HTTP_PYTHON|CONVERSATIONS_PREPARED_APP_PORT|CONVERSATIONS_PREPARED_AI_PORT|PWD|OLDPWD|SHLVL|_)$'
 
 NODE_WANT='22.24.0'; NPM_WANT='10.9.9'; PNPM_WANT='10.12.1'; TSC_WANT='5.8.3'
@@ -73,6 +88,7 @@ CHECKS_WANT=66
 APP_SLOT='CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_APP_DSN'
 LEDGER_SLOT='CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_LEDGER_DSN'
 APP_PORT_FLAG='CONVERSATIONS_PREPARED_APP_PORT'; AI_PORT_FLAG='CONVERSATIONS_PREPARED_AI_PORT'
+APP_DB_WANT='prepared_app'; LEDGER_DB_WANT='prepared_ledger'
 
 # The compiled inputs this lane runs: its evidence is about this checkout's own build, not a rebuild.
 COMPILED_INPUTS=(
@@ -106,7 +122,7 @@ STAGE_PATHS=(
 PACKAGE_TREES=(db conversations guardrails integrations shared-types workflow-engine)
 
 WORK=''; LOG=''; SOCKET_DIR=''; RELAY_PID=''; RELAY_INSIDE=''; REPORT_DIR=''
-STAGE=''; SENTINEL=''; CHILD_NAME=''; DOCKER_CONFIG=''
+STAGE=''; SENTINEL=''; CHILD_NAME=''; RUNTIME_ID=''; POSTGRES_ID=''
 REPORT_LINES=(); DIGEST_LINES=()
 
 usage() { sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'; }
@@ -154,7 +170,8 @@ check_stage_links() {
 }
 
 # The two database slots, as the two opaque lines the child reads: no Docker argument and no container
-# environment carries them, and this regular file is the only copy inside the boundary.
+# environment carries them, and this regular file is the only copy inside the boundary. The directory
+# around it is mounted itself, so it is the directory the confined uid must be able to traverse.
 stage_secrets() {
   local file="$STAGE/secrets/prepared-dsn"
   mkdir -m 700 -- "$STAGE/secrets" || refuse stage
@@ -163,18 +180,19 @@ stage_secrets() {
   chmod 600 -- "$file" || refuse secrets
   [ "$(wc -l < "$file")" = 2 ] || refuse secrets
   [ "$(ls -A -- "$STAGE/secrets")" = 'prepared-dsn' ] || refuse secrets
-  acl file "$file" || refuse acl
+  acl tree "$STAGE/secrets" || refuse acl
 }
 
 # One fresh, private, sealed tree: the commit's own trusted inputs, the generated build output the
-# earlier steps produced, and nothing else. No `.git`, no `.env` and no report enters it, and the two
-# roots the boundary mounts are gated for the confined uid by the ACLs above and by nothing wider.
+# earlier steps produced, and nothing else. No `.git`, no `.env` and no report enters it. The caller's
+# SDK artifact is copied in — never modified where it lies — and the two roots and the two files the
+# boundary mounts are gated for the confined uid by the ACLs above and by nothing wider.
 stage_boundary() {
   local relative
   local -a paths=()
   STAGE="$WORK/stage"
   mkdir -m 700 -- "$STAGE" || refuse stage
-  mkdir -m 700 -- "$STAGE/repo" || refuse stage
+  mkdir -m 700 -- "$STAGE/repo" "$STAGE/bundle" || refuse stage
   paths=("${STAGE_PATHS[@]}")
   while IFS= read -r relative; do paths+=("$relative"); done \
     < <(git -C "$ROOT" ls-files -- 'apps/*/package.json' 'packages/*/package.json')
@@ -188,13 +206,15 @@ stage_boundary() {
     copy_tree "$ROOT/packages/$relative/node_modules" "$STAGE/repo/packages/$relative/node_modules"
   done
   copy_tree "$TOOLCHAIN" "$STAGE/tools"
+  cp -- "$PREPARED_SDK_TARBALL" "$STAGE/bundle/teekirol-conversations.tgz" || refuse bundle
+  cmp -s -- "$PREPARED_SDK_TARBALL" "$STAGE/bundle/teekirol-conversations.tgz" || refuse bundle
   [ ! -e "$STAGE/repo/.git" ] && [ ! -e "$STAGE/repo/.env" ] || refuse stage
   [ -f "$STAGE/repo/package.json" ] || refuse stage
   [ -f "$STAGE/repo/.github/ci/conversations-prepared-recovery.sh" ] || refuse stage
   [ -f "$STAGE/repo/tests/acceptance/conversations/run.mjs" ] || refuse stage
   check_stage_links || refuse stage-link
   acl tree "$STAGE/repo" "$STAGE/tools" || refuse acl
-  acl file "$PREPARED_SDK_TARBALL" || refuse acl
+  acl file "$STAGE/bundle/teekirol-conversations.tgz" || refuse acl
   stage_secrets
 }
 
@@ -205,7 +225,7 @@ drun() { bash "$CI" prepared-docker -- "$@"; }
 
 # Only this run's own container is ever removed, and only by the full immutable ID that a conclusive
 # enumeration of its generated name returned after its own label was read back. A Docker that cannot
-# answer removes nothing, and `--rm` is the other half of the same guarantee.
+# answer removes nothing.
 cleanup_child() {
   local ids='' id='' owner=''
   [ -n "${CHILD_NAME:-}" ] || return 0
@@ -232,8 +252,8 @@ read_slot() {
   SLOT_PORT=$((10#$port)); SLOT_DATABASE="$database"; SLOT_VALUE="$value"
 }
 
-# The staged tools are inspected, never executed, before the boundary exists. `awk` is staged because
-# the runner's /usr/bin/awk is an /etc/alternatives link into a directory this boundary never mounts.
+# The staged tools are inspected, never executed, before the boundary exists. The child's `awk` is the
+# pinned image's own /usr/bin/awk, so nothing about the runner's /etc/alternatives is needed there.
 check_toolchain() {
   local tool real
   [ -n "${PREPARED_TOOLCHAIN:-}" ] || refuse toolchain
@@ -241,7 +261,7 @@ check_toolchain() {
   [ -d "$PREPARED_TOOLCHAIN" ] && [ -x "$PREPARED_TOOLCHAIN" ] || refuse toolchain
   TOOLCHAIN="$(cd "$PREPARED_TOOLCHAIN" && pwd -P)"
   [ -d "$TOOLCHAIN/bin" ] || refuse toolchain
-  for tool in node npm pnpm tsc python awk; do
+  for tool in node npm pnpm tsc python; do
     [ -f "$TOOLCHAIN/bin/$tool" ] && [ -x "$TOOLCHAIN/bin/$tool" ] || refuse toolchain-tool
     real="$(readlink -f -- "$TOOLCHAIN/bin/$tool" 2>/dev/null || true)"
     # A tool that resolves inside the boundary is reachable there; one that resolves into a mutable
@@ -299,6 +319,59 @@ check_report_dir() {
   REPORT_DIR="$dir"
 }
 
+# The engine this boundary is entered through is the runner's own local one, or there is no boundary.
+check_docker() {
+  command -v docker >/dev/null 2>&1 || refuse docker
+  [ -S "${DOCKER_SOCKET#unix://}" ] || refuse docker
+}
+
+# The pinned runtime, through the shared validator and the one private transport: the caller learns
+# that the local image *is* the digest this file names, and the child is started by that same name
+# with `--pull never`.
+verify_runtime() {
+  local line refs ref found=0
+  local IFS=','
+  line="$(bash "$CI" prepared-inspect-runtime 2>/dev/null)" || refuse runtime
+  [[ $line =~ ^(sha256:[0-9a-f]{64})\ linux/amd64\ ([^[:space:]]+)$ ]] || refuse runtime
+  RUNTIME_ID="${BASH_REMATCH[1]}"; refs="${BASH_REMATCH[2]}"
+  for ref in $refs; do [ "$ref" != "$RUNTIME_WANT" ] || found=1; done
+  [ "$found" = 1 ] || refuse runtime
+  say "RUNTIME id=$RUNTIME_ID platform=linux/amd64 ref=pinned"
+}
+
+# The pair's own image, through that same validator and transport: the container the handover names
+# must carry exactly this image ID, and nothing else about its image is taken on trust.
+verify_postgres() {
+  local line refs ref found=0
+  local IFS=','
+  line="$(bash "$CI" prepared-inspect-postgres 2>/dev/null)" || refuse postgres
+  [[ $line =~ ^(sha256:[0-9a-f]{64})\ linux/amd64\ ([^[:space:]]+)$ ]] || refuse postgres
+  POSTGRES_ID="${BASH_REMATCH[1]}"; refs="${BASH_REMATCH[2]}"
+  for ref in $refs; do [ "$ref" != "$POSTGRES_WANT" ] || found=1; done
+  [ "$found" = 1 ] || refuse postgres
+  say "POSTGRES id=$POSTGRES_ID platform=linux/amd64 ref=pinned"
+}
+
+# The handed-over pair itself, read back field by field: its generated name, this lane's own owner
+# label, its running state, the pinned image ID, a 512 MiB /dev/shm and exactly one loopback binding
+# of 5432/tcp at the one database port both slots name. Each field is one refusal of its own, so an
+# absent container and a container of the wrong shape are never reported as each other.
+verify_pair() {
+  local port_want="$1" name="${PREPARED_CONTAINER:-}" info='' owner='' running='' image='' shm='' label='' port=''
+  [[ $name =~ $PAIR_NAME_RE ]] || refuse pair
+  info="$(drun inspect --format "{{.Name}} {{.State.Running}} {{.Image}} {{.HostConfig.ShmSize}} {{index .Config.Labels \"$PAIR_LABEL\"}}" "$name" 2>/dev/null)" \
+    || refuse pair
+  read -r owner running image shm label <<<"$info" || refuse pair
+  [ "$owner" = "/$name" ] || refuse pair
+  [ "$label" = "$name" ] || refuse pair-label
+  [ "$running" = 'true' ] || refuse pair-state
+  [ "$image" = "$POSTGRES_ID" ] || refuse pair-image
+  [ "$shm" = "$SHM_WANT" ] || refuse pair-shm
+  port="$(drun port "$name" 5432/tcp 2>/dev/null)" || refuse pair-port
+  [ "$port" = "127.0.0.1:$port_want" ] || refuse pair-port
+  say "PAIR container=$name state=running image=pinned shm=$SHM_WANT port=loopback"
+}
+
 emit() {
   local file="$1"
   shift
@@ -316,10 +389,19 @@ write_report() {
 }
 
 # The launcher owns the private log for as long as it can still be read: a failed run keeps it and a
-# passing run leaves nothing behind. Its directory is never named on stdout or in the report.
+# passing run leaves nothing behind. Its directory is never named on stdout or in the report. Both
+# relays are stopped and reaped here, and only this run's own container is removed.
 finish() {
   local status=$?
-  [ -z "${RELAY_PID:-}" ] || kill "$RELAY_PID" 2>/dev/null || true
+  if [ -n "${RELAY_PID:-}" ]; then
+    kill "$RELAY_PID" 2>/dev/null || true
+    wait "$RELAY_PID" 2>/dev/null || true
+  fi
+  if [ -n "${RELAY_INSIDE:-}" ]; then
+    kill "$RELAY_INSIDE" 2>/dev/null || true
+    wait "$RELAY_INSIDE" 2>/dev/null || true
+  fi
+  cleanup_child || true
   write_report "$status" || true
   if [ "$status" = 0 ] && [ -n "${WORK:-}" ]; then
     rm -rf -- "$WORK" || true
@@ -329,24 +411,26 @@ finish() {
 # ------------------------------------------------------------------------------------ outer launcher
 
 outer() {
-  local tool link rc=0 end_rc='' token='' line attempt
+  local tool rc=0 end_rc='' token='' line attempt
   local sdk_state='' sdk_consumer='' sdk_yaml='' subset_state=''
   local app_port ai_port db_port app_database ledger_database
-  local -a sandbox markers
+  local time_want="${CONVERSATIONS_PREPARED_TIMEOUT:-$TIME_WANT}"
+  local -a docker_args markers
 
-  command -v bwrap >/dev/null 2>&1 || refuse bwrap
-  for tool in git sha256sum readlink mktemp sed grep stat sleep; do
+  for tool in git sha256sum cmp readlink mktemp sed grep stat sleep timeout; do
     command -v "$tool" >/dev/null 2>&1 || refuse tool
   done
-  [ -x /usr/bin/python3 ] || refuse relay-python
+  [ -x "$PYTHON" ] || refuse relay-python
 
   check_checkout
   check_toolchain
   check_bundle
+  check_docker
 
   read_slot "$APP_SLOT" app; APP_DSN="$SLOT_VALUE"; db_port="$SLOT_PORT"; app_database="$SLOT_DATABASE"
   read_slot "$LEDGER_SLOT" ledger; LEDGER_DSN="$SLOT_VALUE"; ledger_database="$SLOT_DATABASE"
   [ "$app_database" != "$ledger_database" ] || refuse slot-database
+  [ "$app_database" = "$APP_DB_WANT" ] && [ "$ledger_database" = "$LEDGER_DB_WANT" ] || refuse slot-database
   [ "$SLOT_PORT" = "$db_port" ] || refuse slot-port
 
   app_port="${!APP_PORT_FLAG:-16482}"; ai_port="${!AI_PORT_FLAG:-16481}"
@@ -357,14 +441,21 @@ outer() {
   [ "$app_port" != "$ai_port" ] || refuse port-conflict
   [ "$app_port" != "$db_port" ] && [ "$ai_port" != "$db_port" ] || refuse port-conflict
 
+  # The one bounded window the attached run is given: a whole number of seconds, and never a word the
+  # timeout command would read as a duration of its own.
+  [[ $time_want =~ ^[1-9][0-9]{0,4}$ ]] || refuse timeout
+
   check_report_dir
 
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/teekirol-prepared-recovery.XXXXXXXX")" || refuse work-dir
   chmod 700 "$WORK"
-  LOG="$WORK/confined.log"; SOCKET_DIR="$WORK/socket"
+  LOG="$WORK/confined.log"; SOCKET_DIR="$WORK/socket"; SENTINEL="$WORK/sentinel-unmounted.txt"
   mkdir "$SOCKET_DIR"; chmod 700 "$SOCKET_DIR"
   : > "$LOG"; chmod 600 "$LOG"
-  : > "$WORK/git-mask"; chmod 600 "$WORK/git-mask"
+  printf 'conversations-prepared-recovery sentinel: never mounted, never readable inside\n' > "$SENTINEL"
+  chmod 600 "$SENTINEL"
+  CHILD_NAME="conversations-prepared-run-$(hex)"
+  [[ $CHILD_NAME =~ $CHILD_NAME_RE ]] || refuse work-dir
   trap finish EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 
   say "ATTEST sha=$HEAD_SHA checkout=bound-readonly"
@@ -377,34 +468,44 @@ outer() {
     say "DIGEST path=${line#*  } sha256=${line%%  *}"
   done
 
-  # No host mount beyond this allowlist and no fallback: a missing piece is a refusal, never a wider
-  # bind.
-  sandbox=("$(command -v bwrap)" --unshare-net --unshare-pid --unshare-ipc --die-with-parent
-    --clearenv --cap-drop ALL --ro-bind /usr /usr)
-  for link in /bin /lib /lib64; do
-    if [ -L "$link" ]; then sandbox+=(--symlink "$(readlink -- "$link")" "$link")
-    elif [ -d "$link" ]; then sandbox+=(--ro-bind "$link" "$link"); fi
-  done
-  sandbox+=(--proc /proc --dev /dev --tmpfs /tmp --ro-bind "$TOOLCHAIN" "$B_TOOLS"
-    --dir /bundle --ro-bind "$PREPARED_SDK_TARBALL" "$B_BUNDLE" --ro-bind "$ROOT" "$B_REPO")
-  # The .git marker is masked either way it is spelled: a checkout's directory becomes an empty
-  # tmpfs and a worktree's parent-relative file becomes an empty file.
-  if [ -d "$ROOT/.git" ]; then sandbox+=(--tmpfs "$B_REPO/.git")
-  elif [ -e "$ROOT/.git" ]; then sandbox+=(--ro-bind "$WORK/git-mask" "$B_REPO/.git"); fi
-  sandbox+=(--ro-bind "$SOCKET_DIR" /relay
-    --setenv PATH "$B_TOOLS/bin:/usr/bin:/bin" --setenv HOME /tmp/home --setenv TMPDIR /tmp
-    --setenv LANG C.UTF-8 --setenv LC_ALL C.UTF-8 --setenv TSC "$B_TSC"
-    --setenv PREPARED_COMMON_PORT "$db_port" --setenv CONVERSATIONS_HTTP_PYTHON "$B_PYTHON"
-    --setenv "$APP_PORT_FLAG" "$app_port" --setenv "$AI_PORT_FLAG" "$ai_port"
-    --setenv "$APP_SLOT" "$APP_DSN" --setenv "$LEDGER_SLOT" "$LEDGER_DSN"
-    --chdir "$B_REPO" -- /bin/bash "$B_SCRIPT" --confined)
+  # Both pinned identities and the handed-over pair are inspected before anything is staged for the
+  # child, so a boundary is only ever built for the exact images and the exact container named here.
+  verify_runtime
+  verify_postgres
+  verify_pair "$db_port"
 
-  say "BOUNDARY namespaces=net,pid,ipc mounts=usr,bin,lib,lib64,proc,dev,tmp,tools,bundle,repo,relay cap_drop=ALL env=cleared"
+  # One fresh sealed tree, one ACL for the confined uid over the sealed roots, the copied SDK artifact
+  # and the two DSN lines.
+  stage_boundary
+  acl tree "$SOCKET_DIR" || refuse acl
+
+  # No host mount beyond this allowlist and no fallback: five readonly binds, one bounded private
+  # /tmp, /repo as the working directory and an empty environment that this list alone fills.
+  docker_args=(run --name "$CHILD_NAME" --label "$CHILD_LABEL=$CHILD_NAME"
+    --platform linux/amd64 --pull never
+    --network none --ipc none --read-only --cap-drop ALL
+    --security-opt no-new-privileges:true --user 65532:65532
+    --workdir "$B_REPO"
+    --mount "type=bind,source=$STAGE/repo,target=$B_REPO,readonly"
+    --mount "type=bind,source=$STAGE/tools,target=$B_TOOLS,readonly"
+    --mount "type=bind,source=$STAGE/bundle/teekirol-conversations.tgz,target=$B_BUNDLE,readonly"
+    --mount "type=bind,source=$SOCKET_DIR,target=$B_RELAY,readonly"
+    --mount "type=bind,source=$STAGE/secrets,target=$B_SECRETS_DIR,readonly"
+    --tmpfs "$B_TMP:rw,nosuid,nodev,exec,uid=65532,gid=65532,mode=0700,size=$TMPFS_SIZE"
+    --entrypoint /usr/bin/env "$RUNTIME_WANT" -i
+    "PATH=$B_TOOLS/bin:/usr/bin:/bin" "HOME=$B_TMP/home" "TMPDIR=$B_TMP"
+    "LANG=C.UTF-8" "LC_ALL=C.UTF-8" "TSC=$B_TSC"
+    "PREPARED_COMMON_PORT=$db_port" "CONVERSATIONS_HTTP_PYTHON=$B_PYTHON"
+    "$APP_PORT_FLAG=$app_port" "$AI_PORT_FLAG=$ai_port"
+    /bin/bash "$B_SCRIPT" --confined "$SENTINEL")
+
+  say "BOUNDARY runtime=pinned platform=linux/amd64 pull=never network=none ipc=none root=readonly cap_drop=ALL no_new_privs=1 uid=65532 env=cleared mounts=repo,tools,bundle,relay,secrets"
   say "TOPOLOGY relay=private-unix-socket inside=127.0.0.1"
 
   # The outside relay runs on the host's own interpreter with its own output kept private: it is the
-  # only process that ever dials the caller's PostgreSQL port.
-  "/usr/bin/python3" "$RELAY" outside "$SOCKET_DIR/prepared-db.sock" "$db_port" \
+  # only process that ever dials the caller's PostgreSQL port. Its socket is the one the confined uid
+  # may read and write, and the socket's own directory is gated the same way.
+  "$PYTHON" "$RELAY" outside "$SOCKET_DIR/prepared-db.sock" "$db_port" \
     > "$WORK/relay-outside.log" 2>&1 &
   RELAY_PID=$!
   for ((attempt = 0; attempt < 200; attempt += 1)); do
@@ -412,8 +513,14 @@ outer() {
     sleep 0.05
   done
   [ -S "$SOCKET_DIR/prepared-db.sock" ] || refuse relay-start
+  acl socket "$SOCKET_DIR/prepared-db.sock" || refuse acl
 
-  "${sandbox[@]}" > "$LOG" 2>&1 || rc=$?
+  # One attached run under one bounded timeout: a run that outlives it is its own refusal, and the
+  # container it named is removed by this run's own cleanup afterwards.
+  rc=0
+  timeout --kill-after=30 "$time_want" bash "$CI" prepared-docker -- "${docker_args[@]}" \
+    > "$LOG" 2>&1 || rc=$?
+  case "$rc" in 124|137) refuse timeout ;; esac
 
   # ----------------------------------------------------------------------- the child's attestation
   grep -Fxq 'PREPARED_CONFINED_BEGIN' "$LOG" || refuse sandbox
@@ -456,8 +563,10 @@ outer() {
   if [ "$end_rc" = 2 ]; then
     token="$(sed -n 's/^PREPARED_BLOCKED \([a-z0-9-]\{1,40\}\)$/\1/p' "$LOG" | tail -n 1)"
     case "$token" in
-      preflight|network|privacy|markers|env-file|port-busy|port-open|relay) refuse "$token" ;;
-      sdk-install|sdk-unexpected|subset-precondition) refuse "$token" ;;
+      preflight|env|network|privacy|root|ns|markers|env-file) refuse "$token" ;;
+      dsn-slot|dsn-address|dsn-port|dsn-database|identity) refuse "$token" ;;
+      port-busy|port-open|relay|subset-precondition) refuse "$token" ;;
+      sdk-install|sdk-unexpected) refuse "$token" ;;
       version-node|version-npm|version-pnpm|version-python|version-awk) refuse "$token" ;;
       version-fastapi|version-uvicorn|version-pyyaml|version-tsc) refuse "$token" ;;
       *) refuse confined ;;
@@ -476,13 +585,18 @@ outer() {
   # verdict is this launcher's own statement, not a transcription of the child's, and an absent
   # preflight can never stand in for a passing one.
   markers=(
-    "sandbox|PREPARED_NET lo=1 ipv4_routes=0 ipv6_others=0"
+    "env|PREPARED_ENV allowlist=ok"
+    "network|PREPARED_NET lo=1 ipv4_routes=0 ipv6_others=0 loopback=ok"
     "privacy|PREPARED_PRIVS no_new_privs=1 cap_inh=0 cap_prm=0 cap_eff=0 cap_bnd=0 cap_amb=0"
-    "markers|PREPARED_MARKERS docker_socket=absent run_dir=absent var_dir=absent github_env=absent env_file=absent"
+    "root|PREPARED_ROOT root=readonly mounts=readonly tmp=bounded"
+    "ns|PREPARED_NS ipc=private pid=private"
+    "markers|PREPARED_MARKERS docker_socket=absent sentinel=absent github_env=absent env_file=absent"
+    "dsn|PREPARED_DSN slots=2 loopback=same app=prepared_app ledger=prepared_ledger"
     "sandbox|PREPARED_VERSION node=$NODE_WANT npm=$NPM_WANT pnpm=$PNPM_WANT python=$PYTHON_WANT fastapi=$FASTAPI_WANT uvicorn=$UVICORN_WANT pyyaml=$YAML_WANT tsc=$TSC_WANT"
     "port-busy|PREPARED_PORTS app=free ai=free db=free"
     "port-open|PREPARED_CLOSED port=refused"
     "relay|PREPARED_RELAY loopback=inside"
+    "identity|PREPARED_IDENTITY app=prepared_app ledger=prepared_ledger"
     "sdk-install|PREPARED_SDK exit=0 consumer=outside-repo yaml=matched"
     "yaml|PREPARED_YAML installed=matched"
     "subset|PREPARED_CHILD subset exit=0"
@@ -493,8 +607,12 @@ outer() {
   done
 
   say "VERSIONS node=$NODE_WANT npm=$NPM_WANT pnpm=$PNPM_WANT python=$PYTHON_WANT fastapi=$FASTAPI_WANT uvicorn=$UVICORN_WANT pyyaml=$YAML_WANT tsc=$TSC_WANT"
-  say "NETWORK interfaces=lo ipv4_egress=none ipv6_egress=none no_new_privs=1 capabilities=zero"
-  say "MARKERS docker_socket=absent run=absent var=absent github_env=absent env_file=absent"
+  say "NETWORK interfaces=lo ipv4_egress=none ipv6_egress=none loopback=ok no_new_privs=1 capabilities=zero"
+  say "ROOT root=readonly mounts=readonly tmpfs=bounded"
+  say "NS ipc=private pid=private"
+  say "DSN slots=2 loopback=same port=matched databases=prepared"
+  say "IDENTITY app=$APP_DB_WANT ledger=$LEDGER_DB_WANT"
+  say "MARKERS docker_socket=absent sentinel=absent github_env=absent env_file=absent"
   say "PORTS app=free ai=free db=free closed_before_relay=yes"
   say "SDK_INSTALL exit=0 consumer=outside-repo yaml=matched"
   say "SUBSET exit=0 assertions=$CHECKS_WANT/$CHECKS_WANT verdict=subset-passed"
@@ -539,6 +657,21 @@ raise SystemExit(0 if reachable == (mode == "open") else 1)
 PY
 }
 
+# The environment first: every name this boundary holds must be one the launcher itself set, and
+# neither database URL may be among them — they arrive as a file, never as a variable.
+env_allowlisted() {
+  local name
+  while IFS= read -r name; do
+    [[ $name =~ $ENV_ALLOW ]] || return 1
+  done < <(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p')
+}
+
+# One loopback round trip through the pinned runtime's own Node: the reason the private network
+# namespace is usable at all is that this answers and nothing leaves the host.
+loopback_round_trip() {
+  node -e 'const net=require("node:net");const server=net.createServer((c)=>{c.end("ok")});const timer=setTimeout(()=>{process.exit(1)},15000);server.listen(0,"127.0.0.1",()=>{const client=net.connect(server.address().port,"127.0.0.1");let seen="";client.on("data",(d)=>{seen+=d});client.on("error",()=>process.exit(1));client.on("end",()=>{clearTimeout(timer);server.close();process.exit(seen==="ok"?0:1)})});'
+}
+
 # `NoNewPrivs: 1` with all five capability sets of the kernel present and empty.
 capabilities_zero() {
   "$B_AWK" '
@@ -557,28 +690,149 @@ ipv6_no_egress() {
     { exit 1 }' /proc/net/ipv6_route
 }
 
+# The read-only root filesystem and the five readonly binds, read from the kernel's own mount table:
+# `/` carries `ro` and so does each mount point this boundary was given, and no other host path is
+# mounted at all.
+readonly_mounts() {
+  "$B_AWK" -v list="$B_REPO $B_TOOLS $B_BUNDLE $B_RELAY $B_SECRETS_DIR" '
+    BEGIN { n = split(list, want, " "); for (i = 1; i <= n; i++) need[want[i]] = 0 }
+    {
+      ro = 0
+      m = split($6, option, ",")
+      for (i = 1; i <= m; i++) if (option[i] == "ro") ro = 1
+      if ($5 == "/" && ro != 1) bad = 1
+      for (p in need) if ($5 == p) { need[p] = 1; if (ro != 1) bad = 1 }
+    }
+    END {
+      if (bad) exit 1
+      for (p in need) if (need[p] != 1) exit 1
+      exit 0
+    }' /proc/self/mountinfo
+}
+
+# The one writable mount is the dedicated tmpfs at /tmp, and the private IPC namespace holds no
+# shared memory mount at all — both facts come from that same table rather than from a probe.
+bounded_tmp() {
+  "$B_AWK" '
+    {
+      sep = 0
+      for (i = 7; i <= NF; i++) if ($i == "-") { sep = i; break }
+      if (sep == 0) next
+      ro = 0
+      m = split($6, option, ",")
+      for (i = 1; i <= m; i++) if (option[i] == "ro") ro = 1
+      if ($5 == "/tmp") { found = 1; if ($(sep + 1) != "tmpfs" || ro) bad = 1 }
+      if ($5 == "/dev/shm") shm = 1
+    }
+    END { exit (found == 1 && bad != 1 && shm != 1) ? 0 : 1 }' /proc/self/mountinfo
+}
+
+# The PID namespace is this container's own: the kernel reports the same task once per level, so a
+# nested namespace is one `NSpid:` line holding more than that task's own single number.
+pid_private() {
+  "$B_AWK" '
+    $1 == "NSpid:" { seen++; if (NF - 1 < 2) bad = 1 }
+    END { exit (seen == 1 && bad != 1) ? 0 : 1 }' /proc/self/status
+}
+
+# Exactly the two allowlisted lines of the one mounted DSN file, read one at a time and never
+# evaluated: the file is this boundary's only copy of the two URLs, so its shape is checked as
+# strictly as the values are.
+read_slots() {
+  local line count=0
+  [ -f "$B_SECRETS" ] && [ -r "$B_SECRETS" ] || cblocked dsn-slot
+  while IFS= read -r line; do
+    count=$((count + 1))
+    [ "$count" -le 2 ] || cblocked dsn-slot
+    case "$line" in
+      "$APP_SLOT="*) APP_DSN="${line#"$APP_SLOT="}" ;;
+      "$LEDGER_SLOT="*) LEDGER_DSN="${line#"$LEDGER_SLOT="}" ;;
+      *) cblocked dsn-slot ;;
+    esac
+  done < "$B_SECRETS"
+  [ "$count" = 2 ] || cblocked dsn-slot
+  [ -n "$APP_DSN" ] && [ -n "$LEDGER_DSN" ] || cblocked dsn-slot
+}
+
+# One handed-over URL, parsed and never echoed: the same strict shape the launcher checked outside,
+# then the two facts this boundary depends on — the caller's one numeric loopback port, and the
+# database name the pair is expected to hold.
+slot() {
+  local value="$1" want_db="$2" port database
+  [[ $value =~ ^postgres(ql)?://([^[:space:]/?#]+@)?127\.0\.0\.1:([0-9]{1,5})/([A-Za-z0-9_][A-Za-z0-9_.-]*)(\?[^[:space:]]*)?$ ]] \
+    || cblocked dsn-address
+  port="${BASH_REMATCH[3]}"; database="${BASH_REMATCH[4]}"
+  [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((10#$port <= 65535)) || cblocked dsn-port
+  [ "$((10#$port))" = "$PORT_WANT" ] || cblocked dsn-port
+  [ "$database" = "$want_db" ] || cblocked dsn-database
+}
+
+# One read-only Prisma read of `current_database()`: the database the pair actually holds, read over
+# the relay and never taken from the file. Its one line of output is the name; everything else it
+# says stays in a private log.
+prisma_database() {
+  printf '%s\n' "$1" | node "$B_TMP/prepared-identity.cjs" 2> "$B_TMP/prepared-identity.log"
+}
+
+write_identity_program() {
+  cat > "$B_TMP/prepared-identity.cjs" <<'JS'
+"use strict";
+// One read-only query over the handed-over URL: the database name and nothing else. The URL arrives on
+// stdin, so it is never an argument of this process and never part of its environment.
+const { PrismaClient } = require("/repo/packages/db/node_modules/@prisma/client");
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  const url = input.trim();
+  if (url === "") { process.exitCode = 1; return; }
+  const prisma = new PrismaClient({ datasourceUrl: url });
+  (async () => {
+    try {
+      const rows = await prisma.$queryRawUnsafe("SELECT current_database() AS name");
+      const name = Array.isArray(rows) && rows.length === 1 ? rows[0].name : "";
+      if (typeof name !== "string" || name === "") { process.exitCode = 1; return; }
+      process.stdout.write(name + "\n");
+    } catch {
+      process.exitCode = 1;
+    } finally {
+      await prisma.$disconnect().catch(() => {});
+    }
+  })();
+});
+JS
+}
+
 confined() {
+  local sentinel="${1:-}"
   local port="${PREPARED_COMMON_PORT:-}" app_port="${CONVERSATIONS_PREPARED_APP_PORT:-}"
   local ai_port="${CONVERSATIONS_PREPARED_AI_PORT:-}" tool
   local modules='' consumer='' counts='' passed='' total='' rc=0 attempt ready=0
+  local fastapi='' uvicorn='' yaml='' database=''
 
   trap '[ -z "$RELAY_INSIDE" ] || kill "$RELAY_INSIDE" 2>/dev/null || true' EXIT
   mark 'PREPARED_CONFINED_BEGIN'
 
   [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && [[ $app_port =~ ^[1-9][0-9]{0,4}$ ]] \
     && [[ $ai_port =~ ^[1-9][0-9]{0,4}$ ]] || cblocked preflight
+  PORT_WANT=$((10#$port))
+
+  # ---- the environment before anything is read: the two URLs must not be variables of this process.
+  env_allowlisted || cblocked env
+  mark 'PREPARED_ENV allowlist=ok'
 
   # ---- one private HOME before anything a tool might write into, then the staged tools themselves.
-  mkdir -p /tmp/home; chmod 700 /tmp/home
-  for tool in node npm pnpm awk python; do
+  mkdir -p "$B_TMP/home"; chmod 700 "$B_TMP/home"
+  for tool in node npm pnpm python; do
     [ "$(command -v "$tool")" = "$B_TOOLS/bin/$tool" ] || cblocked "version-$tool"
   done
+  # The pinned image's own awk is the one this file uses: the runner's alternatives link is not here
+  # and must never be reached through a staged copy.
+  [ -x "$B_AWK" ] || cblocked version-awk
   [ "$(node --version)" = "v$NODE_WANT" ] || cblocked version-node
   [ "$(npm --version)" = "$NPM_WANT" ] || cblocked version-npm
   [ "$(pnpm --version)" = "$PNPM_WANT" ] || cblocked version-pnpm
   [ "$(python --version 2>&1)" = "Python $PYTHON_WANT" ] || cblocked version-python
-  # The staged awk is the only awk: no /etc is mounted, so the runner's alternatives link would
-  # resolve to nothing. A parse proves the copy, not just its presence.
   [ "$(printf 'a b\n' | "$B_AWK" '{print $2}')" = 'b' ] || cblocked version-awk
   modules="$(python -c 'import fastapi, uvicorn, yaml; print(fastapi.__version__, uvicorn.__version__, yaml.__version__)' 2>/dev/null)" \
     || cblocked version-fastapi
@@ -589,26 +843,53 @@ confined() {
   [ "$("$B_TSC" --version)" = "Version $TSC_WANT" ] || cblocked version-tsc
   mark "PREPARED_VERSION node=$NODE_WANT npm=$NPM_WANT pnpm=$PNPM_WANT python=$PYTHON_WANT fastapi=$FASTAPI_WANT uvicorn=$UVICORN_WANT pyyaml=$YAML_WANT tsc=$TSC_WANT"
 
-  # ---- the namespace itself: one interface, no egress route in either family.
+  # ---- the namespace itself: one interface, no egress route in either family, and one working
+  # loopback round trip through the pinned runtime.
   [ "$("$B_AWK" -F: 'NR > 2 { n = $1; gsub(/ /, "", n); print n }' /proc/net/dev | sort -u | tr '\n' ' ')" = 'lo ' ] \
     || cblocked network
   [ "$(wc -l < /proc/net/route)" -eq 1 ] || cblocked network
   [ ! -r /proc/net/ipv6_route ] || ipv6_no_egress || cblocked network
   [ ! -r /proc/net/if_inet6 ] || [ -z "$("$B_AWK" 'NF { print $6 }' /proc/net/if_inet6 | grep -vx lo || true)" ] \
     || cblocked network
-  mark 'PREPARED_NET lo=1 ipv4_routes=0 ipv6_others=0'
+  loopback_round_trip || cblocked network
+  mark 'PREPARED_NET lo=1 ipv4_routes=0 ipv6_others=0 loopback=ok'
 
   # ---- no privilege can be regained and none is held, as far as this boundary can be read.
   capabilities_zero || cblocked privacy
   mark 'PREPARED_PRIVS no_new_privs=1 cap_inh=0 cap_prm=0 cap_eff=0 cap_bnd=0 cap_amb=0'
 
-  # ---- no reporter surface: nothing of the host's runtime, daemon or job environment is mounted.
-  if [ -e /run ] || [ -e /var ] || [ -e /run/docker.sock ] || [ -e /var/run/docker.sock ]; then
-    cblocked markers
-  fi
+  # ---- the root filesystem is read-only, each of the five mount points is read-only, the one
+  # writable mount is the dedicated /tmp tmpfs, and the root really refuses a write.
+  readonly_mounts || cblocked root
+  bounded_tmp || cblocked root
+  printf 'probe\n' > "$B_TMP/prepared-write-probe" 2>/dev/null || cblocked root
+  rm -f -- "$B_TMP/prepared-write-probe" 2>/dev/null || cblocked root
+  if ( : > /prepared-write-probe ) 2>/dev/null; then cblocked root; fi
+  [ ! -e /prepared-write-probe ] || cblocked root
+  mark 'PREPARED_ROOT root=readonly mounts=readonly tmp=bounded'
+
+  # ---- a private PID namespace, and a private IPC one with no shared memory mount.
+  pid_private || cblocked ns
+  mark 'PREPARED_NS ipc=private pid=private'
+
+  # ---- no reporter surface. The image's own /run and /var are its own and may exist; what this
+  # boundary must not see is the daemon socket, the host's sentinel or the job's environment.
+  [ ! -e /run/docker.sock ] && [ ! -e /var/run/docker.sock ] || cblocked markers
+  [ -n "$sentinel" ] || cblocked markers
+  case "$sentinel" in /*) : ;; *) cblocked markers ;; esac
+  [ ! -e "$sentinel" ] || cblocked markers
+  [ ! -d "${sentinel%/*}" ] || cblocked markers
+  if head -c 1 -- "$sentinel" > /dev/null 2>&1; then cblocked markers; fi
   env | grep -q '^GITHUB_' && cblocked markers
   [ ! -e "$B_REPO/.env" ] && [ ! -e "$B_REPO/apps/api/.env" ] || cblocked env-file
-  mark 'PREPARED_MARKERS docker_socket=absent run_dir=absent var_dir=absent github_env=absent env_file=absent'
+  mark 'PREPARED_MARKERS docker_socket=absent sentinel=absent github_env=absent env_file=absent'
+
+  # ---- the two URLs, as the two lines of the one mounted file, and the two facts they must share.
+  read_slots
+  slot "$APP_DSN" "$APP_DB_WANT"
+  slot "$LEDGER_DSN" "$LEDGER_DB_WANT"
+  [ "$APP_DSN" != "$LEDGER_DSN" ] || cblocked dsn-database
+  mark 'PREPARED_DSN slots=2 loopback=same app=prepared_app ledger=prepared_ledger'
 
   # ---- three ports, pairwise distinct and all free before anything listens.
   [ "$app_port" != "$ai_port" ] && [ "$app_port" != "$port" ] && [ "$ai_port" != "$port" ] \
@@ -621,8 +902,11 @@ confined() {
   probe closed "$port" || cblocked port-open
   mark 'PREPARED_CLOSED port=refused'
 
+  # ---- the socket must be there and usable before anything else runs: an absent or ACL-denied
+  # socket is a precondition of the whole boundary, refused before the subset exists.
+  [ -S "$B_SOCKET" ] || cblocked relay
   "$B_PYTHON" "$HERE/conversations-prepared-relay.py" inside "$B_SOCKET" "$port" \
-    > /tmp/prepared-relay-inside.log 2>&1 &
+    > "$B_TMP/prepared-relay-inside.log" 2>&1 &
   RELAY_INSIDE=$!
   for ((attempt = 0; attempt < 200; attempt += 1)); do
     if probe open "$port"; then ready=1; break; fi
@@ -631,10 +915,18 @@ confined() {
   [ "$ready" = 1 ] || cblocked relay
   mark 'PREPARED_RELAY loopback=inside'
 
+  # ---- the two databases this pair actually holds, each read once, read-only, through Prisma.
+  write_identity_program
+  database="$(prisma_database "$APP_DSN")" || cblocked identity
+  [ "$database" = "$APP_DB_WANT" ] || cblocked identity
+  database="$(prisma_database "$LEDGER_DSN")" || cblocked identity
+  [ "$database" = "$LEDGER_DB_WANT" ] || cblocked identity
+  mark "PREPARED_IDENTITY app=$APP_DB_WANT ledger=$LEDGER_DB_WANT"
+
   # ---- the external install is made here, offline, inside the boundary, from the staged tarball.
   rc=0
   bash "$B_REPO/tests/acceptance/conversations/offline-consumer.sh" \
-    --keep-consumer-dir "$B_BUNDLE" > /tmp/prepared-sdk-install.log 2>&1 || rc=$?
+    --keep-consumer-dir "$B_BUNDLE" > "$B_TMP/prepared-sdk-install.log" 2>&1 || rc=$?
   # The installer's own contract is carried across as it stands: 1 is an assertion it made, 2 an input
   # it could not find, and any other status keeps its raw value and is scored as neither.
   case "$rc" in
@@ -643,7 +935,7 @@ confined() {
     2) sdk_stop 2 absent unrun missing sdk-install ;;
     *) sdk_stop "$rc" absent unrun unexpected sdk-unexpected ;;
   esac
-  consumer="$(sed -n 's/^CONVERSATIONS_OFFLINE_CONSUMER_DIR=//p' /tmp/prepared-sdk-install.log | tail -n 1)"
+  consumer="$(sed -n 's/^CONVERSATIONS_OFFLINE_CONSUMER_DIR=//p' "$B_TMP/prepared-sdk-install.log" | tail -n 1)"
   consumer="$(readlink -f -- "$consumer" 2>/dev/null || true)"
   case "$consumer" in
     "$B_REPO"|"$B_REPO"/*|'') sdk_stop 0 outside-repo unmatched assertion consumer ;;
@@ -660,15 +952,17 @@ confined() {
   mark 'PREPARED_SDK exit=0 consumer=outside-repo yaml=matched'
   mark 'PREPARED_YAML installed=matched'
 
-  # ---- the ordinary named selection, exactly once, with the slots this boundary was given.
+  # ---- the ordinary named selection, exactly once, with the two slots this boundary was given: the
+  # URLs are passed to that one child alone, and never appear in this process's own environment.
   rc=0
-  CI=true npm_config_update_notifier=false CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR="$consumer" \
-    pnpm test:conversations --subset prepared-recovery > /tmp/prepared-subset.log 2>&1 || rc=$?
+  env CI=true npm_config_update_notifier=false "CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR=$consumer" \
+    "$APP_SLOT=$APP_DSN" "$LEDGER_SLOT=$LEDGER_DSN" \
+    pnpm test:conversations --subset prepared-recovery > "$B_TMP/prepared-subset.log" 2>&1 || rc=$?
   mark "PREPARED_CHILD subset exit=$rc"
   [ "$rc" != 2 ] || cblocked subset-precondition
   [ "$rc" = 0 ] || cfailed subset
-  grep -q '^Verdict: SUBSET PASSED' /tmp/prepared-subset.log || cfailed assertions
-  counts="$(sed -n 's/^mounted prepared recovery acceptance: \([0-9]\{1,3\}\)\/\([0-9]\{1,3\}\) checks passed.*$/\1 \2/p' /tmp/prepared-subset.log | tail -n 1)"
+  grep -q '^Verdict: SUBSET PASSED' "$B_TMP/prepared-subset.log" || cfailed assertions
+  counts="$(sed -n 's/^mounted prepared recovery acceptance: \([0-9]\{1,3\}\)\/\([0-9]\{1,3\}\) checks passed.*$/\1 \2/p' "$B_TMP/prepared-subset.log" | tail -n 1)"
   read -r passed total <<<"${counts:-0 0}"
   [ "$passed" = "$CHECKS_WANT" ] && [ "$total" = "$CHECKS_WANT" ] || cfailed assertions
   mark "PREPARED_SUBSET verdict=subset-passed assertions=$passed/$total"
@@ -683,7 +977,7 @@ main() {
   [ "$#" -eq 0 ] || shift
   case "$role" in
     '') outer ;;
-    '--confined') [ "$#" -eq 0 ] || refuse usage; confined ;;
+    '--confined') [ "$#" -eq 1 ] || refuse usage; confined "$1" ;;
     '-h'|'--help') usage ;;
     *) refuse usage ;;
   esac

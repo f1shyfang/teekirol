@@ -2,7 +2,8 @@
 # conversations-ci.sh — helper for .github/workflows/conversations-verification.yml.
 #   assert-head | run <stage> -- <cmd...> | note <text...> | setup-tools [--tsc] | db-seeded |
 #   db-api | inspect-pinned-postgres | prepared-docker -- <cmd...> | prepared-inspect-runtime |
-#   venv-lint <reqs> | sdk-pack | isolated | blocked <name>=<reason>... | aggregate
+#   prepared-inspect-postgres | venv-lint <reqs> | sdk-pack | isolated | blocked <name>=<reason>... |
+#   aggregate
 # `run` captures stdout+stderr privately, prints the stage, the shell-escaped command and the exit
 # code, appends one manifest row and returns that code: captured output may hold addresses and
 # passwords, so it is never printed and never uploaded. sdk-in-namespace is the container half of
@@ -169,6 +170,11 @@ prepared_docker() {
 # prepared boundary runs exactly this digest with `--pull never`, so the image it enters is the image
 # this line names.
 prepared_inspect_runtime() { inspect_image "$RUNTIME_IMAGE" prepared_docker; }
+
+# The pinned PostgreSQL identity, through that same validator and that same transport: the prepared
+# pair the handover names runs exactly this image, and the launcher compares the container's own image
+# ID with this line before it enters anything.
+prepared_inspect_postgres() { inspect_image "$PG_WANT" prepared_docker; }
 
 db_seeded() {
   local identity
@@ -661,6 +667,7 @@ main() {
       [ "$#" -ge 1 ] || die 'prepared-docker: no docker command'
       prepared_docker "$@" ;;
     prepared-inspect-runtime) prepared_inspect_runtime "$@" ;;
+    prepared-inspect-postgres) prepared_inspect_postgres "$@" ;;
     venv-lint) venv_lint "$@" ;;
     sdk-pack) sdk_pack "$@" ;;
     isolated) isolated "$@" ;;

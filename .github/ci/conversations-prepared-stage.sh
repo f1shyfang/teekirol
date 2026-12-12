@@ -5,9 +5,10 @@
 # produces three fresh things under the evidence directory:
 #
 #   prepared-tools/      a self-contained toolchain with bin/node, bin/npm, bin/pnpm, bin/tsc,
-#                        bin/python, bin/awk and bin/curl over site-packages/ and curl/lib/, all
-#                        reached through relative bin symlinks. Nothing here resolves into the
-#                        checkout, and no host `/usr` is mounted for any of it.
+#                        bin/python and bin/curl over site-packages/ and curl/lib/, all reached
+#                        through relative bin symlinks. Nothing here resolves into the checkout, and
+#                        no host `/usr` is mounted for any of it: the boundary's `awk` is the pinned
+#                        image's own /usr/bin/awk, so no copy of the runner's is staged.
 #   prepared-wheelhouse/ the 13 hash-locked wheels acquired from the public index.
 #   prepared-pack/       the freshly packed @teekirol/conversations archive.
 #
@@ -77,18 +78,10 @@ cp -a "$tsc_home/node_modules/typescript" "$TOOLS/typescript"
 chmod -R a+rX "$TOOLS/typescript"
 ln -s ../typescript/bin/tsc "$TOOLS/bin/tsc"
 
-# awk is copied, not linked: the runner's /usr/bin/awk is an /etc/alternatives link and the boundary
-# mounts no /etc, so a link would resolve to nothing there.
-awk_bin="$(readlink -f "$(command -v awk)")"
-[ -n "$awk_bin" ] && [ -x "$awk_bin" ] || die 'no resolved awk executable'
-cp "$awk_bin" "$TOOLS/bin/awk"
-chmod 0755 "$TOOLS/bin/awk"
-
 [ "$(staged node --version)" = "v$NODE_WANT" ] || die "staged node is not $NODE_WANT"
 [ "$(staged npm --version)" = "$NPM_WANT" ] || die "staged npm is not $NPM_WANT"
 [ "$(staged pnpm --version)" = "$PNPM_WANT" ] || die "staged pnpm is not $PNPM_WANT"
 [ "$(staged "$TOOLS/bin/tsc" --version)" = "Version $TSC_WANT" ] || die "staged tsc is not $TSC_WANT"
-[ "$(printf 'a b\n' | "$TOOLS/bin/awk" '{print $2}')" = 'b' ] || die 'staged awk does not parse'
 
 # ------------------------------------------------------------------------------------- the wired client
 # The pinned runtime image carries no `curl`, and the child's wire lane dials its own loopback
@@ -209,7 +202,7 @@ rm -rf -- "$EVIDENCE/prepared-packed"
 } > "$TOOLS_ENV"
 chmod 600 "$TOOLS_ENV"
 
-note "prepared-tools  node=v$NODE_WANT  npm=$NPM_WANT  pnpm=$PNPM_WANT  tsc=$TSC_WANT  python=$PY_WANT  awk=staged  layout=relative"
+note "prepared-tools  node=v$NODE_WANT  npm=$NPM_WANT  pnpm=$PNPM_WANT  tsc=$TSC_WANT  python=$PY_WANT  layout=relative"
 note "prepared-curl  version=$curl_version  libraries=$curl_libs  wrapper=relative  loader=curl-only"
 note "prepared-wheels  count=$wheels  install=offline  wheelhouse=explicit  arch=cp312-manylinux-amd64"
 note "prepared-pack  name=${meta% *}  version=${meta#* }  files=$(tar -tzf "$tarball" | wc -l | tr -d ' ')  sha256=$(sha256sum "$tarball" | cut -d' ' -f1)  openapi_sha256=$(sha256sum "$pkg/openapi/v1.yaml" | cut -d' ' -f1)"
