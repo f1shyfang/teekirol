@@ -1,4 +1,4 @@
-# <img src="apps/web/public/teekirol-mark.png" width="36" height="36" alt=""> teekirol
+# <a href="https://github.com/f1shyfang/teekirol" aria-label="teekirol"><img src="apps/web/public/teekirol-mark.png" width="36" height="36" alt=""> teekirol</a>
 
 **Build support conversations into your app.**
 
@@ -27,7 +27,7 @@ pnpm --filter @teekirol/web exec remix vite:dev --host 127.0.0.1 --port 5173 --s
 
 Open http://127.0.0.1:5173/ for the home page. The Turbo build compiles the workspace dependencies first. Both pages render without the API or AI service.
 
-The SDK tarball and wheel are local preview artifacts supplied by a maintainer. The samples use a separately provisioned loopback Conversations API or a mocked transport. For concierge chat and the operator queue, use the full-stack setup and the fixture configuration described in the [local booking pilot](tests/acceptance/pilot/README.md).
+The commands above start the docs in this checkout. The separate linked Conversations API preview checkout from [draft PR #9](https://github.com/f1shyfang/teekirol/pull/9) is required to exercise the SDK against a real loopback fixture. The SDK tarball and wheel are local preview artifacts supplied by a maintainer. The samples use a separately provisioned loopback Conversations API or a mocked transport. For concierge chat and the operator queue, use the full-stack setup and the fixture configuration described in the [local booking pilot](tests/acceptance/pilot/README.md).
 
 ## The Vision
 
@@ -55,7 +55,7 @@ flowchart LR
   preview --> assistant
 ```
 
-A browser opens the Remix UI. Developer docs render as static HTML. Fixture chat and the operator queue call the existing NestJS fixture endpoints. A customer backend calls the Conversations API preview through the Node.js SDK, the Python SDK or direct HTTP. The NestJS paths use Prisma and PostgreSQL for storage, the workflow engine and Guardrails for conversation logic, and the FastAPI assistant and model fixture for conversation turns.
+A browser opens the Remix UI. Developer docs render as static HTML. Fixture chat and the operator queue call the existing NestJS fixture endpoints. A customer backend calls the separate Conversations API preview through the Node.js SDK, the Python SDK or direct HTTP. The NestJS paths use Prisma and PostgreSQL for storage, the workflow engine and Guardrails for conversation logic, and the FastAPI assistant and model fixture for conversation turns.
 
 ## Requirements
 
