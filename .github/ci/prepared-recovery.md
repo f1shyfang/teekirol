@@ -1,85 +1,86 @@
-# Prepared-recovery lane
+# Prepared recovery lane
 
-`.github/ci/conversations-prepared-recovery.sh` runs one ordinary selection — `pnpm
-test:conversations --subset prepared-recovery` — once, inside a bubblewrap boundary, and prints
-fixed verdict lines. `.github/ci/conversations-prepared-relay.py` bridges the one PostgreSQL port
-across that boundary. Nothing else in the repository changes: this launcher neither replaces nor
-calls the shared `conversations-ci.sh`, the product driver or the workflow.
+The prepared-recovery job in [Conversations Verification](../workflows/conversations-verification.yml) runs one `prepared-recovery` subset against a compiled listener and a disposable PostgreSQL pair.
 
-## Inputs
+## Workflow commands
 
-| Variable | Required | Meaning |
-| --- | --- | --- |
-| `PREPARED_EXPECTED_SHA` | yes | the full 40-character commit the bound checkout must be at |
-| `PREPARED_TOOLCHAIN` | yes | staged external tools, read-only at `/tools`, holding `bin/node`, `bin/npm`, `bin/pnpm`, `bin/tsc` and `bin/python` |
-| `PREPARED_SDK_TARBALL` | yes | the packed `@teekirol/conversations` archive, read-only at `/bundle/teekirol-conversations.tgz` |
-| `CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_APP_DSN` | yes | the migrated application database |
-| `CONVERSATIONS_ACCEPTANCE_PREPARED_RECOVERY_LEDGER_DSN` | yes | the fixture ledger database |
-| `CONVERSATIONS_PREPARED_APP_PORT` | no | the compiled listener's port, default `16482` |
-| `CONVERSATIONS_PREPARED_AI_PORT` | no | the deterministic assistant's port, default `16481` |
-| `PREPARED_REPORT_DIR` | no | a writable absolute directory outside the checkout and the toolchain that receives compact evidence |
+Actions supplies Node 22.24.0, npm 10.9.9, and Python 3.12.16. The setup command installs pnpm 10.12.1 and standalone TypeScript 5.8.3. After the build, staging prepares the toolchain, hash-locked wheels, and packed SDK. The stop step uses `always()`.
 
-Both DSNs must be literal `postgresql://…@127.0.0.1:<port>/<database>` URLs with distinct
-databases and one shared numeric port: that port is the only endpoint the relay forwards. An
-absent or malformed slot, a shared database, two different ports, a missing staged tool or an
-absent tarball stops the lane at exit 2 before anything runs. `CONVERSATIONS_HTTP_PYTHON` and
-`CONVERSATIONS_ACCEPTANCE_CONSUMER_DIR` are not read from the caller: the boundary supplies its
-own interpreter and its own fresh install.
+```bash
+bash .github/ci/conversations-ci.sh assert-head
+bash .github/ci/conversations-prepared-lane.sh identity
+bash .github/ci/conversations-ci.sh setup-tools --tsc
+bash .github/ci/conversations-ci.sh prepared-pull-runtime
+pnpm install --frozen-lockfile
+bash .github/ci/conversations-ci.sh run build-generate -- pnpm db:generate
+bash .github/ci/conversations-ci.sh run build-compiled -- pnpm build
+bash .github/ci/conversations-prepared-stage.sh
+bash .github/ci/conversations-prepared-provision.sh up
+bash .github/ci/conversations-prepared-lane.sh run
+bash .github/ci/conversations-prepared-lane.sh check app
+bash .github/ci/conversations-prepared-lane.sh check provider
+bash .github/ci/conversations-prepared-provision.sh stop
+```
 
-## Topology
+## Runtime image pin
 
-`--unshare-net --unshare-pid --unshare-ipc --die-with-parent --clearenv --cap-drop ALL` with
-read-only `/usr`, `/bin`, `/lib` and `/lib64` (their usual usr-merged links), `--proc`, `--dev`,
-a writable tmpfs `/tmp`, `/tools`, `/bundle/teekirol-conversations.tgz`, the checkout at `/repo`
-and one private socket directory at `/relay`. No other host path is mounted and there is no
-fallback, so `/run`, `/var`, a docker socket, a GITHUB_* variable or an `.env` file is simply not
-there. The checkout's `.git` marker is masked either way it is spelled: a worktree's parent-relative
-file becomes an empty file, and a checkout whose `.git` is a directory gets an empty tmpfs in its
-place. The launcher states no claim about a hosted runner beyond that masking.
+Preparation pulls `ubuntu@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486` for linux/amd64 through the fixed private local Docker daemon, then verifies the resulting identity. An unavailable pull or an identity mismatch blocks the lane with exit 2 and records the original pull status. The fixture container starts with `--pull never`.
 
-The outside relay holds the private Unix socket and dials `127.0.0.1:<port>`; the same file, run
-inside, listens on TCP `127.0.0.1` at that same port. Because the namespace has its own loopback,
-the database port is closed until the inside relay opens it — that refusal is measured before it
-starts, and the two HTTP ports are proved free the same way.
+## PostgreSQL pin and stores
 
-## What the run proves
+The lane pins `postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6` for PostgreSQL 16.16 with 512 MiB of shared memory. Provisioning migrates the synthetic `prepared_app` database and initializes `prepared_ledger` with the fixture ledger DDL. Before starting the fixture container, the launcher verifies the PostgreSQL container’s name, ownership label, running state, image, shared memory size, and sole published binding on `127.0.0.1`.
 
-The confined half refuses with exit 2 on any of: a second interface or an IPv4/IPv6 egress route,
-a privilege state other than `NoNewPrivs: 1` with empty effective and permitted capability sets, a
-present docker socket, `/run`, `/var`, `GITHUB_*` or `.env`, staged `node` `22.24.0`, `pnpm`
-`10.12.1`, `python` `3.12.16`, FastAPI `0.115.12`, Uvicorn `0.34.2`, PyYAML `6.0.4` or `tsc`
-`5.8.3` at `/tools/bin/tsc`, or a busy port. It then installs the SDK offline with
-`offline-consumer.sh --keep-consumer-dir`, requires the installed `openapi/v1.yaml` to match this
-checkout's candidate, and runs the subset once with `TMPDIR=/tmp` and a private `HOME`. The seed
-and mounted children rebuild their own environments from `PATH` and `TMPDIR`, so the canonical
-absolute stub they receive is `/tools/bin:/usr/bin:/bin` and `/tmp`.
+## Handover
 
-Passing means the driver reported `66/66` checks and `Verdict: SUBSET PASSED`, and the launcher
-re-read every marker it defines. It claims nothing about the group the subset belongs to, nothing
-about `prepared-recovery`'s own out-of-scope edges, and nothing about a full gate.
+Loopback DSNs are literal strings and share the one numeric port published by the running service. The child environment is cleared before the approved variables are set explicitly, so it holds only those variables. DSNs stay out of Docker argv and out of the Docker configuration, and the script reads them from the handover file. Handover is two lines written into a private ACL-gated file.
 
-## Evidence and exits
+## Prepared container contract
 
-Exit 0 is that passing verdict, 1 a failed assertion, 2 a missing or invalid precondition. Child
-output is never printed: the confined half's own stdout and stderr go to one `0600` log inside a
-`0700` directory created with `mktemp -d` under `${TMPDIR:-/tmp}/teekirol-prepared-recovery.XXXXXXXX`.
-A failing run keeps that directory and nothing names it — on stdout or in the report — so the
-newest one is the run to read. With `PREPARED_REPORT_DIR` set and the lane past its preflight, that
-directory receives `prepared-recovery-report.txt`, `prepared-recovery-digests.tsv` (SHA-256 of the
-compiled inputs, the relay, the launcher and the staged tarball) and
-`prepared-recovery-verdict.txt`, all `0600` and free of child text, DSNs and host paths.
+- Process identity is uid/gid 65532, set with `--user 65532:65532`.
+- POSIX ACLs grant the dedicated UID access to the sealed inputs and private relay socket.
+- Five read-only binds cover `/repo`, `/tools`, `/bundle/teekirol-conversations.tgz`, `/relay`, and `/secrets`.
+- `/repo` holds staged selected tracked and runtime inputs, staged without git metadata and without environment files, and the launcher seals it.
+- The root filesystem is read-only, set with `--read-only`.
+- `--network none` and `--ipc none` isolate the container’s network and IPC.
+- The private PID namespace places the entry process at pid 1.
+- `--cap-drop ALL` removes capabilities. `--security-opt no-new-privileges:true` prevents privilege gains.
+- `/tmp` is a private 512 MiB tmpfs.
+- The launcher bounds the run and targets its own labeled fixture container for cleanup.
 
-Each of those digests is also published, with its repository-relative name, in the job's single
-manifest, next to the candidate commit and the runner's own Actions run, attempt, job, repository and
-server (or the word `local` when there is none), so a reviewer can pair the build with the commit
-after the runner is gone. Each `check` selection records a single row, keeping Docker's
-transport status, psql's own status and the comparison verdict apart: an unavailable connection (2)
-and a failed comparison (1) are never reported as each other, and a missing handover, SQL file or
-Docker client still leaves that row and its nonzero exit behind.
+## Relay and store checks
 
-Provisioning the two databases, seeding them, migrating the application store and applying
-`fixture-issuance-ledger.sql` are the `.github/ci/conversations-prepared-provision.sh` steps, and the
-scoped readbacks are the lane's own `check` selections; this launcher creates no database, applies no
-schema and runs no SQL. The prepared-recovery job of
-`.github/workflows/conversations-verification.yml` runs all three, but no hosted run of it has been
-approved yet, so nothing here should be read as a hosted guarantee.
+The private Unix relay provides the sole route to PostgreSQL. The container gets no Docker daemon socket, no host runtime directories, and no reporting paths. Outside the container the relay is a Unix path in that private directory and connects only to the configured `127.0.0.1` port. Inside the container that side exposes TCP on its own `127.0.0.1` at the same port. The inside database TCP port is verified closed before its relay starts. Both stores are checked through read-only Prisma identity queries.
+
+## Child command
+
+The confined launcher runs the subset once.
+
+```bash
+pnpm test:conversations --subset prepared-recovery
+```
+
+## SDK consumer
+
+The launcher installs the packed SDK offline into a fresh project outside the staged repository and compares the installed `openapi/v1.yaml` bytes with the checkout. A pass requires 66/66 fixture assertions and the expected confinement and result markers.
+
+## Exit statuses
+
+- `0` is success.
+- `1` records a failed assertion, including an SDK contract mismatch.
+- `2` records a missing or invalid prerequisite, such as an unavailable image, slot, or relay.
+
+The launcher records the SDK and subset statuses separately and identifies stages that were unrun.
+
+## Independent readbacks and reporting
+
+The app and provider checks run separate read-only `docker exec` / `psql` sessions against the two stores. Each reports the Docker transport, psql exit, and comparison outcome separately. The lane supplies a private `prepared-report` directory for `prepared-recovery-report.txt`, `prepared-recovery-digests.tsv`, and `prepared-recovery-verdict.txt`. Raw child logs stay private. Only allowlisted launcher records reach the manifest alongside the validated run identity and artifact digests.
+
+## Evidence
+
+- The earlier hosted Bubblewrap run stopped before the child probes. Its cause is undetermined.
+- Local commit `0e623b37dfb993b206caeaeac936f8c59bfaa251` passed 66/66 locally with both independent checks at exit 0.
+- Commit `e1ec383dfc68c06ee0f738f9609871da72e474f6` exercised the real pull and verification against the cached local daemon, plus simulated runs for an absent image, a refused pull, and an invalid identity, with no shared image deletion.
+
+## Known limits
+
+The Docker transport has local evidence. Native exact-head verification and full release acceptance remain open.
