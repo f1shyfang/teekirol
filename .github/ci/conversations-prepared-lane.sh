@@ -97,9 +97,9 @@ reason_known() {
   case "$1" in
     app-slot-absent|app-slot-address|app-slot-port) : ;;
     ledger-slot-absent|ledger-slot-address|ledger-slot-port) : ;;
-    tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled|sealed) : ;;
+    tool|relay-python|expected-sha|git|checkout|checkout-dirty|sha-mismatch|compiled|sealed|sealed-after-child) : ;;
     toolchain|toolchain-tool|toolchain-target|bundle|report-dir|work-dir|relay-start|relay-close|fixture-claim|cleanup) : ;;
-    slot-database|slot-port|port-flag|port-conflict|timeout|usage|sandbox|confined) : ;;
+    slot-database|slot-port|port-flag|port-conflict|timeout|usage|sandbox|confined|engine-pre-entry|engine-protocol|engine-status-mismatch) : ;;
     docker|runtime|postgres|pair|pair-label|pair-state|pair-image|pair-shm|pair-port) : ;;
     acl|secrets|stage|stage-link) : ;;
     preflight|env|network|privacy|root|ns|markers|env-file) : ;;
@@ -132,6 +132,11 @@ public_text() {
       [[ $text =~ ^SEALED\ phase=(staged|after-child)\ files=${#DIGEST_PATHS[@]}\ digests=sha256\ verdict=matched$ ]] \
         || return 1
       ;;
+    ENGINE)
+      [[ $text =~ ^ENGINE\ exit=(0|[1-9][0-9]{0,2})\ phase=(configured|entered|relay|stores|sdk|subset|ended)\ outcome=(pre-entry|protocol|status-mismatch|timeout-or-kill|exited)$ ]] \
+        || return 1
+      bounded "${BASH_REMATCH[1]}" || return 1
+      ;;
     CLEANUP)
       [[ $text =~ ^CLEANUP\ child=(absent|removed|unverified|unrun)\ relay=(closed|unverified|unrun)\ material=(removed|unverified|unrun)$ ]] \
         || return 1
@@ -152,7 +157,7 @@ public_text() {
         || return 1
       ;;
     BOUNDARY)
-      [ "$text" = 'BOUNDARY runtime=pinned platform=linux/amd64 pull=never network=none ipc=none root=readonly cap_drop=ALL no_new_privs=1 uid=65532 env=cleared mounts=repo,tools,bundle,relay,secrets' ] || return 1
+      [ "$text" = 'BOUNDARY configured=yes runtime=pinned platform=linux/amd64 pull=never network=none ipc=none root=readonly cap_drop=ALL no_new_privs=1 uid=65532 env=cleared mounts=repo,tools,bundle,relay,secrets' ] || return 1
       ;;
     TOPOLOGY)
       [ "$text" = 'TOPOLOGY relay=private-unix-socket inside=127.0.0.1' ] || return 1

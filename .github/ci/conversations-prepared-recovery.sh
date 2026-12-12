@@ -126,6 +126,7 @@ PACKAGE_TREES=(db conversations guardrails integrations shared-types workflow-en
 WORK=''; RAW=''; LOG=''; RELAY_LOG=''; SOCKET_DIR=''; RUN_PID=''; RELAY_PID=''; RELAY_INSIDE=''
 REPORT_DIR=''; STAGE=''; SENTINEL=''; CHILD_NAME=''; RUNTIME_ID=''; POSTGRES_ID=''
 CLAIMED=0
+STAGED_VERIFIED=0
 CLEANUP_CHILD='unrun'; CLEANUP_RELAY='unrun'; CLEANUP_MATERIAL='unrun'
 REPORT_LINES=(); DIGEST_LINES=()
 
@@ -226,10 +227,10 @@ stage_boundary() {
 # One pass over the same fixed measured paths `check_checkout` and `check_bundle` recorded: each is
 # read back at its one staged location — the bundle's own relative name is the copied artifact under
 # the sealed bundle directory, every other name is repository-relative below the sealed repository —
-# and any difference between the two is the one fixed reason below. The phase token is the only text
-# printed, so neither a path outside the allowlist nor any byte read here reaches the log or report.
-verify_sealed() {
-  local phase="$1" entry digest relative sealed current bad=0
+# and any difference between the two is the one fixed reason of the phase that measured it. No byte
+# read here is printed, and a missing or unreadable file is a difference like any other.
+sealed_bytes_matched() {
+  local entry digest relative sealed current
   for entry in "${DIGEST_LINES[@]}"; do
     digest="${entry%%  *}"; relative="${entry#*  }"
     case "$relative" in
@@ -237,9 +238,24 @@ verify_sealed() {
       *) sealed="$STAGE/repo/$relative" ;;
     esac
     current="$(sha256sum -- "$sealed" 2>/dev/null | cut -d' ' -f1)" || current=''
-    [ "$current" = "$digest" ] || bad=1
+    [ "$current" = "$digest" ] || return 1
   done
-  [ "$bad" = 0 ] || refuse sealed
+  return 0
+}
+
+# One sealed pass, stated once. `staged` is the pass that gates the entry, so its reason stays the one
+# token it always was and it is the only pass the published manifest belongs to; a phase measured after
+# the engine returned names itself in the reason, so a difference found there is never reported as the
+# staged pass. The phase token is the only text printed.
+verify_sealed() {
+  local phase="$1"
+  if ! sealed_bytes_matched; then
+    case "$phase" in
+      staged) refuse sealed ;;
+      *) refuse "sealed-$phase" ;;
+    esac
+  fi
+  [ "$phase" != staged ] || STAGED_VERIFIED=1
   say "SEALED phase=$phase files=${#DIGEST_LINES[@]} digests=sha256 verdict=matched"
 }
 
@@ -415,7 +431,11 @@ write_report() {
   local dir="${REPORT_DIR:-}"
   [ -n "$dir" ] || return 0
   [ "${#REPORT_LINES[@]}" -eq 0 ] || emit "$dir/prepared-recovery-report.txt" "${REPORT_LINES[@]}"
-  [ "${#DIGEST_LINES[@]}" -eq 0 ] || emit "$dir/prepared-recovery-digests.tsv" "${DIGEST_LINES[@]}"
+  # The private copy of the manifest is written for the staged bytes that were shown to match the
+  # digests, and for no other pass: a run refused before that measurement has no pairing to record.
+  if [ "${STAGED_VERIFIED:-0}" = 1 ] && [ "${#DIGEST_LINES[@]}" -gt 0 ]; then
+    emit "$dir/prepared-recovery-digests.tsv" "${DIGEST_LINES[@]}"
+  fi
   emit "$dir/prepared-recovery-verdict.txt" "exit=$1"
 }
 
@@ -472,10 +492,73 @@ teardown() {
   exit "$status"
 }
 
+# Report the engine's actual bounded status and the latest whole marker reached in order.
+# A configured boundary says nothing about entry. Agreement on one terminal marker is
+# separate from the detailed fixture assertions checked by the caller.
+engine_evidence() {
+  local rc="$1" line phase=configured invalid=0 ended=0
+  local begins=0 terminal='' outcome=exited
+  while IFS= read -r line; do
+    case "$line" in
+      PREPARED_CONFINED_BEGIN)
+        begins=$((begins + 1))
+        if [ "$phase" = configured ] && [ "$ended" = 0 ]; then phase=entered; else invalid=1; fi
+        ;;
+      'PREPARED_RELAY loopback=inside')
+        if [ "$phase" = entered ] && [ "$ended" = 0 ]; then phase=relay; else invalid=1; fi
+        ;;
+      'PREPARED_IDENTITY app=prepared_app ledger=prepared_ledger')
+        if [ "$phase" = relay ] && [ "$ended" = 0 ]; then phase=stores; else invalid=1; fi
+        ;;
+      'PREPARED_SDK exit='*)
+        if [ "$phase" = stores ] && [ "$ended" = 0 ] \
+          && [[ $line =~ ^PREPARED_SDK\ exit=(0|[1-9][0-9]{0,2})\ consumer=(outside-repo|absent)\ yaml=(matched|unmatched|unrun)$ ]] \
+          && [ "${BASH_REMATCH[1]}" -le 255 ]; then
+          phase=sdk
+        else
+          invalid=1
+        fi
+        ;;
+      'PREPARED_CHILD subset exit='*)
+        if [ "$phase" = sdk ] && [ "$ended" = 0 ] \
+          && [[ $line =~ ^PREPARED_CHILD\ subset\ exit=(0|[1-9][0-9]{0,2})$ ]] \
+          && [ "${BASH_REMATCH[1]}" -le 255 ]; then
+          phase=subset
+        else
+          invalid=1
+        fi
+        ;;
+      PREPARED_CONFINED_END*)
+        ended=$((ended + 1))
+        if [ "$begins" = 1 ] && [[ $line =~ ^PREPARED_CONFINED_END\ exit=([012])$ ]]; then
+          terminal="${BASH_REMATCH[1]}"
+        else
+          invalid=1
+        fi
+        ;;
+    esac
+  done < "$LOG"
+
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    outcome=timeout-or-kill
+  elif [ "$begins" = 0 ] && [ "$invalid" = 0 ]; then
+    outcome=pre-entry
+  elif [ "$invalid" != 0 ] || [ "$begins" != 1 ] || [ "$ended" != 1 ] || [ -z "$terminal" ]; then
+    outcome=protocol
+  elif [ "$terminal" != "$rc" ]; then
+    outcome=status-mismatch
+  else
+    phase=ended
+  fi
+  say "ENGINE exit=$rc phase=$phase outcome=$outcome"
+  ENGINE_OUTCOME="$outcome"
+  ENGINE_END="$terminal"
+}
+
 # ------------------------------------------------------------------------------------ outer launcher
 
 outer() {
-  local tool rc=0 end_rc='' token='' line attempt
+  local tool rc=0 end_rc='' token='' line attempt ENGINE_OUTCOME='' ENGINE_END=''
   local sdk_state='' sdk_consumer='' sdk_yaml='' subset_state=''
   local app_port ai_port db_port app_database ledger_database
   local time_want="${CONVERSATIONS_PREPARED_TIMEOUT:-$TIME_WANT}"
@@ -534,16 +617,6 @@ outer() {
   [[ $CHILD_NAME =~ $CHILD_NAME_RE ]] || refuse work-dir
 
   say "ATTEST sha=$HEAD_SHA checkout=bound-readonly"
-  say "INPUTS compiled=${#COMPILED_INPUTS[@]} digests=sha256"
-  # Each measured file is named by its repository-relative path with its own SHA-256, so the published
-  # manifest pairs the build with the commit it was made from after this runner is gone. No host path,
-  # DSN, credential or child text can reach these lines: the names are constants above and the values
-  # are the digests `check_checkout` and `check_bundle` just measured. The sealed copy of every one of
-  # these names is measured by `verify_sealed` below, before the boundary is entered and again after it
-  # exits, so the pairing covers the bytes that were staged and not only the bytes that were read.
-  for line in "${DIGEST_LINES[@]}"; do
-    say "DIGEST path=${line#*  } sha256=${line%%  *}"
-  done
 
   # Both pinned identities and the handed-over pair are inspected before anything is staged for the
   # child, so a boundary is only ever built for the exact images and the exact container named here.
@@ -555,10 +628,20 @@ outer() {
   # and the two DSN lines.
   stage_boundary
   acl tree "$SOCKET_DIR" || refuse acl
-  # The published digests are bound to the bytes the boundary is about to mount, before any of them is
-  # entered; the same pass runs again after the child, so a file changed while it ran is refused
-  # before any passing verdict can be stated.
+  # The staged bytes are measured before any of them is entered; the same pass runs again the moment
+  # the engine returns, so a file changed while the child ran is refused before any passing verdict can
+  # be stated.
   verify_sealed staged
+
+  # The manifest is published only now, after the staged bytes it names have matched: each measured file
+  # is named by its repository-relative path with its own SHA-256, so the published pairing covers the
+  # bytes the boundary actually mounts and not only the bytes that were read from the checkout. No host
+  # path, DSN, credential or child text can reach these lines: the names are constants above and the
+  # values are the digests `check_checkout` and `check_bundle` just measured.
+  say "INPUTS compiled=${#COMPILED_INPUTS[@]} digests=sha256"
+  for line in "${DIGEST_LINES[@]}"; do
+    say "DIGEST path=${line#*  } sha256=${line%%  *}"
+  done
 
   # No host mount beyond this allowlist and no fallback: five readonly binds, one bounded private
   # /tmp, /repo as the working directory and an empty environment that this list alone fills.
@@ -580,7 +663,7 @@ outer() {
     "$APP_PORT_FLAG=$app_port" "$AI_PORT_FLAG=$ai_port"
     /bin/bash "$B_SCRIPT" --confined "$SENTINEL")
 
-  say "BOUNDARY runtime=pinned platform=linux/amd64 pull=never network=none ipc=none root=readonly cap_drop=ALL no_new_privs=1 uid=65532 env=cleared mounts=repo,tools,bundle,relay,secrets"
+  say "BOUNDARY configured=yes runtime=pinned platform=linux/amd64 pull=never network=none ipc=none root=readonly cap_drop=ALL no_new_privs=1 uid=65532 env=cleared mounts=repo,tools,bundle,relay,secrets"
   say "TOPOLOGY relay=private-unix-socket inside=127.0.0.1"
 
   # The outside relay runs on the host's own interpreter with its own output kept private: it is the
@@ -612,12 +695,15 @@ outer() {
   RUN_PID=$!
   wait "$RUN_PID" || rc=$?
   RUN_PID=''
-  case "$rc" in 124|137) refuse timeout ;; esac
-
-  # ----------------------------------------------------------------------- the child's attestation
-  grep -Fxq 'PREPARED_CONFINED_BEGIN' "$LOG" || refuse sandbox
-  end_rc="$(sed -n 's/^PREPARED_CONFINED_END exit=\([0-9]\{1,3\}\)$/\1/p' "$LOG" | tail -n 1)"
-  [ -n "$end_rc" ] && [ "$end_rc" = "$rc" ] || refuse sandbox
+  engine_evidence "$rc"
+  verify_sealed after-child
+  case "$ENGINE_OUTCOME" in
+    timeout-or-kill) refuse timeout ;;
+    pre-entry) refuse engine-pre-entry ;;
+    protocol) refuse engine-protocol ;;
+    status-mismatch) refuse engine-status-mismatch ;;
+    exited) end_rc="$ENGINE_END" ;;
+  esac
 
   # The install's own status and the subset's are read once and kept as the child measured them: a
   # bounded decimal, or `unrun` when the boundary stopped before that stage. Nothing here normalises a
@@ -701,7 +787,6 @@ outer() {
 
   # The same sealed bytes are measured once more, after the child's own output and before this
   # launcher states any verdict, so the evidence that passes names bytes that did not change.
-  verify_sealed after-child
 
   say "VERSIONS node=$NODE_WANT npm=$NPM_WANT pnpm=$PNPM_WANT python=$PYTHON_WANT fastapi=$FASTAPI_WANT uvicorn=$UVICORN_WANT pyyaml=$YAML_WANT tsc=$TSC_WANT"
   say "NETWORK interfaces=lo ipv4_egress=none ipv6_egress=none loopback=ok no_new_privs=1 capabilities=zero"
