@@ -95,20 +95,26 @@
  *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --deadline-order
  *
  * The retry-at-the-deadline half: the exact bodyless retry settles its own counted slot, before any
- * maintenance pass has run. One exact submission stops at the ordinary after-reservation seam, so one
- * numbered reservation is durable and the provider is never asked; that scoped pending state is read
- * once as the baseline. A fresh child then repeats that same exact tuple bodylessly at the challenge's
- * own immutable deadline — the one ordering the pending and deadline-order halves above do not
- * measure, because both let a maintenance pass expire the slot before the retry arrives — and is
+ * maintenance pass has run. The challenge it starts from has to be the one live challenge of the
+ * conversation the ordinary setup admitted, read back keyed on that conversation. One exact submission
+ * stops at the ordinary after-reservation seam, so one numbered reservation is durable and the provider
+ * is never asked; that scoped pending state is read once as the baseline, from the intent this exact
+ * verification identity persisted and from the application's own proof scope read beside it, with this
+ * case holding no withholding yet. A fresh child then repeats that same exact tuple bodylessly at the
+ * challenge's own immutable deadline — the one ordering the pending and deadline-order halves above do
+ * not measure, because both let a maintenance pass expire the slot before the retry arrives — and is
  * refused as the approved public `409 verification_unavailable` while that same retry commits the
  * terminal settlement: the one reservation at ordinal one, for the same derived submission, `unknown`
- * with exactly one `expired` verdict at that cutoff under the same scope, one withholding, the intent
- * terminal at the cutoff on the same issue key and verification identity, the exact occupied turn and
- * held link released, no verified audit, completion, continuation or grant, and no provider check entry
- * or realized result. One fresh maintenance process afterwards, at that same instant, finds nothing to
- * expire, and one fresh exact bodyless repeat answers the same `409` and preserves every compared
- * application fact and the provider counts. This is the compiled proof service port and an ordering of
- * ordinary processes: no listener is opened, nothing is dropped and no wall clock decides anything.
+ * with exactly one `expired` verdict at that cutoff under the same scope, exactly one case-scoped
+ * withholding and it the deterministic event of this verification and this submission at that cutoff
+ * with the closed `{ terminal: "expired" }` details, the intent terminal at the cutoff on the same issue
+ * key, verification and alias, the exact occupied turn and held link released, no verified audit,
+ * completion, continuation or grant, no provider check entry or realized result, and the provider's own
+ * store still at its one issue entry and one acceptance of that tuple. One fresh maintenance process
+ * afterwards, at that same instant, finds nothing to expire, and one fresh exact bodyless repeat answers
+ * the same `409` and preserves every compared application fact, the same single case withholding and the
+ * provider counts. This is the compiled proof service port and an ordering of ordinary processes: no
+ * listener is opened, nothing is dropped and no wall clock decides anything.
  *
  *   export CONVERSATIONS_PROOF_RETRY_DEADLINE_DATABASE_URL=postgresql://.../teekirol_proof_retry
  *   node tests/acceptance/conversations/fixture-proof-acceptance.mjs --retry-deadline
@@ -360,6 +366,36 @@ async function readActiveChallenge(databaseUrl) {
   try {
     const row = await prisma.conversationIssuanceIntent.findFirst({
       where: { companyId: COMPANY_ID, state: 'active' },
+      orderBy: { preparedAt: 'asc' },
+    });
+    if (row === null) return null;
+    return {
+      conversationId: row.conversationId,
+      challengeAlias: row.challengeAlias,
+      verificationId: row.verificationId,
+      expiresAt: new Date(row.expiresAt).toISOString(),
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * One conversation's own live challenge, read back keyed on that conversation.
+ *
+ * The read above resolves a challenge tenant-first, which is right for a lane whose fixture holds
+ * exactly one conversation and one challenge. A lane that means to settle the challenge of the
+ * conversation it just admitted cannot take that on trust: this read answers that conversation's own
+ * active intent or nothing, so the caller can require the tuple it holds to be this one instead of
+ * whichever intent the tenant happened to hold first. It writes nothing.
+ */
+async function readConversationChallenge(databaseUrl, conversationId) {
+  if (!CANONICAL_UUID.test(conversationId ?? '')) return null;
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const row = await prisma.conversationIssuanceIntent.findFirst({
+      where: { companyId: COMPANY_ID, conversationId, state: 'active' },
       orderBy: { preparedAt: 'asc' },
     });
     if (row === null) return null;
@@ -693,13 +729,18 @@ const scopedDigest = (value) =>
  * looked up by that exact verification identity beside the intent this readback found, and the turn
  * occupied by that intent's own admitted message is counted by its owner — the whole conversation's
  * turn count stands beside it — so a release is one keyed zero rather than an unkeyed guess.
+ *
+ * `keyed` asks for this challenge's own intent and nothing else: the tenant-first lookup does not run
+ * at all, so the intent these facts state is the row this exact verification identity persisted rather
+ * than whichever intent the company happened to hold first. A lane that means to compare this
+ * challenge's own state needs that, because a tenant-first intent is another conversation's lifecycle
+ * state and counting it as this challenge's scope would report facts that were never scoped. Every
+ * other caller keeps the default read, where the keyed row is stated beside the tenant-first one.
  */
-async function readProofState(databaseUrl, challenge) {
+async function readProofState(databaseUrl, challenge, keyed = false) {
   const { PrismaClient } = apiRequire('@teekirol/db');
   const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
   try {
-    const intents = await prisma.conversationIssuanceIntent.findMany({ where: { companyId: COMPANY_ID } });
-    const intent = intents[0] ?? null;
     const issued =
       challenge === null || !CANONICAL_UUID.test(challenge.verificationId ?? '')
         ? null
@@ -711,6 +752,9 @@ async function readProofState(databaseUrl, challenge) {
               },
             },
           });
+    const intent = keyed
+      ? issued
+      : ((await prisma.conversationIssuanceIntent.findMany({ where: { companyId: COMPANY_ID } }))[0] ?? null);
     // The exact turn the challenge's own intent occupied: the intent names the message it admitted, so
     // the slot a release clears is the turn of that message and not just this conversation's only one.
     const heldTurns =
@@ -891,6 +935,174 @@ function ownedByIssuedIntent(state) {
 }
 
 /**
+ * The terminal stage of one withholding, or `null` unless its details are exactly the closed shape.
+ *
+ * A withholding carries one fact and nothing else: the stage the challenge ended at. An extra key, a
+ * missing one or a value that is not a stage is not the shape this release writes, so it is reported
+ * as no closed stage at all rather than as a near match.
+ */
+function closedWithholdingTerminal(details) {
+  if (details === null || typeof details !== 'object' || Array.isArray(details)) return null;
+  const keys = Object.keys(details);
+  if (keys.length !== 1 || keys[0] !== 'terminal') return null;
+  const terminal = details.terminal;
+  return terminal === 'expired' || terminal === 'unavailable' ? terminal : null;
+}
+
+/**
+ * The challenge's own persisted intent and proof scope, read back keyed by its verification identity.
+ *
+ * `readProofState` resolves the intent this tenant holds first and states the keyed row beside it, which
+ * is a lifecycle comparison: two intents can stand at the same stage with the same instants, so equal
+ * facts are not an identity. This read is keyed instead. The intent is the row the challenge was
+ * actually persisted on, found by its exact immutable verification identity, and the application's one
+ * `ConversationProofScope` record is read separately from it — by that same tenant and identity, which
+ * is the scope's whole primary key, so exactly one row can answer — so each of them has to agree with
+ * the challenge tuple on its own and neither is inferred from the other. The scope's issue key is then
+ * compared with the intent's, and its conversation, case and admitted message with the challenge's own
+ * conversation, so "this challenge's case", "this challenge's message" and "this challenge's issue key"
+ * are statements about rows found by identity.
+ *
+ * The case's own `verification_withheld` facts are projected here too, and each is compared with the
+ * deterministic event id the caller derives from the company, the verification identity and the derived
+ * submission: either the exact case-scoped withholding of this settlement, at its own cutoff and with
+ * the closed `{ terminal }` details, or nothing. Only typed stages, instants, booleans and scoped
+ * digests leave this function; `issueKey` is the one opaque value the caller may hand to the provider's
+ * own read, and it is never reported.
+ */
+async function readChallengeBinding(databaseUrl, challenge, expectedWithheldEventId) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const verificationId = challenge?.verificationId ?? '';
+    if (!CANONICAL_UUID.test(verificationId)) {
+      return { issueKey: null, facts: { intent: null, scope: null, withheldFacts: [] } };
+    }
+    const intent = await prisma.conversationIssuanceIntent.findUnique({
+      where: { companyId_verificationId: { companyId: COMPANY_ID, verificationId } },
+    });
+    const scope = await prisma.conversationProofScope.findFirst({
+      where: { companyId: COMPANY_ID, verificationId },
+    });
+    const withheld =
+      scope === null
+        ? []
+        : await prisma.auditEventRecord.findMany({
+            where: { companyId: COMPANY_ID, kind: 'verification_withheld', caseId: scope.caseId },
+            orderBy: { occurredAt: 'asc' },
+            select: { eventId: true, caseId: true, occurredAt: true, details: true },
+          });
+    // What each row says about the challenge it is compared with, stated as four named facts.
+    const against = (conversationId, challengeAlias, verification, expiresAt) => ({
+      conversationMatchesChallenge: conversationId === challenge.conversationId,
+      aliasMatchesChallenge: challengeAlias === challenge.challengeAlias,
+      verificationMatchesChallenge: verification === challenge.verificationId,
+      deadlineMatchesChallenge: isoOrNull(expiresAt) === challenge.expiresAt,
+    });
+    return {
+      issueKey: intent?.issueKey ?? null,
+      facts: {
+        intent:
+          intent === null
+            ? null
+            : {
+                state: intent.state,
+                generation: intent.generation,
+                issueKeyDigest: scopedDigest(intent.issueKey),
+                verificationDigest: scopedDigest(intent.verificationId),
+                conversationDigest: scopedDigest(intent.conversationId),
+                challengeAliasDigest: scopedDigest(intent.challengeAlias),
+                caseDigest: scopedDigest(intent.caseId),
+                clientMessageDigest: scopedDigest(intent.clientMessageId),
+                expiresAt: isoOrNull(intent.expiresAt),
+                activatedAt: isoOrNull(intent.activatedAt),
+                terminalAt: isoOrNull(intent.terminalAt),
+                ...against(intent.conversationId, intent.challengeAlias, intent.verificationId, intent.expiresAt),
+              },
+        scope:
+          scope === null
+            ? null
+            : {
+                issueKeyDigest: scopedDigest(scope.issueKey),
+                verificationDigest: scopedDigest(scope.verificationId),
+                conversationDigest: scopedDigest(scope.conversationId),
+                challengeAliasDigest: scopedDigest(scope.challengeAlias),
+                caseDigest: scopedDigest(scope.caseId),
+                clientMessageDigest: scopedDigest(scope.clientMessageId),
+                attemptLimit: scope.attemptLimit,
+                expiresAt: isoOrNull(scope.expiresAt),
+                issueKeyMatchesIntent: intent !== null && scope.issueKey === intent.issueKey,
+                ...against(scope.conversationId, scope.challengeAlias, scope.verificationId, scope.expiresAt),
+              },
+        withheldFacts: withheld.map((event) => ({
+          eventDigest: scopedDigest(event.eventId),
+          caseDigest: scopedDigest(event.caseId),
+          matchesExpected: expectedWithheldEventId !== null && event.eventId === expectedWithheldEventId,
+          occurredAt: isoOrNull(event.occurredAt),
+          terminal: closedWithholdingTerminal(event.details),
+        })),
+      },
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * Whether this keyed readback's intent and its own proof scope both state the challenge in hand.
+ *
+ * The intent has to be the row this verification identity persisted, and the scope the one the
+ * application recorded for it: each is compared with the challenge tuple separately, on its
+ * conversation, its alias, its verification identity and its deadline, and the scope is compared with
+ * the intent on the issue key, the case and the admitted message. A readback with no keyed intent, no
+ * scope, or a scope that merely resembles one is not this challenge.
+ */
+function boundToChallenge(facts) {
+  const intent = facts?.intent ?? null;
+  const scope = facts?.scope ?? null;
+  if (intent === null || scope === null) return false;
+  return (
+    intent.conversationMatchesChallenge &&
+    intent.aliasMatchesChallenge &&
+    intent.verificationMatchesChallenge &&
+    intent.deadlineMatchesChallenge &&
+    scope.conversationMatchesChallenge &&
+    scope.aliasMatchesChallenge &&
+    scope.verificationMatchesChallenge &&
+    scope.deadlineMatchesChallenge &&
+    scope.issueKeyMatchesIntent &&
+    intent.caseDigest !== null &&
+    intent.clientMessageDigest !== null &&
+    scope.caseDigest === intent.caseDigest &&
+    scope.clientMessageDigest === intent.clientMessageDigest
+  );
+}
+
+/** The identity facts of one challenge: the digests a second read of the same rows must reproduce. */
+const CHALLENGE_IDENTITY_FACTS = [
+  'issueKeyDigest',
+  'verificationDigest',
+  'conversationDigest',
+  'challengeAliasDigest',
+  'caseDigest',
+  'clientMessageDigest',
+];
+
+/**
+ * Whether two keyed readbacks describe the same challenge, whatever stage each was read at.
+ *
+ * This is what makes "the same issue key, verification, alias and case" a comparison of one read with
+ * another rather than of a read with itself: every digest a readback carries must be the same value in
+ * both, on the intent and on the scope.
+ */
+function sameChallengeIdentity(left, right) {
+  if (left?.intent == null || left?.scope == null || right?.intent == null || right?.scope == null) return false;
+  return CHALLENGE_IDENTITY_FACTS.every(
+    (fact) => left.intent[fact] === right.intent[fact] && left.scope[fact] === right.scope[fact],
+  );
+}
+
+/**
  * The provider's own ledger, counted strictly per this challenge, on this driver's own connection.
  *
  * One invocation is one actual check entry and one result is one realized verdict, so a run that
@@ -969,6 +1181,55 @@ async function readProofLedger(ledgerDsn, challenge, correlations = []) {
       results: results.length,
       outcomes: results.map((row) => row.outcome).sort(),
       attribution,
+    };
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * The provider's own issuance records for exactly this challenge, on its own connection.
+ *
+ * The application states its proof scope from its own rows; this states the provider's side of the same
+ * binding from the separate ledger, so neither store is read through the other. One entry is one actual
+ * issue call, one acceptance is the one realization under the exact `(tenant, issue key)`, and that
+ * acceptance is only this challenge's when it names this verification identity and this deadline. A
+ * read-only lookup writes nothing here, so these counts are unaffected by this driver's own reads, and
+ * only counts, instants and scoped digests leave this function.
+ */
+async function readIssuanceBindings(ledgerDsn, challenge, issueKey) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: ledgerDsn });
+  try {
+    if (
+      issueKey === null ||
+      !CANONICAL_UUID.test(issueKey) ||
+      !CANONICAL_UUID.test(challenge?.verificationId ?? '')
+    ) {
+      return { invocations: 0, acceptance: null };
+    }
+    const invocations = await prisma.$queryRaw`
+      SELECT count(*)::int AS count FROM conversations_fixture.issuance_invocation
+      WHERE company_id = ${COMPANY_ID}::uuid AND verification_id = ${challenge.verificationId}::uuid
+        AND issue_key = ${issueKey}::uuid`;
+    const acceptances = await prisma.$queryRaw`
+      SELECT verification_id::text AS "verificationId", issue_key::text AS "issueKey",
+        expires_at AS "expiresAt", accepted_at AS "acceptedAt"
+      FROM conversations_fixture.issuance_acceptance
+      WHERE company_id = ${COMPANY_ID}::uuid AND issue_key = ${issueKey}::uuid
+        AND verification_id = ${challenge.verificationId}::uuid`;
+    const row = acceptances[0] ?? null;
+    return {
+      invocations: invocations[0]?.count ?? 0,
+      acceptance:
+        row === null
+          ? null
+          : {
+              verificationDigest: scopedDigest(row.verificationId),
+              issueKeyDigest: scopedDigest(row.issueKey),
+              expiresAt: isoOrNull(row.expiresAt),
+              acceptedAt: isoOrNull(row.acceptedAt),
+            },
     };
   } finally {
     await prisma.$disconnect().catch(() => undefined);
@@ -1758,13 +2019,23 @@ async function runDeadlineOrderHalf(databaseUrl, ledgerDsn, challenge) {
  * at that same instant, finds nothing to expire, and one fresh valid exact bodyless repeat answers the
  * same `409` and preserves every compared application fact and the provider's counts.
  *
- * Every statement about "this challenge's slot", "its issue key" and "its occupied turn" is gated on
- * the intent the challenge was actually persisted on, and each slot, verdict and submission is compared
- * as a scoped digest: no raw reservation, submission reference, verification identity or issue key is
- * printed. The provider's ledger is counted here as check entries and realized results; a read-only
- * lookup writes no row there and is not counted by it.
+ * Every statement about "this challenge's slot", "its case", "its issue key" and "its occupied turn" is
+ * gated on rows found by identity rather than by position or by matching instants. The tuple has to be
+ * the one live challenge of the conversation the ordinary setup admitted, read back keyed on that
+ * conversation, before anything is submitted. The intent is the row this exact verification identity
+ * persisted, and the application's own `ConversationProofScope` record is read separately and has to
+ * agree with the challenge on its conversation, alias, verification identity and deadline and with the
+ * intent on the issue key, the case and the admitted message; the provider's separate store supplies its
+ * one issue entry and one acceptance of the same tuple. The settlement's own withholding is scored as
+ * the exact case-scoped event this company, this verification identity and this derived submission
+ * derive — absent while pending, one matching fact at the cutoff with the closed `{ terminal: "expired" }`
+ * details, and the same fact after the maintenance pass and after the repeat. Each slot, verdict,
+ * submission and identity is compared as a scoped digest: no raw reservation, submission reference,
+ * verification identity, case, message, issue key or event id is printed. The provider's ledger is
+ * counted here as check entries and realized results; a read-only lookup writes no row there and is not
+ * counted by it.
  */
-async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
+async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge, admittedConversationId) {
   if (challenge === null) {
     check(
       'retry deadline: the fixture holds the canonical preflight challenge tuple this half starts from',
@@ -1788,14 +2059,60 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
   }
 
   const { challengeSubmissionRequestId } = apiRequire('@teekirol/guardrails');
+  const { withheldEventId } = apiRequire('./dist/conversations/proof-service.js');
   const submissionRef = challengeSubmissionRequestId(COMPANY_ID, challenge.verificationId, SUBMISSION_MATCH);
   const submissionDigest = scopedDigest(submissionRef);
+  // The one withholding this settlement derives from the known submission, computed once and reused by
+  // every readback of this case, so the four reads compare against one established value.
+  const expectedWithheldEventId = withheldEventId(COMPANY_ID, challenge.verificationId, submissionRef);
+  const verificationDigestOfChallenge = scopedDigest(challenge.verificationId);
   const tuple = { conversationId: challenge.conversationId, challengeAlias: challenge.challengeAlias };
   const correlations = (state) => (state === null ? [] : state.slotsFacts.map((slot) => slot.correlationDigest));
 
+  // The provider's own side of the same binding: one issue entry, and one acceptance that names this
+  // verification identity, this challenge's deadline and the scope's own issue key.
+  const issuanceBound = (issuance, facts) =>
+    issuance.invocations === 1 &&
+    issuance.acceptance !== null &&
+    issuance.acceptance.verificationDigest === verificationDigestOfChallenge &&
+    issuance.acceptance.issueKeyDigest === (facts.scope?.issueKeyDigest ?? null) &&
+    issuance.acceptance.expiresAt === challenge.expiresAt;
+
+  // The challenge of the conversation the ordinary setup admitted, read back keyed on that conversation:
+  // a fixture that holds another conversation's challenge fails here, before anything is submitted.
+  const ownChallenge = await readConversationChallenge(databaseUrl, admittedConversationId ?? '');
+  const aligned =
+    CANONICAL_UUID.test(admittedConversationId ?? '') &&
+    challenge.conversationId === admittedConversationId &&
+    ownChallenge !== null &&
+    ownChallenge.conversationId === admittedConversationId &&
+    ownChallenge.challengeAlias === challenge.challengeAlias &&
+    ownChallenge.verificationId === challenge.verificationId &&
+    ownChallenge.expiresAt === challenge.expiresAt;
+  check(
+    'retry deadline: the tuple this lane settles is the one live challenge of the conversation the ordinary setup admitted, read back keyed on that conversation and agreeing with it on alias, verification identity and deadline',
+    aligned,
+    JSON.stringify({
+      admitted: scopedDigest(admittedConversationId ?? null),
+      challengeConversation: scopedDigest(challenge.conversationId),
+      keyed:
+        ownChallenge === null
+          ? null
+          : {
+              conversation: scopedDigest(ownChallenge.conversationId),
+              aliasMatches: ownChallenge.challengeAlias === challenge.challengeAlias,
+              verificationMatches: ownChallenge.verificationId === challenge.verificationId,
+              deadlineMatches: ownChallenge.expiresAt === challenge.expiresAt,
+            },
+    }),
+  );
+  if (!aligned) return;
+
   // The one counted reservation, taken by a process that stops before the provider is asked anything.
+  // It is handed the exact tuple this lane already checked, so the child cannot resolve one tenant-first.
   const counted = runProofRole('--submit', databaseUrl, ledgerDsn, MATCH_CLOCK, {
     seam: '--crash-slot',
+    tuple,
     submissionId: SUBMISSION_MATCH,
   });
   check(
@@ -1805,14 +2122,23 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
   );
   if (!counted.stopped) return;
 
-  const pending = await readProofState(databaseUrl, challenge);
+  const pending = await readProofState(databaseUrl, challenge, true);
   const pendingLedger = await readProofLedger(ledgerDsn, challenge, correlations(pending));
+  const pendingBinding = await readChallengeBinding(
+    databaseUrl,
+    challenge,
+    expectedWithheldEventId,
+  );
+  const pendingFacts = pendingBinding.facts;
+  const pendingIssuance = await readIssuanceBindings(ledgerDsn, challenge, pendingBinding.issueKey);
   const slot = pending.slotsFacts[0] ?? null;
-  const issueKeyDigest = pending.intent?.issueKeyDigest ?? null;
-  const verificationDigest = pending.intent?.verificationDigest ?? null;
+  const issueKeyDigest = pendingFacts.intent?.issueKeyDigest ?? null;
+  const verificationDigest = pendingFacts.intent?.verificationDigest ?? null;
   check(
-    'retry deadline: the scoped baseline is that one numbered slot for the exact derived submission on this challenge’s own intent, with the turn and the held link still standing and the provider ledger at zero checks and zero results',
-    ownedByIssuedIntent(pending) &&
+    'retry deadline: the scoped baseline is that one numbered slot for the exact derived submission on the intent this challenge was actually persisted on — its issue key, verification, alias and deadline agreeing with the challenge, with the application’s own proof scope read separately and agreeing on all four plus this case and admitted message, this case holding no withholding at all yet, the turn and the held link still standing, the provider ledger at zero checks and zero results and the provider’s separate issuance store at one entry and one acceptance of that same tuple',
+    boundToChallenge(pendingFacts) &&
+      pendingFacts.withheldFacts.length === 0 &&
+      issuanceBound(pendingIssuance, pendingFacts) &&
       pending.slotsFacts.length === 1 &&
       slot?.attemptNumber === 1 &&
       slot?.outcome === 'pending' &&
@@ -1827,7 +2153,7 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
       pending.completions.length === 0 &&
       pending.continuations.length === 0 &&
       pending.linkedChannels === 0 &&
-      pending.intent?.state === 'active' &&
+      pendingFacts.intent?.state === 'active' &&
       issueKeyDigest !== null &&
       verificationDigest !== null &&
       pendingLedger.invocations === 0 &&
@@ -1838,9 +2164,17 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
       pendingLedger.attribution[0].invocations === 0 &&
       pendingLedger.attribution[0].results === 0 &&
       pendingLedger.attribution[0].issueKeyDigests.length === 0,
-    JSON.stringify({ state: pending, ledger: pendingLedger }),
+    JSON.stringify({ state: pending, binding: pendingFacts, issuance: pendingIssuance, ledger: pendingLedger }),
   );
-  if (slot === null || issueKeyDigest === null || verificationDigest === null) return;
+  if (
+    slot === null ||
+    pendingFacts.intent === null ||
+    pendingFacts.scope === null ||
+    issueKeyDigest === null ||
+    verificationDigest === null
+  ) {
+    return;
+  }
 
   // The same exact tuple, bodylessly, at the challenge's immutable deadline — and before any
   // maintenance pass, so nothing has expired that slot ahead of this retry.
@@ -1857,11 +2191,20 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
   );
   if (retried.report?.ok !== false) return;
 
-  const settled = await readProofState(databaseUrl, challenge);
+  const settled = await readProofState(databaseUrl, challenge, true);
   const settledLedger = await readProofLedger(ledgerDsn, challenge, correlations(settled));
+  const settledBinding = await readChallengeBinding(
+    databaseUrl,
+    challenge,
+    expectedWithheldEventId,
+  );
+  const settledFacts = settledBinding.facts;
+  const settledIssuance = await readIssuanceBindings(ledgerDsn, challenge, settledBinding.issueKey);
+  const withholding = settledFacts.withheldFacts;
   check(
-    'retry deadline: that retry itself settled the one same reservation — ordinal one, the same opaque reservation and derived submission — terminally unknown with exactly one expired verdict committed at the exact cutoff under the same scope, one withholding, the exact occupied turn and held link released, the intent terminal at the cutoff on the same issue key and verification, no verified audit, completion, continuation or grant, and no provider check entry or realized result',
-    ownedByIssuedIntent(settled) &&
+    'retry deadline: that retry itself settled the one same reservation — ordinal one, the same opaque reservation and derived submission — terminally unknown with exactly one expired verdict committed at the exact cutoff under the same scope, this case holding exactly one withholding and it being the deterministic event of this verification and this submission at that cutoff with the closed `{ terminal: "expired" }` details, the exact occupied turn and held link released, the keyed intent terminal at the cutoff on the same issue key, verification and alias and still the same challenge, no verified audit, completion, continuation or grant, no provider check entry or realized result, and the provider’s one issue entry and acceptance unchanged',
+    boundToChallenge(settledFacts) &&
+      sameChallengeIdentity(settledFacts, pendingFacts) &&
       settled.slotsFacts.length === 1 &&
       settled.slotsFacts[0].attemptNumber === 1 &&
       settled.slotsFacts[0].outcome === 'unknown' &&
@@ -1873,6 +2216,11 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
       settled.verdictFacts[0].correlationDigest === slot.correlationDigest &&
       settled.verdictFacts[0].submissionDigest === submissionDigest &&
       settled.verdictFacts[0].settledAt === challenge.expiresAt &&
+      withholding.length === 1 &&
+      withholding[0].matchesExpected === true &&
+      withholding[0].caseDigest === settledFacts.scope?.caseDigest &&
+      withholding[0].occurredAt === challenge.expiresAt &&
+      withholding[0].terminal === 'expired' &&
       settled.withheldEvents === 1 &&
       settled.heldTurns === 0 &&
       settled.occupiedTurns === 0 &&
@@ -1882,10 +2230,13 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
       settled.completions.length === 0 &&
       settled.continuations.length === 0 &&
       settled.linkedChannels === 0 &&
-      settled.intent?.state === 'expired' &&
-      settled.intent?.terminalAt === challenge.expiresAt &&
-      settled.intent?.issueKeyDigest === issueKeyDigest &&
-      settled.intent?.verificationDigest === verificationDigest &&
+      settledFacts.intent?.state === 'expired' &&
+      settledFacts.intent?.terminalAt === challenge.expiresAt &&
+      settledFacts.intent?.issueKeyDigest === issueKeyDigest &&
+      settledFacts.intent?.verificationDigest === verificationDigest &&
+      settledFacts.scope?.issueKeyDigest === issueKeyDigest &&
+      settledFacts.scope?.verificationDigest === verificationDigest &&
+      issuanceBound(settledIssuance, settledFacts) &&
       settledLedger.invocations === 0 &&
       settledLedger.results === 0 &&
       settledLedger.attribution.length === 1 &&
@@ -1893,7 +2244,12 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
       settledLedger.attribution[0].invocations === 0 &&
       settledLedger.attribution[0].results === 0 &&
       settledLedger.attribution[0].issueKeyDigests.length === 0,
-    JSON.stringify({ state: settled, ledger: settledLedger }),
+    JSON.stringify({
+      state: settled,
+      binding: settledFacts,
+      issuance: settledIssuance,
+      ledger: settledLedger,
+    }),
   );
 
   // The ordinary cadence, arrived at after the settlement: nothing is waiting any more.
@@ -1908,15 +2264,30 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
     pass.output,
   );
 
-  const afterPass = await readProofState(databaseUrl, challenge);
+  const afterPass = await readProofState(databaseUrl, challenge, true);
   const afterPassLedger = await readProofLedger(ledgerDsn, challenge, correlations(afterPass));
+  const afterPassBinding = await readChallengeBinding(
+    databaseUrl,
+    challenge,
+    expectedWithheldEventId,
+  );
+  const afterPassIssuance = await readIssuanceBindings(ledgerDsn, challenge, afterPassBinding.issueKey);
   check(
-    'retry deadline: that maintenance process left every compared application fact and both provider counts exactly as the retry settled them',
+    'retry deadline: that maintenance process left every compared application fact, this case’s one withholding, the same keyed intent and proof scope identity, both provider counts and the provider’s one issuance entry and acceptance exactly as the retry settled them',
     JSON.stringify(afterPass) === JSON.stringify(settled) &&
+      JSON.stringify(afterPassBinding.facts) === JSON.stringify(settledFacts) &&
       afterPassLedger.invocations === 0 &&
       afterPassLedger.results === 0 &&
-      JSON.stringify(afterPassLedger) === JSON.stringify(settledLedger),
-    JSON.stringify({ before: settled, after: afterPass, ledger: afterPassLedger }),
+      JSON.stringify(afterPassLedger) === JSON.stringify(settledLedger) &&
+      JSON.stringify(afterPassIssuance) === JSON.stringify(settledIssuance) &&
+      issuanceBound(afterPassIssuance, settledFacts),
+    JSON.stringify({
+      before: settled,
+      after: afterPass,
+      binding: afterPassBinding.facts,
+      issuance: afterPassIssuance,
+      ledger: afterPassLedger,
+    }),
   );
 
   const repeated = runProofRole('--retry', databaseUrl, ledgerDsn, challenge.expiresAt, {
@@ -1931,15 +2302,30 @@ async function runRetryDeadlineHalf(databaseUrl, ledgerDsn, challenge) {
     repeated.output,
   );
 
-  const rest = await readProofState(databaseUrl, challenge);
+  const rest = await readProofState(databaseUrl, challenge, true);
   const restLedger = await readProofLedger(ledgerDsn, challenge, correlations(rest));
+  const restBinding = await readChallengeBinding(
+    databaseUrl,
+    challenge,
+    expectedWithheldEventId,
+  );
+  const restIssuance = await readIssuanceBindings(ledgerDsn, challenge, restBinding.issueKey);
   check(
-    'retry deadline: the repeat preserved the same compared application facts and proof provider counts, with no second verdict, withholding, release or provider effect',
+    'retry deadline: the repeat preserved the same compared application facts, the same single case withholding for this exact submission, the same keyed intent and proof scope identity, zero proof-check counts and the provider’s one issuance entry and acceptance, with no second verdict, withholding, release or provider effect',
     JSON.stringify(rest) === JSON.stringify(settled) &&
+      JSON.stringify(restBinding.facts) === JSON.stringify(settledFacts) &&
       restLedger.invocations === 0 &&
       restLedger.results === 0 &&
-      JSON.stringify(restLedger) === JSON.stringify(settledLedger),
-    JSON.stringify({ before: settled, after: rest, ledger: restLedger }),
+      JSON.stringify(restLedger) === JSON.stringify(settledLedger) &&
+      JSON.stringify(restIssuance) === JSON.stringify(settledIssuance) &&
+      issuanceBound(restIssuance, settledFacts),
+    JSON.stringify({
+      before: settled,
+      after: rest,
+      binding: restBinding.facts,
+      issuance: restIssuance,
+      ledger: restLedger,
+    }),
   );
 }
 
@@ -2070,7 +2456,7 @@ async function main() {
   else if (half === 'pending') await runPendingHalf(application.url, ledger.url, challenge);
   else if (half === 'historical') await runHistoricalHalf(application.url, ledger.url, challenge);
   else if (half === 'deadline-order') await runDeadlineOrderHalf(application.url, ledger.url, challenge);
-  else if (half === 'retry-deadline') await runRetryDeadlineHalf(application.url, ledger.url, challenge);
+  else if (half === 'retry-deadline') await runRetryDeadlineHalf(application.url, ledger.url, challenge, conversationId);
   else await runOrdinaryOrder(application.url, ledger.url, challenge);
 }
 
