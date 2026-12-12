@@ -266,8 +266,18 @@ run_lane() {
   local log="$EVIDENCE/stage-prepared-lane.log" rc=0 line text rejected=0 saw_inputs=0
   local path='' sha='' complete=1 digests=matched
   local -A seen=()
+  # Both slots the launcher needs start empty in this scope, before the private files are sourced, so
+  # an ambient value in the runner's environment cannot stand in for a field the handover omits.
+  local PREPARED_APP_DSN='' PREPARED_LEDGER_DSN=''
   # The handover is a precondition of the run, named here by this lane's own sentence.
   load || bash "$CI" blocked "prepared-recovery=$LOAD_REASON"
+  # An absent or empty slot is one fixed reason per slot, stated before anything exists for the run:
+  # no report directory, no stage log and no launcher invocation. The value itself is never printed
+  # or recorded, only the sentence naming which slot the handover lacks.
+  [ -n "$PREPARED_APP_DSN" ] \
+    || bash "$CI" blocked 'prepared-recovery=the private handover carries no application DSN'
+  [ -n "$PREPARED_LEDGER_DSN" ] \
+    || bash "$CI" blocked 'prepared-recovery=the private handover carries no ledger DSN'
   # A report directory an earlier run left behind is refused rather than emptied: the launcher reads
   # this path as this run's own evidence, and stale files must never stand in for it.
   [ ! -e "$REPORT" ] || die 'the private report directory of an earlier run is present; refusing to reuse it'

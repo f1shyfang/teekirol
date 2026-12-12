@@ -137,8 +137,33 @@ tarball="$(cd "$pkg" && npm pack --ignore-scripts --pack-destination "$PACK" | t
 tarball="$PACK/${tarball##*/}"
 [ -f "$tarball" ] || die 'npm pack produced no tarball'
 tar -xzf "$tarball" -C "$EVIDENCE" --one-top-level=prepared-packed
-cmp "$EVIDENCE/prepared-packed/package/openapi/v1.yaml" "$pkg/openapi/v1.yaml" \
-  || die 'the packed contract is not this checkout'
+# cmp reads both contracts and returns its own status: 0 for equal bytes, 1 for different bytes, 2
+# when it cannot compare at all. The guard keeps errexit from replacing that status with this shell's
+# own, so a real difference (a failed assertion, exit 1) and a comparison that was never made (a
+# missing extracted or checkout path, an unreadable file, no cmp: exit 2) are never reported as each
+# other. Only the bounded status reaches the log and the manifest; no path, diagnostic text or digest
+# from the comparator is forwarded.
+packed_cmp=0
+cmp "$EVIDENCE/prepared-packed/package/openapi/v1.yaml" "$pkg/openapi/v1.yaml" > /dev/null 2>&1 \
+  || packed_cmp=$?
+case "$packed_cmp" in
+  0)
+    note 'prepared-contract  comparator=0  verdict=matched'
+    ;;
+  1)
+    note 'prepared-contract  comparator=1  verdict=differs  exit=1'
+    note 'selection  prepared-contract  FAILED  exit=1  comparator=1  the packed contract differs from this checkout'
+    printf 'stage: the packed contract differs from this checkout (cmp exit 1)\n' >&2
+    exit 1
+    ;;
+  *)
+    # A status bash reports is one bounded decimal, so any other value is recorded as unrecorded
+    # rather than adopted here as a comparator status this file would be inventing.
+    case "$packed_cmp" in ''|*[!0-9]*) packed_cmp='unrecorded' ;; esac
+    bash "$CI" blocked \
+      "prepared-contract=the packed contract comparison could not be made (cmp exit $packed_cmp)"
+    ;;
+esac
 # shellcheck disable=SC2016 # the template literal belongs to the Node program, not to this shell
 meta="$(node -e 'const m=require(process.argv[1]);process.stdout.write(`${m.name} ${m.version}`)' \
   "$EVIDENCE/prepared-packed/package/package.json")"
