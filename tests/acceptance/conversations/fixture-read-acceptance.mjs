@@ -3438,6 +3438,10 @@ function retentionSlice(facts, conversationId) {
  *  * how many numbered slots of that verification identity exist, how many verdicts and completions
  *    stand against it, and how many inbound deliveries are held by it, that count bound to the exact
  *    inbound message of the receipt the intent names — the hold itself, read as a count;
+ *  * how many linked channels the intent's own case holds under exactly that verification identity —
+ *    the grant, read as a count of `CaseLinkedChannel` rows of this tenant, this case and this
+ *    verification, which is a different row set from the provider's records below and is never
+ *    inferred from the slots, verdicts or completions;
  *  * whether the challenge's protected provider payload is present, read as a count of the payload rows
  *    of that exact intent id, on this tenant, and nothing else: only a canonical intent is counted, and
  *    the handle's value is never selected, so no routing secret of the fixture enters this process at
@@ -3511,6 +3515,13 @@ async function readActiveHoldFacts(databaseUrl, conversationId, admittedMessageI
       // with one whose message is not a canonical id, fails the whole snapshot rather than counting
       // every delivery the verification holds.
       if (verification === null || verification.caseId !== intent.caseId) return null;
+      // The grants that case holds under exactly that verification. A linked channel is only ever
+      // written through a succeeded verification of the same case, so this count is what "the
+      // challenge granted nothing" states here, and it is its own row set rather than something
+      // inferred from the slots, verdicts and completions above.
+      const grants = await db.caseLinkedChannel.count({
+        where: { companyId: COMPANY_ID, caseId: intent.caseId, verificationId: intent.verificationId },
+      });
       const receipt = await db.conversationReceipt.findFirst({
         where: {
           companyId: COMPANY_ID,
@@ -3532,6 +3543,7 @@ async function readActiveHoldFacts(databaseUrl, conversationId, admittedMessageI
         proofScopes,
         intent,
         verification,
+        grants,
         slots: await db.verificationAttemptReservation.count({ where }),
         verdicts: await db.conversationProofVerdict.count({ where }),
         completions: await db.conversationProofCompletion.count({ where }),
@@ -3581,6 +3593,8 @@ async function readActiveHoldFacts(databaseUrl, conversationId, admittedMessageI
         },
       slots: Number(snapshot.slots),
       verdicts: Number(snapshot.verdicts),
+      /** How many linked channels that case holds under that exact verification: the grant, as a count. */
+      grants: Number(snapshot.grants),
       completions: Number(snapshot.completions),
       heldLinks: Number(snapshot.heldLinks),
       handles: Number(snapshot.handles),
@@ -7502,7 +7516,7 @@ async function retentionHeldJourney(application, ledger) {
  *
  * It shares the held lane's ordinary setup and stops at the one point that lane proves past: the
  * challenge is genuinely `active`, its verification record is still `pending` with no attempt used and
- * no slot, verdict or completion against it, the exact admitted receipt still occupies the turn under
+ * no slot, verdict, completion or linked channel against it, the exact admitted receipt still occupies the turn under
  * the challenge that holds it, and the conversation's own thirty-day deadline is exactly the same
  * instant as the challenge's deadline — the work processor prepared that intent as the earlier of the
  * locked receipt's recovery window and this conversation's retirement, and for a send admitted a few
@@ -7531,6 +7545,12 @@ async function retentionHeldJourney(application, ledger) {
  *
  * A fresh child then repeats that same tick at the same clock, and its whole claim is that it changed
  * no row of this conversation and no provider record.
+ *
+ * The preservation and cleanup claims are judged from a baseline this lane states before the tick: the
+ * exact two members the admission and its issuance committed, the receipt's non-null checkpoint pointer
+ * with the one checkpoint row bound to that pointer, that decision and that server message, and the one
+ * `intake` fingerprint the same decision's logical request originated. A baseline that does not hold
+ * that shape stops the journey there rather than crediting a transition from nothing.
  */
 async function retentionActiveHoldJourney(application, ledger) {
   // 1-4. The shared ordinary setup: the trusted admission, the one owned conversation, its first
@@ -7564,6 +7584,7 @@ async function retentionActiveHoldJourney(application, ledger) {
     holdBefore.slots === 0 &&
     holdBefore.verdicts === 0 &&
     holdBefore.completions === 0 &&
+    holdBefore.grants === 0 &&
     holdBefore.heldLinks === 1 &&
     holdBefore.handles === 1 &&
     holdBefore.withdrawals.length === 0 &&
@@ -7586,6 +7607,7 @@ async function retentionActiveHoldJourney(application, ledger) {
         state: intentBefore?.state ?? null,
         verification: verificationBefore?.status ?? null,
         slots: holdBefore?.slots ?? null,
+        grants: holdBefore?.grants ?? null,
         heldLinks: holdBefore?.heldLinks ?? null,
         handles: holdBefore?.handles ?? null,
         receipt: receiptBefore?.state ?? null,
@@ -7609,6 +7631,59 @@ async function retentionActiveHoldJourney(application, ledger) {
       bindingBefore.expiresAt === intentBefore.expiresAt,
     'issuance_unbound',
   );
+
+  // The baseline the preservation and cleanup claims below are judged against, read from the same
+  // scoped snapshot: the two members the admission and its issuance committed, in their own order,
+  // the receipt's non-null pointer with the one checkpoint row bound to it and to its decision and its
+  // server message, and the single `intake` fingerprint that decision's logical request originated.
+  // Without these rows the later equality and absence checks would credit a transition from nothing.
+  const inboundMember = before?.members[0] ?? null;
+  const promptMember = before?.members[1] ?? null;
+  const baselineCheckpointDigest = receiptBefore?.checkpointDigest ?? null;
+  const baselineDecisionDigest = receiptBefore?.decisionDigest ?? null;
+  const baselineCheckpoints = before === null || baselineCheckpointDigest === null || baselineDecisionDigest === null
+    ? []
+    : before.checkpoints.filter(
+      (row) => row.checkpointDigest === baselineCheckpointDigest && row.decisionDigest === baselineDecisionDigest,
+    );
+  const baselineHeld = before !== null &&
+    receiptBefore !== null &&
+    before.members.length === 2 &&
+    inboundMember !== null &&
+    inboundMember.sequence === 1 &&
+    inboundMember.role === 'customer' &&
+    inboundMember.provenance === 'receipt_linked_inbound' &&
+    inboundMember.messageDigest === receiptBefore.messageDigest &&
+    promptMember !== null &&
+    promptMember.sequence === 2 &&
+    promptMember.role === 'assistant' &&
+    promptMember.provenance === 'issued_prompt' &&
+    intentBefore !== null &&
+    promptMember.createdAt === intentBefore.promptedAt &&
+    baselineCheckpointDigest !== null &&
+    baselineDecisionDigest !== null &&
+    baselineCheckpoints.length === 1 &&
+    baselineCheckpoints[0].messageDigest === receiptBefore.messageDigest &&
+    before.decisions.length === 1 &&
+    before.decisions[0].decisionDigest === baselineDecisionDigest &&
+    before.intakeFingerprints === 1;
+  check(
+    "before the tick this conversation holds exactly the two members the admission and its issuance committed — the receipt-linked inbound first, the issued prompt second, the inbound bound to the receipt's own server message and the prompt at the intent's own prompt instant — with a non-null checkpoint pointer, one checkpoint row bound to that pointer, that receipt decision and that server message, and the single `intake` fingerprint the same decision's logical request originated",
+    baselineHeld,
+    before === null || receiptBefore === null || intentBefore === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({
+        members: before.members.length,
+        inboundRole: inboundMember?.role ?? null,
+        inboundBound: inboundMember?.messageDigest === receiptBefore.messageDigest,
+        promptRole: promptMember?.role ?? null,
+        promptProvenance: promptMember?.provenance ?? null,
+        checkpointPointer: baselineCheckpointDigest !== null,
+        boundCheckpoints: baselineCheckpoints.length,
+        fingerprints: before.intakeFingerprints,
+      }),
+  );
+  if (!baselineHeld) return;
 
   // The shared rule's own input, stated before the pass runs: the terminal stage is `expired` at or
   // after the intent's deadline, and this lane's issuance was prepared as the earlier of the receipt's
@@ -7778,13 +7853,27 @@ async function retentionActiveHoldJourney(application, ledger) {
       after.turns.length === 0 &&
       after.conversation.retiredAt === RETENTION_CUTOFF &&
       after.conversation.retireAt === RETENTION_CUTOFF &&
-      after.members.length === before.members.length &&
+      after.members.length === 2 &&
       JSON.stringify(after.members) === JSON.stringify(before.members) &&
       JSON.stringify(after.origins) === JSON.stringify(before.origins) &&
       after.conversation.idDigest === before.conversation.idDigest &&
       after.conversation.startDigest === before.conversation.startDigest &&
       after.conversation.createdAt === before.conversation.createdAt,
     after === null ? 'the scoped snapshot failed' : JSON.stringify({ turns: after.turns.length, retiredAt: after.conversation.retiredAt }),
+  );
+  check(
+    'the two members the pass kept are still only the receipt-linked inbound and its issued prompt: no member of this conversation carries a model reply, and none was appended behind the retired hold',
+    after !== null &&
+      after.members.length === 2 &&
+      after.members.every((row) => row.provenance !== 'model_reply') &&
+      after.members[0]?.messageDigest === inboundMember.messageDigest &&
+      after.members[1]?.provenance === 'issued_prompt',
+    after === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({
+        members: after.members.length,
+        replyMembers: after.members.filter((row) => row.provenance === 'model_reply').length,
+      }),
   );
   check(
     'no continuation was ever queued for it and none was published, so the unverified hold carried no reply',
@@ -7847,6 +7936,18 @@ async function retentionActiveHoldJourney(application, ledger) {
     holdAfter === null || holdRepeat === null
       ? 'the scoped snapshot failed'
       : JSON.stringify({ after: holdAfter.proofScopes, repeat: holdRepeat.proofScopes }),
+  );
+  check(
+    'the case holds no linked channel under this challenge\'s own verification before the tick, after the pass or after the same-clock repeat: the pre-proof challenge granted nothing, and nothing about it was settled later',
+    holdBefore !== null &&
+      holdAfter !== null &&
+      holdRepeat !== null &&
+      holdBefore.grants === 0 &&
+      holdAfter.grants === 0 &&
+      holdRepeat.grants === 0,
+    holdBefore === null || holdAfter === null || holdRepeat === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({ before: holdBefore.grants, after: holdAfter.grants, repeat: holdRepeat.grants }),
   );
 
   // 8. The provider's four record sets again, read whole on its own connection: unchanged, and still
