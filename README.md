@@ -1,4 +1,4 @@
-# teekirol
+# <img src="apps/web/public/teekirol-mark.png" width="36" height="36" alt=""> teekirol
 
 **Build support conversations into your app.**
 

@@ -19,6 +19,7 @@ export default function Index() {
       <header className="app-header">
         <div className="app-frame app-header-inner">
           <Link className="wordmark" to="/">
+            <img src="/teekirol-mark.png" width={32} height={32} alt="" />
             teekirol
           </Link>
           <nav className="app-nav" aria-label="Primary">

@@ -63,6 +63,7 @@ body {
 .wordmark {
   display: inline-flex;
   align-items: center;
+  gap: var(--teekirol-space-2);
   min-block-size: var(--teekirol-control-height);
   color: inherit;
   font-size: var(--teekirol-type-title);
