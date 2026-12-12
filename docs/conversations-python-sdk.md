@@ -10,6 +10,14 @@ The isolated checkout started clean on that tree. Work proceeds locally on `Mich
 
 Spec Architect clarification `msg_84e1402b3e29` applies to response cleanup and interactive proof input. The prior approved spec is commit `97c9b4fc2e48a18f3b930af7768d079358bb9868` and the approved plan is commit `fadfc096f946c09d40f66140c39862551b3b3e14`.
 
+## Accepted composition
+
+The final verification base is main commit `57c73be61f02a033714c0370b5470f132e0fd7d5`, which contains the product merge `6644c17fb63554b03315ef88640462475357c00e`. The reviewed Python files and the shared fixture driver wiring were replayed in `66999f26d0580fa43d329023bc4de53432abda12`.
+
+The accepted v1 contract is OpenAPI 3.1.0 with info.version 0.1.0 and preview status. Its Git blob is `7b731571fd1c132d8cfd2bc4639ce26032336828`, its SHA-256 is `bc0d195864cf0c4ef929af6754e7bd1f97dfe8d5b8b5d6c8f0a3868c14c10c9d` and its length is 72,938 bytes. [Accepted OpenAPI source](https://github.com/f1shyfang/teekirol/blob/57c73be61f02a033714c0370b5470f132e0fd7d5/packages/conversations/openapi/v1.yaml) · [Technical pin](../tests/acceptance/conversations-python/accepted-contract.json)
+
+The original frozen contract and source links above and below retain the phase 3 baseline. The technical pin also records the reviewed provisional base `42809b39fc0c86ab066543eb8e69edec450745e2`, earlier replay `519fcca9bf7c4c9040e4874ec86bf61d79b62db6` and reviewed tip `706f89c5c8034cf50ff3dd481ae8d58665b9cec3`.
+
 ## Client and wire surface
 
 Use `async with ConversationsClient(base_url=..., token=..., subject=..., timeout=...) as client`. Enter opens the private pooled HTTPX async transport. Exit closes it on success, exception or cancellation. Calls require an entered client. Use a separate instance per origin/credential/subject tuple. The origin, subject, token and finite positive timeout in seconds (proposed default 30) are immutable. Authorization scopes belong to the credential on the server. Expose no arbitrary URLs, headers, credentials, scopes, selectors or per-call client overrides. An internal injectable async transport/clock enables fixture and deadline tests without changing the public trust boundary. [Node client][client] · [published types][types] · [compiled route definitions][routes] · [scope mapping][scopes]

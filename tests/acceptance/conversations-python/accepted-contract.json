@@ -11,8 +11,8 @@
     "provenance: the frozen phase 3 baseline stays readable and keeps its own pin.",
     "No value here is a secret, a credential or a live-service reference."
   ],
-  "api_base_commit": "42809b39fc0c86ab066543eb8e69edec450745e2",
-  "combined_replay_commit": "519fcca9bf7c4c9040e4874ec86bf61d79b62db6",
+  "api_base_commit": "57c73be61f02a033714c0370b5470f132e0fd7d5",
+  "combined_replay_commit": "66999f26d0580fa43d329023bc4de53432abda12",
   "contract": {
     "path": "packages/conversations/openapi/v1.yaml",
     "openapi": "3.1.0",
@@ -32,6 +32,14 @@
       "git_blob": "43c5aa1c45f108a6864777f9358818098933b15c",
       "sha256": "cb62e77d0b74fc9b9684b59386ef633bc9ba2e03308d537e002376ae9703040b",
       "bytes": 71291
+    }
+  },
+  "provenance": {
+    "product_merge_commit": "6644c17fb63554b03315ef88640462475357c00e",
+    "provisional": {
+      "api_base_commit": "42809b39fc0c86ab066543eb8e69edec450745e2",
+      "combined_replay_commit": "519fcca9bf7c4c9040e4874ec86bf61d79b62db6",
+      "reviewed_tip": "706f89c5c8034cf50ff3dd481ae8d58665b9cec3"
     }
   }
 }

@@ -138,8 +138,8 @@ ACCEPTED_SHA256: Final[str] = (
     "bc0d195864cf0c4ef929af6754e7bd1f97dfe8d5b8b5d6c8f0a3868c14c10c9d"
 )
 ACCEPTED_BYTES: Final[int] = 72_938
-ACCEPTED_API_BASE: Final[str] = "42809b39fc0c86ab066543eb8e69edec450745e2"
-ACCEPTED_REPLAY: Final[str] = "519fcca9bf7c4c9040e4874ec86bf61d79b62db6"
+ACCEPTED_API_BASE: Final[str] = "57c73be61f02a033714c0370b5470f132e0fd7d5"
+ACCEPTED_REPLAY: Final[str] = "66999f26d0580fa43d329023bc4de53432abda12"
 
 #: The superseded frozen pin, still recorded and still readable.
 FROZEN_GIT_BLOB: Final[str] = "43c5aa1c45f108a6864777f9358818098933b15c"
