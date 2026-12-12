@@ -659,6 +659,7 @@ const MODE = [
   '--continuation-queue',
   '--retention-bound',
   '--retention-held',
+  '--retention-active-hold',
 ].find((flag) => argv.includes(flag)) ?? null;
 
 /** The roles this file also serves as its own children. Each one is one ordinary process. */
@@ -3164,6 +3165,7 @@ async function readRetentionFacts(databaseUrl) {
             expiresAt: true,
             activatedAt: true,
             promptedAt: true,
+            terminalAt: true,
           },
         }),
         reservations: await db.verificationAttemptReservation.findMany({
@@ -3269,6 +3271,7 @@ async function readRetentionFacts(databaseUrl) {
         expiresAt: isoOrNull(row.expiresAt),
         activatedAt: isoOrNull(row.activatedAt),
         promptedAt: isoOrNull(row.promptedAt),
+        terminalAt: isoOrNull(row.terminalAt),
       })),
       reservations: snapshot.reservations.map((row) => ({
         verificationFull: fullDigest(row.verificationId),
@@ -3413,6 +3416,194 @@ function retentionSlice(facts, conversationId) {
         ? []
         : facts.origins.filter((row) => row.caseDigest === conversation.caseDigest),
   };
+}
+
+/**
+ * What one active, unverified hold holds of itself, read independently on this driver's own connection.
+ *
+ * `readRetentionFacts` states the admission, the intent and the queue; this states the challenge the
+ * intent activated, the hold that challenge keeps and the payload that makes it answerable — the rows
+ * retention has to end, clear and remove. It is one `RepeatableRead` transaction of SELECTs scoped to
+ * this tenant and this conversation alone:
+ *
+ *  * how many proof scopes this conversation has: this is the product's legitimate pre-proof path, so
+ *    the expected count is zero, no scope row is read as a binding and this driver never writes one;
+ *  * the conversation's one intended issuance, resolved by this tenant, this conversation and the exact
+ *    admitted message id the calling lane generated, and required to carry that message as its own
+ *    client message, with the case, client message, public alias, issue key, attempt ceiling and
+ *    deadline it was prepared under — the binding a scope would otherwise be read for;
+ *  * the verification record that intent names, required to belong to the same case, with its status,
+ *    its attempts and its own deadline — the record whose status is the difference between a challenge
+ *    that is still waiting and one that was abandoned;
+ *  * how many numbered slots of that verification identity exist, how many verdicts and completions
+ *    stand against it, and how many inbound deliveries are held by it, that count bound to the exact
+ *    inbound message of the receipt the intent names — the hold itself, read as a count;
+ *  * whether the challenge's protected provider payload is present, read as a count of the payload rows
+ *    of that exact intent id, on this tenant, and nothing else: only a canonical intent is counted, and
+ *    the handle's value is never selected, so no routing secret of the fixture enters this process at
+ *    all;
+ *  * the case-scoped `verification_withheld` events, with their event ids, instants and closed details.
+ *
+ * Identities leave as digests except the two a binding is judged by — the whole verification identity
+ * and the whole issue key — and a read that fails is `null` rather than a zero, so an unavailable
+ * observation is never mistaken for an empty one.
+ */
+async function readActiveHoldFacts(databaseUrl, conversationId, admittedMessageId) {
+  const { PrismaClient } = apiRequire('@teekirol/db');
+  const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  try {
+    const snapshot = await prisma.$transaction(async (db) => {
+      // This conversation is on the product's legitimate pre-proof path: no challenge of it was ever
+      // proved, so it carries no `ConversationProofScope` row and none is created here. The count is
+      // stated as a fact of this read, not worked around as a row that should have been there.
+      const proofScopes = await db.conversationProofScope.count({
+        where: { companyId: COMPANY_ID, conversationId },
+      });
+      // The exact intended issuance of this tenant and this conversation, resolved by the admitted
+      // message id the calling lane generated and required to carry that message as its own client
+      // message, so every count below can only ever be made under a canonical intent of this
+      // conversation.
+      const intents = await db.conversationIssuanceIntent.findMany({
+        where: { companyId: COMPANY_ID, conversationId, clientMessageId: admittedMessageId },
+        orderBy: { intentId: 'asc' },
+        select: {
+          intentId: true,
+          conversationId: true,
+          clientMessageId: true,
+          caseId: true,
+          verificationId: true,
+          challengeAlias: true,
+          issueKey: true,
+          attemptLimit: true,
+          expiresAt: true,
+          preparedAt: true,
+        },
+      });
+      const intent = intents.length === 1 ? intents[0] : null;
+      if (intent === null) return null;
+      const verification = await db.verificationRecord.findFirst({
+        where: { companyId: COMPANY_ID, verificationId: intent.verificationId },
+        select: {
+          caseId: true,
+          status: true,
+          attemptsUsed: true,
+          attemptsLimit: true,
+          startedAt: true,
+          expiresAt: true,
+          completedAt: true,
+          failureReason: true,
+          secretsRecorded: true,
+        },
+      });
+      // The Conversation's own case, read here rather than taken from the intent: the intent's case is
+      // required to be it, so the binding below is provably this conversation's own and never a
+      // neighbour's.
+      const conversation = await db.conversation.findFirst({
+        where: { companyId: COMPANY_ID, conversationId },
+        select: { caseId: true },
+      });
+      if (conversation === null || conversation.caseId === null || conversation.caseId !== intent.caseId) {
+        return null;
+      }
+      // That verification record must belong to the same case, and the receipt the intent was prepared
+      // under must be this conversation's own, on this tenant and under the intent's own client message.
+      // The inbound message it holds binds the hold's delivery count, so an intent with no receipt, or
+      // with one whose message is not a canonical id, fails the whole snapshot rather than counting
+      // every delivery the verification holds.
+      if (verification === null || verification.caseId !== intent.caseId) return null;
+      const receipt = await db.conversationReceipt.findFirst({
+        where: {
+          companyId: COMPANY_ID,
+          conversationId: intent.conversationId,
+          clientMessageId: intent.clientMessageId,
+        },
+        select: { messageId: true },
+      });
+      if (receipt === null || typeof receipt.messageId !== 'string' || receipt.messageId.length === 0) {
+        return null;
+      }
+      const heldWhere = {
+        companyId: COMPANY_ID,
+        heldVerificationId: intent.verificationId,
+        messageId: receipt.messageId,
+      };
+      const where = { companyId: COMPANY_ID, verificationId: intent.verificationId };
+      return {
+        proofScopes,
+        intent,
+        verification,
+        slots: await db.verificationAttemptReservation.count({ where }),
+        verdicts: await db.conversationProofVerdict.count({ where }),
+        completions: await db.conversationProofCompletion.count({ where }),
+        heldLinks: await db.inboundDelivery.count({ where: heldWhere }),
+        handles: await db.conversationIssuanceHandle.count({ where: { intentId: intent.intentId } }),
+        withdrawals: await db.auditEventRecord.findMany({
+          where: { companyId: COMPANY_ID, caseId: intent.caseId, kind: 'verification_withheld' },
+          orderBy: { occurredAt: 'asc' },
+          select: { eventId: true, occurredAt: true, details: true, actorId: true, operationId: true },
+        }),
+      };
+    }, { isolationLevel: 'RepeatableRead', maxWait: 10_000, timeout: 20_000 });
+    if (snapshot === null || snapshot === undefined) return null;
+    const intent = snapshot.intent;
+    const verification = snapshot.verification ?? null;
+    return {
+      /** How many proof-scope rows this conversation carries: zero on this pre-proof path. */
+      proofScopes: Number(snapshot.proofScopes),
+      /**
+       * The exact intended issuance of this conversation, as the identities a binding is judged by.
+       *
+       * This is the intent's own projection and not a `ConversationProofScope` row: this journey never
+       * proved its challenge, so no scope stands behind it and none is claimed here.
+       */
+      issuanceBinding: {
+        verificationDigest: digest(intent.verificationId),
+        verificationFull: fullDigest(intent.verificationId),
+        callerDigest: digest(intent.clientMessageId),
+        caseDigest: digest(intent.caseId),
+        aliasDigest: digest(intent.challengeAlias),
+        issueKeyFull: fullDigest(intent.issueKey),
+        attemptLimit: intent.attemptLimit,
+        expiresAt: isoOrNull(intent.expiresAt),
+        preparedAt: isoOrNull(intent.preparedAt),
+      },
+      verification: verification === null
+        ? null
+        : {
+          status: verification.status,
+          attemptsUsed: verification.attemptsUsed,
+          attemptsLimit: verification.attemptsLimit,
+          startedAt: isoOrNull(verification.startedAt),
+          expiresAt: isoOrNull(verification.expiresAt),
+          completedAt: isoOrNull(verification.completedAt),
+          failureReason: verification.failureReason ?? null,
+          secretsRecorded: verification.secretsRecorded,
+        },
+      slots: Number(snapshot.slots),
+      verdicts: Number(snapshot.verdicts),
+      completions: Number(snapshot.completions),
+      heldLinks: Number(snapshot.heldLinks),
+      handles: Number(snapshot.handles),
+      withdrawals: snapshot.withdrawals.map((row) => {
+        const details = typeof row.details === 'object' && row.details !== null ? row.details : null;
+        return {
+          eventDigest: fullDigest(row.eventId),
+          occurredAt: isoOrNull(row.occurredAt),
+          terminal: details === null ? null : details.terminal ?? null,
+          /** How many keys that detail closed over: the exactness of its shape, never a key or value. */
+          detailFields: details === null ? 0 : Object.keys(details).length,
+          actorPresent: row.actorId !== null,
+          operationPresent: row.operationId !== null,
+        };
+      }),
+      /** The withdrawal events by their whole id, for a comparison with the product's own derivation. */
+      withdrawalIds: snapshot.withdrawals.map((row) => row.eventId),
+    };
+  } catch {
+    return null;
+  } finally {
+    await prisma.$disconnect().catch(() => undefined);
+  }
 }
 
 // ------------------------------------------------------------------------- trusted handoff journeys
@@ -6843,6 +7034,117 @@ async function retentionBoundJourney(application, ledger) {
 }
 
 /**
+ * The ordinary setup the two held lanes share, and nothing either of them decides.
+ *
+ * The trusted admission settles this pair's credential and leaves its own baseline conversation
+ * behind; that baseline is not the subject, because a conversation created at the anchor cannot hold
+ * an admission with a recovery window of its own past the cutoff. So one further owned conversation is
+ * created at the anchor by the ordinary start service alone, and its first guarded send is admitted
+ * five minutes before the thirty-day deadline, so that admission's own twenty-four-hour window and the
+ * conversation's retirement deadline are both genuinely ahead of it. The ordinary preparation-only and
+ * full lifecycle children then issue, activate and prompt its one challenge at the fixed instant, and
+ * nothing is proved here.
+ *
+ * It answers that conversation's identifier and its one active issuance tuple, or `null` when a step
+ * did not hold — in which case the failing check has already said why and the caller stops.
+ */
+async function retentionHeldSetup(application, ledger) {
+  const startKey = queueStartKey(RETENTION_BOUND_BATCH + 1);
+
+  // 1. The trusted admission: the credential this lane presents, and its own baseline conversation.
+  const admission = runAdmission(application.url);
+  check('the trusted smoke provisioned the credential and admitted its own baseline conversation', admission.ok, admission.output);
+  if (!admission.ok) return null;
+
+  // 2. One separately named owned conversation, created at the anchor through the ordinary start only.
+  const created = runQueueChild('--admit-batch', application.url, ledger.url, ADMISSION_CLOCK, {
+    phase: 'retention-held-start',
+    batchSize: 1,
+    batchOffset: RETENTION_BOUND_BATCH,
+    batchSend: 'start-only',
+  });
+  check(
+    'one further owned conversation was created at the anchor by the ordinary start service, with no message offered and no receipt written',
+    created.ok === true &&
+      created.report?.requested === 1 &&
+      created.report.started === 1 &&
+      created.report.created === 1 &&
+      created.report.replayed === 0 &&
+      created.report.sent === 0 &&
+      created.report.accepted === 0 &&
+      created.report.receiptDigests.length === 0,
+    created.output,
+  );
+  if (created.ok !== true) return null;
+
+  const born = await readRetentionFacts(application.url);
+  const named = born === null ? [] : born.conversations.filter((row) => row.startKey === startKey);
+  const heldStart = named.length === 1 ? named[0] : null;
+  check(
+    'exactly one conversation answers that start key, created at the anchor with its retirement deadline exactly thirty days later, still empty',
+    heldStart !== null &&
+      heldStart.createdAt === ADMISSION_CLOCK &&
+      heldStart.retireAt === RETENTION_CUTOFF &&
+      heldStart.retiredAt === null &&
+      heldStart.caseDigest === null &&
+      born.receipts.filter((row) => row.conversationId === heldStart.conversationId).length === 0,
+    born === null ? 'the scoped snapshot failed' : JSON.stringify({ named: named.length, createdAt: heldStart?.createdAt }),
+  );
+  if (heldStart === null) return null;
+  const heldId = heldStart.conversationId;
+  console.log(`synthetic C digest=${heldStart.idDigest}`);
+
+  // 3. Its first M five minutes before the cutoff: the same start key replays, the send is its first.
+  const admitted = runQueueChild('--admit-batch', application.url, ledger.url, HELD_ADMIT_CLOCK, {
+    phase: 'retention-held-admit',
+    batchSize: 1,
+    batchOffset: RETENTION_BOUND_BATCH,
+  });
+  check(
+    'the same start key replayed that one conversation and its first guarded send was accepted five minutes before the cutoff, with no new conversation',
+    admitted.ok === true &&
+      admitted.report?.started === 1 &&
+      admitted.report.replayed === 1 &&
+      admitted.report.created === 0 &&
+      admitted.report.sent === 1 &&
+      admitted.report.accepted === 1 &&
+      Object.keys(admitted.report.refusals ?? {}).length === 0,
+    admitted.output,
+  );
+  if (admitted.ok !== true) return null;
+
+  // 4. The ordinary lifecycle, four minutes before the cutoff: the one turn still inside its window
+  // prepared, issued and active, and the baseline's own closed window left alone.
+  const prepared = runIssuanceRole('--prepare', application.url, ledger.url, HELD_ISSUE_CLOCK);
+  check(
+    'one preparation-only pass scanned and prepared exactly one of the two admitted turns: the trusted baseline was admitted at the anchor, so its own 24-hour recovery deadline closed before this instant',
+    prepared.ok && prepared.report?.work?.scanned === 1 && prepared.report?.work?.prepared === 1,
+    prepared.output,
+  );
+  const issued = runIssuanceRole('--issue', application.url, ledger.url, HELD_ISSUE_CLOCK);
+  check(
+    'the full lifecycle issued, activated and prompted exactly that one prepared intent, so that conversation carries one active scoped tuple and the baseline carries none',
+    issued.ok && issued.report?.issuance?.activated === 1 && issued.report?.issuance?.prompted === 1,
+    issued.output,
+  );
+  if (!issued.ok) return null;
+
+  const issuedFacts = await readRetentionFacts(application.url);
+  const intent = issuedFacts === null ? null : issuedFacts.intents.find((row) => row.conversationId === heldId) ?? null;
+  check(
+    'that conversation holds one active scoped issuance tuple with its public alias and its own deadline before any proof',
+    intent !== null &&
+      intent.state === 'active' &&
+      intent.activatedAt === HELD_ISSUE_CLOCK &&
+      intent.promptedAt === HELD_ISSUE_CLOCK,
+    intent === null ? 'the scoped issuance tuple was not read' : JSON.stringify({ state: intent.state, generation: intent.generation }),
+  );
+  if (intent === null) return null;
+
+  return { conversationId: heldId, startKey, intent };
+}
+
+/**
  * The held-cursor lane: one conversation whose first admission is inside its last five minutes.
  *
  * The trusted admission settles this pair's credential and leaves its own baseline conversation behind;
@@ -6869,97 +7171,12 @@ async function retentionBoundJourney(application, ledger) {
  * lane ever overlapped.
  */
 async function retentionHeldJourney(application, ledger) {
-  const startKey = queueStartKey(RETENTION_BOUND_BATCH + 1);
-
-  // 1. The trusted admission: the credential this lane presents, and its own baseline conversation.
-  const admission = runAdmission(application.url);
-  check('the trusted smoke provisioned the credential and admitted its own baseline conversation', admission.ok, admission.output);
-  if (!admission.ok) return;
-
-  // 2. One separately named owned conversation, created at the anchor through the ordinary start only.
-  const created = runQueueChild('--admit-batch', application.url, ledger.url, ADMISSION_CLOCK, {
-    phase: 'retention-held-start',
-    batchSize: 1,
-    batchOffset: RETENTION_BOUND_BATCH,
-    batchSend: 'start-only',
-  });
-  check(
-    'one further owned conversation was created at the anchor by the ordinary start service, with no message offered and no receipt written',
-    created.ok === true &&
-      created.report?.requested === 1 &&
-      created.report.started === 1 &&
-      created.report.created === 1 &&
-      created.report.replayed === 0 &&
-      created.report.sent === 0 &&
-      created.report.accepted === 0 &&
-      created.report.receiptDigests.length === 0,
-    created.output,
-  );
-  if (created.ok !== true) return;
-
-  const born = await readRetentionFacts(application.url);
-  const named = born === null ? [] : born.conversations.filter((row) => row.startKey === startKey);
-  const heldStart = named.length === 1 ? named[0] : null;
-  check(
-    'exactly one conversation answers that start key, created at the anchor with its retirement deadline exactly thirty days later, still empty',
-    heldStart !== null &&
-      heldStart.createdAt === ADMISSION_CLOCK &&
-      heldStart.retireAt === RETENTION_CUTOFF &&
-      heldStart.retiredAt === null &&
-      heldStart.caseDigest === null &&
-      born.receipts.filter((row) => row.conversationId === heldStart.conversationId).length === 0,
-    born === null ? 'the scoped snapshot failed' : JSON.stringify({ named: named.length, createdAt: heldStart?.createdAt }),
-  );
-  if (heldStart === null) return;
-  const heldId = heldStart.conversationId;
-  console.log(`synthetic C digest=${heldStart.idDigest}`);
-
-  // 3. Its first M five minutes before the cutoff: the same start key replays, the send is its first.
-  const admitted = runQueueChild('--admit-batch', application.url, ledger.url, HELD_ADMIT_CLOCK, {
-    phase: 'retention-held-admit',
-    batchSize: 1,
-    batchOffset: RETENTION_BOUND_BATCH,
-  });
-  check(
-    'the same start key replayed that one conversation and its first guarded send was accepted five minutes before the cutoff, with no new conversation',
-    admitted.ok === true &&
-      admitted.report?.started === 1 &&
-      admitted.report.replayed === 1 &&
-      admitted.report.created === 0 &&
-      admitted.report.sent === 1 &&
-      admitted.report.accepted === 1 &&
-      Object.keys(admitted.report.refusals ?? {}).length === 0,
-    admitted.output,
-  );
-  if (admitted.ok !== true) return;
-
-  // 4. The ordinary lifecycle, four minutes before the cutoff: the one turn still inside its window
-  // prepared, issued and active, and the baseline's own closed window left alone.
-  const prepared = runIssuanceRole('--prepare', application.url, ledger.url, HELD_ISSUE_CLOCK);
-  check(
-    'one preparation-only pass scanned and prepared exactly one of the two admitted turns: the trusted baseline was admitted at the anchor, so its own 24-hour recovery deadline closed before this instant',
-    prepared.ok && prepared.report?.work?.scanned === 1 && prepared.report?.work?.prepared === 1,
-    prepared.output,
-  );
-  const issued = runIssuanceRole('--issue', application.url, ledger.url, HELD_ISSUE_CLOCK);
-  check(
-    'the full lifecycle issued, activated and prompted exactly that one prepared intent, so that conversation carries one active scoped tuple and the baseline carries none',
-    issued.ok && issued.report?.issuance?.activated === 1 && issued.report?.issuance?.prompted === 1,
-    issued.output,
-  );
-  if (!issued.ok) return;
-
-  const issuedFacts = await readRetentionFacts(application.url);
-  const intent = issuedFacts === null ? null : issuedFacts.intents.find((row) => row.conversationId === heldId) ?? null;
-  check(
-    'that conversation holds one active scoped issuance tuple with its public alias and its own deadline before any proof',
-    intent !== null &&
-      intent.state === 'active' &&
-      intent.activatedAt === HELD_ISSUE_CLOCK &&
-      intent.promptedAt === HELD_ISSUE_CLOCK,
-    intent === null ? 'the scoped issuance tuple was not read' : JSON.stringify({ state: intent.state, generation: intent.generation }),
-  );
-  if (intent === null) return;
+  // 1-4. The shared ordinary setup: the trusted admission, the one owned conversation it starts, its
+  // first guarded send, and the one challenge that setup leaves active and prompted, with nothing proved.
+  const setup = await retentionHeldSetup(application, ledger);
+  if (setup === null) return;
+  const heldId = setup.conversationId;
+  const intent = setup.intent;
 
   // 5. The ordinary matching proof and its completion, three minutes before the cutoff.
   const tuple = { conversationId: heldId, challengeAlias: intent.challengeAlias };
@@ -7280,6 +7497,398 @@ async function retentionHeldJourney(application, ledger) {
   );
 }
 
+/**
+ * The active-hold lane: one issued and still unverified challenge at its conversation's cutoff.
+ *
+ * It shares the held lane's ordinary setup and stops at the one point that lane proves past: the
+ * challenge is genuinely `active`, its verification record is still `pending` with no attempt used and
+ * no slot, verdict or completion against it, the exact admitted receipt still occupies the turn under
+ * the challenge that holds it, and the conversation's own thirty-day deadline is exactly the same
+ * instant as the challenge's deadline — the work processor prepared that intent as the earlier of the
+ * locked receipt's recovery window and this conversation's retirement, and for a send admitted a few
+ * minutes before the deadline it is the retirement that is earlier — while the receipt the send was
+ * admitted under is still strictly inside its own recovery window. That issuance is held by its own
+ * intent and by no proof scope — this is the product's legitimate pre-proof path, so the count of this
+ * conversation's `ConversationProofScope` rows is read as zero at every step and no row of it is
+ * ever written — and the intent's own case, client message, alias, verification, issue key and deadline
+ * are the binding this lane states. That tie is what the shared terminal rule judges: `expired` at or
+ * after the intent's own deadline and `unavailable` only before it, and this lane's rows put the judged
+ * instant and that deadline at one and the same instant, so the pass ends the challenge `expired`. The
+ * coincidence is checked here rather than assumed: a run whose rows did not hold it stops instead of
+ * asserting a state the product would not have written.
+ *
+ * One ordinary compiled `retention.tick()` at that cutoff is then the whole observation, run directly
+ * and first: no challenge-expiry pass precedes it, so the retirement is what reaches the tie. It is the
+ * service port's own cadence, never a mounted route: the conversation deadline closes the admission,
+ * the pass ends the challenge through the shared terminal withholding (one deterministic case-scoped
+ * `verification_withheld` event, the verification expired at that instant, the exact hold cleared and
+ * the exact turn released), spends the receipt with its witness, checkpoint pointer, checkpoint row and
+ * intake fingerprints gone, removes the protected provider payload, and stamps the retirement — all at
+ * the one injected instant and all read back on
+ * this driver's own connection. The intent, its identities, its terminal stage, the receipt's identity
+ * and decision and the case origin are the history that survives, and the provider's four tenant-scoped
+ * record sets are unchanged: no check was ever offered, so nothing of it reached the ledger.
+ *
+ * A fresh child then repeats that same tick at the same clock, and its whole claim is that it changed
+ * no row of this conversation and no provider record.
+ */
+async function retentionActiveHoldJourney(application, ledger) {
+  // 1-4. The shared ordinary setup: the trusted admission, the one owned conversation, its first
+  // guarded send, and its one challenge issued, activated and prompted four minutes before the cutoff.
+  const setup = await retentionHeldSetup(application, ledger);
+  if (setup === null) return;
+  const heldId = setup.conversationId;
+  const messageId = queueMessageId(RETENTION_BOUND_BATCH + 1);
+
+  // 5. The challenge as the ordinary lifecycle left it: active, unverified and genuinely held.
+  const factsBefore = await readRetentionFacts(application.url);
+  const before = factsBefore === null ? null : retentionSlice(factsBefore, heldId);
+  const holdBefore = await readActiveHoldFacts(application.url, heldId, messageId);
+  const intentBefore = before?.intents[0] ?? null;
+  const receiptBefore = before?.receipts[0] ?? null;
+  const turnBefore = before?.turns[0] ?? null;
+  const bindingBefore = holdBefore?.issuanceBinding ?? null;
+  const verificationBefore = holdBefore?.verification ?? null;
+  const heldActive = before !== null &&
+    holdBefore !== null &&
+    intentBefore !== null &&
+    bindingBefore !== null &&
+    verificationBefore !== null &&
+    receiptBefore !== null &&
+    turnBefore !== null &&
+    intentBefore.state === 'active' &&
+    intentBefore.terminalAt === null &&
+    verificationBefore.status === 'pending' &&
+    verificationBefore.attemptsUsed === 0 &&
+    verificationBefore.completedAt === null &&
+    holdBefore.slots === 0 &&
+    holdBefore.verdicts === 0 &&
+    holdBefore.completions === 0 &&
+    holdBefore.heldLinks === 1 &&
+    holdBefore.handles === 1 &&
+    holdBefore.withdrawals.length === 0 &&
+    receiptBefore.state === 'accepted' &&
+    receiptBefore.disposedAt === null &&
+    receiptBefore.witnessPresent === true &&
+    receiptBefore.acceptedAt === HELD_ADMIT_CLOCK &&
+    turnBefore.state === 'accepted' &&
+    turnBefore.ownerDigest === receiptBefore.callerDigest &&
+    turnBefore.reservedAt === HELD_ADMIT_CLOCK &&
+    before.continuations.length === 0 &&
+    before.conversation.retiredAt === null &&
+    before.conversation.retireAt === RETENTION_CUTOFF;
+  check(
+    'the issued challenge is active and unverified at its own instant, with zero slots, verdicts and grants, the held link and the protected payload present, the exact receipt still occupying the turn it was admitted on, no continuation and no withholding yet',
+    heldActive,
+    before === null || holdBefore === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({
+        state: intentBefore?.state ?? null,
+        verification: verificationBefore?.status ?? null,
+        slots: holdBefore?.slots ?? null,
+        heldLinks: holdBefore?.heldLinks ?? null,
+        handles: holdBefore?.handles ?? null,
+        receipt: receiptBefore?.state ?? null,
+        turns: before?.turns.length ?? null,
+        continuations: before?.continuations.length ?? null,
+      }),
+  );
+  if (!heldActive) return;
+  check(
+    'this pre-proof journey carries no proof scope of its own: the conversation is held by its one intended issuance and by nothing a proof scope would have recorded',
+    holdBefore.proofScopes === 0,
+    'scope_present',
+  );
+  check(
+    "the conversation's one intended issuance names its own case, the admitted receipt's own caller message, its own public alias, its own verification identity and issue key, and its own deadline",
+    bindingBefore.caseDigest === before.conversation.caseDigest &&
+      bindingBefore.callerDigest === receiptBefore.callerDigest &&
+      bindingBefore.aliasDigest === intentBefore.aliasDigest &&
+      bindingBefore.verificationFull === intentBefore.verificationFull &&
+      bindingBefore.issueKeyFull === intentBefore.issueKeyFull &&
+      bindingBefore.expiresAt === intentBefore.expiresAt,
+    'issuance_unbound',
+  );
+
+  // The shared rule's own input, stated before the pass runs: the terminal stage is `expired` at or
+  // after the intent's deadline, and this lane's issuance was prepared as the earlier of the receipt's
+  // recovery window and the conversation's retirement, so the challenge's deadline is exactly the
+  // cutoff the pass runs at while the receipt itself is still inside its own later window.
+  const cutoffCoincident = typeof intentBefore.expiresAt === 'string' &&
+    intentBefore.expiresAt === RETENTION_CUTOFF &&
+    typeof receiptBefore.replayExpiresAt === 'string' &&
+    Date.parse(RETENTION_CUTOFF) < Date.parse(receiptBefore.replayExpiresAt);
+  check(
+    'the conversation cutoff is exactly the challenge deadline this issuance was prepared under — the earlier of that retirement and the receipt recovery deadline — and strictly earlier than the receipt recovery deadline itself, so the shared terminal rule answers `expired` at the tie',
+    cutoffCoincident,
+    JSON.stringify({
+      cutoff: RETENTION_CUTOFF,
+      challengeDeadline: intentBefore.expiresAt ?? null,
+      receiptDeadline: receiptBefore.replayExpiresAt ?? null,
+    }),
+  );
+  if (!cutoffCoincident) return;
+
+  const ledgerBefore = await readQueueLedger(ledger.url);
+  check(
+    "the provider's four tenant-scoped record sets hold exactly the one issue entry and the one acceptance of this conversation's own verification and issue key, no check entry and no realized result",
+    LEDGER_SETS.every((set) => (set === 'issueEntries' || set === 'issueAcceptances'
+      ? ledgerBefore[set].length === 1
+      : ledgerBefore[set].length === 0)) &&
+      sameEvidence(ledgerBefore, heldEvidence(factsBefore, heldId)),
+    ledgerCounts(ledgerBefore),
+  );
+
+  // 6. One ordinary compiled retention tick at the exact cutoff.
+  const pass = runQueueChild('--retention-tick', application.url, ledger.url, RETENTION_CUTOFF, {
+    phase: 'retention-active-hold-cutoff',
+  });
+  const passSummary = pass.report?.summary ?? null;
+  check(
+    "one ordinary compiled retention tick at the exact cutoff ran without an error, deferred and paused nothing, ended exactly one challenge with its withholding, removed exactly one protected payload and retired the due conversation",
+    pass.ok === true &&
+      passSummary !== null &&
+      passSummary.deferred === 0 &&
+      passSummary.paused === 0 &&
+      passSummary.handlesRetained === 0 &&
+      passSummary.handlesPaused === 0 &&
+      passSummary.spent >= 1 &&
+      passSummary.released >= 1 &&
+      passSummary.withheld === 1 &&
+      passSummary.handlesDisposed === 1 &&
+      passSummary.retired >= 1,
+    `${JSON.stringify(passSummary)} | ${pass.output}`,
+  );
+
+  const factsAfter = await readRetentionFacts(application.url);
+  const after = factsAfter === null ? null : retentionSlice(factsAfter, heldId);
+  const holdAfter = await readActiveHoldFacts(application.url, heldId, messageId);
+  const intentAfter = after?.intents[0] ?? null;
+  const receiptAfter = after?.receipts[0] ?? null;
+  check(
+    'that pass ended exactly that intent `expired` at the cutoff, on the same identities, generation, alias, verification, issue key and activation it already had',
+    intentAfter !== null &&
+      intentAfter.state === 'expired' &&
+      intentAfter.terminalAt === RETENTION_CUTOFF &&
+      intentAfter.conversationDigest === intentBefore.conversationDigest &&
+      intentAfter.aliasDigest === intentBefore.aliasDigest &&
+      intentAfter.verificationFull === intentBefore.verificationFull &&
+      intentAfter.issueKeyFull === intentBefore.issueKeyFull &&
+      intentAfter.generation === intentBefore.generation &&
+      intentAfter.activatedAt === intentBefore.activatedAt &&
+      intentAfter.promptedAt === intentBefore.promptedAt &&
+      intentAfter.expiresAt === intentBefore.expiresAt,
+    intentAfter === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({ state: intentAfter.state, terminalAt: intentAfter.terminalAt }),
+  );
+
+  // The ordinary generated message id this lane states the withdrawal under is bound to the caller
+  // identity of the receipt that message was admitted as before any audit is derived from it, so the
+  // derivation below can only name a row of this conversation.
+  const callerBound = receiptBefore !== null && digest(messageId) === receiptBefore.callerDigest;
+  check(
+    "the generated message id this lane derives the withdrawal under is the admitted receipt's own caller identity",
+    callerBound,
+    'message_unbound',
+  );
+  if (!callerBound) return;
+
+  // The one withdrawal: the product's own deterministic event of this tenant, verification, conversation
+  // and message, at the cutoff, with the closed terminal detail. The derivation is the compiled
+  // service's, never restated here, and the row is compared against it.
+  const { retentionWithheldEventId } = (() => {
+    try {
+      return apiRequire('./dist/conversations/retention-service.js');
+    } catch {
+      return {};
+    }
+  })();
+  const expectedWithdrawal = typeof retentionWithheldEventId === 'function'
+    ? retentionWithheldEventId({
+      companyId: COMPANY_ID,
+      verificationId: intentBefore.verificationId,
+      conversationId: heldId,
+      clientMessageId: messageId,
+    })
+    : null;
+  check(
+    'the compiled retention service names the deterministic withdrawal of this exact challenge',
+    expectedWithdrawal !== null,
+    'withheld_derivation_unavailable',
+  );
+  const withdrawal = holdAfter?.withdrawals[0] ?? null;
+  check(
+    'that pass wrote exactly one case-scoped `verification_withheld` audit, at the cutoff and under the event id this challenge derives, with the exact closed one-key `expired` detail and no actor or operation',
+    holdAfter !== null &&
+      holdAfter.withdrawals.length === 1 &&
+      expectedWithdrawal !== null &&
+      holdAfter.withdrawalIds[0] === expectedWithdrawal &&
+      withdrawal !== null &&
+      withdrawal.occurredAt === RETENTION_CUTOFF &&
+      withdrawal.terminal === 'expired' &&
+      withdrawal.detailFields === 1 &&
+      withdrawal.actorPresent === false &&
+      withdrawal.operationPresent === false,
+    holdAfter === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({ withdrawals: holdAfter.withdrawals.length, at: withdrawal?.occurredAt ?? null }),
+  );
+  check(
+    'the challenge that was still waiting is expired at the same instant, with no attempt used and the closed `expired` reason, and its intended issuance is the history it was',
+    holdAfter !== null &&
+      holdAfter.verification !== null &&
+      holdAfter.verification.status === 'expired' &&
+      holdAfter.verification.completedAt === RETENTION_CUTOFF &&
+      holdAfter.verification.failureReason === 'expired' &&
+      holdAfter.verification.attemptsUsed === 0 &&
+      holdAfter.issuanceBinding !== null &&
+      holdAfter.issuanceBinding.verificationFull === bindingBefore.verificationFull &&
+      holdAfter.slots === 0 &&
+      holdAfter.verdicts === 0 &&
+      holdAfter.completions === 0,
+    holdAfter === null ? 'the scoped snapshot failed' : JSON.stringify({ status: holdAfter?.verification?.status ?? null }),
+  );
+  check(
+    'the exact hold and the protected provider payload are gone: no delivery is held by that challenge and no payload row stands for that intent',
+    holdAfter !== null && holdAfter.heldLinks === 0 && holdAfter.handles === 0,
+    holdAfter === null ? 'the scoped snapshot failed' : JSON.stringify({ heldLinks: holdAfter.heldLinks, handles: holdAfter.handles }),
+  );
+  check(
+    'the receipt of that message is spent at the cutoff, its witness, checkpoint pointer, checkpoint row and intake fingerprints gone, with its decision, order, caller and server identity kept',
+    after !== null &&
+      receiptAfter !== null &&
+      receiptAfter.state === 'spent' &&
+      receiptAfter.disposedAt === RETENTION_CUTOFF &&
+      receiptAfter.witnessPresent === false &&
+      receiptAfter.checkpointDigest === null &&
+      receiptAfter.decisionDigest === receiptBefore.decisionDigest &&
+      receiptAfter.admissionOrdinal === receiptBefore.admissionOrdinal &&
+      receiptAfter.callerDigest === receiptBefore.callerDigest &&
+      receiptAfter.messageDigest === receiptBefore.messageDigest &&
+      after.checkpoints.length === 0 &&
+      after.intakeFingerprints === 0 &&
+      after.decisions.length === 1 &&
+      after.decisions[0].decisionDigest === before.decisions[0]?.decisionDigest,
+    after === null ? 'the scoped snapshot failed' : JSON.stringify({ receipt: receiptAfter?.state ?? null }),
+  );
+  check(
+    'the exact occupied turn is released, the conversation is retired at its own deadline, and its two committed members, case origin and start row are untouched',
+    after !== null &&
+      after.turns.length === 0 &&
+      after.conversation.retiredAt === RETENTION_CUTOFF &&
+      after.conversation.retireAt === RETENTION_CUTOFF &&
+      after.members.length === before.members.length &&
+      JSON.stringify(after.members) === JSON.stringify(before.members) &&
+      JSON.stringify(after.origins) === JSON.stringify(before.origins) &&
+      after.conversation.idDigest === before.conversation.idDigest &&
+      after.conversation.startDigest === before.conversation.startDigest &&
+      after.conversation.createdAt === before.conversation.createdAt,
+    after === null ? 'the scoped snapshot failed' : JSON.stringify({ turns: after.turns.length, retiredAt: after.conversation.retiredAt }),
+  );
+  check(
+    'no continuation was ever queued for it and none was published, so the unverified hold carried no reply',
+    after !== null && before.continuations.length === 0 && after.continuations.length === 0,
+    after === null ? 'the scoped snapshot failed' : JSON.stringify({ continuations: after.continuations.length }),
+  );
+
+  // 7. One fresh child at the same clock: it changes nothing, of this conversation or of the ledger.
+  const repeat = runQueueChild('--retention-tick', application.url, ledger.url, RETENTION_CUTOFF, {
+    phase: 'retention-active-hold-repeat',
+  });
+  const repeatSummary = repeat.report?.summary ?? null;
+  const factsRepeat = await readRetentionFacts(application.url);
+  const repeated = factsRepeat === null ? null : retentionSlice(factsRepeat, heldId);
+  const holdRepeat = await readActiveHoldFacts(application.url, heldId, messageId);
+  check(
+    'a fresh retention child at the same cutoff answered cleanly, spent nothing, ended nothing, removed nothing and retired nothing again',
+    repeat.ok === true &&
+      repeatSummary !== null &&
+      repeatSummary.spent === 0 &&
+      repeatSummary.released === 0 &&
+      repeatSummary.withheld === 0 &&
+      repeatSummary.deferred === 0 &&
+      repeatSummary.paused === 0 &&
+      repeatSummary.handlesDisposed === 0 &&
+      repeatSummary.handlesRetained === 0 &&
+      repeatSummary.retired === 0,
+    `${JSON.stringify(repeatSummary)} | ${repeat.output}`,
+  );
+  check(
+    'that repeat left every compared application row of this conversation exactly as the first pass wrote it',
+    repeated !== null && after !== null && JSON.stringify(repeated) === JSON.stringify(after),
+    repeated === null ? 'the scoped snapshot failed' : 'state_moved',
+  );
+  check(
+    'the expired challenge, its released hold and its one withdrawal are the same facts after the repeat',
+    holdRepeat !== null &&
+      holdAfter !== null &&
+      JSON.stringify(holdRepeat) === JSON.stringify(holdAfter),
+    holdRepeat === null ? 'the scoped snapshot failed' : 'state_moved',
+  );
+  // The intended issuance is the history the proof path resolves a challenge by, so the whole of its
+  // binding — not only the verification identity — is required to be the same projection in the pending
+  // snapshot, after the pass and after the repeat.
+  check(
+    'the whole issuance binding is one unchanged projection in the pending snapshot, after the pass and after the repeat',
+    holdBefore !== null &&
+      bindingBefore !== null &&
+      holdAfter !== null &&
+      holdRepeat !== null &&
+      JSON.stringify(holdAfter.issuanceBinding) === JSON.stringify(bindingBefore) &&
+      JSON.stringify(holdRepeat.issuanceBinding) === JSON.stringify(bindingBefore),
+    holdBefore === null || holdAfter === null || holdRepeat === null
+      ? 'the scoped snapshot failed'
+      : 'issuance_moved',
+  );
+  check(
+    'the app still records no proof scope for this conversation after the pass and after the repeat: nothing of the hold ever became settled',
+    holdAfter !== null && holdRepeat !== null && holdAfter.proofScopes === 0 && holdRepeat.proofScopes === 0,
+    holdAfter === null || holdRepeat === null
+      ? 'the scoped snapshot failed'
+      : JSON.stringify({ after: holdAfter.proofScopes, repeat: holdRepeat.proofScopes }),
+  );
+
+  // 8. The provider's four record sets again, read whole on its own connection: unchanged, and still
+  // bound to the issuance singleton of this conversation with no check or result of its own.
+  const ledgerAfter = await readQueueLedger(ledger.url);
+  const repeatBinding = factsRepeat === null ? null : heldEvidence(factsRepeat, heldId);
+  check(
+    "the provider ledger's four tenant-scoped sets are exactly the ones read before the cutoff — one issue entry and one acceptance under that verification and issue key, and no check entry and no realized result — and bind to this conversation's own issuance singleton",
+    JSON.stringify(ledgerAfter) === JSON.stringify(ledgerBefore) &&
+      LEDGER_SETS.every((set) => (set === 'issueEntries' || set === 'issueAcceptances'
+        ? ledgerAfter[set].length === 1
+        : ledgerAfter[set].length === 0)) &&
+      repeatBinding !== null &&
+      sameEvidence(ledgerAfter, repeatBinding),
+    repeatBinding === null ? 'the scoped snapshot failed' : ledgerCounts(ledgerAfter),
+  );
+
+  console.log(
+    `RETENTION_ACTIVE_HOLD ${JSON.stringify({
+      cutoff: RETENTION_CUTOFF,
+      issue: HELD_ISSUE_CLOCK,
+      conversation: before.conversation.idDigest,
+      verification: bindingBefore.verificationDigest,
+      proofScopes: holdAfter?.proofScopes ?? null,
+      alias: intentBefore.aliasDigest,
+      intent: intentAfter?.state ?? null,
+      verificationStatus: holdAfter?.verification?.status ?? null,
+      receipts: after?.receipts.length ?? null,
+      withdrawals: holdAfter?.withdrawals.length ?? null,
+      retiredAt: repeated?.conversation.retiredAt ?? null,
+    })} provider.before=${ledgerCounts(ledgerBefore)} provider.after=${ledgerCounts(ledgerAfter)}`,
+  );
+  note(
+    'this is the compiled service port, not a mounted route',
+    'one retention tick child composed the composition\'s own retention service on its one injected clock and mounted nothing: no listener, route, request or proxy is part of this observation',
+  );
+  note(
+    "the cutoff and the challenge deadline are the same instant, and the pass that reached it ran first",
+    `the conversation was due at ${RETENTION_CUTOFF} and the challenge it still held was prepared to exactly that instant — the earlier of that retirement and a receipt recovery window it never reached — and the compiled retention tick ran directly there with no challenge-expiry pass before it, so the shared rule judged the tie at its own deadline and answered \`expired\``,
+  );
+}
+
 const ROLE_RUNNERS = {
   '--state': runStateChild,
   '--page': runPageChild,
@@ -7313,6 +7922,7 @@ async function runMode() {
   // composition's own service ports on one pair, so neither needs the assistant's two values.
   if (MODE === '--retention-bound') return retentionBoundJourney(application, ledger);
   if (MODE === '--retention-held') return retentionHeldJourney(application, ledger);
+  if (MODE === '--retention-active-hold') return retentionActiveHoldJourney(application, ledger);
   // The operator-progression lane requests and reads through the customer's own ports and drives the
   // compiled operator case service from its own children: it drafts nothing, so it needs no assistant.
   if (MODE === '--operator-progression') return operatorProgressionJourney(application, ledger);

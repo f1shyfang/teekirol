@@ -3483,7 +3483,9 @@ async function readAdmissionState(conversationId) {
  * `total` is every intake block of the scope asked for — the whole tenant when no case is named, one
  * case's own when one is, and the blocks recorded before any case existed when `caseId` is `null` —
  * `shape` the ones the body-shape stage refused, and `encoding` the ones the media and coding stage
- * refused. Counts only: no row value, identifier or instant leaves this function.
+ * refused. `groups` is those same rows grouped by stage, outcome and rule, so a scope a request left
+ * alone is the same groups in the same order and a row it moved cannot hide behind two of the three
+ * counts. Counts only: no row value, identifier or instant leaves this function.
  */
 async function readRefusalAudit(caseId = undefined) {
   const client = new PrismaClient({ datasourceUrl: pair().application.url });
@@ -3501,7 +3503,26 @@ async function readRefusalAudit(caseId = undefined) {
     const encoding = await client.guardDecisionRecord.count({
       where: { ...scope, winningRule: 'unsupported_encoding' },
     });
-    return { total, shape, encoding };
+    const rows = await client.guardDecisionRecord.findMany({
+      where: scope,
+      select: { stage: true, outcome: true, winningRule: true },
+    });
+    const counted = new Map();
+    for (const row of rows) {
+      const group = { stage: row.stage, outcome: row.outcome, rule: row.winningRule ?? '' };
+      const key = JSON.stringify(group);
+      counted.set(key, (counted.get(key) ?? 0) + 1);
+    }
+    return {
+      total,
+      shape,
+      encoding,
+      groups: [...counted.entries()]
+        .map(([key, count]) => ({ ...JSON.parse(key), count }))
+        .sort((left, right) => left.stage.localeCompare(right.stage)
+          || left.outcome.localeCompare(right.outcome)
+          || left.rule.localeCompare(right.rule)),
+    };
   } catch {
     return null;
   } finally {
@@ -4208,6 +4229,14 @@ async function runSdkJourney({ sdk, firstApplication }) {
     beforeSecond,
     requested,
     verified,
+    // The receipt of the send this journey's first message was admitted with, for the send bound lane.
+    acceptedSend: {
+      conversationId: send.conversationId,
+      clientMessageId: send.clientMessageId,
+      messageId: send.messageId,
+      acceptedAt: send.acceptedAt,
+      status: send.status,
+    },
     // The exact `H` the surface issued for the challenge this run proved, for the parser block only.
     challengeId: answerable.challenge.challengeId,
     observedLane,
@@ -4405,6 +4434,39 @@ function sameAdmissionState(left, right) {
     && left.visibility === right.visibility
     && left.conversations === right.conversations
   );
+}
+
+/**
+ * Whether the tenant's named intake block rows are the same set after a request as before it.
+ *
+ * The identities are compared as a set rather than as a count, so a request that appended one block
+ * and replaced another is told apart from one that wrote nothing: an unchanged set, of the same size,
+ * with no earlier row gone.
+ */
+function sameDecisionRows(left, right) {
+  if (left === null || left === undefined || right === null || right === undefined) return false;
+  const seen = new Set(right.map((row) => row.decisionId));
+  return right.length === left.length && left.every((row) => seen.has(row.decisionId));
+}
+
+/**
+ * Whether two mounted snapshots of one conversation hold the same admission rows.
+ *
+ * Receipt identities, the occupied turn, the transcript counts and members, and the checkpoints are
+ * compared whole, so a request that added or rewrote any of them is reported rather than passed. The
+ * receipt's own mutable status and the tenant's decision groups are left out: the first is what a
+ * cadence may rewrite, and the second is compared by identity by the caller instead.
+ */
+function sameMountedRows(left, right) {
+  if (left === null || right === null) return false;
+  return JSON.stringify(receiptIdentities(left)) === JSON.stringify(receiptIdentities(right))
+    && JSON.stringify(left.turns) === JSON.stringify(right.turns)
+    && JSON.stringify(left.transcript) === JSON.stringify(right.transcript)
+    && JSON.stringify(left.members) === JSON.stringify(right.members)
+    && JSON.stringify(checkpointIdentities(left)) === JSON.stringify(checkpointIdentities(right))
+    && left.admissions === right.admissions
+    && left.visibility === right.visibility
+    && left.conversations === right.conversations;
 }
 
 /**
@@ -4849,6 +4911,243 @@ async function runSizeBoundaryLane(start) {
     `the refused ${WIRE_BOUND + 1}-byte body wrote no admission state`,
     afterOver !== null && sameAdmissionState(before, afterOver),
     'state_moved',
+  );
+}
+
+/**
+ * Phase: the same transport bound on the concrete Send operation, in the opt-in parser-contract slice.
+ *
+ * The entity is the journey's own first message — the exact `M1` and `M1_TEXT` this run already holds
+ * an accepted receipt for — as the route's own `SendMessageRequest`, padded with legal JSON
+ * whitespace, so it is a well-formed, authorized replay of that one message at a chosen wire size and
+ * nothing else: no second message id, no fresh text and no adversarial value. At exactly the declared
+ * bound the surface answers the ordinary `202` receipt again, and one byte more is the contract's
+ * declared `413 payload_too_large`, judged by the installed artifact like every other answer here.
+ *
+ * The refusal is the transport's own, decided before the wire policy is consulted, so neither request
+ * may append a scoped intake decision or an audit row and neither may move the admission or visibility
+ * counters, the tenant's conversations, the receipt, the turn or a transcript member. The receipt's
+ * identity and instant are read back from this driver's own connection at each step rather than taken
+ * from the answer just read, and the Start lane's own bound stays exactly what it asserts.
+ */
+async function runSendSizeBoundaryLane(journey) {
+  const conversationId = journey.conversationId;
+  const accepted = journey.acceptedSend ?? null;
+  const headers = {
+    authorization: `Bearer ${BEARER}`,
+    'x-teekirol-subject': SUBJECT,
+    'content-type': 'application/json',
+  };
+  const sendPath = `${BASE_PATH}/${conversationId}/messages`;
+  /** The journey's own send DTO at one exact wire size: the route's body, then JSON whitespace. */
+  const minimal = JSON.stringify({ clientMessageId: M1, text: M1_TEXT });
+  /** The bound is bytes, so the padding is measured as the body's own encoded width, never as chars. */
+  const minimalBytes = Buffer.byteLength(minimal, 'utf8');
+  const sizedBody = (bytes) => `${minimal}${' '.repeat(bytes - minimalBytes)}`;
+
+  const boundUsable = Number.isSafeInteger(WIRE_BOUND) && WIRE_BOUND > minimalBytes;
+  const conversationUsable = UUID.test(conversationId ?? '');
+  const receiptUsable = accepted !== null
+    && accepted.clientMessageId === M1
+    && accepted.status === 'accepted'
+    && UUID.test(accepted.messageId ?? '')
+    && Number.isFinite(Date.parse(accepted.acceptedAt ?? ''));
+  check(
+    'the artifact declares the request byte bound this send lane holds',
+    boundUsable,
+    'no_declared_bound',
+  );
+  check(
+    'the journey owns the canonical conversation this send lane replays',
+    conversationUsable,
+    'conversation_noncanonical',
+  );
+  check(
+    'the journey holds the accepted receipt of the exact M1 this send lane replays',
+    receiptUsable,
+    'accepted_receipt_unavailable',
+  );
+  if (!boundUsable || !conversationUsable || !receiptUsable) return;
+
+  const before = await readMountedState(conversationId);
+  const caseId = before?.caseId ?? null;
+  const decisionsBefore = await readRefusalDecisionRows();
+  const auditBefore = await readRefusalAudit(caseId ?? undefined);
+  const admissionBefore = await readAdmissionState(conversationId);
+  const readable = before !== null
+    && caseId !== null
+    && UUID.test(caseId)
+    && decisionsBefore !== null
+    && auditBefore !== null
+    && admissionBefore !== null;
+  check(
+    'the conversation this send lane replays, its case audit and its admission are readable',
+    readable,
+    before === null ? 'observation_unavailable' : 'case_unattached',
+  );
+  if (!readable) return;
+
+  const bounded = await streamedRequest({ path: sendPath, headers, body: sizedBody(WIRE_BOUND) });
+  check(
+    `the chunked send replay at ${WIRE_BOUND} wire bytes reached the listener`,
+    bounded.ok && bounded.status !== 0,
+    `status=${bounded.status}`,
+  );
+  checkCurlSuccess(`the send replay at exactly ${WIRE_BOUND} wire bytes`, bounded, 'send');
+  check(
+    'the replay at the bound is the receipt this journey already holds, on its own conversation',
+    bounded.body?.conversationId === conversationId
+      && bounded.body?.clientMessageId === M1
+      && bounded.body?.status === 'accepted'
+      && bounded.body?.messageId === accepted.messageId
+      && bounded.body?.acceptedAt === accepted.acceptedAt,
+  );
+  check(
+    'that receipt answer names two distinct canonical identities: its own conversation and its own server message',
+    UUID.test(bounded.body?.conversationId ?? '')
+      && UUID.test(bounded.body?.messageId ?? '')
+      && bounded.body.messageId !== bounded.body.conversationId,
+    'response_ids_noncanonical',
+  );
+  const committed = await readMountedState(conversationId);
+  const stored = receiptFor(committed, M1);
+  check(
+    'the committed scoped receipt is the identity and instant that answer replayed',
+    stored !== null
+      && stored.messageId === bounded.body?.messageId
+      && stored.acceptedAt === instantOf(bounded.body?.acceptedAt),
+    stored === null ? 'receipt_absent' : 'receipt_mismatch',
+  );
+  const decisionsAfterBound = await readRefusalDecisionRows();
+  const auditAfterBound = await readRefusalAudit(caseId);
+  const admissionAfterBound = await readAdmissionState(conversationId);
+  check(
+    'the replay at the bound appended no scoped intake decision and removed none',
+    sameDecisionRows(decisionsBefore, decisionsAfterBound),
+    `before=${decisionsBefore.length} after=${decisionsAfterBound?.length ?? 'unreadable'}`,
+  );
+  check(
+    'the replay at the bound recorded no refusal of either audit rule on this case and left its scoped groups unchanged',
+    auditAfterBound !== null
+      && auditAfterBound.total === auditBefore.total
+      && auditAfterBound.shape === auditBefore.shape
+      && auditAfterBound.encoding === auditBefore.encoding
+      && JSON.stringify(auditAfterBound.groups) === JSON.stringify(auditBefore.groups),
+    `total=${auditAfterBound?.total ?? 'unreadable'}`,
+  );
+  check(
+    'the replay at the bound moved neither this conversation nor its tenant',
+    admissionAfterBound !== null && sameAdmissionState(admissionBefore, admissionAfterBound),
+    'state_moved',
+  );
+  check(
+    'the replay at the bound added no receipt, turn, checkpoint or transcript member',
+    sameMountedRows(before, committed),
+    committed === null ? 'observation_unavailable' : 'state_moved',
+  );
+
+  const over = await streamedRequest({ path: sendPath, headers, body: sizedBody(WIRE_BOUND + 1) });
+  check(
+    `the chunked send body at ${WIRE_BOUND + 1} wire bytes reached the listener`,
+    over.ok && over.status !== 0,
+    `status=${over.status}`,
+  );
+  checkCurlFailure(`the same send body at ${WIRE_BOUND + 1} wire bytes`, over, {
+    operation: 'send',
+    code: 'payload_too_large',
+  });
+  check(
+    `the ${WIRE_BOUND + 1}-byte refusal claims no conversation state`,
+    over.body?.error !== undefined
+      && over.body?.conversationId === undefined
+      && over.body?.access === undefined
+      && over.body?.verificationState === undefined,
+  );
+  check(
+    `the ${WIRE_BOUND + 1}-byte refusal is the transport's own, carrying no wait and no challenge`,
+    (over.headers['retry-after'] ?? null) === null && (over.headers['www-authenticate'] ?? null) === null,
+  );
+  const decisionsAfterOver = await readRefusalDecisionRows();
+  const auditAfterOver = await readRefusalAudit(caseId);
+  const admissionAfterOver = await readAdmissionState(conversationId);
+  const afterOver = await readMountedState(conversationId);
+  check(
+    `the ${WIRE_BOUND + 1}-byte refusal appended no scoped intake decision and removed none`,
+    sameDecisionRows(decisionsBefore, decisionsAfterOver),
+    `before=${decisionsBefore.length} after=${decisionsAfterOver?.length ?? 'unreadable'}`,
+  );
+  check(
+    `the ${WIRE_BOUND + 1}-byte refusal recorded no refusal of either audit rule on this case and left its scoped groups unchanged`,
+    auditAfterOver !== null
+      && auditAfterOver.total === auditBefore.total
+      && auditAfterOver.shape === auditBefore.shape
+      && auditAfterOver.encoding === auditBefore.encoding
+      && JSON.stringify(auditAfterOver.groups) === JSON.stringify(auditBefore.groups),
+    `total=${auditAfterOver?.total ?? 'unreadable'}`,
+  );
+  check(
+    `the ${WIRE_BOUND + 1}-byte refusal moved neither this conversation nor its tenant`,
+    admissionAfterOver !== null && sameAdmissionState(admissionBefore, admissionAfterOver),
+    'state_moved',
+  );
+  check(
+    'both requests together left the receipt, turn, checkpoint and transcript rows as they found them',
+    sameMountedRows(before, afterOver),
+    afterOver === null ? 'observation_unavailable' : 'state_moved',
+  );
+
+  // A failed contributing check means the block did not hold, so it writes no sample: the count is
+  // stated instead and any earlier file of that name is left where it is.
+  if (failed !== 0) {
+    console.log(`observation send-bound written=false contributing_checks_failed=${failed}`);
+    return;
+  }
+  // The bounded sample an independent SQL reader correlates with: the two conversations' digests, the
+  // replayed receipt's own identifiers digested and its acceptance instant, the two staged answers,
+  // the case's audit scope and the durable counts — never a raw body, token or proxy line.
+  const sample = {
+    conversation: digest(conversationId),
+    card: {
+      clientMessageId: digest(M1),
+      messageId: digest(accepted.messageId),
+      // The exact receipt's own decision: the identity an independent SQL reader resolves, digested.
+      decision: stored?.decisionId === null || stored?.decisionId === undefined
+        ? null
+        : digest(stored.decisionId),
+      acceptedAt: accepted.acceptedAt,
+    },
+    staged: { bound: bounded.status, over: over.status },
+    audit: {
+      case: digest(caseId),
+      decisions: afterOver?.decisions ?? null,
+      refusals: auditAfterOver,
+      // The case's own intake blocks, each digested and the set sorted: identities by difference,
+      // never a raw id and never a bare count two requests could each explain.
+      blocks: decisionsAfterOver === null
+        ? null
+        : decisionsAfterOver
+          .filter((row) => row.caseId === caseId)
+          .map((row) => digest(row.decisionId))
+          .sort(),
+    },
+    counts: afterOver === null
+      ? null
+      : {
+        receipts: afterOver.receipts.length,
+        turns: afterOver.turns.length,
+        members: afterOver.members.length,
+        transcript: afterOver.transcript,
+        admissions: afterOver.admissions,
+        visibility: afterOver.visibility,
+        conversations: afterOver.conversations,
+        cases: afterOver.cases,
+      },
+  };
+  const path = writeMountedObservationFile('http-fixture-send-bound-observation.json', sample);
+  console.log(
+    path === null
+      ? `observation send-bound written=false bound=${sample.staged.bound} over=${sample.staged.over}`
+      : `observation send-bound written=true digest=${digest(readFileSync(path, 'utf8'))}`,
   );
 }
 
@@ -9810,6 +10109,9 @@ async function main() {
 
   // ---- phase 7: the contract's transport bound, streamed as ordinary chunks under the same key.
   await runSizeBoundaryLane(journey.start);
+
+  // ---- phase 7b: the same bound on the concrete Send operation, in the opt-in parser-contract slice.
+  if (PARSER_CONTRACT) await runSendSizeBoundaryLane(journey);
 
   // ---- phase 8: the same surface over ordinary curl, on a second conversation of this fixture.
   const curlLane = await runCurlWireLane({ preCaseCursor: journey.firstPageCursor });
