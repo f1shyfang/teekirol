@@ -65,10 +65,94 @@ setup_tools() {
   manifest "tools  node=$(node --version)  npm=$(npm --version)  pnpm=$PNPM_WANT@$pnpm_home  tsc=$([ "$want_tsc" = 1 ] && printf '%s' "$TSC_WANT" || printf absent)"
 }
 
+# One allowlisted identity for exactly one inspected image: `inspect_image <ref> <docker command>`.
+# The raw `docker image inspect` JSON is parsed by the pinned Node rather than by a Go template,
+# because `join .RepoDigests` fails on clients that decode the field as []interface {}. The command is
+# passed in, so the isolated lane reuses its own drun. The printed line keeps the old layout,
+# `id os/arch refs`, but each field is rebuilt from validated values, and a refusal is one bounded
+# token on stderr: the raw JSON never leaves this function.
+inspect_image() {
+  local ref="${1:?inspect-image: expected an image reference}"; shift
+  [ "$#" -ge 1 ] || die 'inspect-image: expected the docker command to use: <ref> <docker|drun>'
+  local json identity
+  json="$("$@" image inspect "$ref" 2>/dev/null)" \
+    || die "inspect-image: the image cannot be inspected: $ref"
+  identity="$(printf '%s' "$json" | node -e "$(cat <<'JS'
+"use strict";
+
+// The digest, RepoDigest and reference forms this allowlist accepts: one algorithm, lowercase hex.
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+const ENTRY = /^([^@\s]+)@(sha256:[0-9a-f]{64})$/;
+
+function fail(token) {
+  process.stderr.write("inspect-image: " + token + " " + process.argv[1] + "\n");
+  process.exit(3);
+}
+
+// The names one official-library repository may carry in its RepoDigests. Anything outside that
+// family, another registry or a namespaced repository, is only ever matched by its own spelling.
+function acceptedNames(name) {
+  let leaf = name;
+  for (const prefix of ["docker.io/library/", "index.docker.io/library/", "library/"]) {
+    if (leaf.startsWith(prefix)) { leaf = leaf.slice(prefix.length); break; }
+  }
+  if (leaf === "" || leaf.includes("/")) return [name];
+  return [name, leaf, "docker.io/library/" + leaf, "library/" + leaf, "index.docker.io/library/" + leaf];
+}
+
+const ref = process.argv[1];
+if (typeof ref !== "string" || ref === "") fail("no-reference");
+let name = ref;
+let pinned = null;
+const at = ref.indexOf("@");
+if (at !== -1) {
+  if (ref.indexOf("@", at + 1) !== -1) fail("reference-at");
+  name = ref.slice(0, at);
+  pinned = ref.slice(at + 1);
+  if (!DIGEST.test(pinned)) fail("reference-digest");
+}
+if (name.lastIndexOf(":") > name.lastIndexOf("/")) name = name.slice(0, name.lastIndexOf(":"));
+if (name === "") fail("reference-name");
+
+let parsed;
+try {
+  parsed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+} catch (error) {
+  fail("inspect-parse");
+}
+const images = Array.isArray(parsed) ? parsed : [parsed];
+if (images.length !== 1) fail("inspect-count");
+const image = images[0];
+if (image === null || typeof image !== "object" || Array.isArray(image)) fail("inspect-shape");
+
+if (typeof image.Id !== "string" || image.Id.length !== 71 || !DIGEST.test(image.Id)) fail("image-id");
+const os = image.Os !== undefined ? image.Os : image.OS;
+const arch = image.Architecture !== undefined ? image.Architecture : image.Arch;
+if (os !== "linux") fail("image-os");
+if (arch !== "amd64") fail("image-arch");
+if (!Array.isArray(image.RepoDigests)) fail("repo-digests");
+
+const names = new Set(acceptedNames(name));
+const matched = [];
+for (const entry of image.RepoDigests) {
+  const parts = ENTRY.exec(typeof entry === "string" ? entry : "");
+  if (parts === null || entry !== parts[0]) fail("repo-digest-entry");
+  if (!names.has(parts[1])) continue;
+  if (pinned !== null && parts[2] !== pinned) continue;
+  matched.push(entry);
+}
+if (matched.length === 0) fail("repo-digest-absent");
+matched.sort();
+process.stdout.write(image.Id + " " + os + "/" + arch + " " + matched.join(",") + "\n");
+JS
+)" "$ref")" || die "inspect-image: the inspected image is not the requested identity: $ref"
+  printf '%s\n' "$identity"
+}
+
 db_seeded() {
   local identity
   run seeded-pull -- docker pull postgres:16-alpine
-  identity="$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{join .RepoDigests ","}}' postgres:16-alpine)"
+  identity="$(inspect_image postgres:16-alpine docker)"
   manifest "existing-seeded-image  $identity  arch=$(uname -m)  shm=default-64MiB-not-measured"
   note 'the existing seeded lane keeps the mutable postgres:16-alpine and dockerd default 64 MiB /dev/shm; the pinned 512 MiB lane is separate'
   run seeded-postgres -- pnpm --filter @teekirol/db verify:postgres
@@ -88,9 +172,8 @@ db_api() {
     compose="$(docker compose version --short 2>/dev/null || docker compose version 2>/dev/null | awk '{print $NF}')"
     manifest "docker  client=$docker_client  server=$docker_server  compose=$compose"
     run pull-pinned-image -- docker pull --platform linux/amd64 "$PG_WANT"
-    identity="$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{join .RepoDigests ","}}' "$PG_WANT")"
+    identity="$(inspect_image "$PG_WANT" docker)"
     manifest "pinned-image  $identity"
-    case "$identity" in *'linux/amd64'*"${PG_WANT#*@}"*) : ;; *) die "db-api: the observed image is not the pinned linux/amd64 digest: $identity" ;; esac
     docker run -d --name "$name" --platform linux/amd64 --shm-size 512m -e POSTGRES_USER="$user" \
       -e POSTGRES_PASSWORD="$secret" -e POSTGRES_DB="$db" -p '127.0.0.1::5432' "$PG_WANT" > /dev/null
     shm="$(docker inspect --format '{{.HostConfig.ShmSize}}' "$name")"
@@ -308,12 +391,7 @@ isolated() (
     run runtime-pull -- drun pull --platform linux/amd64 "$RUNTIME_IMAGE" \
       || blocked 'egress-isolation=the pinned linux/amd64 runtime image could not be acquired from the public registry'
   fi
-  image_line="$(drun image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{join .RepoDigests ","}}' "$RUNTIME_IMAGE")" \
-    || die "isolated: the pinned runtime image cannot be inspected: $RUNTIME_IMAGE"
-  case "$image_line" in
-    *'linux/amd64'*"${RUNTIME_IMAGE#*@}"*) : ;;
-    *) die "isolated: the observed runtime image is not the pinned linux/amd64 digest: $image_line" ;;
-  esac
+  image_line="$(inspect_image "$RUNTIME_IMAGE" drun)"
   manifest "runtime-image  $image_line  platform=linux/amd64  pull=never  docker=unix:$socket"
 
   printf 'conversations-ci sentinel: this file is never mounted and must stay unreadable and unwritable\n' > "$sentinel"
