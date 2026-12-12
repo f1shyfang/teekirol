@@ -235,7 +235,7 @@
  * with all five variables named every read has to answer, and a snapshot that appears or disappears is
  * a failed state check. Nothing of the recorder reaches a child environment.
  *
- * Three explicit modes replace the journey below, each selected by naming exactly one of them on the
+ * Explicit modes replace the journey below, each selected by naming exactly one of them on the
  * command line, each on its own pair, each with its own fixed identities and its own deterministic
  * assistant. `--mounted-intake` exercises the admitted send's dropped `202` and its committed
  * receipt, checkpoint and turn across a fresh compiled process, that start key and that message id
@@ -252,13 +252,18 @@
  * first messages racing for a second first conversation's own turn, each pair released only once both
  * requests had reached their own Fetch — then both listeners closed, an ordinary process restarted and
  * both admitted receipts recovered bodylessly, with no answer dropped anywhere in that mode. None of
- * the three runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes, and each reports
+ * them runs the flag-off, startup-refusal, wire, size, `curl` or negative lanes, and each reports
  * the cases it deliberately leaves unproven. `--mounted-origin-rollout` is the one mode that starts a
  * process of *another* tree: it hands over from the pinned previous fence-aware binary, puts its own
  * ordinary legacy traffic through that process and through the same tree as a rollback, holds one
  * Conversations turn across the whole ordered handoff, and finishes it with one ordinary proof of its
  * own challenge once the candidate returns. It moves no SQL: the cutover rehearsal is a
- * separate command and its evidence is never restated here.
+ * separate command and its evidence is never restated here. `--mounted-page-append` walks the
+ * ordinary append boundary of one verified transcript: the size-one first page of its settled order
+ * and the continuation that page really issues, kept as the exact token; one distinct verified
+ * follow-up whose own inbound and guarded reply are the two rows appended after the original three;
+ * and that token resumed after the commit to its null end beside a fresh first page and walk of the
+ * whole appended order.
  *
  * A third loopback port is chosen by this file for the refusal's assistant origin, and it is never
  * either of the two above: the refused boot must reach an assistant of its own, not a listener this
@@ -300,6 +305,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { contractShapeIssues, declaredAnswer } from './lib/contract-answers.mjs';
 import { readContractArtifact } from './lib/contract-artifact.mjs';
+import { createExclusiveFile } from './lib/exclusive-artifact.mjs';
 import { InstalledArtifactRefusal, resolveInstalledContractArtifact } from './lib/installed-artifact.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('../../../', import.meta.url)));
@@ -523,7 +529,7 @@ function sparePort(base) {
 const AI_MISMATCH_PORT = sparePort(AI_PORT);
 
 /**
- * The three selectable modes of this file, and the one this run selected.
+ * The selectable modes of this file, and the one this run selected.
  *
  * With no argument this driver is the ordinary journey documented above: flag off, provisioning, the
  * two startup refusals, the SDK journey, the wire, size and `curl` lanes and the observation. A mode
@@ -573,6 +579,21 @@ const AI_MISMATCH_PORT = sparePort(AI_PORT);
  *                          decision, and the proof bounds exactly as the lock settled them. What that
  *                          last refusal states is that this lock renewed nothing; renewal after an
  *                          expiry is the compiled prepared-recovery lane's own observation.
+ *   --mounted-page-append  the ordinary append boundary of one verified transcript over one compiled
+ *                          listener, on its own pair named together by
+ *                          `CONVERSATIONS_HTTP_PAGE_APPEND_APPLICATION_DSN` and `…_LEDGER_DSN`: one
+ *                          authorized start, one predetermined factual message and one ordinary proof
+ *                          that settles the case, then the three members one admission, one issuance
+ *                          and one completion committed independently — the receipt's inbound, the
+ *                          issued prompt and the guarded reply — with the slot released; the size-one
+ *                          first page of that order and the continuation it really issues, walked once
+ *                          as a baseline and kept as the exact token resumed later; then one distinct
+ *                          follow-up message on the same verified conversation, whose committed inbound
+ *                          and guarded reply follow the original three with its receipt compared
+ *                          against the answer's own identity and instant; the token issued before the
+ *                          append read again to its null end, answering exactly its original suffix
+ *                          and nothing appended; and a new first page with a fresh cursor walk
+ *                          delivering the whole appended order.
  *   --mounted-origin-rollout
  *                          one ordinary process handoff of an origin cutover, on one loopback port
  *                          reused in order. The approved previous fence-aware tree is named by
@@ -628,6 +649,7 @@ const MOUNTED_MODE_FLAGS = [
   '--mounted-single-turn',
   '--mounted-first-writer',
   '--mounted-proof-bounds',
+  '--mounted-page-append',
   '--mounted-origin-rollout',
 ];
 /** The one opt-in this file reads from its own argv: the parser-only block, never an environment. */
@@ -998,6 +1020,10 @@ const PROOF_BOUNDS_PAIR = namedPair(
   'CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN',
   'CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN',
 );
+const PAGE_APPEND_PAIR = namedPair(
+  'CONVERSATIONS_HTTP_PAGE_APPEND_APPLICATION_DSN',
+  'CONVERSATIONS_HTTP_PAGE_APPEND_LEDGER_DSN',
+);
 const ROLLOUT_PAIR = namedPair(
   'CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN',
   'CONVERSATIONS_HTTP_ROLLOUT_LEDGER_DSN',
@@ -1027,6 +1053,13 @@ const MODE_PAIRS = {
       'CONVERSATIONS_HTTP_PROOF_BOUNDS_LEDGER_DSN',
     ],
   },
+  '--mounted-page-append': {
+    pair: PAGE_APPEND_PAIR,
+    variables: [
+      'CONVERSATIONS_HTTP_PAGE_APPEND_APPLICATION_DSN',
+      'CONVERSATIONS_HTTP_PAGE_APPEND_LEDGER_DSN',
+    ],
+  },
   '--mounted-origin-rollout': {
     pair: ROLLOUT_PAIR,
     variables: ['CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN', 'CONVERSATIONS_HTTP_ROLLOUT_LEDGER_DSN'],
@@ -1047,6 +1080,7 @@ for (const [flag, candidate] of [
   ['CONVERSATIONS_HTTP_TURN_APPLICATION_DSN', TURN_PAIR],
   ['CONVERSATIONS_HTTP_FIRST_WRITER_APPLICATION_DSN', FIRST_WRITER_PAIR],
   ['CONVERSATIONS_HTTP_PROOF_BOUNDS_APPLICATION_DSN', PROOF_BOUNDS_PAIR],
+  ['CONVERSATIONS_HTTP_PAGE_APPEND_APPLICATION_DSN', PAGE_APPEND_PAIR],
   ['CONVERSATIONS_HTTP_ROLLOUT_APPLICATION_DSN', ROLLOUT_PAIR],
 ]) {
   if (candidate === null) continue;
@@ -4872,6 +4906,19 @@ const BOUNDS_SUBMISSIONS = Object.freeze([
 ]);
 const BOUNDS_TEXT = 'Hello, I would like to confirm the details of my appointment.';
 
+/**
+ * The mounted page-append lane's own fixed inputs: one start key, the first message and the one
+ * submission that proves it, and one distinct follow-up message.
+ *
+ * All four are predetermined literals of this lane, so the boundary it walks is the same two ordinary
+ * turns on every run: the first admitted before any proof and settled by that submission, the second
+ * an ordinary verified follow-up of the same conversation that issues no challenge of its own.
+ */
+const PAGE_APPEND_START_KEY = 'eeee0001-0001-4001-8001-000000000001';
+const PAGE_APPEND_MESSAGE = 'eeee0002-0002-4002-8002-000000000002';
+const PAGE_APPEND_SUBMISSION = 'eeee0003-0003-4003-8003-000000000003';
+const PAGE_APPEND_FOLLOW_UP = 'eeee0004-0004-4004-8004-000000000004';
+
 /** One stored instant as this driver compares it, and null when the row holds none. */
 function instantOf(value) {
   if (value === null || value === undefined) return null;
@@ -4911,6 +4958,11 @@ function transcriptCount(state, role, provenance) {
   return (state?.transcript ?? [])
     .filter((row) => row.role === role && row.provenance === provenance)
     .reduce((total, row) => total + row.count, 0);
+}
+
+/** One audit kind's count in a bounded mounted snapshot, and zero when the case holds no such row. */
+function auditKindCount(state, kind) {
+  return (state?.audits ?? []).find((row) => row.kind === kind)?.count ?? 0;
 }
 
 /**
@@ -5608,6 +5660,25 @@ function writeMountedObservationFile(name, observation) {
   writeFileSync(path, `${JSON.stringify(observation, null, 2)}\n`, { mode: 0o600 });
   chmodSync(path, 0o600);
   return path;
+}
+
+/**
+ * Create one lane's observation at its fixed name, privately and only where nothing already holds it.
+ *
+ * A retained root belongs to the operator and this driver may add its own file to it, but it may not
+ * replace what a previous run left there: if a stale observation of the same name is already present,
+ * writing over it would turn an earlier run's evidence into this run's and re-score it as fresh. So
+ * the create is exclusive — `flag: 'wx'` in the same call that writes the contents, with mode `0600`
+ * from the instant the file exists — which reuses the one implementation of that elsewhere in this
+ * suite rather than a second copy of it. A refusal is answered as one fixed fact with no path in it:
+ * which entry blocked the write, and where it lives, is the operator's private business and never
+ * becomes a line of this run's output.
+ */
+function writeMountedObservationFileExclusive(name, observation) {
+  if (RETAINED_ROOT === null) return { observed: 'unnamed', path: null };
+  const path = join(RETAINED_ROOT, name);
+  const { created } = createExclusiveFile(path, `${JSON.stringify(observation, null, 2)}\n`);
+  return created ? { observed: 'created', path } : { observed: 'prior_artifact', path: null };
 }
 
 /** Report what a mounted lane proved and what it deliberately leaves unproven, in static words. */
@@ -7558,6 +7629,551 @@ async function runMountedFirstWriterLane({ sdk }) {
   }
 }
 
+// -------------------------------------------------------------- the mounted page-append lane
+
+/**
+ * The `CaseMessage` reply link of every guarded reply of one conversation, scoped to its own case.
+ *
+ * `readMountedState` carries the committed membership but not the stored reply target, so this is the
+ * one further read the append boundary needs: for each `model_reply` member of this conversation, the
+ * receipt of the turn it answers — that receipt's client message id and admitted message id — and the
+ * id its own `inReplyToMessageId` names. The join is scoped by this company, by this conversation's
+ * case and by the visibility row of that same member, so no reply of another case can be read as one
+ * of these. Identifiers leave this function only as values this driver compares and never as a line.
+ */
+async function readMountedReplyTargets(conversationId) {
+  const client = new PrismaClient({ datasourceUrl: pair().application.url });
+  try {
+    const rows = await client.$queryRawUnsafe(
+      `SELECT receipt."clientMessageId"::text AS client_message_id,
+              receipt."messageId"::text AS inbound_message_id,
+              reply."messageId"::text AS reply_message_id,
+              COALESCE(reply."inReplyToMessageId"::text, '') AS reply_to
+         FROM "CaseMessage" reply
+         JOIN "Conversation" c
+           ON c."companyId" = reply."companyId" AND c."caseId" = reply."caseId"
+         JOIN "ConversationMessageVisibility" v
+           ON v."companyId" = reply."companyId" AND v."messageId" = reply."messageId"
+          AND v."conversationId" = c."conversationId"
+          AND v."role" = 'assistant' AND v."provenance" = 'model_reply'
+         JOIN "ConversationReceipt" receipt
+           ON receipt."companyId" = c."companyId" AND receipt."conversationId" = c."conversationId"
+          AND receipt."messageId" = reply."inReplyToMessageId"
+        WHERE c."companyId" = $1::uuid AND c."conversationId" = $2::uuid
+        ORDER BY v."sequence" ASC`,
+      COMPANY_ID,
+      conversationId,
+    );
+    return rows.map((row) => ({
+      clientMessageId: row.client_message_id,
+      inboundMessageId: row.inbound_message_id,
+      replyMessageId: row.reply_message_id,
+      replyTo: row.reply_to ?? '',
+    }));
+  } catch {
+    return null;
+  } finally {
+    await client.$disconnect().catch(() => undefined);
+  }
+}
+
+/**
+ * One bounded walk from a continuation this surface issued, as the members and roles it delivered.
+ *
+ * The token is followed only while the surface keeps issuing one, so a page that answers a token it
+ * already answered cannot make this loop run forever: `maxSteps` is a bound of this lane, and an end
+ * that is not `null` is reported as not ended rather than as a finished walk. Every continued page is
+ * held to two facts about the request that carried it: its exact prepared target bytes, computed here
+ * with the independent formatter, and the bound size of one it inherits from the size-one first page
+ * it continues. `null` — a missing target or a page of another size — is counted, never thrown, so the
+ * caller states the whole claim in one check.
+ */
+async function walkMountedPage({ client, lane, conversationId, token, maxSteps = 8 }) {
+  const members = [];
+  let cursor = token;
+  let steps = 0;
+  let targetMismatches = 0;
+  let boundMismatches = 0;
+  while (typeof cursor === 'string' && steps < maxSteps) {
+    const before = lane.records.length;
+    const page = await client.listMessages({ conversationId, cursor });
+    const expected = `${APP_ORIGIN}${BASE_PATH}/${conversationId}/messages?cursor=${formatQueryComponent(cursor)}`;
+    if (lane.records[before]?.target !== expected) targetMismatches += 1;
+    if (page.messages.length !== 1) boundMismatches += 1;
+    members.push(...page.messages.map((message) => ({ messageId: message.messageId, role: message.role })));
+    cursor = page.nextCursor;
+    steps += 1;
+  }
+  return { members, steps, targetMismatches, boundMismatches, ended: cursor === null };
+}
+
+/**
+ * `--mounted-page-append`: the ordinary append boundary of one verified transcript.
+ *
+ * What this lane exercises, in order: one authorized start and one predetermined factual message,
+ * admitted with its own receipt, and the challenge that turn issued read from the State; one ordinary
+ * proof of it, and the three members read back as one snapshot — the receipt's own inbound the
+ * admission committed, the prompt the issuance committed and the guarded reply the completion
+ * published — with the slot released, one scope, one verified verdict, one completed completion and
+ * the released turn; the provider's own ledger counted before that proof and immediately after it, so
+ * exactly one proof entry and one realized `matched` result are attributed to that one submission;
+ * the size-one first page of that order, whose one member is the first durable identity and whose
+ * continuation is a token this surface really issued, walked once from that token as a baseline; one
+ * distinct follow-up message on the same, now verified conversation, whose committed inbound and
+ * guarded reply are awaited as the two rows appended after the original three, with its receipt
+ * compared against the answer's own client message id, server message id and accepted instant, the
+ * admitted count held at exactly two, the original three members held as whole rows — identity, role
+ * and provenance — and the first turn's one identity-verified audit row, one scope, one verdict, one
+ * completion and its exact continuation row compared with the settled read; the stored reply target
+ * of both turns, read on this driver's own connection, each answering the receipt-linked inbound it
+ * belongs to; the token issued before the append resumed after that commit and read to its null end,
+ * which has to answer exactly the suffix and the roles the baseline walk collected and no appended
+ * member; a new first page with a genuine fresh cursor walk, which have to deliver the whole appended
+ * order in the order the committed rows hold; and one scoped read after both walks, which has to hold
+ * the ordered members, the receipt identities, the one proof scope with its verdict, the completion,
+ * the continuation and the empty turn slot exactly as the committed append left them, while the
+ * admission and visibility counters and the guard's own decision and fingerprint rows stay outside
+ * that claim because no read of this lane may move them.
+ *
+ * Every request is an ordinary authorized one of the installed SDK over one observing Fetch, and every
+ * answer is held against the response its own operation declares in the installed artifact. Nothing
+ * here drops an answer, stops a process, controls a provider deadline, races two commits or presents a
+ * malformed, foreign or stale cursor: the append it walks is the ordinary sequential one of two turns
+ * whose first is settled before the second is sent. A paused, nonselected or retired cursor is
+ * excluded from this lane — it is not work this lane authorizes: no manipulated continuation is
+ * presented and no answer for one is claimed.
+ */
+async function runMountedPageAppendLane({ sdk }) {
+  const prefix = 'mounted page append';
+  await prepareMountedLane({ prefix, lanePair: SELECTED_PAIR });
+
+  const live = [];
+  const closeLive = async () => {
+    for (const listener of live) {
+      await stopProcess(listener.state);
+      untrackApplication(listener.state);
+    }
+  };
+
+  try {
+    const listener = await startMountedListener({ prefix });
+    live.push(listener);
+
+    const lane = createObservingFetch();
+    const client = laneClient({ sdk, origin: APP_ORIGIN, lane });
+
+    // ---- the ordinary start, the one factual request and its own receipt.
+    const start = await client.startConversation({ idempotencyKey: PAGE_APPEND_START_KEY });
+    const conversationId = start.conversationId;
+    check(
+      `${prefix}: the SDK start names a canonical conversation`,
+      typeof conversationId === 'string' && UUID.test(conversationId),
+    );
+    if (typeof conversationId !== 'string' || !UUID.test(conversationId)) return null;
+
+    const first = await client.sendMessage({
+      conversationId,
+      clientMessageId: PAGE_APPEND_MESSAGE,
+      text: M1_TEXT,
+    });
+    check(
+      `${prefix}: the initial message is admitted with a server message of its own`,
+      first.status === 'accepted'
+        && first.conversationId === conversationId
+        && first.clientMessageId === PAGE_APPEND_MESSAGE
+        && UUID.test(first.messageId ?? '')
+        && Number.isFinite(Date.parse(first.acceptedAt ?? '')),
+      `status=${lane.records.at(-1)?.status ?? 'none'}`,
+    );
+
+    const challenge = await waitFor(`${prefix}: the held challenge`, async () => {
+      const state = await client.getConversation({ conversationId });
+      return state.challenge ?? null;
+    });
+    const held = await waitFor(`${prefix}: the held turn and its issued prompt`, async () => {
+      const state = await readMountedState(conversationId);
+      return state !== null && state.turns.length === 1 && state.members.length === 2 ? state : null;
+    });
+    check(
+      `${prefix}: the held turn is the admitted message with no scope or verdict yet`,
+      held.turns.length === 1
+        && held.turn?.clientMessageId === PAGE_APPEND_MESSAGE
+        && held.admissions === 1
+        && held.proofScopes === 0
+        && held.verdicts.length === 0
+        && held.members.length === 2,
+      `turns=${held.turns.length} scopes=${held.proofScopes} members=${held.members.length}`,
+    );
+
+    const ledgerBeforeProof = await readProviderLedgerCounts();
+    const proof = await client.submitVerification({
+      conversationId,
+      challengeId: challenge.challengeId,
+      submissionId: PAGE_APPEND_SUBMISSION,
+      code: VERIFICATION_CODE,
+    });
+    check(`${prefix}: the ordinary proof answers a verified outcome`, proof.outcome === 'verified', proof.outcome);
+
+    // ---- the three independently committed members and the released slot. Each was written by its own
+    // step — the admission, the issuance and the completion — and this one snapshot is taken only once
+    // all three are committed and the slot is free.
+    const settled = await waitFor(`${prefix}: the three committed members and the released slot`, async () => {
+      const state = await readMountedState(conversationId);
+      return state !== null
+        && state.memberRows.length === 3
+        && state.turns.length === 0
+        && transcriptCount(state, 'assistant', 'model_reply') === 1
+        ? state
+        : null;
+    });
+    const originalRows = settled.memberRows;
+    check(
+      `${prefix}: the settled order is the receipt's inbound, the issued prompt and the guarded reply`,
+      originalRows.length === 3
+        && originalRows[0].messageId === first.messageId
+        && originalRows[0].role === 'customer'
+        && originalRows[0].provenance === 'receipt_linked_inbound'
+        && originalRows[1].role === 'assistant'
+        && originalRows[1].provenance === 'issued_prompt'
+        && originalRows[2].role === 'assistant'
+        && originalRows[2].provenance === 'model_reply'
+        && new Set(originalRows.map((row) => row.messageId)).size === 3,
+      `members=${originalRows.length}`,
+    );
+    const firstReceipt = receiptFor(settled, PAGE_APPEND_MESSAGE);
+    check(
+      `${prefix}: the ordinary receipt stands accepted under the answer's own identity and instant`,
+      firstReceipt?.state === 'accepted'
+        && firstReceipt.messageId === first.messageId
+        && firstReceipt.acceptedAt === instantOf(first.acceptedAt),
+      firstReceipt === null ? 'no_receipt' : `state=${firstReceipt.state}`,
+    );
+    check(
+      `${prefix}: the completion left one scope, one verified verdict, one completion and no held slot`,
+      settled.proofScopes === 1
+        && settled.verdicts.length === 1
+        && settled.verdicts[0].result === 'verified'
+        && settled.completions.length === 1
+        && settled.completions[0].state === 'completed'
+        && settled.continuations.length === 1
+        && settled.turns.length === 0,
+      `scopes=${settled.proofScopes} verdicts=${settled.verdicts.length} turns=${settled.turns.length}`,
+    );
+    const ledgerAfterProof = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the proof entered the provider once, its issuance was entered once and realized one matched result under one issue key`,
+      ledgerBeforeProof !== null
+        && ledgerAfterProof !== null
+        && ledgerBeforeProof.proofInvocations === 0
+        && ledgerBeforeProof.results === 0
+        && ledgerAfterProof.proofInvocations === 1
+        && ledgerAfterProof.results === 1
+        && ledgerAfterProof.matchedResults === 1
+        && ledgerAfterProof.proofCorrelations === 1
+        && ledgerAfterProof.issuanceInvocations === 1
+        && ledgerAfterProof.issuanceAcceptances === 1
+        && ledgerAfterProof.issuanceKeys === 1,
+      ledgerAfterProof === null
+        ? 'unavailable'
+        : `proof=${ledgerAfterProof.proofInvocations} results=${ledgerAfterProof.results}`
+          + ` issued=${ledgerAfterProof.issuanceInvocations} matched=${ledgerAfterProof.matchedResults}`
+          + ` keys=${ledgerAfterProof.issuanceKeys}`,
+    );
+
+    // ---- the size-one first page of the settled order, and the continuation it really issues.
+    const firstPage = await client.listMessages({ conversationId, limit: 1 });
+    check(
+      `${prefix}: the size-one first page delivers exactly the first durable member`,
+      firstPage.messages.length === 1
+        && firstPage.messages[0].messageId === originalRows[0].messageId
+        && firstPage.messages[0].role === originalRows[0].role,
+      `messages=${firstPage.messages.length}`,
+    );
+    const token = firstPage.nextCursor;
+    check(
+      `${prefix}: the size-one first page issues one real continuation`,
+      typeof token === 'string' && token !== '',
+      `nextCursor=${token === null ? 'null' : 'issued'}`,
+    );
+    if (typeof token !== 'string' || token === '') return null;
+
+    // ---- the baseline walk. It is also the read the later resume is compared with, so this lane can
+    // state that the baseline left the token and the rows exactly as it found them.
+    const baseline = await walkMountedPage({ client, lane, conversationId, token });
+    check(
+      `${prefix}: the baseline walk delivers the original suffix in order and reaches its null end`,
+      baseline.ended
+        && baseline.members.length === 2
+        && JSON.stringify(baseline.members)
+          === JSON.stringify(originalRows.slice(1).map(({ messageId, role }) => ({ messageId, role })))
+        && baseline.targetMismatches === 0
+        && baseline.boundMismatches === 0,
+      `members=${baseline.members.length} steps=${baseline.steps} targets=${baseline.targetMismatches}`,
+    );
+
+    const effectsBeforeFollowUp = await readCaseBookingCounts(conversationId);
+    const pagesBeforeFollowUp = lane.records.filter((record) => record.operation === 'read_messages').length;
+
+    // ---- the distinct follow-up on the same, now verified conversation: no challenge is issued, so no
+    // second proof is presented and the two rows this turn writes are all this commit adds.
+    const followUp = await client.sendMessage({
+      conversationId,
+      clientMessageId: PAGE_APPEND_FOLLOW_UP,
+      text: M1_TEXT,
+    });
+    check(
+      `${prefix}: the follow-up is a distinct admitted message of the same verified conversation`,
+      followUp.status === 'accepted'
+        && followUp.conversationId === conversationId
+        && followUp.clientMessageId === PAGE_APPEND_FOLLOW_UP
+        && UUID.test(followUp.messageId ?? '')
+        && followUp.messageId !== first.messageId,
+      `status=${followUp.status ?? 'none'}`,
+    );
+
+    const appended = await waitFor(`${prefix}: the committed follow-up pair and the released slot`, async () => {
+      const state = await readMountedState(conversationId);
+      return state !== null
+        && state.memberRows.length === 5
+        && state.turns.length === 0
+        && transcriptCount(state, 'assistant', 'model_reply') === 2
+        ? state
+        : null;
+    });
+    const appendedReceipt = receiptFor(appended, PAGE_APPEND_FOLLOW_UP);
+
+    // ---- the new receipt, against the scoped rows of this conversation and the answer's own instant.
+    check(
+      `${prefix}: the follow-up's committed receipt is the answer's own identity and accepted instant`,
+      appended.receipts.length === settled.receipts.length + 1
+        && appended.admissions === 2
+        && appended.admissions === settled.admissions + 1
+        && appended.conversations === settled.conversations
+        && appendedReceipt?.state === 'accepted'
+        && appendedReceipt.messageId === followUp.messageId
+        && appendedReceipt.acceptedAt === instantOf(followUp.acceptedAt)
+        && (appendedReceipt.witness ?? '') !== ''
+        && (appendedReceipt.checkpointId ?? '') !== '',
+      appendedReceipt === null
+        ? 'no_receipt'
+        : `receipts=${appended.receipts.length} admissions=${appended.admissions}`,
+    );
+    check(
+      `${prefix}: the original three members stay the exact ordered prefix of the appended order`,
+      appended.memberRows.length === 5
+        && JSON.stringify(appended.memberRows.slice(0, 3)) === JSON.stringify(originalRows)
+        && appended.memberRows[3].messageId === appendedReceipt?.messageId
+        && appended.memberRows[3].role === 'customer'
+        && appended.memberRows[3].provenance === 'receipt_linked_inbound'
+        && appended.memberRows[4].role === 'assistant'
+        && appended.memberRows[4].provenance === 'model_reply'
+        && appended.memberRows[4].messageId !== appendedReceipt?.messageId,
+      `members=${appended.memberRows.length} replies=${transcriptCount(appended, 'assistant', 'model_reply')}`,
+    );
+    check(
+      `${prefix}: the append rewrote no scope, verdict, completion, continuation or receipt identity of the first turn`,
+      appended.proofScopes === settled.proofScopes
+        && JSON.stringify(appended.verdicts) === JSON.stringify(settled.verdicts)
+        && JSON.stringify(appended.completions) === JSON.stringify(settled.completions)
+        && JSON.stringify(appended.continuations) === JSON.stringify(settled.continuations)
+        && receiptFor(appended, PAGE_APPEND_MESSAGE)?.messageId === first.messageId
+        && receiptFor(appended, PAGE_APPEND_MESSAGE)?.acceptedAt === instantOf(first.acceptedAt)
+        && appended.turns.length === 0,
+      `scopes=${appended.proofScopes} verdicts=${appended.verdicts.length}`
+        + ` continuations=${appended.continuations.length} turns=${appended.turns.length}`,
+    );
+
+    // ---- both turns' stored reply links, on this driver's own connection.
+    const replyTargets = await readMountedReplyTargets(conversationId);
+    check(
+      `${prefix}: both guarded replies answer the receipt-linked inbound of their own turn`,
+      replyTargets !== null
+        && replyTargets.length === 2
+        && replyTargets.every((row) => row.replyTo === row.inboundMessageId)
+        && replyTargets[0].clientMessageId === PAGE_APPEND_MESSAGE
+        && replyTargets[0].inboundMessageId === first.messageId
+        && replyTargets[0].replyMessageId === originalRows[2].messageId
+        && replyTargets[1].clientMessageId === PAGE_APPEND_FOLLOW_UP
+        && replyTargets[1].inboundMessageId === appendedReceipt?.messageId
+        && replyTargets[1].replyMessageId === appended.memberRows[4].messageId,
+      replyTargets === null ? 'unreadable' : `replies=${replyTargets.length}`,
+    );
+
+    // ---- the exact token issued before that commit, resumed after it and read to its null end.
+    const resumed = await walkMountedPage({ client, lane, conversationId, token });
+    check(
+      `${prefix}: the old continuation answers exactly its original suffix and then null`,
+      resumed.ended
+        && resumed.members.length === baseline.members.length
+        && JSON.stringify(resumed.members) === JSON.stringify(baseline.members)
+        && resumed.steps === baseline.steps
+        && resumed.targetMismatches === 0
+        && resumed.boundMismatches === 0,
+      `members=${resumed.members.length} steps=${resumed.steps} targets=${resumed.targetMismatches}`,
+    );
+
+    // ---- a new first page and a genuine fresh walk: the whole appended order, in committed order.
+    const freshFirstPage = await client.listMessages({ conversationId, limit: 1 });
+    const fresh = await walkMountedPage({ client, lane, conversationId, token: freshFirstPage.nextCursor });
+    const delivered = [
+      ...freshFirstPage.messages.map((message) => ({ messageId: message.messageId, role: message.role })),
+      ...fresh.members,
+    ];
+    check(
+      `${prefix}: a new first page and a fresh walk deliver exactly the fresh complete order`,
+      freshFirstPage.messages.length === 1
+        && fresh.ended
+        && fresh.targetMismatches === 0
+        && fresh.boundMismatches === 0
+        && JSON.stringify(delivered)
+          === JSON.stringify(appended.memberRows.map(({ messageId, role }) => ({ messageId, role }))),
+      `delivered=${delivered.length} members=${appended.memberRows.length}`,
+    );
+    check(
+      `${prefix}: the page requests of this lane are the ones each walk made`,
+      lane.records.filter((record) => record.operation === 'read_messages').length
+        === pagesBeforeFollowUp + resumed.steps + 1 + fresh.steps,
+      `pages=${lane.records.filter((record) => record.operation === 'read_messages').length}`,
+    );
+
+    // ---- one scoped read after both walks: the committed append is exactly what they found. The
+    // read is the same bounded snapshot the append was awaited at, held against it only in the facts
+    // a page read may not move — the ordered members with their roles and provenance, the receipt
+    // identities, the one proof scope with its verdict, the completion, the continuation and the
+    // empty slot. The admission and visibility counters are budgets this claim leaves out, and the
+    // guard's own decision and fingerprint rows are read records no page of this lane may write.
+    const stable = await readMountedState(conversationId);
+    check(
+      `${prefix}: both cursor walks left the committed append exactly as it was`,
+      stable !== null
+        && JSON.stringify(stable.memberRows) === JSON.stringify(appended.memberRows)
+        && JSON.stringify(receiptIdentities(stable)) === JSON.stringify(receiptIdentities(appended))
+        && stable.proofScopes === appended.proofScopes
+        && JSON.stringify(stable.verdicts) === JSON.stringify(appended.verdicts)
+        && JSON.stringify(stable.completions) === JSON.stringify(appended.completions)
+        && JSON.stringify(stable.continuations) === JSON.stringify(appended.continuations)
+        && stable.turns.length === 0
+        && stable.turn === null,
+      stable === null
+        ? 'unreadable'
+        : `members=${stable.memberRows.length} receipts=${stable.receipts.length}`
+          + ` verdicts=${stable.verdicts.length} turns=${stable.turns.length}`,
+    );
+
+    // ---- the provider's own ledger and the case's effects, after the append and both walks.
+    const ledgerAfter = await readProviderLedgerCounts();
+    check(
+      `${prefix}: the follow-up and the walks added no provider entry and changed no realized count`,
+      ledgerAfter !== null
+        && ledgerAfterProof !== null
+        && ledgerAfter.proofInvocations === ledgerAfterProof.proofInvocations
+        && ledgerAfter.results === ledgerAfterProof.results
+        && ledgerAfter.matchedResults === ledgerAfterProof.matchedResults
+        && ledgerAfter.proofCorrelations === ledgerAfterProof.proofCorrelations
+        && ledgerAfter.issuanceInvocations === ledgerAfterProof.issuanceInvocations
+        && ledgerAfter.issuanceAcceptances === 1
+        && ledgerAfter.issuanceKeys === 1,
+      ledgerAfter === null ? 'unavailable' : `proof=${ledgerAfter.proofInvocations} results=${ledgerAfter.results}`,
+    );
+    const effects = await readCaseBookingCounts(conversationId);
+    check(
+      `${prefix}: the case's own booking proposal and operation counts are zero, before the append and after it`,
+      effectsBeforeFollowUp !== null
+        && effects !== null
+        && effectsBeforeFollowUp.proposals === 0
+        && effectsBeforeFollowUp.operations === 0
+        && effects.proposals === 0
+        && effects.operations === 0,
+      effects === null ? 'unreadable' : `proposals=${effects.proposals} operations=${effects.operations}`,
+    );
+    const observation = await readObservation(conversationId);
+    check(
+      `${prefix}: the case carries no handoff request and no pending turn`,
+      observation !== null && observation.handoffs === 0 && observation.pendingTurns === 0,
+      observation === null ? 'unreadable' : `handoffs=${observation.handoffs} turns=${observation.pendingTurns}`,
+    );
+    check(
+      `${prefix}: the append added no audit row and the case keeps the first turn's one identity`,
+      auditKindCount(appended, 'identity_verified') === 1
+        && auditKindCount(appended, 'identity_verified') === auditKindCount(settled, 'identity_verified')
+        && appended.audits.every((row) => row.kind !== 'handoff_started' && row.kind !== 'handoff_completed'),
+      `identity=${auditKindCount(appended, 'identity_verified')} kinds=${appended.audits.length}`,
+    );
+    checkSdkLaneContract(`${prefix} SDK walk`, lane.records);
+    const booking = checkNoBookingWrite(prefix, 'the ordinary lane realized no booking write');
+
+    const summary = {
+      label: 'conversations-mounted-page-append',
+      conversation: digest(conversationId),
+      digests: {
+        membersBefore: digest(originalRows.map((row) => row.messageId).join(',')),
+        membersAfter: digest(appended.memberRows.map((row) => row.messageId).join(',')),
+        continuation: digest(token),
+      },
+      statuses: { start: 201, send: 202, proof: 200, page: 200, followUp: 202 },
+      counts: {
+        membersBefore: originalRows.length,
+        membersAfter: appended.memberRows.length,
+        admissions: appended.admissions,
+        receipts: appended.receipts.length,
+        turns: appended.turns.length,
+        proofScopes: appended.proofScopes,
+        verdicts: appended.verdicts.length,
+        completions: appended.completions.length,
+        modelReplies: transcriptCount(appended, 'assistant', 'model_reply'),
+        pages: lane.records.filter((record) => record.operation === 'read_messages').length,
+        baselineSteps: baseline.steps,
+        resumedSteps: resumed.steps,
+        freshSteps: fresh.steps,
+        resumedMembers: resumed.members.length,
+        freshMembers: delivered.length,
+        proposals: effects?.proposals ?? null,
+        operations: effects?.operations ?? null,
+        handoffs: observation?.handoffs ?? null,
+        replyTargets: replyTargets?.length ?? null,
+      },
+      provider: ledgerAfter,
+      effects: { bookingLedger: booking.observed },
+      unproven: 'excluded from this lane, and not outcomes it authorizes: a race, an outage, fault control, '
+        + 'a malformed, foreign, stale, paused or nonselected cursor, a cursor presented after retirement, '
+        + 'late attachment, a provider deadline and any retry raced against a delayed original. What it '
+        + 'measures is the ordinary sequential append of two turns.',
+    };
+    const observationFile = failed === 0
+      ? writeMountedObservationFileExclusive('mounted-page-append-observation.json', summary)
+      : { observed: 'skipped', path: null };
+    console.log(
+      failed !== 0
+        ? `observation mounted-page-append written=false contributing_checks_failed=${failed}`
+        : observationFile.observed === 'prior_artifact'
+          ? 'observation mounted-page-append written=false reason=a prior artifact holds that path'
+          : observationFile.path === null
+            ? `observation mounted-page-append members=${summary.counts.membersBefore}+`
+              + `${summary.counts.membersAfter - summary.counts.membersBefore}`
+              + ` receipts=${summary.counts.receipts} replies=${summary.counts.modelReplies}`
+              + ` verdicts=${summary.counts.verdicts} completions=${summary.counts.completions}`
+              + ` turns=${summary.counts.turns} proposals=${summary.counts.proposals}`
+              + ` operations=${summary.counts.operations} handoffs=${summary.counts.handoffs}`
+              + ` provider_proof=${ledgerAfter?.proofInvocations ?? 'unavailable'}`
+              + ` provider_results=${ledgerAfter?.results ?? 'unavailable'}`
+              + ` provider_keys=${ledgerAfter?.issuanceKeys ?? 'unavailable'}`
+            : `observation mounted-page-append written=true digest=${digest(readFileSync(observationFile.path, 'utf8'))}`,
+    );
+    reportMountedLaneRemaining(
+      prefix,
+      'this lane walks the ordinary sequential append boundary of one verified transcript: the first '
+        + 'turn is settled and released before the second is sent, so no overlapping commit, no late '
+        + 'attachment, no provider or projection outage and no fault control is measured. A malformed, '
+        + 'foreign or stale cursor, a paused or nonselected cursor, an inverted walk, a cursor presented '
+        + 'after retirement and a retry raced against a delayed original are excluded from this lane, '
+        + 'not work it authorizes.',
+    );
+    return summary;
+  } finally {
+    await closeLive();
+  }
+}
+
 // ---------------------------------------------------------- the ordinary origin-cutover handoff
 
 /**
@@ -8548,6 +9164,10 @@ async function runMountedMode({ sdk }) {
   if (MODE === '--mounted-proof-bounds') {
     await requireFreePorts({ includeRefusal: false });
     return runMountedProofBoundsLane({ sdk });
+  }
+  if (MODE === '--mounted-page-append') {
+    await requireFreePorts({ includeRefusal: false });
+    return runMountedPageAppendLane({ sdk });
   }
   if (MODE === '--mounted-origin-rollout') {
     await requireFreePorts({ includeRefusal: false });

@@ -844,6 +844,27 @@ const SUBSETS = [
     ],
   },
   {
+    name: 'mounted-page-append',
+    status: 'subset',
+    scope:
+      "The ordinary append boundary of one verified mounted transcript, on its own freshly provisioned application and provider pair: `http-fixture-acceptance.mjs --mounted-page-append` runs one authorized start, one predetermined factual message and one ordinary proof of its hosted State challenge, and reads the three members one admission, one issuance and one completion committed independently — the receipt-linked inbound, the issued prompt and the guarded reply — with the slot released, one scope, one verified verdict and one completion, and the provider's separate ledger holding one issue and one matched proof. Then the size-one first page of that order and the continuation it really issues, walked once as a baseline and kept as the exact token; one distinct follow-up message on the same verified conversation, whose committed inbound and guarded reply are the two rows appended after the original three, its receipt compared with the answer's own client message id, server message id and accepted instant, every original member, verdict and completion fact compared with the settled read, and both turns' stored `CaseMessage` reply targets read on the driver's own connection; the token issued before that commit resumed after it to its null end, answering exactly its original suffix and nothing appended; and a new first page with a genuine fresh walk delivering the whole appended order, with the provider's counts and the case's proposal, operation and handoff effects unchanged. It claims one clean sequential append boundary and changes no group's standing: no overlapping commit, outage, fault control, malformed, foreign or stale cursor, late attachment or retry raced against a delayed original is measured.",
+    commands: [
+      {
+        label: 'HTTP fixture driver (mounted page append)',
+        argv: [HTTP_DRIVER, '--mounted-page-append'],
+        // The mounted driver is handed the pair under the names its own mode reads, so the slot
+        // variables below are this subset's and the two ordinary journey names are never claimed.
+        dsn: {
+          CONVERSATIONS_HTTP_PAGE_APPEND_APPLICATION_DSN: 'app',
+          CONVERSATIONS_HTTP_PAGE_APPEND_LEDGER_DSN: 'ledger',
+        },
+        consumer: 'http',
+        python: true,
+        passthrough: HTTP_PASSTHROUGH,
+      },
+    ],
+  },
+  {
     name: 'regression',
     status: 'subset',
     scope:
